@@ -1,0 +1,70 @@
+package gen
+
+import (
+	"fmt"
+
+	"github.com/ironpark/homun"
+)
+
+// Const always returns v while consuming zero choices from the tape.
+func Const[T any](v T) homun.Gen[T] {
+	return homun.Custom(func(_ *homun.Source) T {
+		return v
+	})
+}
+
+// OneOf selects one of vals uniformly in Check mode, shrinking toward vals[0].
+func OneOf[T any](vals ...T) homun.Gen[T] {
+	if len(vals) == 0 {
+		panic("gen.OneOf: requires at least one value")
+	}
+	max := uint64(len(vals) - 1)
+	return homun.Custom(func(s *homun.Source) T {
+		return vals[s.DrawUint64(max)]
+	})
+}
+
+// OneOfGen selects one of gens uniformly in Check mode, shrinking toward gens[0].
+func OneOfGen[T any](gens ...homun.Gen[T]) homun.Gen[T] {
+	if len(gens) == 0 {
+		panic("gen.OneOfGen: requires at least one generator")
+	}
+	max := uint64(len(gens) - 1)
+	return homun.Custom(func(s *homun.Source) T {
+		idx := s.DrawUint64(max)
+		return s.Draw(gens[idx])
+	})
+}
+
+// WeightedGen pairs a positive integer weight with a generator for Weighted.
+type WeightedGen[T any] struct {
+	weight int
+	gen    homun.Gen[T]
+}
+
+// Weight constructs a WeightedGen entry for Weighted.
+func Weight[T any](w int, g homun.Gen[T]) WeightedGen[T] {
+	if w <= 0 {
+		panic(fmt.Sprintf("gen.Weight: weight (%d) must be positive", w))
+	}
+	return WeightedGen[T]{weight: w, gen: g}
+}
+
+// Weighted selects among entries proportional to their weights in Check mode.
+// Shrinking always prefers earlier entries (index 0 first).
+func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
+	if len(entries) == 0 {
+		panic("gen.Weighted: requires at least one entry")
+	}
+	weights := make([]int, len(entries))
+	for i, e := range entries {
+		if e.weight <= 0 {
+			panic(fmt.Sprintf("gen.Weighted: entry %d has non-positive weight %d", i, e.weight))
+		}
+		weights[i] = e.weight
+	}
+	return homun.Custom(func(s *homun.Source) T {
+		idx := s.DrawWeighted(weights)
+		return s.Draw(entries[idx].gen)
+	})
+}

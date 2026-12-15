@@ -1,0 +1,435 @@
+package tape
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+	"math/rand/v2"
+)
+
+// Source feeds primitive choices according to Mode while recording canonical Choices and Spans.
+type Source struct {
+	mode   Mode
+	limits Limits
+
+	// ModeCheck backend
+	rng  *rand.Rand
+	size float64 // [0.0, 1.0]; affects ONLY ModeCheck distribution, NEVER decoding.
+
+	// ModeFuzz backend
+	fuzzBytes []byte
+	fuzzPos   int
+
+	// ModeReplay / ModeShrink backend
+	replayVals []uint64
+	replayPos  int
+
+	// Recorded canonical trace
+	choices   []Choice
+	spans     []Span
+	spanStack []int
+
+	// Resource guard for zero-choice loops / collection elements.
+	steps int
+}
+
+// NewCheckSource creates a ModeCheck source backed by rng and size in [0, 1].
+func NewCheckSource(rng *rand.Rand, size float64, limits Limits) *Source {
+	if size < 0 {
+		size = 0
+	}
+	if size > 1 {
+		size = 1
+	}
+	return &Source{
+		mode:   ModeCheck,
+		limits: limits.normalized(),
+		rng:    rng,
+		size:   size,
+	}
+}
+
+// NewFuzzSource creates a ModeFuzz source backed by Go fuzzer bytes.
+func NewFuzzSource(data []byte, limits Limits) *Source {
+	return &Source{
+		mode:      ModeFuzz,
+		limits:    limits.normalized(),
+		fuzzBytes: data,
+	}
+}
+
+// NewReplaySource creates a strict ModeReplay source from decoded values.
+func NewReplaySource(values []uint64, limits Limits) *Source {
+	return &Source{
+		mode:       ModeReplay,
+		limits:     limits.normalized(),
+		replayVals: values,
+	}
+}
+
+// NewShrinkSource creates a ModeShrink source from a candidate tape.
+func NewShrinkSource(values []uint64, limits Limits) *Source {
+	return &Source{
+		mode:       ModeShrink,
+		limits:     limits.normalized(),
+		replayVals: values,
+	}
+}
+
+// Mode returns the source's execution mode.
+func (s *Source) Mode() Mode { return s.mode }
+
+// ChargeStep accounts for an element/loop step even when a generator draws zero choices
+// (e.g. SliceOf(Const(1), 1_000_000, 1_000_000)), preventing OOM/runaway loops.
+func (s *Source) ChargeStep() {
+	s.steps++
+	if s.steps > s.limits.MaxDraws {
+		panic(DiscardSignal{Reason: "max steps exceeded"})
+	}
+}
+
+// Draw returns a normalized choice in [0, max] without edge bias or size bias.
+func (s *Source) Draw(max uint64) uint64 {
+	return s.drawInternal(max, 0, nil, false)
+}
+
+// DrawBiased returns a normalized choice in [0, max] with default choice-space edge biasing
+// and log-uniform / size-ramped sampling in ModeCheck only.
+func (s *Source) DrawBiased(max uint64, edgeProb float64) uint64 {
+	return s.drawInternal(max, edgeProb, nil, true)
+}
+
+// DrawBiasedEdges returns a normalized choice in [0, max].
+// In ModeCheck, with probability edgeProb it selects uniformly from edges (clamped to <= max)
+// without emitting any extra choices. In all other modes, edgeProb and edges are ignored.
+func (s *Source) DrawBiasedEdges(max uint64, edgeProb float64, edges []uint64) uint64 {
+	return s.drawInternal(max, edgeProb, edges, true)
+}
+
+func (s *Source) drawInternal(max uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {
+	s.checkDrawLimit()
+
+	var val uint64
+	switch s.mode {
+	case ModeCheck:
+		val = s.drawCheck(max, edgeProb, edges, useLogBias)
+	case ModeFuzz:
+		val = s.drawFuzz(max)
+	case ModeReplay, ModeShrink:
+		val = s.drawReplayOrShrink(max)
+	default:
+		panic(fmt.Sprintf("tape: unknown mode %d", s.mode))
+	}
+
+	s.choices = append(s.choices, Choice{Value: val, Max: max})
+	return val
+}
+
+// DrawBool draws a boolean (0 -> false, 1 -> true).
+// trueProb affects ONLY ModeCheck distribution; decoding is always (choice != 0).
+func (s *Source) DrawBool(trueProb float64) bool {
+	s.checkDrawLimit()
+
+	var val uint64
+	switch s.mode {
+	case ModeCheck:
+		if trueProb < 0 {
+			trueProb = 0
+		}
+		if trueProb > 1 {
+			trueProb = 1
+		}
+		if s.rng.Float64() < trueProb {
+			val = 1
+		}
+	case ModeFuzz:
+		val = s.drawFuzz(1)
+	case ModeReplay, ModeShrink:
+		val = s.drawReplayOrShrink(1)
+	}
+
+	s.choices = append(s.choices, Choice{Value: val, Max: 1})
+	return val != 0
+}
+
+// DrawContinue draws a sequence continuation bit (0 -> stop, 1 -> continue) for a sequence
+// whose remaining capacity is up to maxExtra additional elements beyond minLen.
+// In ModeCheck, continuation probability adapts to (maxExtra, size) so small and long sequences
+// are both explored cleanly. In all other modes, decoding is purely (choice != 0).
+func (s *Source) DrawContinue(maxExtra int) bool {
+	if s.mode != ModeCheck {
+		return s.DrawBool(0.5)
+	}
+	if maxExtra <= 0 {
+		return s.DrawBool(0.0)
+	}
+	// Ramp size faster across early checks (reaching full ramp by ~50% of checks).
+	ramp := min(s.size*2.0, 1.0)
+	// Target expected length scales with min(maxExtra, 64) and ramp, with occasional empty/short runs.
+	capExtra := float64(min(maxExtra, 64))
+	target := 0.5 + ramp*(capExtra*0.6)
+	if target < 0.5 {
+		target = 0.5
+	}
+	// Geometric mean length = p / (1 - p) => p = target / (1 + target).
+	p := target / (1.0 + target)
+	if p > 0.985 {
+		p = 0.985
+	}
+	return s.DrawBool(p)
+}
+
+// DrawWeighted draws an index in [0, len(weights)-1].
+// weights are validated across ALL modes; distribution weighting applies in ModeCheck only.
+func (s *Source) DrawWeighted(weights []int) int {
+	if len(weights) == 0 {
+		panic("tape: DrawWeighted requires non-empty weights")
+	}
+	var total uint64
+	for i, w := range weights {
+		if w < 0 {
+			panic(fmt.Sprintf("tape: DrawWeighted negative weight %d at index %d", w, i))
+		}
+		if uint64(w) > math.MaxUint64-total {
+			panic("tape: DrawWeighted total weight overflows uint64")
+		}
+		total += uint64(w)
+	}
+	if total == 0 {
+		panic("tape: DrawWeighted requires at least one positive weight")
+	}
+
+	max := uint64(len(weights) - 1)
+	if s.mode != ModeCheck {
+		return int(s.Draw(max))
+	}
+
+	s.checkDrawLimit()
+	var pick uint64
+	if total == math.MaxUint64 {
+		pick = s.rng.Uint64()
+		if pick == math.MaxUint64 {
+			pick--
+		}
+	} else {
+		pick = s.rng.N(total)
+	}
+	var acc uint64
+	var chosen uint64
+	for i, w := range weights {
+		if w == 0 {
+			continue
+		}
+		acc += uint64(w)
+		if pick < acc {
+			chosen = uint64(i)
+			break
+		}
+	}
+	s.choices = append(s.choices, Choice{Value: chosen, Max: max})
+	return int(chosen)
+}
+
+func (s *Source) checkDrawLimit() {
+	s.steps++
+	if len(s.choices) >= s.limits.MaxDraws || s.steps > s.limits.MaxDraws {
+		panic(DiscardSignal{Reason: "max draws exceeded"})
+	}
+}
+
+func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {
+	if max == 0 {
+		return 0
+	}
+	if edgeProb > 0 && s.rng.Float64() < edgeProb {
+		if len(edges) > 0 {
+			e := edges[s.rng.N(len(edges))]
+			if e > max {
+				e = max
+			}
+			return e
+		}
+		switch s.rng.N(4) {
+		case 0:
+			return 0
+		case 1:
+			return 1
+		case 2:
+			return max - 1
+		default:
+			return max
+		}
+	}
+
+	// For wide numeric ranges, mix log-uniform bit-width sampling with uniform sampling
+	// so small values (0..100), medium values, and full-width values are all well-covered.
+	if useLogBias && max > 256 {
+		ramp := min(s.size*2.0, 1.0)
+		// Higher probability of log-uniform when size is small, still 50% at full size.
+		logProb := 0.85 - 0.35*ramp
+		if s.rng.Float64() < logProb {
+			maxBits := bits.Len64(max)
+			// Scale max bit width smoothly during early ramp, full width once ramp == 1.
+			effBits := maxBits
+			if ramp < 1.0 {
+				effBits = maxInt(8, int(math.Ceil(float64(maxBits)*(0.25+0.75*ramp))))
+				if effBits > maxBits {
+					effBits = maxBits
+				}
+			}
+			bw := s.rng.N(effBits + 1) // 0..effBits
+			if bw == 0 {
+				return 0
+			}
+			if bw == 64 {
+				return s.rng.Uint64()
+			}
+			capVal := (uint64(1) << uint(bw)) - 1
+			if capVal > max {
+				capVal = max
+			}
+			if capVal == math.MaxUint64 {
+				return s.rng.Uint64()
+			}
+			return s.rng.N(capVal + 1)
+		}
+	}
+
+	if max == math.MaxUint64 {
+		return s.rng.Uint64()
+	}
+	return s.rng.N(max + 1)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (s *Source) drawFuzz(max uint64) uint64 {
+	if max == 0 {
+		return 0
+	}
+	if max == math.MaxUint64 {
+		return s.readFuzzLE(8)
+	}
+	nbytes := (bits.Len64(max) + 7) / 8
+	raw := s.readFuzzLE(nbytes)
+	return raw % (max + 1)
+}
+
+func (s *Source) readFuzzLE(n int) uint64 {
+	var raw uint64
+	for i := range n {
+		var b byte
+		if s.fuzzPos < len(s.fuzzBytes) {
+			b = s.fuzzBytes[s.fuzzPos]
+			s.fuzzPos++
+		}
+		// Bounded 0-fill past EOF (bounded by MaxDraws).
+		raw |= uint64(b) << (8 * uint(i))
+	}
+	return raw
+}
+
+func (s *Source) drawReplayOrShrink(max uint64) uint64 {
+	if s.replayPos >= len(s.replayVals) {
+		panic(OverrunSignal{Reason: "tape EOF"})
+	}
+	val := s.replayVals[s.replayPos]
+	s.replayPos++
+	if val > max {
+		panic(OverrunSignal{Reason: fmt.Sprintf("choice %d exceeds max %d", val, max)})
+	}
+	return val
+}
+
+// BeginSpan opens a nested structural span and returns its ID.
+func (s *Source) BeginSpan(kind SpanKind, label string) int {
+	parent := -1
+	if n := len(s.spanStack); n > 0 {
+		parent = s.spanStack[n-1]
+	}
+	id := len(s.spans)
+	s.spans = append(s.spans, Span{
+		Start:  len(s.choices),
+		End:    len(s.choices),
+		Parent: parent,
+		Kind:   kind,
+		Label:  label,
+	})
+	s.spanStack = append(s.spanStack, id)
+	return id
+}
+
+// EndSpan closes a previously opened span.
+func (s *Source) EndSpan(id int) {
+	if id < 0 || id >= len(s.spans) {
+		return
+	}
+	s.spans[id].End = len(s.choices)
+	for len(s.spanStack) > 0 {
+		top := s.spanStack[len(s.spanStack)-1]
+		s.spanStack = s.spanStack[:len(s.spanStack)-1]
+		s.spans[top].End = len(s.choices)
+		if top == id {
+			break
+		}
+	}
+}
+
+// CancelSpan pops and removes the most recently opened span when it turns out
+// to be a stop marker rather than a deletable element.
+func (s *Source) CancelSpan(id int) {
+	if id < 0 || id >= len(s.spans) {
+		return
+	}
+	if n := len(s.spanStack); n > 0 && s.spanStack[n-1] == id {
+		s.spanStack = s.spanStack[:n-1]
+	}
+	if id == len(s.spans)-1 {
+		s.spans = s.spans[:id]
+	} else {
+		s.spans[id].End = s.spans[id].Start
+	}
+}
+
+// CloseOpenSpans finalizes any spans left open due to early failure/panic.
+func (s *Source) CloseOpenSpans() {
+	for len(s.spanStack) > 0 {
+		top := s.spanStack[len(s.spanStack)-1]
+		s.spanStack = s.spanStack[:len(s.spanStack)-1]
+		s.spans[top].End = len(s.choices)
+	}
+}
+
+// Choices returns the recorded canonical choices.
+func (s *Source) Choices() []Choice { return s.choices }
+
+// Spans returns the recorded structural spans.
+func (s *Source) Spans() []Span { return s.spans }
+
+// RawValues returns a freshly allocated slice of recorded Choice.Value entries.
+func (s *Source) RawValues() []uint64 {
+	out := make([]uint64, len(s.choices))
+	for i, c := range s.choices {
+		out[i] = c.Value
+	}
+	return out
+}
+
+// ValidateReplay checks strict ModeReplay invariants: exact consumption and schema hash match.
+func (s *Source) ValidateReplay(expectedCount int, expectedSchemaHash uint64) Outcome {
+	if s.mode != ModeReplay {
+		return OutcomePass
+	}
+	if s.replayPos != len(s.replayVals) || len(s.choices) != expectedCount {
+		return OutcomeSchemaMismatch
+	}
+	if SchemaHash(s.choices, s.spans) != expectedSchemaHash {
+		return OutcomeSchemaMismatch
+	}
+	return OutcomePass
+}

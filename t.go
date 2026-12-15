@@ -1,0 +1,472 @@
+package homun
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ironpark/homun/internal/tape"
+)
+
+type failNowSignal struct{}
+type skipNowSignal struct{}
+
+type drawnEntry struct {
+	label string
+	val   any
+}
+
+// T is the isolated property test execution handle passed to Check, Fuzz, and Replay callbacks.
+//
+// Design notes:
+//   - Name your callback parameter `t *homun.T` to shadow the outer `*testing.T` and prevent
+//     accidental calls to outer `t.Fatalf` (which cannot be recovered by shrinking).
+//   - T intentionally does NOT embed `testing.TB` so process-global or non-isolated methods
+//     (`Setenv`, `Chdir`, `Parallel`, `TempDir`) cannot leak to the outer test.
+//   - T is safe for concurrent Log/Error/Fail/Cleanup calls from goroutines spawned within
+//     a single property iteration. Draw and Repeat must be called on the main test goroutine.
+type T struct {
+	outer testing.TB
+	src   *Source
+
+	mu              sync.Mutex
+	drawn           []drawnEntry
+	logs            []string
+	labels          map[string]int
+	cleanups        []func()
+	cleanupsStarted bool
+	failed          bool
+	skipped         bool
+	failureID       string
+	failLoc         string
+	failMsgs        []string
+	helpers         map[string]struct{}
+	ctx             context.Context
+	cancelCtx       context.CancelFunc
+}
+
+func newT(outer testing.TB, src *tape.Source) *T {
+	return &T{
+		outer:   outer,
+		src:     &Source{inner: src},
+		labels:  make(map[string]int),
+		helpers: make(map[string]struct{}),
+	}
+}
+
+// Draw generates a value from g under label and records it for counterexample reporting.
+func (t *T) Draw[V any](label string, g Gen[V]) V {
+	if g.draw == nil {
+		panic("homun: nil generator passed to T.Draw")
+	}
+	id := t.src.inner.BeginSpan(tape.SpanLabel, label)
+	v := g.draw(t.src)
+	t.src.inner.EndSpan(id)
+
+	t.mu.Lock()
+	t.drawn = append(t.drawn, drawnEntry{label: label, val: v})
+	t.mu.Unlock()
+	return v
+}
+
+// Repeat runs body between minLen and maxLen times inside homun's unified shrinkable
+// SpanElement sequence frame. Used by stateful.Run and imperative sequence properties.
+func (t *T) Repeat(minLen, maxLen int, body func(step int) bool) {
+	t.src.Repeat(minLen, maxLen, body)
+}
+
+// Assume discards the current input if cond is false.
+// If the iteration has already been marked failed, failure is preserved.
+func (t *T) Assume(cond bool) {
+	if !cond {
+		if t.Failed() {
+			panic(failNowSignal{})
+		}
+		panic(tape.DiscardSignal{Reason: "Assume(false)"})
+	}
+}
+
+// Label records a named observation tag for distribution reporting.
+func (t *T) Label(name string) {
+	if name == "" {
+		return
+	}
+	t.mu.Lock()
+	t.labels[name]++
+	t.mu.Unlock()
+}
+
+// FailureID sets an explicit failure identifier used by SameFailure shrinking.
+// Once a failure with an explicit ID has been recorded, later calls do not overwrite it.
+func (t *T) FailureID(id string) {
+	t.mu.Lock()
+	if !t.failed || t.failureID == "" {
+		t.failureID = id
+	}
+	t.mu.Unlock()
+}
+
+// Helper marks the calling function as a test helper so failure location attribution skips it.
+func (t *T) Helper() {
+	t.helper(2)
+}
+
+func (t *T) helper(skip int) {
+	var pcs [1]uintptr
+	if runtime.Callers(skip+1, pcs[:]) == 1 {
+		if fn := runtime.FuncForPC(pcs[0]); fn != nil {
+			t.mu.Lock()
+			t.helpers[fn.Name()] = struct{}{}
+			t.mu.Unlock()
+		}
+	}
+}
+
+// Name returns the outer test name.
+func (t *T) Name() string {
+	if t.outer == nil {
+		return "homun"
+	}
+	return t.outer.Name()
+}
+
+// Log formats its arguments using default formatting and records the text in the iteration log.
+func (t *T) Log(args ...any) {
+	msg := fmt.Sprintln(args...)
+	t.mu.Lock()
+	t.logs = append(t.logs, msg)
+	t.mu.Unlock()
+}
+
+// Logf formats its arguments according to format and records the text in the iteration log.
+func (t *T) Logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	t.mu.Lock()
+	t.logs = append(t.logs, msg)
+	t.mu.Unlock()
+}
+
+func (t *T) markFailed(skip int, msg string) {
+	loc := t.captureUserLocation(skip + 1)
+	t.mu.Lock()
+	if msg != "" {
+		t.failMsgs = append(t.failMsgs, msg)
+	}
+	if !t.failed {
+		t.failed = true
+		if t.failLoc == "" {
+			t.failLoc = loc
+		}
+	}
+	t.mu.Unlock()
+}
+
+// Fail marks the iteration as failed while continuing execution.
+func (t *T) Fail() {
+	t.markFailed(1, "")
+}
+
+// Failed reports whether the iteration has failed.
+func (t *T) Failed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.failed
+}
+
+// FailNow marks the iteration as failed and stops its execution immediately.
+func (t *T) FailNow() {
+	t.markFailed(1, "")
+	panic(failNowSignal{})
+}
+
+// Error is equivalent to Log followed by Fail.
+func (t *T) Error(args ...any) {
+	msg := strings.TrimRight(fmt.Sprintln(args...), "\n")
+	t.markFailed(1, msg)
+}
+
+// Errorf is equivalent to Logf followed by Fail.
+func (t *T) Errorf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	t.markFailed(1, msg)
+}
+
+// Fatal is equivalent to Log followed by FailNow.
+func (t *T) Fatal(args ...any) {
+	msg := strings.TrimRight(fmt.Sprintln(args...), "\n")
+	t.markFailed(1, msg)
+	panic(failNowSignal{})
+}
+
+// Fatalf is equivalent to Logf followed by FailNow.
+func (t *T) Fatalf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	t.markFailed(1, msg)
+	panic(failNowSignal{})
+}
+
+// Skip discards the current iteration (same semantics as Assume(false)).
+// If the iteration has already failed, the failure is preserved.
+func (t *T) Skip(args ...any) {
+	t.Log(args...)
+	if t.Failed() {
+		panic(failNowSignal{})
+	}
+	t.mu.Lock()
+	t.skipped = true
+	t.mu.Unlock()
+	panic(skipNowSignal{})
+}
+
+// Skipf discards the current iteration with a formatted log message.
+// If the iteration has already failed, the failure is preserved.
+func (t *T) Skipf(format string, args ...any) {
+	t.Logf(format, args...)
+	if t.Failed() {
+		panic(failNowSignal{})
+	}
+	t.mu.Lock()
+	t.skipped = true
+	t.mu.Unlock()
+	panic(skipNowSignal{})
+}
+
+// SkipNow discards the current iteration immediately.
+// If the iteration has already failed, the failure is preserved.
+func (t *T) SkipNow() {
+	if t.Failed() {
+		panic(failNowSignal{})
+	}
+	t.mu.Lock()
+	t.skipped = true
+	t.mu.Unlock()
+	panic(skipNowSignal{})
+}
+
+// Skipped reports whether the iteration was skipped.
+func (t *T) Skipped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.skipped
+}
+
+// Cleanup registers a function to be called in LIFO order when the current iteration completes.
+// Cleanups registered inside other cleanups are also executed in LIFO order.
+func (t *T) Cleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	t.mu.Lock()
+	t.cleanups = append(t.cleanups, fn)
+	t.mu.Unlock()
+}
+
+func (t *T) iterContext() context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ctx == nil {
+		t.ctx, t.cancelCtx = context.WithCancel(context.Background())
+		if t.cleanupsStarted {
+			t.cancelCtx()
+		}
+	}
+	return t.ctx
+}
+
+type cleanupOutcome struct {
+	panicked  bool
+	panicVal  any
+	panicType string
+	panicLoc  string
+	errors    []any
+}
+
+// runCleanups cancels the iteration context and executes all registered cleanups in LIFO order,
+// including cleanups registered dynamically while cleanups are running.
+func (t *T) runCleanups() cleanupOutcome {
+	t.mu.Lock()
+	t.cleanupsStarted = true
+	cancel := t.cancelCtx
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	var out cleanupOutcome
+	for {
+		t.mu.Lock()
+		n := len(t.cleanups)
+		if n == 0 {
+			t.mu.Unlock()
+			break
+		}
+		fn := t.cleanups[n-1]
+		t.cleanups = t.cleanups[:n-1]
+		t.mu.Unlock()
+
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					return
+				}
+				switch r.(type) {
+				case failNowSignal:
+					// Failure already recorded on t via FailNow/Fatal*.
+				case skipNowSignal, tape.DiscardSignal:
+					// Skip/Assume inside cleanup stops only this cleanup.
+				default:
+					out.errors = append(out.errors, r)
+					if !out.panicked {
+						out.panicked = true
+						out.panicVal = r
+						out.panicType = fmt.Sprintf("%T", r)
+						out.panicLoc = t.captureUserLocation(3)
+					}
+				}
+			}()
+			fn()
+		}()
+	}
+	return out
+}
+
+func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	drawn = append([]drawnEntry(nil), t.drawn...)
+	logs = append([]string(nil), t.logs...)
+	failMsgs = append([]string(nil), t.failMsgs...)
+	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc
+}
+
+// captureUserLocation finds the first non-homun, non-helper stack frame file:line.
+func (t *T) captureUserLocation(skip int) string {
+	var pcs [32]uintptr
+	n := runtime.Callers(skip+1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if !t.isIgnoredFrame(fr.Function) {
+			return fmt.Sprintf("%s:%d", filepath.Base(fr.File), fr.Line)
+		}
+		if !more {
+			break
+		}
+	}
+	return ""
+}
+
+func (t *T) isIgnoredFrame(fn string) bool {
+	if fn == "" {
+		return true
+	}
+	t.mu.Lock()
+	_, isHelper := t.helpers[fn]
+	t.mu.Unlock()
+	if isHelper {
+		return true
+	}
+	if strings.HasPrefix(fn, "runtime.") || strings.HasPrefix(fn, "testing.") {
+		return true
+	}
+	for _, pkg := range []string{
+		"github.com/ironpark/homun.",
+		"github.com/ironpark/homun/gen.",
+		"github.com/ironpark/homun/stateful.",
+	} {
+		if strings.HasPrefix(fn, pkg) {
+			rest := strings.TrimPrefix(fn, pkg)
+			if !strings.HasPrefix(rest, "Test") && !strings.HasPrefix(rest, "Fuzz") && !strings.HasPrefix(rest, "Example") {
+				return true
+			}
+		}
+	}
+	if strings.HasPrefix(fn, "github.com/ironpark/homun/internal/") {
+		return true
+	}
+	return false
+}
+
+// TB returns an opt-in testing.TB adapter for legacy helpers with signature `func(testing.TB)`.
+//
+// Isolation guarantees:
+//   - Error*, Fatal*, Fail*, Log*, Skip*, Cleanup, Helper, Name route to this *homun.T.
+//   - Context() returns a per-iteration context canceled before cleanups run.
+//   - TempDir() creates a per-iteration temporary directory removed in iteration Cleanup.
+//   - Setenv, Chdir, and ArtifactDir panic with a clear message because they mutate process-wide
+//     or outer-test state across repeated iterations.
+func (t *T) TB() testing.TB {
+	return &tbAdapter{TB: t.outer, h: t}
+}
+
+type tbAdapter struct {
+	testing.TB // embedded solely to satisfy testing.TB's unexported private() method
+	h          *T
+}
+
+func (a *tbAdapter) Cleanup(fn func())               { a.h.Cleanup(fn) }
+func (a *tbAdapter) Error(args ...any)               { a.h.Error(args...) }
+func (a *tbAdapter) Errorf(format string, a2 ...any) { a.h.Errorf(format, a2...) }
+func (a *tbAdapter) Fail()                           { a.h.Fail() }
+func (a *tbAdapter) FailNow()                        { a.h.FailNow() }
+func (a *tbAdapter) Failed() bool                    { return a.h.Failed() }
+func (a *tbAdapter) Fatal(args ...any)               { a.h.Fatal(args...) }
+func (a *tbAdapter) Fatalf(format string, a2 ...any) { a.h.Fatalf(format, a2...) }
+func (a *tbAdapter) Helper()                         { a.h.helper(2) }
+func (a *tbAdapter) Log(args ...any)                 { a.h.Log(args...) }
+func (a *tbAdapter) Logf(format string, a2 ...any)   { a.h.Logf(format, a2...) }
+func (a *tbAdapter) Name() string                    { return a.h.Name() }
+func (a *tbAdapter) Skip(args ...any)                { a.h.Skip(args...) }
+func (a *tbAdapter) SkipNow()                        { a.h.SkipNow() }
+func (a *tbAdapter) Skipf(format string, a2 ...any)  { a.h.Skipf(format, a2...) }
+func (a *tbAdapter) Skipped() bool                   { return a.h.Skipped() }
+func (a *tbAdapter) Context() context.Context        { return a.h.iterContext() }
+
+func (a *tbAdapter) Output() io.Writer {
+	return &tbLogWriter{h: a.h}
+}
+
+func (a *tbAdapter) TempDir() string {
+	dir, err := os.MkdirTemp("", "homun-*")
+	if err != nil {
+		a.h.Fatalf("homun: TempDir failed: %v", err)
+	}
+	a.h.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func (a *tbAdapter) Attr(key, value string) {
+	a.h.Logf("attr %s=%s", key, value)
+}
+
+func (a *tbAdapter) Setenv(_, _ string) {
+	panic("homun: testing.TB.Setenv cannot be called inside repeated property iterations (mutates process environment)")
+}
+
+func (a *tbAdapter) Chdir(_ string) {
+	panic("homun: testing.TB.Chdir cannot be called inside repeated property iterations (mutates process working directory)")
+}
+
+func (a *tbAdapter) ArtifactDir() string {
+	panic("homun: testing.TB.ArtifactDir cannot be called inside repeated property iterations (outer test artifact dir is not isolated)")
+}
+
+type tbLogWriter struct {
+	h *T
+}
+
+func (w *tbLogWriter) Write(p []byte) (int, error) {
+	s := string(bytes.TrimRight(p, "\n"))
+	if s != "" {
+		w.h.Log(s)
+	}
+	return len(p), nil
+}

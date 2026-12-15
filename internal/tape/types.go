@@ -1,0 +1,153 @@
+package tape
+
+import "fmt"
+
+// Mode defines the execution contract of a Choice-Tape Source.
+type Mode uint8
+
+const (
+	// ModeCheck generates new choices using math/rand/v2 with size ramp and edge biasing.
+	ModeCheck Mode = iota
+	// ModeFuzz deterministically decodes Go fuzzer []byte input with bounded 0-fill on EOF.
+	ModeFuzz
+	// ModeReplay strictly replays a serialized tape without clamp or 0-fill.
+	ModeReplay
+	// ModeShrink replays a candidate tape during shrinking, rejecting EOF/out-of-range.
+	ModeShrink
+)
+
+// SpanKind classifies structural spans recorded in the tape.
+type SpanKind uint8
+
+const (
+	// SpanLabel marks a top-level Draw label boundary.
+	SpanLabel SpanKind = iota
+	// SpanElement marks a deletable sibling unit (slice element, map entry, stateful step).
+	SpanElement
+)
+
+// Choice records a single normalized primitive decision in [0, Max].
+// Smaller Value means simpler domain value (0 is simplest).
+type Choice struct {
+	Value uint64
+	Max   uint64
+}
+
+// Span marks a nested range of choices [Start, End) in the tape.
+type Span struct {
+	Start  int
+	End    int
+	Parent int
+	Kind   SpanKind
+	Label  string
+}
+
+// Outcome classifies a single property evaluation result.
+type Outcome uint8
+
+const (
+	OutcomePass Outcome = iota
+	OutcomeFail
+	OutcomeDiscard
+	OutcomeOverrun
+	OutcomeSchemaMismatch
+)
+
+func (o Outcome) String() string {
+	switch o {
+	case OutcomePass:
+		return "pass"
+	case OutcomeFail:
+		return "fail"
+	case OutcomeDiscard:
+		return "discard"
+	case OutcomeOverrun:
+		return "overrun"
+	case OutcomeSchemaMismatch:
+		return "schema_mismatch"
+	default:
+		return fmt.Sprintf("outcome(%d)", o)
+	}
+}
+
+// FailureKind categorizes how a property failed.
+type FailureKind uint8
+
+const (
+	FailureNone FailureKind = iota
+	FailureAssert
+	FailurePanic
+	FailureGoexit
+)
+
+func (k FailureKind) String() string {
+	switch k {
+	case FailureNone:
+		return "none"
+	case FailureAssert:
+		return "assert"
+	case FailurePanic:
+		return "panic"
+	case FailureGoexit:
+		return "goexit"
+	default:
+		return fmt.Sprintf("failure(%d)", k)
+	}
+}
+
+// FailureSig identifies a failure class for SameFailure shrinking.
+// Dynamic message text is intentionally excluded.
+type FailureSig struct {
+	ID        string // Explicit FailureID takes precedence if non-empty.
+	Kind      FailureKind
+	Location  string // User call-site file:line when available.
+	PanicType string // Concrete type name for panics.
+}
+
+// Matches returns true if two failure signatures represent the same failure class.
+func (s FailureSig) Matches(other FailureSig) bool {
+	if s.ID != "" || other.ID != "" {
+		return s.ID == other.ID
+	}
+	return s.Kind == other.Kind && s.Location == other.Location && s.PanicType == other.PanicType
+}
+
+func (s FailureSig) String() string {
+	if s.ID != "" {
+		return fmt.Sprintf("id=%s", s.ID)
+	}
+	if s.PanicType != "" {
+		if s.Location != "" {
+			return fmt.Sprintf("%s(%s@%s)", s.Kind, s.PanicType, s.Location)
+		}
+		return fmt.Sprintf("%s(%s)", s.Kind, s.PanicType)
+	}
+	if s.Location != "" {
+		return fmt.Sprintf("%s(@%s)", s.Kind, s.Location)
+	}
+	return s.Kind.String()
+}
+
+// Limits caps per-run resource consumption to prevent runaway generation.
+type Limits struct {
+	MaxDraws int
+}
+
+const DefaultMaxDraws = 100_000
+
+func (l Limits) normalized() Limits {
+	if l.MaxDraws <= 0 {
+		l.MaxDraws = DefaultMaxDraws
+	}
+	return l
+}
+
+// DiscardSignal is panicked internally when Assume/Filter/limits discard a run.
+type DiscardSignal struct {
+	Reason string
+}
+
+// OverrunSignal is panicked internally when ModeReplay/ModeShrink hits EOF or value > Max.
+type OverrunSignal struct {
+	Reason string
+}

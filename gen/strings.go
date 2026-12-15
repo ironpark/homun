@@ -1,0 +1,88 @@
+package gen
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/ironpark/homun"
+)
+
+const (
+	alphaNumChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	asciiChars    = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\t\n"
+)
+
+// AlphaNumRune generates ASCII alphanumeric runes, with 'a' as rank 0.
+func AlphaNumRune() homun.Gen[rune] {
+	max := uint64(len(alphaNumChars) - 1)
+	return homun.Custom(func(s *homun.Source) rune {
+		return rune(alphaNumChars[s.DrawBiasedUint64(max, 0.1)])
+	})
+}
+
+// ASCII generates printable ASCII runes plus tab/newline, with 'a' as rank 0.
+func ASCII() homun.Gen[rune] {
+	max := uint64(len(asciiChars) - 1)
+	return homun.Custom(func(s *homun.Source) rune {
+		return rune(asciiChars[s.DrawBiasedUint64(max, 0.1)])
+	})
+}
+
+// Rune generates valid Unicode runes (excluding UTF-16 surrogates), preferring ASCII 'a'..'z' at low ranks.
+func Rune() homun.Gen[rune] {
+	return homun.Custom(func(s *homun.Source) rune {
+		bucket := s.DrawWeighted([]int{80, 20})
+		if bucket == 0 {
+			return s.Draw(ASCII())
+		}
+		const totalValid = 0x10FFFF - (0xDFFF - 0xD800 + 1)
+		v := rune(s.DrawBiasedUint64(totalValid, 0.1))
+		if v >= 0xD800 {
+			v += 0xE000 - 0xD800
+		}
+		if !utf8.ValidRune(v) {
+			return 'a'
+		}
+		return v
+	})
+}
+
+// String generates valid UTF-8 strings of length 0..64 runes.
+func String() homun.Gen[string] {
+	return StringUTF8(0, 64)
+}
+
+// StringN generates ASCII strings of length [minLen, maxLen].
+func StringN(minLen, maxLen int) homun.Gen[string] {
+	return stringOfRune(ASCII(), minLen, maxLen)
+}
+
+// StringAlphaNum generates ASCII alphanumeric strings of length [minLen, maxLen].
+func StringAlphaNum(minLen, maxLen int) homun.Gen[string] {
+	return stringOfRune(AlphaNumRune(), minLen, maxLen)
+}
+
+// StringUTF8 generates valid UTF-8 strings with rune count in [minLen, maxLen].
+func StringUTF8(minLen, maxLen int) homun.Gen[string] {
+	return stringOfRune(Rune(), minLen, maxLen)
+}
+
+func stringOfRune(rGen homun.Gen[rune], minLen, maxLen int) homun.Gen[string] {
+	if minLen < 0 || maxLen < minLen {
+		panic(fmt.Sprintf("gen: invalid string length range [%d, %d]", minLen, maxLen))
+	}
+	return SliceOf(rGen, minLen, maxLen).Map(func(rs []rune) string {
+		var b strings.Builder
+		b.Grow(len(rs))
+		for _, r := range rs {
+			b.WriteRune(r)
+		}
+		return b.String()
+	})
+}
+
+// Bytes generates byte slices of length [minLen, maxLen].
+func Bytes(minLen, maxLen int) homun.Gen[[]byte] {
+	return SliceOf(Byte(), minLen, maxLen)
+}
