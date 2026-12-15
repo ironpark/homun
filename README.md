@@ -1,10 +1,24 @@
 # homun
 
+[![CI](https://github.com/ironpark/homun/actions/workflows/ci.yml/badge.svg)](https://github.com/ironpark/homun/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ironpark/homun.svg)](https://pkg.go.dev/github.com/ironpark/homun)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 English | [한국어](README.ko.md)
 
 **Zero-reflection, Go 1.27+ Property-Based, Stateful, and Linearizability Testing Framework.**
 
 `homun` brings unified Choice-Tape shrinking, model-based stateful testing, concurrent linearizability verification (with Go 1.27 `testing/synctest`), native `testing.F` fuzzing integration, and `go generate` static code generation to Go — with **zero external runtime dependencies**.
+
+> **New to `homun`?** Start with the **[Step-by-Step Tutorial](docs/TUTORIAL.md)** ([한국어 튜토리얼](docs/TUTORIAL.ko.md)) or run the live examples below with `go test -v -race ./examples/...`.
+
+| Resource | What You'll Find |
+| --- | --- |
+| **[Tutorial](docs/TUTORIAL.md)** ([KO](docs/TUTORIAL.ko.md)) | 7-part hands-on guide: PBT → Generators → `Cover`/Stats → Fuzzing & Corpus → Stateful → Parallel & `synctest` → `homun gen` |
+| **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
+| **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, lost-update race detection |
+| **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `custom=`) & `Cache` interface with generated `*_homun_test.go` |
+| **[Architecture & Design](docs/DESIGN.md)** | Choice-Tape invariants, shortlex shrinker design, linearizability checker & `synctest` contracts |
 
 ---
 

@@ -1,10 +1,24 @@
 # homun
 
+[![CI](https://github.com/ironpark/homun/actions/workflows/ci.yml/badge.svg)](https://github.com/ironpark/homun/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ironpark/homun.svg)](https://pkg.go.dev/github.com/ironpark/homun)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md) | 한국어
 
 **Zero-reflection, Go 1.27+ 속성 기반(PBT)·상태 기반(Stateful)·병렬 선형화(Linearizability) 테스팅 프레임워크.**
 
 `homun`은 단일 Choice-Tape 축소 엔진, 모델 기반 상태 테스트, 병렬 선형화 검증(Go 1.27 `testing/synctest` 통합), 네이티브 `testing.F` 퍼징 브릿지, `go generate` 정적 코드 생성을 **외부 런타임 의존성 0개**로 제공하는 Go 테스팅 프레임워크입니다.
+
+> **`homun`이 처음이신가요?** **[단계별 실전 튜토리얼](docs/TUTORIAL.ko.md)**([English Tutorial](docs/TUTORIAL.md))부터 살펴보거나, 아래 예제를 `go test -v -race ./examples/...`로 바로 실행해 보세요.
+
+| 문서 / 예제 | 주요 내용 |
+| --- | --- |
+| **[단계별 튜토리얼](docs/TUTORIAL.ko.md)** ([EN](docs/TUTORIAL.md)) | 7장 구성 실전 가이드: PBT → 생성기 조합 → `Cover`/통계 → 퍼징·코퍼스 → Stateful → 병렬 선형화 & `synctest` → `homun gen` |
+| **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
+| **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, lost-update 경합 탐지 |
+| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `custom=`) 및 `Cache` 인터페이스 + 생성된 `*_homun_test.go` |
+| **[아키텍처 설계 문서](docs/DESIGN.md)** | Choice-Tape 불변식, shortlex 축소기, 선형화 검사기 및 `synctest` 규약 |
 
 ---
 
