@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +19,11 @@ import (
 type drawnEntry struct {
 	label string
 	val   any
+}
+
+type coverEntry struct {
+	minPct float64
+	hit    bool
 }
 
 // T is the isolated property test execution handle passed to Check, Fuzz, and Replay callbacks.
@@ -38,6 +44,7 @@ type T struct {
 	drawn           []drawnEntry
 	logs            []string
 	labels          map[string]int
+	covers          map[string]coverEntry
 	cleanups        []func()
 	cleanupsStarted bool
 	failed          bool
@@ -102,6 +109,43 @@ func (t *T) Label(name string) {
 	}
 	t.mu.Lock()
 	t.labels[name]++
+	t.mu.Unlock()
+}
+
+// Classify records name as a distribution label when cond is true.
+func (t *T) Classify(name string, cond bool) {
+	if cond {
+		t.Label(name)
+	}
+}
+
+// Cover asserts that cond holds in at least minPct percent (0..100) of ALL passing
+// Check/Run iterations. To avoid flaky failures on small sample sizes (e.g. HOMUN_CHECKS=10),
+// Cover only fails when the 99.95% Wilson upper confidence bound for the observed hit rate
+// falls strictly below minPct; smaller shortfalls are reported as warnings when stats are shown.
+//
+// Calling Cover multiple times with the same name within a single iteration counts as at most
+// one hit for that iteration (taking the strictest minPct). Coverage thresholds are evaluated
+// only after full random exploration passes, not during single-tape Replay or Fuzz callbacks.
+func (t *T) Cover(name string, minPct float64, cond bool) {
+	if name == "" {
+		panic("homun: T.Cover name must not be empty")
+	}
+	if math.IsNaN(minPct) || minPct < 0 || minPct > 100 {
+		panic(fmt.Sprintf("homun: T.Cover minPct (%v) must be in [0, 100]", minPct))
+	}
+	t.mu.Lock()
+	if t.covers == nil {
+		t.covers = make(map[string]coverEntry)
+	}
+	cur := t.covers[name]
+	if minPct > cur.minPct {
+		cur.minPct = minPct
+	}
+	if cond {
+		cur.hit = true
+	}
+	t.covers[name] = cur
 	t.mu.Unlock()
 }
 
@@ -357,6 +401,24 @@ func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, fa
 	logs = append([]string(nil), t.logs...)
 	failMsgs = append([]string(nil), t.failMsgs...)
 	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc
+}
+
+func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.labels) > 0 {
+		labels = make(map[string]int, len(t.labels))
+		for k, v := range t.labels {
+			labels[k] = v
+		}
+	}
+	if len(t.covers) > 0 {
+		covers = make(map[string]coverEntry, len(t.covers))
+		for k, v := range t.covers {
+			covers[k] = v
+		}
+	}
+	return labels, covers
 }
 
 // captureUserLocation finds the first non-homun, non-helper stack frame file:line.

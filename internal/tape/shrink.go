@@ -316,16 +316,22 @@ func shrinkWithBudget(
 	}
 
 	// Re-verify newly adopted final best (bypassing cache) to detect flaky shrunk candidates.
-	if mutatedBest && res.Status == ShrinkConverged && budget.canRun() {
-		budget.runs++
-		verify := eval(res.Best)
-		wantHash := SchemaHash(res.BestChoices, res.BestSpans)
-		gotHash := SchemaHash(verify.Choices, verify.Spans)
-		if verify.Outcome != OutcomeFail ||
-			(!cfg.AnyFailure && !res.BestSig.Matches(verify.Sig)) ||
-			!slices.Equal(verify.Canonical, res.Best) ||
-			gotHash != wantHash {
-			res.Status = ShrinkFlaky
+	// If no run budget remains to verify the mutated best, report ShrinkBudgetExhausted rather
+	// than falsely claiming verified convergence.
+	if mutatedBest && res.Status == ShrinkConverged {
+		if !budget.canRun() {
+			res.Status = ShrinkBudgetExhausted
+		} else {
+			budget.runs++
+			verify := eval(res.Best)
+			wantHash := SchemaHash(res.BestChoices, res.BestSpans)
+			gotHash := SchemaHash(verify.Choices, verify.Spans)
+			if verify.Outcome != OutcomeFail ||
+				(!cfg.AnyFailure && !res.BestSig.Matches(verify.Sig)) ||
+				!slices.Equal(verify.Canonical, res.Best) ||
+				gotHash != wantHash {
+				res.Status = ShrinkFlaky
+			}
 		}
 	}
 

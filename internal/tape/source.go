@@ -350,6 +350,13 @@ func (s *Source) drawReplayOrShrink(max uint64) uint64 {
 	val := s.replayVals[s.replayPos]
 	s.replayPos++
 	if val > max {
+		// In ModeShrink, clamping out-of-range values to max lets deleted spans smoothly
+		// realign downstream state-aware index domains (e.g. OneOf(activeKeys...)).
+		// Canonical choices recorded on s.choices are always <= max, and ModeReplay
+		// remains strictly non-clamping.
+		if s.mode == ModeShrink {
+			return max
+		}
 		panic(OverrunSignal{Reason: fmt.Sprintf("choice %d exceeds max %d", val, max)})
 	}
 	return val

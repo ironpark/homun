@@ -9,10 +9,12 @@ package homun
 import (
 	"flag"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,6 +83,7 @@ type config struct {
 	cacheDir       string
 	corpusDir      string
 	saveCorpus     bool
+	stats          bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -127,6 +130,9 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	}
 	if isEnvTrue(os.Getenv("HOMUN_SAVE_CORPUS")) {
 		cfg.saveCorpus = true
+	}
+	if isEnvTrue(os.Getenv("HOMUN_STATS")) {
+		cfg.stats = true
 	}
 	return cfg
 }
@@ -244,6 +250,15 @@ func WithSaveCorpus(save bool) Option {
 	}
 }
 
+// WithStats logs a sorted label/coverage distribution table via t.Logf in Check (visible on
+// failure or with `go test -v`) and populates Result.StatsReport in Run. Can also be enabled
+// globally for Check via HOMUN_STATS=1.
+func WithStats() Option {
+	return func(c *config) {
+		c.stats = true
+	}
+}
+
 // per-testing.T Check invocation counter so multiple Check calls inside a single test
 // function receive distinct property IDs ("TestFoo", "TestFoo#2", ...) for cache & replay.
 var checkCallCounts sync.Map // map[*testing.T]*atomic.Int64
@@ -263,6 +278,8 @@ func nextPropID(t *testing.T) string {
 type runPayload struct {
 	drawn       []drawnEntry
 	logs        []string
+	labels      map[string]int
+	covers      map[string]coverEntry
 	failMsgs    []string
 	panicVal    any
 	panicStack  string
@@ -306,12 +323,15 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are handled properly.
 		cOut := h.runCleanups()
 		drawn, logs, failMsgs, failed, skipped, failID, failLoc := h.snapshot()
+		labels, covers := h.snapshotStats()
 
 		res.choices = src.Choices()
 		res.canonical = src.RawValues()
 		res.spans = src.Spans()
 		res.payload.drawn = drawn
 		res.payload.logs = logs
+		res.payload.labels = labels
+		res.payload.covers = covers
 		if overrunReason != "" {
 			res.payload.failMsgs = append(res.payload.failMsgs, overrunReason)
 		}
@@ -480,13 +500,88 @@ func shrinkFailure(
 }
 
 type checkExecution struct {
-	passed    bool
-	gaveUp    bool
-	seed      uint64
-	checks    int
-	discards  int
-	origOut   runOutcome
-	shrinkRes tape.ShrinkResult
+	passed      bool
+	gaveUp      bool
+	coverFailed bool
+	coverReport string
+	statsReport string
+	labelCounts map[string]int
+	coverCounts map[string]int
+	seed        uint64
+	checks      int
+	discards    int
+	origOut     runOutcome
+	shrinkRes   tape.ShrinkResult
+}
+
+// wilsonUpperBound computes the one-sided 99.95% Wilson score upper confidence bound (z ≈ 3.2905)
+// for hits successes out of n trials, returning a value in [0, 1].
+func wilsonUpperBound(hits, n int) float64 {
+	if n <= 0 {
+		return 1.0
+	}
+	if hits >= n {
+		return 1.0
+	}
+	const z = 3.2905267314919255 // Phi^-1(0.9995): <0.05% false-positive rate per requirement
+	nf := float64(n)
+	p := float64(hits) / nf
+	z2 := z * z
+	denom := 1.0 + z2/nf
+	center := p + z2/(2.0*nf)
+	margin := z * math.Sqrt((p*(1.0-p)+z2/(4.0*nf))/nf)
+	ub := (center + margin) / denom
+	if ub > 1.0 {
+		return 1.0
+	}
+	return ub
+}
+
+func formatDistributionReport(header string, total int, labelHits map[string]int, coverReqs map[string]float64, coverHits map[string]int) (report string, failed bool) {
+	coverNames := make([]string, 0, len(coverReqs))
+	for k := range coverReqs {
+		coverNames = append(coverNames, k)
+	}
+	slices.Sort(coverNames)
+
+	labelNames := make([]string, 0, len(labelHits))
+	for k := range labelHits {
+		labelNames = append(labelNames, k)
+	}
+	slices.Sort(labelNames)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s (%d passing checks):\n", header, total)
+	for _, name := range coverNames {
+		minPct := coverReqs[name]
+		hits := coverHits[name]
+		pct := 0.0
+		if total > 0 {
+			pct = float64(hits) * 100.0 / float64(total)
+		}
+		ubPct := wilsonUpperBound(hits, total) * 100.0
+		status := "PASS"
+		switch {
+		case pct >= minPct:
+			status = "PASS"
+		case ubPct < minPct:
+			status = "FAIL"
+			failed = true
+		default:
+			status = "WARN"
+		}
+		fmt.Fprintf(&sb, "  [%s] %-24s %5d/%-5d (%6.2f%%, required >= %.2f%%, 99.95%% UB %.2f%%)\n",
+			status, name, hits, total, pct, minPct, ubPct)
+	}
+	for _, name := range labelNames {
+		hits := labelHits[name]
+		pct := 0.0
+		if total > 0 {
+			pct = float64(hits) * 100.0 / float64(total)
+		}
+		fmt.Fprintf(&sb, "  [INFO] %-24s %5d/%-5d (%6.2f%%)\n", name, hits, total, pct)
+	}
+	return strings.TrimRight(sb.String(), "\n"), failed
 }
 
 // executeCheck is the shared find+shrink core used by both Check and Run.
@@ -509,6 +604,11 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 
 	passed := 0
 	discards := 0
+	var (
+		labelHits map[string]int
+		coverReqs map[string]float64
+		coverHits map[string]int
+	)
 	for passed < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
@@ -520,43 +620,99 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		switch out.outcome {
 		case tape.OutcomePass:
 			passed++
+			if len(out.payload.labels) > 0 {
+				if labelHits == nil {
+					labelHits = make(map[string]int)
+				}
+				for k, cnt := range out.payload.labels {
+					if cnt > 0 {
+						labelHits[k]++
+					}
+				}
+			}
+			if len(out.payload.covers) > 0 {
+				if coverReqs == nil {
+					coverReqs = make(map[string]float64)
+					coverHits = make(map[string]int)
+				}
+				for k, ce := range out.payload.covers {
+					if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
+						coverReqs[k] = ce.minPct
+					}
+					if ce.hit {
+						coverHits[k]++
+					}
+				}
+			}
 		case tape.OutcomeDiscard:
 			discards++
 			if discards > cfg.maxDiscards {
+				statsRep := ""
+				if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
+					statsRep, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
+				}
 				return checkExecution{
-					passed:   false,
-					gaveUp:   true,
-					seed:     cfg.seed,
-					checks:   passed,
-					discards: discards,
+					passed:      false,
+					gaveUp:      true,
+					seed:        cfg.seed,
+					checks:      passed,
+					discards:    discards,
+					labelCounts: labelHits,
+					coverCounts: coverHits,
+					statsReport: statsRep,
 				}
 			}
 		case tape.OutcomeFail:
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
+			statsRep := ""
+			if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
+				statsRep, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
+			}
 			return checkExecution{
-				passed:    false,
-				seed:      cfg.seed,
-				checks:    passed,
-				discards:  discards,
-				origOut:   out,
-				shrinkRes: sRes,
+				passed:      false,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				origOut:     out,
+				shrinkRes:   sRes,
+				labelCounts: labelHits,
+				coverCounts: coverHits,
+				statsReport: statsRep,
 			}
 		default:
 			return checkExecution{
-				passed:   false,
-				seed:     cfg.seed,
-				checks:   passed,
-				discards: discards,
-				origOut:  out,
+				passed:      false,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				origOut:     out,
+				labelCounts: labelHits,
+				coverCounts: coverHits,
 			}
 		}
 	}
-	return checkExecution{
-		passed:   true,
-		seed:     cfg.seed,
-		checks:   passed,
-		discards: discards,
+
+	exec := checkExecution{
+		passed:      true,
+		seed:        cfg.seed,
+		checks:      passed,
+		discards:    discards,
+		labelCounts: labelHits,
+		coverCounts: coverHits,
 	}
+	if len(coverReqs) > 0 {
+		rep, failed := formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, coverReqs, coverHits)
+		if failed {
+			exec.passed = false
+			exec.coverFailed = true
+			exec.coverReport = fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", rep, cfg.seed)
+			return exec
+		}
+	}
+	if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
+		exec.statsReport, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
+	}
+	return exec
 }
 
 // Result holds structured diagnostics returned by Run.
@@ -573,6 +729,9 @@ type Result struct {
 	FailureSig      string
 	FailureReport   string
 	Logs            []string
+	LabelCounts     map[string]int // Passing iterations in which each Label/Classify was hit at least once.
+	CoverCounts     map[string]int // Passing iterations in which each Cover condition held true.
+	StatsReport     string         // Formatted distribution table when WithStats() is enabled.
 	Replay          string
 	AlsoFoundReplay string
 }
@@ -585,10 +744,25 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 	execRes := executeCheck(nil, propName, propName, cfg, prop)
 	if execRes.passed {
 		return Result{
-			Passed:   true,
-			Seed:     execRes.seed,
-			Checks:   execRes.checks,
-			Discards: execRes.discards,
+			Passed:      true,
+			Seed:        execRes.seed,
+			Checks:      execRes.checks,
+			Discards:    execRes.discards,
+			LabelCounts: execRes.labelCounts,
+			CoverCounts: execRes.coverCounts,
+			StatsReport: execRes.statsReport,
+		}
+	}
+	if execRes.coverFailed {
+		return Result{
+			Passed:        false,
+			Seed:          execRes.seed,
+			Checks:        execRes.checks,
+			Discards:      execRes.discards,
+			FailureSig:    "coverage",
+			FailureReport: execRes.coverReport,
+			LabelCounts:   execRes.labelCounts,
+			CoverCounts:   execRes.coverCounts,
 		}
 	}
 	if execRes.gaveUp {
@@ -598,6 +772,9 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			Checks:        execRes.checks,
 			Discards:      execRes.discards,
 			FailureReport: fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
+			LabelCounts:   execRes.labelCounts,
+			CoverCounts:   execRes.coverCounts,
+			StatsReport:   execRes.statsReport,
 		}
 	}
 	sRes := execRes.shrinkRes
@@ -612,6 +789,9 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 		MinChoices:    len(sRes.Best),
 		FailureSig:    sRes.BestSig.String(),
 		FailureReport: formatFailureReport(propName, propName, execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &sRes),
+		LabelCounts:   execRes.labelCounts,
+		CoverCounts:   execRes.coverCounts,
+		StatsReport:   execRes.statsReport,
 		Replay:        tape.EncodeReplay(propName, sRes.BestChoices, sRes.BestSpans),
 	}
 	if p, ok := sRes.BestPayload.(runPayload); ok {
@@ -719,7 +899,17 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 
 	execRes := executeCheck(t, propID, t.Name(), cfg, prop)
 	if execRes.passed {
+		if cfg.stats && execRes.statsReport != "" {
+			t.Logf("%s", execRes.statsReport)
+		}
 		return
+	}
+	if execRes.coverFailed {
+		t.Fatalf("%s", execRes.coverReport)
+		return
+	}
+	if cfg.stats && execRes.statsReport != "" {
+		t.Logf("%s", execRes.statsReport)
 	}
 	if execRes.gaveUp {
 		t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_NO_CACHE=1 HOMUN_SEED=%d)",

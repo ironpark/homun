@@ -725,3 +725,180 @@ func FuzzReverseRoundTrip(f *testing.F) {
 		}
 	})
 }
+
+func cleanHomunEnv(extra ...string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOMUN_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
+
+func TestCoverClassifyAndStats(t *testing.T) {
+	switch os.Getenv("HOMUN_COVER_SUBPROC") {
+	case "stats_env":
+		homun.Check(t, func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 10))
+			ht.Classify("zero", x == 0)
+			ht.Cover("positive", 20, x > 0)
+		}, homun.WithChecks(60), homun.WithSeed(1), homun.WithNoCache())
+		return
+	case "stats_opt":
+		homun.Check(t, func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 10))
+			ht.Classify("zero", x == 0)
+			ht.Cover("positive", 20, x > 0)
+		}, homun.WithChecks(60), homun.WithSeed(1), homun.WithNoCache(), homun.WithStats())
+		return
+	case "fail_cover":
+		homun.Check(t, func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 100))
+			ht.Cover("rare_exact_42", 80, x == 42)
+		}, homun.WithChecks(50), homun.WithSeed(1), homun.WithNoCache())
+		return
+	}
+
+	// 1. Passing Cover + Classify + multi-call per-iteration dedup + separate Label/Cover namespaces.
+	res := homun.Run("cover_pass", func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 10))
+		ht.Classify("small", x <= 5)
+		// Same name in Label and Cover(false) must NOT contradict each other.
+		ht.Label("shared")
+		ht.Cover("shared", 0, false)
+		// Calling Cover twice in the same iteration must NOT double-count hits (>100%).
+		ht.Cover("any_nonneg", 95, x >= 0)
+		ht.Cover("any_nonneg", 95, x >= 0)
+	}, homun.WithChecks(80), homun.WithSeed(42), homun.WithStats())
+	if !res.Passed {
+		t.Fatalf("expected cover_pass to pass, got report:\n%s", res.FailureReport)
+	}
+	if res.CoverCounts["any_nonneg"] != 80 {
+		t.Fatalf("expected per-iteration dedup CoverCounts=80, got %d", res.CoverCounts["any_nonneg"])
+	}
+	if res.LabelCounts["shared"] != 80 || res.CoverCounts["shared"] != 0 {
+		t.Fatalf("expected independent LabelCounts['shared']=80 and CoverCounts['shared']=0, got label=%d cover=%d",
+			res.LabelCounts["shared"], res.CoverCounts["shared"])
+	}
+	if res.LabelCounts["small"] == 0 {
+		t.Fatalf("expected Classify('small') > 0, got %v", res.LabelCounts)
+	}
+	if !strings.Contains(res.StatsReport, "[PASS] any_nonneg") {
+		t.Fatalf("expected WithStats() to populate Result.StatsReport, got:\n%s", res.StatsReport)
+	}
+
+	// 2. Wilson upper-bound statistical guard (Fable M1): small sample size (checks=10)
+	//    with true rate ~48% vs minPct=40% must have ZERO false failures across 50 seeds!
+	for seed := uint64(1); seed <= 50; seed++ {
+		r := homun.Run("small_sample_cover", func(ht *homun.T) {
+			b := ht.Draw("b", gen.Bool())
+			ht.Cover("true_half", 40, b)
+		}, homun.WithChecks(10), homun.WithSeed(seed))
+		if !r.Passed {
+			t.Fatalf("seed %d: false positive Cover failure on small sample:\n%s", seed, r.FailureReport)
+		}
+	}
+
+	// 3. Real coverage deficit fails reliably with FailureSig="coverage".
+	failRes := homun.Run("cover_fail", func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 1000))
+		ht.Cover("impossible_99pct", 99, x == 7)
+	}, homun.WithChecks(50), homun.WithSeed(3))
+	if failRes.Passed {
+		t.Fatalf("expected cover_fail to fail coverage threshold")
+	}
+	if failRes.FailureSig != "coverage" || !strings.Contains(failRes.FailureReport, "[FAIL] impossible_99pct") {
+		t.Fatalf("unexpected coverage failure: sig=%q report:\n%s", failRes.FailureSig, failRes.FailureReport)
+	}
+
+	// 4. Property failure still preserves LabelCounts from prior passing iterations ONLY
+	//    (excluding failing, discarded, and shrinking re-evaluations; Astra M1).
+	iter := 0
+	propFailRes := homun.Run("label_on_fail", func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+		iter++
+		if iter == 1 {
+			ht.Label("ok_pass")
+			return
+		}
+		if iter == 2 {
+			ht.Label("discarded_should_not_count")
+			ht.Assume(false)
+		}
+		ht.Label("failed_should_not_count")
+		ht.Fatalf("fail on iter %d", iter)
+	}, homun.WithChecks(10), homun.WithSeed(1), homun.WithStats())
+	if propFailRes.Passed {
+		t.Fatalf("expected propFailRes to fail")
+	}
+	if propFailRes.Checks != 1 || propFailRes.LabelCounts["ok_pass"] != 1 {
+		t.Fatalf("expected Checks=1 and LabelCounts['ok_pass']=1 on failing Run, got checks=%d labels=%v",
+			propFailRes.Checks, propFailRes.LabelCounts)
+	}
+	if propFailRes.LabelCounts["discarded_should_not_count"] != 0 || propFailRes.LabelCounts["failed_should_not_count"] != 0 {
+		t.Fatalf("discarded/failed/shrink labels must not be counted in LabelCounts: %v", propFailRes.LabelCounts)
+	}
+
+	// 5. Invalid Cover arguments panic inside the property (caught as FailurePanic by homun).
+	for _, tc := range []struct {
+		name   string
+		minPct float64
+	}{
+		{"", 10},
+		{"neg", -1},
+		{"over100", 101},
+	} {
+		badRes := homun.Run("bad_cover", func(ht *homun.T) {
+			ht.Cover(tc.name, tc.minPct, true)
+		}, homun.WithChecks(1), homun.WithSeed(1))
+		if badRes.Passed || !strings.Contains(badRes.FailureReport, "T.Cover") {
+			t.Errorf("Cover(%q, %v): expected T.Cover panic failure, got passed=%v report=%s",
+				tc.name, tc.minPct, badRes.Passed, badRes.FailureReport)
+		}
+	}
+
+	// 6. Single-tape Replay does NOT enforce Cover percentage thresholds.
+	seedRes := homun.Run(t.Name(), func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 100))
+		if x >= 0 {
+			ht.Fatalf("capture valid tape")
+		}
+	}, homun.WithChecks(1), homun.WithMaxShrinks(1), homun.WithSeed(1))
+	homun.Replay(t, seedRes.Replay, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 100))
+		ht.Cover("never_hit", 99, x == 999)
+	})
+
+	// 7. Subprocesses with isolated HOMUN_* env: HOMUN_STATS=1, WithStats() option, and failing Cover.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCoverClassifyAndStats$", "-test.v")
+	cmd.Env = cleanHomunEnv("HOMUN_COVER_SUBPROC=stats_env", "HOMUN_STATS=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("HOMUN_STATS=1 subprocess failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "homun: label distribution") || !strings.Contains(string(out), "[PASS] positive") {
+		t.Fatalf("expected label distribution table in HOMUN_STATS=1 output, got:\n%s", string(out))
+	}
+
+	cmdOpt := exec.Command(os.Args[0], "-test.run=^TestCoverClassifyAndStats$", "-test.v")
+	cmdOpt.Env = cleanHomunEnv("HOMUN_COVER_SUBPROC=stats_opt")
+	outOpt, errOpt := cmdOpt.CombinedOutput()
+	if errOpt != nil {
+		t.Fatalf("WithStats() subprocess failed: %v\n%s", errOpt, string(outOpt))
+	}
+	if !strings.Contains(string(outOpt), "homun: label distribution") || !strings.Contains(string(outOpt), "[PASS] positive") {
+		t.Fatalf("expected label distribution table from WithStats() option, got:\n%s", string(outOpt))
+	}
+
+	cmd2 := exec.Command(os.Args[0], "-test.run=^TestCoverClassifyAndStats$", "-test.v")
+	cmd2.Env = cleanHomunEnv("HOMUN_COVER_SUBPROC=fail_cover")
+	out2, err2 := cmd2.CombinedOutput()
+	if err2 == nil {
+		t.Fatalf("expected fail_cover subprocess to fail, got:\n%s", string(out2))
+	}
+	if !strings.Contains(string(out2), "[FAIL] rare_exact_42") {
+		t.Fatalf("expected [FAIL] rare_exact_42 in output, got:\n%s", string(out2))
+	}
+}
