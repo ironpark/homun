@@ -1,0 +1,256 @@
+# homun
+
+English | [한국어](README.ko.md)
+
+**Zero-reflection, Go 1.27+ Property-Based, Stateful, and Linearizability Testing Framework.**
+
+`homun` brings unified Choice-Tape shrinking, model-based stateful testing, concurrent linearizability verification (with Go 1.27 `testing/synctest`), native `testing.F` fuzzing integration, and `go generate` static code generation to Go — with **zero external runtime dependencies**.
+
+---
+
+## Highlights
+
+- **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
+- **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
+- **Unified Choice-Tape Engine**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, and permanent regression corpora. Shortlex shrinking (delta debugging `ddmin` + pairwise deletion + binary value reduction + equal-value reduction) works identically for scalar, nested struct, and stateful action-sequence tests.
+- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with optional Go 1.27 `testing/synctest` virtual-time bubbles).
+- **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs and Go interfaces. Production files never import `homun`.
+
+---
+
+## Requirements & Installation
+
+Requires **Go 1.27+**.
+
+```bash
+# Runtime library (stdlib-only)
+go get github.com/ironpark/homun
+
+# Optional: static code generator CLI (`homun gen`)
+go install github.com/ironpark/homun/cmd/homun@latest
+```
+
+---
+
+## Quick Start
+
+### 1. Property-Based Testing
+
+Shadow the outer `t *testing.T` with `t *homun.T` inside `homun.Check` so failures, logs, and cleanups are isolated per iteration and safely re-evaluated during shrinking:
+
+```go
+package mypkg_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestSortIdempotent(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-1000, 1000), 0, 64))
+
+		sorted := slices.Clone(xs)
+		slices.Sort(sorted)
+
+		if !slices.IsSorted(sorted) {
+			t.Fatalf("not sorted: %v", sorted)
+		}
+	})
+}
+```
+
+### 2. Composing Generators
+
+API rule: **constructors/combinators** are free functions in `gen` (`gen.SliceOf`, `gen.MapOf`, `gen.PtrOrNil`, `gen.OneOf`, `gen.Weighted`), and **transformations** are generic methods on `homun.Gen[T]` (`Map`, `FlatMap`, `Filter`). Use `homun.Custom` for imperative struct construction:
+
+```go
+windowGen := homun.Custom(func(s *homun.Source) TimeWindow {
+	return TimeWindow{
+		ID:       s.Draw(gen.UUIDv7()).String(),
+		Email:    s.Draw(gen.StringRegex(`[a-z]{3,10}@[a-z]{3,8}\.(com|dev)`)),
+		Start:    s.Draw(gen.Time(start, end)),
+		Duration: s.Draw(gen.Duration(time.Second, 24*time.Hour)),
+	}
+})
+```
+
+### 3. Native Go Fuzzing Bridge
+
+Bridge any `homun` property directly into Go's coverage-guided `testing.F` fuzzer. During `go test -fuzz=...`, shrinking is skipped for maximum throughput; during normal `go test`, failing seeds are automatically shrunk:
+
+```go
+func FuzzReverseRoundTrip(f *testing.F) {
+	homun.Fuzz(f, func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-50, 50), 0, 32))
+		cp := slices.Clone(xs)
+		slices.Reverse(cp)
+		slices.Reverse(cp)
+		if !slices.Equal(xs, cp) {
+			t.Fatalf("mismatch: %v != %v", cp, xs)
+		}
+	})
+}
+```
+
+### 4. Stateful & Concurrent Linearizability Testing
+
+Separate side-effecting SUT calls (`Action.Invoke`) from pure reference model verification (`Observation.Step`). The exact same action definitions run both sequentially and concurrently:
+
+```go
+type putAction struct {
+	stateful.AlwaysPre[kvModel]
+	key string
+	val int
+}
+
+func (a putAction) String() string { return fmt.Sprintf("Put(%q, %d)", a.key, a.val) }
+func (a putAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
+	sut.Put(a.key, a.val)
+	return stateful.Observe(a.String(), func(m *kvModel) error {
+		m.data[a.key] = a.val
+		return nil
+	})
+}
+```
+
+Run sequentially (`stateful.Run`) or concurrently with linearizability verification (`stateful.RunParallel`):
+
+```go
+// Sequential model-based testing
+stateful.Run(t, baseCfg)
+
+// Concurrent linearizability testing (+ optional Go 1.27 testing/synctest bubble)
+stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
+	Config:           baseCfg,
+	Workers:          3,
+	MaxPrefixSteps:   3,
+	MaxParallelSteps: 4,
+	ParallelRetries:  5,
+	CloneModel:       cloneKVModel,
+	EqualModel:       equalKVModel, // enables collision-safe backtracking cache
+	HashModel:        hashKVModel,
+	UseSyncTest:      true,         // virtualizes time.Sleep / timers inside synctest.Test
+})
+```
+
+When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization.
+
+### 5. Static Code Generation (`homun gen`)
+
+Annotate production structs with `homun:"..."` tags and add `//go:generate` directives — zero `homun` imports in production files:
+
+```go
+//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
+//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+
+type Order struct {
+	ID         string        `homun:"min_len=4,max_len=16"`
+	Email      string        `homun:"custom=genEmail"`
+	Items      []LineItem    `homun:"min_len=1,max_len=5"`
+	Timeout    time.Duration `homun:"min=1s,max=30s"`
+	internalID int           `homun:"-"`
+}
+```
+
+Then use the generated `DefaultOrderGens()` and `NewCacheSuite(spec)` in your `*_test.go` files:
+
+```go
+gens := DefaultOrderGens()
+gens.Timeout = gen.Duration(2*time.Second, 10*time.Second) // override individual fields
+
+homun.Check(t, func(t *homun.T) {
+	order := t.Draw("order", gens.Gen())
+	// assert domain invariants...
+})
+```
+
+#### CLI Flags (`homun gen`)
+
+| Flag | Description |
+| --- | --- |
+| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens()` for comma-separated structs |
+| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, actions, and `New<Iface>Suite` builder for interfaces |
+| `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
+| `-pkg=<name>` | Output package name (default: source package name; supports `_test` external test packages) |
+| `-dir=<dir>` | Target package directory (default: `.`) |
+| `-check` | CI drift check: exit 1 if the existing generated file differs |
+
+#### Supported `homun` Struct Tags
+
+| Tag | Applies To | Description |
+| --- | --- | --- |
+| `-` | Any field | Skip field (leaves zero value) |
+| `min=<v>`, `max=<v>` | Int/Uint/Float, `time.Duration` | Closed range bounds (e.g. `min=1,max=99`, `min=1s,max=30s`) |
+| `min_len=<n>`, `max_len=<n>` | `string`, slices, maps | Length bounds (e.g. `min_len=1,max_len=16`) |
+| `custom=<fn>` | Any field | Call local zero-arg function `fn() homun.Gen[FieldType]` |
+
+---
+
+## Standard Generators (`homun/gen`)
+
+- **Primitives**: `Bool`, `Byte`, `Rune`, `ASCII`, `AlphaNumRune`
+- **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
+- **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
+- **Strings & Bytes**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringRegex`, `Bytes`
+- **Collections & Combinators**: `SliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`)
+- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`
+
+---
+
+## Reproducing Failures, Cache & Regression Corpus
+
+When a property fails, `homun` shrinks the counterexample and prints a single-line replay command:
+
+```bash
+HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyProp$'
+```
+
+- **Local failure cache**: Outside CI, failures are cached under `os.UserCacheDir()/homun/` so re-running `go test` immediately re-checks the last failing counterexample first without polluting your git working tree.
+- **Permanent regression corpus (opt-in)**: Run with `HOMUN_SAVE_CORPUS=1` (outside CI) to persist a failing tape under `testdata/homun/<test>/`. Committed `.replay` files are automatically replayed before random exploration on every test run.
+
+### Environment Variables
+
+| Variable | Effect |
+| --- | --- |
+| `HOMUN_CHECKS=<n>` | Override number of checks per `homun.Check` (default `100`) |
+| `HOMUN_SEED=<uint64>` | Pin the PRNG seed for deterministic exploration |
+| `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
+| `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
+| `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
+| `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
+| `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
+
+---
+
+## Runnable Examples
+
+All examples live under `examples/` and are verified continuously with `go test -race ./examples/...`:
+
+- [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — Core PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` dependent generation, shrinking demo, and `homun.Fuzz`.
+- [`examples/stateful/`](examples/stateful/) — Sequential `stateful.Run`, concurrent `stateful.RunParallel`, `UseSyncTest` virtual-time TTL testing, and catching a lost-update concurrency race.
+- [`examples/codegen/`](examples/codegen/) — Production zero-leak structs & `Cache` interface with generated `order_homun_test.go` and `cache_homun_test.go`.
+
+---
+
+## Repository Structure
+
+```text
+.
+├── homun.go, gen.go, t.go, corpus.go   # Core PBT runner, Gen[T], *homun.T, corpus/cache
+├── gen/                                # Zero-reflection standard generators
+├── stateful/                           # Sequential & parallel linearizability runner
+├── internal/
+│   ├── tape/                           # 3-mode Choice-Tape codec & shortlex shrinker
+│   ├── linearize/                      # Backtracking linearizability checker + ASCII timeline
+│   ├── regexgen/                       # Sound regexp/syntax-driven string generator
+│   └── difftest/                       # Isolated nested module: differential tests vs porcupine
+├── cmd/homun/                          # Isolated nested module: `homun gen` CLI (x/tools)
+├── examples/                           # Runnable examples (basic, stateful, codegen)
+└── docs/DESIGN.md                      # Detailed architecture & design specification
+```
+
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale, Choice-Tape invariants, and linearizability checker architecture.
