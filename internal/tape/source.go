@@ -29,6 +29,10 @@ type Source struct {
 	spans     []Span
 	spanStack []int
 
+	// Optional Repeat frame metadata for targeted mutation (never hashed into SchemaHash).
+	trackRepeats bool
+	repeats      []RepeatMeta
+
 	// Resource guard for zero-choice loops / collection elements.
 	steps int
 }
@@ -47,6 +51,72 @@ func NewCheckSource(rng *rand.Rand, size float64, limits Limits) *Source {
 		rng:    rng,
 		size:   size,
 	}
+}
+
+// NewMutateSource creates a ModeMutate source that replays seedVals (clamping out-of-range
+// choices to max) and seamlessly falls back to live ModeCheck distributions past EOF.
+func NewMutateSource(seedVals []uint64, rng *rand.Rand, size float64, limits Limits) *Source {
+	if size < 0 {
+		size = 0
+	}
+	if size > 1 {
+		size = 1
+	}
+	return &Source{
+		mode:         ModeMutate,
+		limits:       limits.normalized(),
+		rng:          rng,
+		size:         size,
+		replayVals:   seedVals,
+		trackRepeats: true,
+	}
+}
+
+// EnableRepeatTracking opts a ModeCheck source into recording RepeatMeta for targeted mutations.
+func (s *Source) EnableRepeatTracking() {
+	if s.mode == ModeCheck || s.mode == ModeMutate {
+		s.trackRepeats = true
+	}
+}
+
+// BeginRepeat records the start of a variable-length Repeat frame when repeat tracking is active.
+func (s *Source) BeginRepeat(minLen, maxLen int) int {
+	if !s.trackRepeats {
+		return -1
+	}
+	id := len(s.repeats)
+	s.repeats = append(s.repeats, RepeatMeta{
+		MinLen:          minLen,
+		MaxLen:          maxLen,
+		OptionalStopIdx: -1,
+	})
+	return id
+}
+
+// RecordRepeatElem appends a completed element choice span [start, end) to a tracked Repeat frame.
+func (s *Source) RecordRepeatElem(repID, start, end int) {
+	if repID < 0 || repID >= len(s.repeats) || end <= start {
+		return
+	}
+	s.repeats[repID].Elems = append(s.repeats[repID].Elems, RepeatElem{Start: start, End: end})
+}
+
+// RecordRepeatOptionalStop records the choice index of an optional trailing stop bit (Value==0, Max==1).
+func (s *Source) RecordRepeatOptionalStop(repID, stopIdx int) {
+	if repID < 0 || repID >= len(s.repeats) || stopIdx < 0 {
+		return
+	}
+	s.repeats[repID].OptionalStopIdx = stopIdx
+}
+
+// Repeats returns tracked RepeatMeta frames (nil when repeat tracking was disabled).
+func (s *Source) Repeats() []RepeatMeta { return s.repeats }
+
+// ChoiceLen returns the number of choices recorded so far.
+func (s *Source) ChoiceLen() int { return len(s.choices) }
+
+func (s *Source) isLiveDraw() bool {
+	return s.mode == ModeCheck || (s.mode == ModeMutate && s.replayPos >= len(s.replayVals))
 }
 
 // NewFuzzSource creates a ModeFuzz source backed by Go fuzzer bytes.
@@ -122,6 +192,13 @@ func (s *Source) drawInternal(max uint64, edgeProb float64, edges []uint64, useL
 	switch s.mode {
 	case ModeCheck:
 		val = s.drawCheck(max, edgeProb, edges, useLogBias)
+	case ModeMutate:
+		if s.replayPos < len(s.replayVals) {
+			val = min(s.replayVals[s.replayPos], max)
+			s.replayPos++
+		} else {
+			val = s.drawCheck(max, edgeProb, edges, useLogBias)
+		}
 	case ModeFuzz:
 		val = s.drawFuzz(max)
 	case ModeReplay, ModeShrink:
@@ -142,23 +219,37 @@ func (s *Source) DrawBool(trueProb float64) bool {
 	var val uint64
 	switch s.mode {
 	case ModeCheck:
-		if trueProb < 0 {
-			trueProb = 0
-		}
-		if trueProb > 1 {
-			trueProb = 1
-		}
-		if s.rng.Float64() < trueProb {
-			val = 1
+		val = s.drawCheckBool(trueProb)
+	case ModeMutate:
+		if s.replayPos < len(s.replayVals) {
+			val = min(s.replayVals[s.replayPos], 1)
+			s.replayPos++
+		} else {
+			val = s.drawCheckBool(trueProb)
 		}
 	case ModeFuzz:
 		val = s.drawFuzz(1)
 	case ModeReplay, ModeShrink:
 		val = s.drawReplayOrShrink(1)
+	default:
+		panic(fmt.Sprintf("tape: unknown mode %d", s.mode))
 	}
 
 	s.choices = append(s.choices, Choice{Value: val, Max: 1})
 	return val != 0
+}
+
+func (s *Source) drawCheckBool(trueProb float64) uint64 {
+	if trueProb < 0 {
+		trueProb = 0
+	}
+	if trueProb > 1 {
+		trueProb = 1
+	}
+	if s.rng.Float64() < trueProb {
+		return 1
+	}
+	return 0
 }
 
 // DrawContinue draws a sequence continuation bit (0 -> stop, 1 -> continue) for a sequence
@@ -166,7 +257,7 @@ func (s *Source) DrawBool(trueProb float64) bool {
 // In ModeCheck, continuation probability adapts to (maxExtra, size) so small and long sequences
 // are both explored cleanly. In all other modes, decoding is purely (choice != 0).
 func (s *Source) DrawContinue(maxExtra int) bool {
-	if s.mode != ModeCheck {
+	if !s.isLiveDraw() {
 		return s.DrawBool(0.5)
 	}
 	if maxExtra <= 0 {
@@ -209,20 +300,12 @@ func (s *Source) DrawWeighted(weights []int) int {
 	}
 
 	max := uint64(len(weights) - 1)
-	if s.mode != ModeCheck {
+	if !s.isLiveDraw() {
 		return int(s.Draw(max))
 	}
 
 	s.checkDrawLimit()
-	var pick uint64
-	if total == math.MaxUint64 {
-		pick = s.rng.Uint64()
-		if pick == math.MaxUint64 {
-			pick--
-		}
-	} else {
-		pick = s.rng.N(total)
-	}
+	pick := s.rng.N(total)
 	var acc uint64
 	var chosen uint64
 	for i, w := range weights {
@@ -285,7 +368,10 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 				return 0
 			}
 			if bw == 64 {
-				return s.rng.Uint64()
+				if max == math.MaxUint64 {
+					return s.rng.Uint64()
+				}
+				return s.rng.N(max + 1)
 			}
 			capVal := min((uint64(1)<<uint(bw))-1, max)
 			if capVal == math.MaxUint64 {

@@ -46,6 +46,7 @@ type T struct {
 	logs            []string
 	labels          map[string]int
 	covers          map[string]coverEntry
+	targets         map[string]float64
 	cleanups        []func()
 	cleanupsStarted bool
 	failed          bool
@@ -121,14 +122,17 @@ func (t *T) Classify(name string, cond bool) {
 	}
 }
 
-// Cover asserts that cond holds in at least minPct percent (0..100) of ALL passing
-// Check/Run iterations. To avoid flaky failures on small sample sizes (e.g. HOMUN_CHECKS=10),
+// Cover asserts that cond holds in at least minPct percent (0..100) of passing
+// Check/Run iterations. When targeted search (t.Target/t.TargetNamed) is active,
+// Cover is evaluated strictly over the unbiased post-warmup ModeCheck sample
+// (reported in Result.CoverChecks) so hill-climbing bias does not trigger false
+// coverage failures. To avoid flaky failures on small sample sizes (e.g. HOMUN_CHECKS=10),
 // Cover only fails when the 99.95% Wilson upper confidence bound for the observed hit rate
 // falls strictly below minPct; smaller shortfalls are reported as warnings when stats are shown.
 //
 // Calling Cover multiple times with the same name within a single iteration counts as at most
 // one hit for that iteration (taking the strictest minPct). Coverage thresholds are evaluated
-// only after full random exploration passes, not during single-tape Replay or Fuzz callbacks.
+// only after Check/Run exploration passes, not during single-tape Replay or Fuzz callbacks.
 func (t *T) Cover(name string, minPct float64, cond bool) {
 	if name == "" {
 		panic("homun: T.Cover name must not be empty")
@@ -148,6 +152,37 @@ func (t *T) Cover(name string, minPct float64, cond bool) {
 		cur.hit = true
 	}
 	t.covers[name] = cur
+	t.mu.Unlock()
+}
+
+// Target records a finite score for the default target ("") to maximize during Check/Run
+// exploration. To minimize a metric (e.g., distance to a threshold or free capacity), pass -metric.
+//
+// Repeated calls within a single iteration keep the maximum score observed (ideal for peak
+// queue depth or peak latency across loops and stateful steps). Panics if score is NaN or Inf.
+func (t *T) Target(score float64) {
+	t.TargetNamed("", score)
+}
+
+// TargetNamed records a finite score under label to maximize during Check/Run exploration.
+// Multiple labels are optimized via deterministic round-robin hill-climbing.
+//
+// Repeated calls for the same label within a single iteration keep the maximum score observed.
+// Panics if score is NaN or Inf across all execution modes.
+func (t *T) TargetNamed(label string, score float64) {
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		panic(fmt.Sprintf("homun: T.Target(%q) score must be finite (got %v)", label, score))
+	}
+	if score == 0 {
+		score = 0 // normalize -0.0 to +0.0
+	}
+	t.mu.Lock()
+	if t.targets == nil {
+		t.targets = make(map[string]float64)
+	}
+	if prev, ok := t.targets[label]; !ok || score > prev {
+		t.targets[label] = score
+	}
 	t.mu.Unlock()
 }
 
@@ -427,7 +462,7 @@ func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, fa
 	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc, t.htmlTimeline
 }
 
-func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry) {
+func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry, targets map[string]float64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.labels) > 0 {
@@ -438,7 +473,11 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 		covers = make(map[string]coverEntry, len(t.covers))
 		maps.Copy(covers, t.covers)
 	}
-	return labels, covers
+	if len(t.targets) > 0 {
+		targets = make(map[string]float64, len(t.targets))
+		maps.Copy(targets, t.targets)
+	}
+	return labels, covers, targets
 }
 
 // captureUserLocation finds the first non-homun, non-helper logical stack frame file:line.

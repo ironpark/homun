@@ -63,3 +63,21 @@ func ExampleWithPropID() {
 	// Output:
 	// passed=false has_replay=true
 }
+
+func ExampleT_Target() {
+	res := homun.Run("targeted_peak", func(t *homun.T) {
+		x := t.Draw("x", gen.IntRange(0, 100_000))
+		dist := x - 42_195
+		if dist < 0 {
+			dist = -dist
+		}
+		t.Target(-float64(dist))
+		if dist <= 5 {
+			t.Fatalf("reached target window: x=%d", x)
+		}
+	}, homun.WithSeed(1), homun.WithChecks(300))
+
+	fmt.Printf("passed=%v status=%s has_replay=%v\n", res.Passed, res.ShrinkStatus, res.Replay != "")
+	// Output:
+	// passed=false status=converged has_replay=true
+}

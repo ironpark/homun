@@ -138,6 +138,11 @@ type Config[S any, M any] struct {
 	NewModel       func() M               // Required: constructs a fresh initial reference model.
 	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
 	CheckInvariant func(sut S, m M) error // Optional: global invariant checked initially and after each step.
+	// AfterStep is an optional hook called after the initial invariant check and after each
+	// executed step (skipped steps with Pre == false do not invoke AfterStep).
+	// Use it for t.Target / t.TargetNamed / t.Classify / t.Cover observations.
+	// In RunParallel, AfterStep runs during Attempt 0's sequential prefix only (never concurrently).
+	AfterStep func(t *homun.T, sut S, m M)
 }
 
 type validatedConfig[S any, M any] struct {
@@ -259,6 +264,11 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 		if cfg.CheckInvariant != nil {
 			checkInvariant(t, 0, "init", cfg.CheckInvariant, sut, model)
 		}
+		if cfg.AfterStep != nil {
+			callModelGuard(t, "stateful:model_panic:AfterStep", "Config.AfterStep(init)", func() {
+				cfg.AfterStep(t, sut, model)
+			})
+		}
 
 		execCount := 0
 		t.Repeat(0, vc.maxSteps, func(s *homun.Source, _ int) bool {
@@ -312,6 +322,11 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 
 			if cfg.CheckInvariant != nil {
 				checkInvariant(t, execCount, stepDesc, cfg.CheckInvariant, sut, model)
+			}
+			if cfg.AfterStep != nil {
+				callModelGuard(t, "stateful:model_panic:AfterStep", fmt.Sprintf("Config.AfterStep(step %d: %s)", execCount, stepDesc), func() {
+					cfg.AfterStep(t, sut, model)
+				})
 			}
 			return true
 		})

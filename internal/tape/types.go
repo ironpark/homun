@@ -15,9 +15,27 @@ const (
 	ModeFuzz
 	// ModeReplay strictly replays a serialized tape without clamp or 0-fill.
 	ModeReplay
-	// ModeShrink replays a candidate tape during shrinking, rejecting EOF/out-of-range.
+	// ModeShrink replays a candidate tape during shrinking, clamping out-of-range values.
 	ModeShrink
+	// ModeMutate replays a mutated prefix (clamping out-of-range values) and seamlessly
+	// falls back to live ModeCheck distributions once the prefix is exhausted.
+	ModeMutate
 )
+
+// RepeatElem records the choice range [Start, End) of a single executed element inside a Repeat frame.
+type RepeatElem struct {
+	Start int
+	End   int
+}
+
+// RepeatMeta records exact Repeat frame metadata for structure-aware targeted mutations.
+// It is NEVER included in SchemaHash or EncodeReplay.
+type RepeatMeta struct {
+	MinLen          int
+	MaxLen          int
+	Elems           []RepeatElem
+	OptionalStopIdx int // Choice index of an optional trailing stop bit (Value==0, Max==1), or -1.
+}
 
 // SpanKind classifies structural spans recorded in the tape.
 type SpanKind uint8

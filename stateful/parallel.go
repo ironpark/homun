@@ -364,6 +364,17 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					return
 				}
 			}
+			if cfg.AfterStep != nil {
+				if pval, stack, ok := guardRecover(func() { cfg.AfterStep(t, sut, model) }); ok {
+					if tape.IsControlSignal(pval) {
+						panic(pval)
+					}
+					attempt0.modelPanic = pval
+					attempt0.modelPanicWhere = "Config.AfterStep(init)"
+					attempt0.modelPanicStack = stack
+					return
+				}
+			}
 
 			// Draw & execute sequential prefix live, advancing `model` step-by-step.
 			if vpc.maxPrefixSteps > 0 {
@@ -377,6 +388,18 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					if stop := execPrefixStep(cfg, sut, &model, ds, &attempt0); stop {
 						prefixAborted = true
 						return false
+					}
+					if cfg.AfterStep != nil {
+						if pval, stack, ok := guardRecover(func() { cfg.AfterStep(t, sut, model) }); ok {
+							if tape.IsControlSignal(pval) {
+								panic(pval)
+							}
+							attempt0.modelPanic = pval
+							attempt0.modelPanicWhere = fmt.Sprintf("Config.AfterStep(prefix: %s)", ds.actDesc)
+							attempt0.modelPanicStack = stack
+							prefixAborted = true
+							return false
+						}
 					}
 					return true
 				})

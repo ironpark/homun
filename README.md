@@ -27,7 +27,7 @@ English | [한국어](README.ko.md)
 
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
 - **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
-- **Unified Choice-Tape Engine**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, and permanent regression corpora. Shortlex shrinking (delta debugging `ddmin` + `SpanNode` recursive subtree unwrap + pairwise deletion + clean decimal float shrinking + binary value reduction + equal-value reduction) works identically for scalar, recursive tree/JSON, nested struct, and stateful action-sequence tests.
+- **Unified Choice-Tape Engine & Targeted PBT**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`) to reach deep/extreme inputs that pure random sampling misses. Shortlex shrinking (delta debugging `ddmin` + `SpanNode` recursive subtree unwrap + pairwise deletion + clean decimal float shrinking + binary value reduction + equal-value reduction) works identically across scalar, recursive tree/JSON, nested struct, targeted, and stateful tests.
 - **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
 - **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
 
@@ -93,7 +93,25 @@ windowGen := homun.Custom(func(s *homun.Source) TimeWindow {
 })
 ```
 
-### 3. Native Go Fuzzing Bridge
+### 3. Targeted Property-Based Testing (`t.Target`)
+
+Guide exploration toward extreme inputs (buffer saturation, worst-case thresholds, or deep stateful queues) by emitting a finite heuristic score to **maximize** (pass `-metric` to minimize). `homun` automatically switches from warmup random checks into Choice-Tape hill-climbing with adaptive line search and structure-aware `Repeat` mutations, while preserving full shrinking and strict `Replay`:
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 100), 0, 50))
+	sum := 0
+	for _, v := range xs {
+		sum += v
+	}
+	t.Target(float64(sum)) // maximize sum; use t.TargetNamed("label", score) for multiple metrics
+	// assert invariant...
+}, homun.WithChecks(300))
+```
+
+In stateful tests, use `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) to call `t.Target(float64(len(m)))` after each executed step. Disable targeting at any time via `homun.WithNoTargeting()` or `HOMUN_NO_TARGET=1`.
+
+### 4. Native Go Fuzzing Bridge
 
 Bridge any `homun` property directly into Go's coverage-guided `testing.F` fuzzer. During `go test -fuzz=...`, shrinking is skipped for maximum throughput; during normal `go test`, failing seeds are automatically shrunk:
 
@@ -111,7 +129,7 @@ func FuzzReverseRoundTrip(f *testing.F) {
 }
 ```
 
-### 4. Stateful & Concurrent Linearizability Testing
+### 5. Stateful & Concurrent Linearizability Testing
 
 Separate side-effecting SUT calls (`Action.Invoke`) from pure reference model verification (`Observation.Step`). The exact same action definitions run both sequentially and concurrently:
 
@@ -154,7 +172,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` so the linearizability checker explores both "took effect" and "did not take effect".
 
-### 5. Static Code Generation (`homun gen`)
+### 6. Static Code Generation (`homun gen`)
 
 Annotate production structs with `homun:"..."` tags and add `//go:generate` directives — zero `homun` imports in production files:
 
@@ -251,7 +269,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any committed `testdata/homun/` entry is corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
-| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
+| `HOMUN_NO_TARGET=1` | Disable targeted hill-climbing (`t.Target`/`t.TargetNamed`) while keeping score validation and passive `Result.TargetBest` recording |
+| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 

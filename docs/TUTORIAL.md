@@ -162,6 +162,26 @@ homun: label distribution (100 passing checks):
   [INFO] empty                       13/100   ( 13.00%)
 ```
 
+### Guiding Exploration Toward Extremes (`t.Target` / `t.TargetNamed`)
+
+When pure random sampling struggles to reach buffer saturation, narrow numeric windows, or deep stateful queues, emit a finite heuristic score to **maximize** (pass `-metric` to minimize):
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 100), 0, 50))
+	sum := 0
+	for _, v := range xs {
+		sum += v
+	}
+	t.Target(float64(sum)) // maximize sum via Choice-Tape hill-climbing
+	// ... assertions ...
+}, homun.WithChecks(300), homun.WithStats())
+```
+
+- Use `t.TargetNamed("label", score)` to optimize multiple objectives (recommended: `<= 3` labels for default check budgets).
+- In `stateful.Config`, use `AfterStep: func(t *homun.T, sut S, m M) { t.Target(float64(len(m))) }` to drive deep state-machine paths.
+- When `t.Cover` is used alongside `t.Target`, `Cover` is evaluated over the unbiased post-warmup random sample (`Result.CoverChecks`) so hill-climbing bias never causes false coverage failures. Disable targeting anytime with `homun.WithNoTargeting()` or `HOMUN_NO_TARGET=1`.
+
 ---
 
 ## Part 4: Native Go Fuzzing & Regression Corpora

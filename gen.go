@@ -93,6 +93,7 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 	}
 
 	maxExtra := maxLen - minLen
+	repID := s.inner.BeginRepeat(minLen, maxLen)
 	for i := range maxLen {
 		// In strict ModeReplay, a failure recorded mid-Repeat stops before emitting a trailing
 		// stop bit. Once the bug is fixed, stopping cleanly at the exact step boundary allows
@@ -102,6 +103,7 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 			return
 		}
 		s.inner.ChargeStep()
+		elemStart := s.inner.ChoiceLen()
 		spanID := s.inner.BeginSpan(tape.SpanElement, "")
 		if i < minLen {
 			// Read bit to keep frame uniform across all indices, but ignore its value
@@ -110,11 +112,13 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 		} else {
 			if !s.inner.DrawContinue(maxExtra) {
 				s.inner.CancelSpan(spanID)
+				s.inner.RecordRepeatOptionalStop(repID, elemStart)
 				return
 			}
 		}
 		cont := body(i)
 		s.inner.EndSpan(spanID)
+		s.inner.RecordRepeatElem(repID, elemStart, s.inner.ChoiceLen())
 		if !cont {
 			return
 		}

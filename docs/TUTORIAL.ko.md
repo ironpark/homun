@@ -162,6 +162,26 @@ homun: label distribution (100 passing checks):
   [INFO] empty                       13/100   ( 13.00%)
 ```
 
+### 극단 입력으로 탐색 유도하기 (`t.Target` / `t.TargetNamed`)
+
+순수 무작위 샘플링으로 도달하기 어려운 버퍼 포화·좁은 수치 구간·깊은 상태 큐를 찾을 때는 최대화할 유한 휴리스틱 점수를 `t.Target(score)`로 전달합니다(최소화는 `-metric`):
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 100), 0, 50))
+	sum := 0
+	for _, v := range xs {
+		sum += v
+	}
+	t.Target(float64(sum)) // Choice-Tape 힐클라이밍으로 sum 최대화
+	// ... 불변식 검증 ...
+}, homun.WithChecks(300), homun.WithStats())
+```
+
+- 여러 지표를 동시에 최적화하려면 `t.TargetNamed("label", score)`를 사용합니다(기본 체크 예산에서는 라벨 3개 이하 권장).
+- 상태 기반 테스트에서는 `stateful.Config.AfterStep: func(t *homun.T, sut S, m M) { t.Target(float64(len(m))) }`로 깊은 상태를 유도할 수 있습니다.
+- `t.Cover`와 함께 쓰면 워밍업 이후의 비편향 무작위 표본(`Result.CoverChecks`)으로만 커버리지를 평가해 오탐을 방지합니다. `homun.WithNoTargeting()` 또는 `HOMUN_NO_TARGET=1`로 언제든 끌 수 있습니다.
+
 ---
 
 ## 4장: 네이티브 Go 퍼징과 회귀 코퍼스

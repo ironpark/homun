@@ -102,6 +102,7 @@ type config struct {
 	pruneMode       pruneMode
 	pruneReportPath string
 	stats           bool
+	noTarget        bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -154,6 +155,9 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	}
 	if isEnvTrue(os.Getenv("HOMUN_STATS")) {
 		cfg.stats = true
+	}
+	if isEnvTrue(os.Getenv("HOMUN_NO_TARGET")) {
+		cfg.noTarget = true
 	}
 	if v := strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE")); v != "" {
 		switch {
@@ -300,6 +304,15 @@ func WithStats() Option {
 	}
 }
 
+// WithNoTargeting disables targeted hill-climbing even when the property calls t.Target or
+// t.TargetNamed. Score validation (rejecting NaN/±Inf) and passive TargetBest recording remain
+// active, while generation stays pure ModeCheck. Can also be set globally via HOMUN_NO_TARGET=1.
+func WithNoTargeting() Option {
+	return func(c *config) {
+		c.noTarget = true
+	}
+}
+
 // per-testing.T Check invocation counter so multiple Check calls inside a single test
 // function receive distinct property IDs ("TestFoo", "TestFoo#2", ...) for cache & replay.
 var (
@@ -358,6 +371,7 @@ type runPayload struct {
 	logs         []string
 	labels       map[string]int
 	covers       map[string]coverEntry
+	targets      map[string]float64
 	failMsgs     []string
 	panicVal     any
 	panicStack   string
@@ -371,6 +385,7 @@ type runOutcome struct {
 	choices   []tape.Choice
 	canonical []uint64
 	spans     []tape.Span
+	repeats   []tape.RepeatMeta
 	payload   runPayload
 }
 
@@ -402,15 +417,17 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are handled properly.
 		cOut := h.runCleanups()
 		drawn, logs, failMsgs, failed, skipped, failID, failLoc, htmlTimeline := h.snapshot()
-		labels, covers := h.snapshotStats()
+		labels, covers, targets := h.snapshotStats()
 
 		res.choices = src.Choices()
 		res.canonical = src.RawValues()
 		res.spans = src.Spans()
+		res.repeats = src.Repeats()
 		res.payload.drawn = drawn
 		res.payload.logs = logs
 		res.payload.labels = labels
 		res.payload.covers = covers
+		res.payload.targets = targets
 		res.payload.htmlTimeline = htmlTimeline
 		if overrunReason != "" {
 			res.payload.failMsgs = append(res.payload.failMsgs, overrunReason)
@@ -587,6 +604,8 @@ type checkExecution struct {
 	statsReport string
 	labelCounts map[string]int
 	coverCounts map[string]int
+	coverChecks int
+	targetBest  map[string]float64
 	seed        uint64
 	checks      int
 	discards    int
@@ -682,24 +701,123 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$", cfg.seed, testName)
 	}
 
+	const goldenRatioFrac = 0.6180339887498949
+
 	passed := 0
 	discards := 0
+	unbiasedPostWarmup := 0
 	var (
-		labelHits map[string]int
-		coverReqs map[string]float64
-		coverHits map[string]int
+		labelHits         map[string]int
+		coverReqs         map[string]float64
+		coverHits         map[string]int
+		unbiasedCoverReqs map[string]float64
+		unbiasedCoverHits map[string]int
+		passiveTargetBest map[string]float64
+		te                *targetEngine
 	)
+
+	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
+		if te != nil && te.targetedRuns > 0 {
+			return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
+		}
+		return coverReqs, coverHits, passed, false
+	}
+
+	buildStatsReport := func() string {
+		if !cfg.stats {
+			return ""
+		}
+		var parts []string
+		cReqs, cHits, cDenom, targetedActive := effectiveCoverStats()
+		if targetedActive {
+			if len(cReqs) > 0 {
+				rep, _ := formatDistributionReport("homun: coverage (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
+				parts = append(parts, rep)
+			}
+			if len(labelHits) > 0 {
+				rep, _ := formatDistributionReport("homun: label distribution (all passing checks, targeted)", passed, labelHits, nil, nil)
+				parts = append(parts, rep)
+			}
+			if ts := formatTargetSummary(te.bestScores, te.targetedRuns, te.skippedOversized); ts != "" {
+				parts = append(parts, ts)
+			}
+		} else {
+			if len(labelHits) > 0 || len(cReqs) > 0 {
+				rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, cReqs, cHits)
+				parts = append(parts, rep)
+			}
+			best := passiveTargetBest
+			skipped := 0
+			if te != nil && len(te.bestScores) > 0 {
+				best = te.bestScores
+				skipped = te.skippedOversized
+			}
+			if ts := formatTargetSummary(best, 0, skipped); ts != "" {
+				parts = append(parts, ts)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	snapshotTargetBest := func() map[string]float64 {
+		if te != nil {
+			return te.bestSnapshot()
+		}
+		if len(passiveTargetBest) == 0 {
+			return nil
+		}
+		out := make(map[string]float64, len(passiveTargetBest))
+		for k, v := range passiveTargetBest {
+			out[k] = v
+		}
+		return out
+	}
+
 	for passed < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
 			size = float64(passed) / float64(cfg.checks-1)
 		}
-		src := tape.NewCheckSource(rng, size, limits)
+
+		isMutated := false
+		isUnbiasedPostWarmup := false
+		hasCover := len(coverReqs) > 0 || len(unbiasedCoverReqs) > 0
+		var (
+			activeLabel string
+			activeMove  tape.ChoiceMove
+			src         *tape.Source
+		)
+		if te != nil && te.shouldMutate(passed, hasCover, unbiasedPostWarmup) {
+			if lbl, seedVals, mv, ok := te.propose(cfg.checks - passed); ok {
+				isMutated = true
+				activeLabel = lbl
+				activeMove = mv
+				src = tape.NewMutateSource(seedVals, te.rng, size, limits)
+				src.EnableRepeatTracking()
+			}
+		}
+		if !isMutated {
+			runSize := size
+			if te != nil && te.targetedRuns > 0 {
+				// Use a golden-ratio low-discrepancy sequence over [0, 1) so post-warmup
+				// unbiased ModeCheck checks span the full size ramp without warmup bias.
+				isUnbiasedPostWarmup = true
+				runSize = math.Mod(0.5+float64(unbiasedPostWarmup)*goldenRatioFrac, 1.0)
+			}
+			src = tape.NewCheckSource(rng, runSize, limits)
+			if te != nil {
+				src.EnableRepeatTracking()
+			}
+		}
+
 		out := runSingle(outer, propID, src, prop, goexitCheckHint)
 
 		switch out.outcome {
 		case tape.OutcomePass:
 			passed++
+			if isUnbiasedPostWarmup {
+				unbiasedPostWarmup++
+			}
 			if len(out.payload.labels) > 0 {
 				if labelHits == nil {
 					labelHits = make(map[string]int)
@@ -710,27 +828,62 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 					}
 				}
 			}
-			if len(out.payload.covers) > 0 {
-				if coverReqs == nil {
-					coverReqs = make(map[string]float64)
-					coverHits = make(map[string]int)
-				}
-				for k, ce := range out.payload.covers {
-					if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
-						coverReqs[k] = ce.minPct
+			if !isMutated && len(out.payload.covers) > 0 {
+				if isUnbiasedPostWarmup {
+					if unbiasedCoverReqs == nil {
+						unbiasedCoverReqs = make(map[string]float64)
+						unbiasedCoverHits = make(map[string]int)
 					}
-					if ce.hit {
-						coverHits[k]++
+					for k, ce := range out.payload.covers {
+						if prev, ok := unbiasedCoverReqs[k]; !ok || ce.minPct > prev {
+							unbiasedCoverReqs[k] = ce.minPct
+						}
+						if ce.hit {
+							unbiasedCoverHits[k]++
+						}
+					}
+				} else {
+					if coverReqs == nil {
+						coverReqs = make(map[string]float64)
+						coverHits = make(map[string]int)
+					}
+					for k, ce := range out.payload.covers {
+						if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
+							coverReqs[k] = ce.minPct
+						}
+						if ce.hit {
+							coverHits[k]++
+						}
 					}
 				}
 			}
+			if isMutated {
+				te.observeMutationPass(activeLabel, activeMove, out, cfg.checks-passed)
+			} else if len(out.payload.targets) > 0 {
+				if cfg.noTarget {
+					if passiveTargetBest == nil {
+						passiveTargetBest = make(map[string]float64)
+					}
+					for k, sc := range out.payload.targets {
+						if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
+							passiveTargetBest[k] = sc
+						}
+					}
+				} else {
+					if te == nil {
+						te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
+					}
+					te.observeRandom(out)
+				}
+			}
 		case tape.OutcomeDiscard:
+			if isMutated {
+				te.observeMutationDiscard(activeLabel, cfg.checks-passed)
+				continue
+			}
 			discards++
 			if discards > cfg.maxDiscards {
-				statsRep := ""
-				if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
-					statsRep, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
-				}
+				_, cHits, cDenom, _ := effectiveCoverStats()
 				return checkExecution{
 					passed:      false,
 					gaveUp:      true,
@@ -738,16 +891,15 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 					checks:      passed,
 					discards:    discards,
 					labelCounts: labelHits,
-					coverCounts: coverHits,
-					statsReport: statsRep,
+					coverCounts: cHits,
+					coverChecks: cDenom,
+					targetBest:  snapshotTargetBest(),
+					statsReport: buildStatsReport(),
 				}
 			}
 		case tape.OutcomeFail:
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
-			statsRep := ""
-			if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
-				statsRep, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
-			}
+			_, cHits, cDenom, _ := effectiveCoverStats()
 			return checkExecution{
 				passed:      false,
 				seed:        cfg.seed,
@@ -756,10 +908,13 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				origOut:     out,
 				shrinkRes:   sRes,
 				labelCounts: labelHits,
-				coverCounts: coverHits,
-				statsReport: statsRep,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
 			}
 		default:
+			_, cHits, cDenom, _ := effectiveCoverStats()
 			return checkExecution{
 				passed:      false,
 				seed:        cfg.seed,
@@ -767,30 +922,41 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				discards:    discards,
 				origOut:     out,
 				labelCounts: labelHits,
-				coverCounts: coverHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
 			}
 		}
 	}
 
+	cReqs, cHits, cDenom, targetedActive := effectiveCoverStats()
 	exec := checkExecution{
 		passed:      true,
 		seed:        cfg.seed,
 		checks:      passed,
 		discards:    discards,
 		labelCounts: labelHits,
-		coverCounts: coverHits,
+		coverCounts: cHits,
+		coverChecks: cDenom,
+		targetBest:  snapshotTargetBest(),
+		statsReport: buildStatsReport(),
 	}
-	if len(coverReqs) > 0 {
-		rep, failed := formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, coverReqs, coverHits)
+	if len(cReqs) > 0 {
+		var (
+			rep    string
+			failed bool
+		)
+		if targetedActive {
+			rep, failed = formatDistributionReport("homun: coverage thresholds not met (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
+		} else {
+			rep, failed = formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, cReqs, cHits)
+		}
 		if failed {
 			exec.passed = false
 			exec.coverFailed = true
 			exec.coverReport = fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", rep, cfg.seed)
 			return exec
 		}
-	}
-	if cfg.stats && (len(labelHits) > 0 || len(coverReqs) > 0) {
-		exec.statsReport, _ = formatDistributionReport("homun: label distribution", passed, labelHits, coverReqs, coverHits)
 	}
 	return exec
 }
@@ -809,9 +975,11 @@ type Result struct {
 	FailureSig      string
 	FailureReport   string
 	Logs            []string
-	LabelCounts     map[string]int // Passing iterations in which each Label/Classify was hit at least once.
-	CoverCounts     map[string]int // Passing iterations in which each Cover condition held true.
-	StatsReport     string         // Formatted distribution table when WithStats() is enabled.
+	LabelCounts     map[string]int     // Passing iterations in which each Label/Classify was hit at least once.
+	CoverCounts     map[string]int     // Passing iterations in which each Cover condition held true (over CoverChecks).
+	CoverChecks     int                // Denominator for CoverCounts (Checks normally; unbiased post-warmup sample size when targeting is active).
+	TargetBest      map[string]float64 // Best score reached per target label across passing runs (nil if t.Target was never called).
+	StatsReport     string             // Formatted distribution/target table when WithStats() is enabled.
 	Replay          string
 	AlsoFoundReplay string
 }
@@ -834,6 +1002,8 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			Discards:    execRes.discards,
 			LabelCounts: execRes.labelCounts,
 			CoverCounts: execRes.coverCounts,
+			CoverChecks: execRes.coverChecks,
+			TargetBest:  execRes.targetBest,
 			StatsReport: execRes.statsReport,
 		}
 	}
@@ -847,6 +1017,9 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			FailureReport: execRes.coverReport,
 			LabelCounts:   execRes.labelCounts,
 			CoverCounts:   execRes.coverCounts,
+			CoverChecks:   execRes.coverChecks,
+			TargetBest:    execRes.targetBest,
+			StatsReport:   execRes.statsReport,
 		}
 	}
 	if execRes.gaveUp {
@@ -858,6 +1031,8 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			FailureReport: fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
 			LabelCounts:   execRes.labelCounts,
 			CoverCounts:   execRes.coverCounts,
+			CoverChecks:   execRes.coverChecks,
+			TargetBest:    execRes.targetBest,
 			StatsReport:   execRes.statsReport,
 		}
 	}
@@ -875,6 +1050,8 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 		FailureReport: formatFailureReport(propID, propName, execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &sRes),
 		LabelCounts:   execRes.labelCounts,
 		CoverCounts:   execRes.coverCounts,
+		CoverChecks:   execRes.coverChecks,
+		TargetBest:    execRes.targetBest,
 		StatsReport:   execRes.statsReport,
 		Replay:        tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans),
 	}
@@ -1058,12 +1235,12 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 		return
 	}
+	if cfg.stats && execRes.statsReport != "" {
+		t.Logf("%s", execRes.statsReport)
+	}
 	if execRes.coverFailed {
 		t.Fatalf("%s", execRes.coverReport)
 		return
-	}
-	if cfg.stats && execRes.statsReport != "" {
-		t.Logf("%s", execRes.statsReport)
 	}
 	if execRes.gaveUp {
 		t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_NO_CACHE=1 HOMUN_SEED=%d)",

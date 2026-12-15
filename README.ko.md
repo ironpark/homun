@@ -27,7 +27,7 @@
 
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`은 Go 표준 라이브러리만 사용합니다. 코드 생성 CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`가 애플리케이션 `go.mod`에 유입되지 않습니다.
 - **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
-- **통합 Choice-Tape 엔진**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스를 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + `SpanNode` 재귀 서브트리 unwrap + 인접 쌍 삭제 + 깔끔한 십진 실수 축소 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 상태 기반 액션 시퀀스 전체에 일관되게 동작합니다.
+- **통합 Choice-Tape 엔진 & Targeted PBT**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, 그리고 순수 무작위 탐색으로 도달하기 어려운 극단 입력을 찾아내는 Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)까지 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + `SpanNode` 재귀 서브트리 unwrap + 인접 쌍 삭제 + 깔끔한 십진 실수 축소 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 상태 기반 테스트 전체에 일관되게 동작합니다.
 - **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
 - **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
 
@@ -93,7 +93,25 @@ windowGen := homun.Custom(func(s *homun.Source) TimeWindow {
 })
 ```
 
-### 3. 네이티브 Go 퍼징 연동
+### 3. 타깃 속성 기반 테스트 (Targeted PBT, `t.Target`)
+
+버퍼 포화, 좁은 경계 조건, 깊은 상태 큐처럼 순수 무작위 탐색으로 도달하기 어려운 영역을 탐색할 때 최대화할 유한 휴리스틱 점수를 `t.Target(score)`로 전달합니다(최소화는 `-metric`). `homun`은 워밍업 후 적응형 라인 서치와 구조 인식 `Repeat` 변이를 결합한 Choice-Tape 힐클라이밍으로 자동 전환하며, 발견된 실패는 그대로 최소 반례로 축소되고 엄격한 `Replay`를 지원합니다.
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 100), 0, 50))
+	sum := 0
+	for _, v := range xs {
+		sum += v
+	}
+	t.Target(float64(sum)) // sum 최대화; 다중 지표는 t.TargetNamed("label", score) 사용
+	// 불변식 검증...
+}, homun.WithChecks(300))
+```
+
+상태 기반 테스트에서는 `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) 훅에서 `t.Target(float64(len(m)))`를 호출해 깊은 상태를 유도할 수 있습니다. `homun.WithNoTargeting()` 또는 `HOMUN_NO_TARGET=1`로 언제든 비활성화할 수 있습니다.
+
+### 4. 네이티브 Go 퍼징 연동
 
 어떤 `homun` 속성이든 Go 내장 커버리지 기반 `testing.F` 퍼저에 바로 연결할 수 있습니다. `go test -fuzz=...` 실행 중에는 처리량을 위해 축소를 생략하고, 일반 `go test`에서 실패 시드를 재실행할 때는 자동으로 축소합니다.
 
@@ -111,7 +129,7 @@ func FuzzReverseRoundTrip(f *testing.F) {
 }
 ```
 
-### 4. 상태 기반 & 병렬 선형화 테스트
+### 5. 상태 기반 & 병렬 선형화 테스트
 
 부작용이 있는 SUT 호출(`Action.Invoke`)과 순수 참조 모델 검증(`Observation.Step`)을 분리합니다. 동일한 액션 정의로 순차 테스트와 병렬 테스트를 모두 실행할 수 있습니다.
 
@@ -154,7 +172,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 `stateful.ObserveIndeterminate(desc, step)`으로 반환하면 선형화 검사기가 "반영됨"과 "미반영" 경로를 모두 탐색합니다.
 
-### 5. 정적 코드 생성 (`homun gen`)
+### 6. 정적 코드 생성 (`homun gen`)
 
 프로덕션 구조체에 `homun:"..."` 태그와 `//go:generate` 지시어를 추가합니다. 프로덕션 파일은 `homun`을 전혀 import하지 않습니다.
 
@@ -251,7 +269,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_CORPUS_STRICT=1` | 커밋된 `testdata/homun/` 항목 중 손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
-| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
+| `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |
+| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 
