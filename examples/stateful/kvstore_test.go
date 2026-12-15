@@ -128,17 +128,30 @@ func TestKVStoreSequential(t *testing.T) {
 }
 
 // TestKVStoreParallelLinearizable runs concurrent linearizability verification
-// reusing the exact same Action/Observation specification.
+// reusing the exact same Action/Observation specification, using FinalSnapshot
+// for a single quiescent final-state capture and AttemptTimeout for deadlock safety.
 func TestKVStoreParallelLinearizable(t *testing.T) {
+	base := kvBaseConfig()
+	base.CheckInvariant = nil // use FinalSnapshot for 1-shot quiescent parallel verification
 	stateful.RunParallel(t, stateful.ParallelConfig[*kvexample.KVStore, kvModel]{
-		Config:           kvBaseConfig(),
+		Config:           base,
 		Workers:          3,
 		MaxPrefixSteps:   3,
 		MaxParallelSteps: 4,
 		ParallelRetries:  5,
+		AttemptTimeout:   2 * time.Second,
 		CloneModel:       cloneKVModel,
 		EqualModel:       equalKVModel,
 		HashModel:        hashKVModel,
+		FinalSnapshot: func(sut *kvexample.KVStore) func(kvModel) error {
+			snap := sut.Snapshot()
+			return func(finalM kvModel) error {
+				if !maps.Equal(snap, finalM.data) {
+					return fmt.Errorf("final snapshot %v != model %v", snap, finalM.data)
+				}
+				return nil
+			}
+		},
 	}, homun.WithChecks(25), homun.WithNoCache())
 }
 

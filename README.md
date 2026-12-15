@@ -230,7 +230,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
-| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table (view with `go test -v` or on failure) |
+| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 
@@ -263,4 +263,4 @@ All examples live under `examples/` and are verified continuously with `go test 
 └── docs/DESIGN.md                      # Detailed architecture & design specification
 ```
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale, Choice-Tape invariants, and linearizability checker architecture.
+See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step hands-on tutorial and [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale, Choice-Tape invariants, and linearizability checker architecture.

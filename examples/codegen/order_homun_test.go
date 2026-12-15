@@ -3,6 +3,7 @@
 package shop
 
 import (
+	"net/netip"
 	"time"
 
 	"github.com/ironpark/homun"
@@ -13,21 +14,25 @@ var _ = homun.CodegenV1
 
 // OrderGens holds per-field generators for Order.
 type OrderGens struct {
-	ID      homun.Gen[string]
-	Email   homun.Gen[string]
-	Tier    homun.Gen[Tier]
-	Items   homun.Gen[[]LineItem]
-	Timeout homun.Gen[time.Duration]
+	ID         homun.Gen[string]
+	Email      homun.Gen[string]
+	Tier       homun.Gen[Tier]
+	CouponCode homun.Gen[string]
+	ClientIP   homun.Gen[netip.Addr]
+	Items      homun.Gen[[]LineItem]
+	Timeout    homun.Gen[time.Duration]
 }
 
 // DefaultOrderGens returns default generators derived from Order's types and homun tags.
 func DefaultOrderGens() OrderGens {
 	return OrderGens{
-		ID:      gen.StringAlphaNum(4, 16),
-		Email:   genEmail(),
-		Tier:    genTier(),
-		Items:   gen.SliceOf(DefaultLineItemGens().Gen(), 1, 5),
-		Timeout: gen.Duration(time.Duration(1000000000), time.Duration(30000000000)),
+		ID:         gen.StringAlphaNum(4, 16),
+		Email:      gen.StringRegex("^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"),
+		Tier:       gen.OneOf[Tier]("FREE", "PRO", "ENTERPRISE"),
+		CouponCode: genCouponCode(),
+		ClientIP:   gen.IPAddr(),
+		Items:      gen.SliceOf(DefaultLineItemGens().Gen(), 1, 5),
+		Timeout:    gen.Duration(time.Duration(1000000000), time.Duration(30000000000)),
 	}
 }
 
@@ -35,11 +40,13 @@ func DefaultOrderGens() OrderGens {
 func (g OrderGens) Gen() homun.Gen[Order] {
 	return homun.Custom(func(s *homun.Source) Order {
 		return Order{
-			ID:      s.Draw(g.ID),
-			Email:   s.Draw(g.Email),
-			Tier:    s.Draw(g.Tier),
-			Items:   s.Draw(g.Items),
-			Timeout: s.Draw(g.Timeout),
+			ID:         s.Draw(g.ID),
+			Email:      s.Draw(g.Email),
+			Tier:       s.Draw(g.Tier),
+			CouponCode: s.Draw(g.CouponCode),
+			ClientIP:   s.Draw(g.ClientIP),
+			Items:      s.Draw(g.Items),
+			Timeout:    s.Draw(g.Timeout),
 		}
 	})
 }

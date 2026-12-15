@@ -1,0 +1,332 @@
+# homun 튜토리얼
+
+[English](TUTORIAL.md) | 한국어
+
+이 가이드는 첫 속성 기반 테스트(PBT) 작성부터 Go 1.27 `testing/synctest`를 활용한 병렬 선형화 검증, `homun gen` 정적 코드 생성까지 `homun`의 모든 기능을 단계별로 다룹니다.
+
+본문의 모든 패턴은 [`examples/`](../examples/) 아래에 실행 가능한 완전한 코드로 포함되어 있습니다.
+
+---
+
+## 준비 사항
+
+```bash
+go version # Go 1.27+
+go get github.com/ironpark/homun
+go install github.com/ironpark/homun/cmd/homun@latest # 선택 사항: 코드 생성 및 코퍼스 CLI
+```
+
+---
+
+## 1장: 첫 번째 속성 기반 테스트
+
+전통적인 단위 테스트는 개발자가 직접 고른 몇 개의 입력만 검증합니다. 속성 기반 테스트는 생성되는 **모든 입력**에 대해 성립해야 하는 **불변식(invariant)**을 선언합니다.
+
+```go
+package mypkg_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestSortInvariants(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-1000, 1000), 0, 64))
+
+		sorted := slices.Clone(xs)
+		slices.Sort(sorted)
+
+		if len(sorted) != len(xs) {
+			t.Fatalf("length changed: %d != %d", len(sorted), len(xs))
+		}
+		if !slices.IsSorted(sorted) {
+			t.Fatalf("not sorted: %v", sorted)
+		}
+	})
+}
+```
+
+### 왜 `t *homun.T`로 섀도잉하나요?
+
+콜백 파라미터 이름을 바깥 `*testing.T`와 같은 `t *homun.T`로 두는 것을 권장합니다.
+- `t.Fatalf`, `t.Errorf`, `t.Cleanup`, `t.Logf`가 해당 반복 단위로 **완전 격리**되어 축소기가 수백 번 안전하게 재실행할 수 있습니다.
+- 바깥 `*testing.T.Fatalf`를 직접 호출하면 `runtime.Goexit()`가 발생해 축소를 이어갈 수 없습니다.
+
+### 실패 보고서 읽기와 즉시 재현
+
+속성이 실패하면 `homun`이 Choice-Tape를 최소 반례로 자동 축소한 뒤 복사해서 바로 실행할 수 있는 재현 명령을 출력합니다.
+
+```text
+homun: property failed after shrinking (assert(@calc_test.go:19), status=converged, runs=18, choices=25->3)
+drawn:
+  xs = []int{100}
+failure:
+  sum 100 >= 100
+reproduce:
+  HOMUN_REPLAY=v1:9f2a1c04:3:3a1204c98e71a021:01c80100 go test -run=^TestSum$
+  HOMUN_NO_CACHE=1 HOMUN_SEED=42 go test -run=^TestSum$
+```
+
+또한 로컬 환경에서는 마지막 실패 테이프가 리포지토리 밖(`os.UserCacheDir()/homun/`)에 자동 캐시되므로, 버그를 고치고 `go test`만 다시 돌려도 방금 찾은 최소 반례부터 즉시 재검증합니다.
+
+---
+
+## 2장: 도메인 생성기 만들기
+
+`homun`의 Go 1.27 API 규칙은 단순합니다.
+- **생성/조합자**는 `homun/gen` 패키지의 자유 함수(`gen.IntRange`, `gen.SliceOf`, `gen.MapOf`, `gen.PtrOrNil`, `gen.OneOf`, `gen.Weighted`, `gen.Recursive`, `gen.SortedSliceOf`).
+- **변환**은 `homun.Gen[T]`의 제네릭 메서드(`g.Map`, `g.FlatMap`, `g.Filter`).
+
+### 명령형 구조체 생성기 (`homun.Custom`)
+
+여러 필드를 조합할 때는 `homun.Custom`을 사용합니다. (`*homun.Source.Draw`는 생성기만 받으며, 라벨은 최상위 `*homun.T.Draw`에 붙입니다.)
+
+```go
+type Request struct {
+	ID       string
+	ClientIP netip.Addr
+	Endpoint string
+	Body     []byte
+}
+
+reqGen := homun.Custom(func(s *homun.Source) Request {
+	return Request{
+		ID:       s.Draw(gen.UUIDv7()).String(),
+		ClientIP: s.Draw(gen.IPAddr()),
+		Endpoint: s.Draw(gen.URL()),
+		Body:     s.Draw(gen.JSONValue(3)), // Go 1.27 encoding/json/v2 기반 결정적 RFC 8259 JSON
+	}
+})
+```
+
+### 의존 생성 (`FlatMap`)
+
+앞에서 뽑은 값이 뒤 생성기의 범위를 결정할 때(예: 생성된 슬라이스 안의 유효 인덱스 선택) `.FlatMap`을 사용합니다.
+
+```go
+pairGen := gen.SliceOf(gen.IntRange(0, 100), 1, 20).FlatMap(func(xs []int) homun.Gen[SliceAndIndex] {
+	return gen.IntRange(0, len(xs)-1).Map(func(idx int) SliceAndIndex {
+		return SliceAndIndex{Items: xs, Index: idx}
+	})
+})
+```
+
+### 깊이 제한 재귀 구조 (`gen.Recursive`)
+
+`gen.Recursive(maxDepth, base, extend)`는 AST·트리·중첩 JSON 같은 재귀 구조를 지연(lazy) 구성합니다. 선택 0이 항상 기저(`base`)이므로 0-테이프 종료가 보장되고, 축소 시 깊은 트리가 최소 리프로 자연스럽게 줄어듭니다.
+
+```go
+exprGen := gen.Recursive(3,
+	gen.IntRange(-10, 10).Map(func(v int) *Expr { return &Expr{Val: v} }),
+	func(sub homun.Gen[*Expr]) homun.Gen[*Expr] {
+		return homun.Custom(func(s *homun.Source) *Expr {
+			return &Expr{
+				Op:    s.Draw(gen.OneOf[byte]('+', '-')),
+				Left:  s.Draw(sub),
+				Right: s.Draw(sub),
+			}
+		})
+	},
+)
+```
+
+---
+
+## 3장: 입력 분포 검증 (`Classify`, `Cover`, `WithStats`)
+
+속성 테스트에서 가장 위험한 실수는 빈 슬라이스·음수·캐시 히트 같은 핵심 엣지 케이스가 한 번도 생성되지 않는데 테스트가 조용히 통과해 버리는 **공허한 통과(vacuous pass)**입니다.
+
+`t.Classify`와 `t.Cover`로 입력 분포를 명시적으로 검증하세요.
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-100, 100), 0, 20))
+	t.Classify("empty", len(xs) == 0)
+	t.Cover("non_empty", 50, len(xs) > 0)
+	t.Cover("has_negative", 30, slices.ContainsFunc(xs, func(v int) bool { return v < 0 }))
+	// ... 불변식 검증 ...
+}, homun.WithChecks(100), homun.WithStats())
+```
+
+- **CI 오탐 방지**: `t.Cover`는 **99.95% Wilson 상한 신뢰구간**을 사용합니다. 빠른 스모크 실행(`HOMUN_CHECKS=10`)에서 우연히 표본이 적게 나왔을 때는 실패 대신 `[WARN]`으로 안내하며, 실제 분포 결함이 있을 때만 확실하게 실패합니다.
+- `HOMUN_STATS=1 go test -v ./...` 또는 `homun.WithStats()`로 전체 분포 표를 확인할 수 있습니다.
+
+```text
+homun: label distribution (100 passing checks):
+  [PASS] has_negative                81/100   ( 81.00%, required >= 30.00%, 99.95% UB 90.60%)
+  [PASS] non_empty                   87/100   ( 87.00%, required >= 50.00%, 99.95% UB 94.50%)
+  [INFO] empty                       13/100   ( 13.00%)
+```
+
+---
+
+## 4장: 네이티브 Go 퍼징과 회귀 코퍼스
+
+### `go test -fuzz` 연동
+
+모든 `homun` 속성은 Go 내장 커버리지 기반 퍼저에 그대로 연결됩니다.
+
+```go
+func FuzzDecode(f *testing.F) {
+	homun.Fuzz(f, func(t *homun.T) {
+		doc := t.Draw("doc", gen.JSONValue(3))
+		// 파서/디코더 검증...
+	})
+}
+```
+
+- `go test -fuzz=FuzzDecode` 실행 중에는 처리량을 위해 `homun` 축소를 생략합니다.
+- 일반 `go test`에서 실패 시드를 재실행할 때는 `homun`이 최소 반례로 자동 축소합니다.
+
+### 영구 회귀 코퍼스 저장 및 관리
+
+발견한 반례를 git에 커밋해 영구 회귀 테스트로 고정하려면:
+
+```bash
+HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
+# testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay 에 저장 (CI=true에서는 자동 비활성)
+```
+
+커밋된 `.replay` 파일은 매 테스트 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다. CLI로 코퍼스를 조회하거나 손상/중복 항목을 안전하게 정리할 수 있습니다.
+
+```bash
+homun corpus list
+homun corpus prune -dry-run
+homun corpus prune
+```
+
+---
+
+## 5장: 순차 상태 기반 테스트 (`stateful.Run`)
+
+모델 기반 테스트는 실제 **SUT(System Under Test)**와 단순한 인메모리 **참조 모델(Reference Model)**을 무작위 연산 시퀀스 위에서 대조합니다.
+
+각 액션은 `stateful.Action[S, M]`을 구현합니다.
+- `Pre(m M) bool`: 현재 모델 상태에서의 전제 조건 (항상 가능하면 `stateful.AlwaysPre[M]` 임베딩).
+- `Invoke(sut S) stateful.Observation[M]`: SUT 메서드를 실행하고 결과를 불변 `Observation`에 담아 반환. `Observation.Step(m *M) error`가 모델 전이와 결과 일치 여부를 검증합니다.
+
+```go
+type getAction struct {
+	stateful.AlwaysPre[kvModel]
+	key string
+}
+
+func (a getAction) String() string { return fmt.Sprintf("Get(%q)", a.key) }
+func (a getAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
+	gotVal, gotOK := sut.Get(a.key)
+	desc := fmt.Sprintf("Get(%q) -> (%d, %v)", a.key, gotVal, gotOK)
+	return stateful.Observe(desc, func(m *kvModel) error {
+		wantVal, wantOK := m.data[a.key]
+		if gotOK != wantOK || gotVal != wantVal {
+			return fmt.Errorf("got (%d, %v), want (%d, %v)", gotVal, gotOK, wantVal, wantOK)
+		}
+		return nil
+	})
+}
+```
+
+`stateful.Run`으로 실행합니다.
+
+```go
+stateful.Run(t, stateful.Config[*KVStore, kvModel]{
+	MaxSteps: 30,
+	NewSUT:   NewKVStore,
+	NewModel: newKVModel,
+	Actions: []stateful.ActionSpec[*KVStore, kvModel]{
+		stateful.StaticSpec[*KVStore, kvModel]("Put", 3, putGen),
+		stateful.StaticSpec[*KVStore, kvModel]("Get", 2, getGen),
+		stateful.StaticSpec[*KVStore, kvModel]("Delete", 1, delGen),
+	},
+	CheckInvariant: func(sut *KVStore, m kvModel) error {
+		if !maps.Equal(sut.Snapshot(), m.data) {
+			return fmt.Errorf("state diverged")
+		}
+		return nil
+	},
+})
+```
+
+`stateful.Run`은 `homun`의 단일 Choice-Tape 위에서 실행되므로, 35단계 실패 시퀀스도 2~4단계 최소 반례로 자동 축소되며 `HOMUN_REPLAY`, 회귀 코퍼스, `Fuzz`가 모두 동일하게 동작합니다.
+
+---
+
+## 6장: 병렬 선형화 검증 & `testing/synctest`
+
+`Action.Invoke`와 `Observation.Step`이 분리되어 있으므로, **동일한 액션 정의**를 그대로 `stateful.RunParallel`에 넘겨 동시성 경합과 비선형화 버그를 탐지할 수 있습니다.
+
+```go
+stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
+	Config:           baseCfg,
+	Workers:          3,
+	MaxPrefixSteps:   3,
+	MaxParallelSteps: 4,
+	ParallelRetries:  5,
+	AttemptTimeout:   2 * time.Second, // 뮤텍스/채널 교착 시 go test hang 방지
+	CloneModel:       cloneKVModel,
+	EqualModel:       equalKVModel,    // 충돌 안전 백트래킹 캐시 활성화 (탐색 10배 이상 가속)
+	HashModel:        hashKVModel,
+	UseSyncTest:      true,            // Go 1.27 testing/synctest 가상 시간 버블!
+	FinalSnapshot: func(sut *KVStore) func(kvModel) error {
+		// 정지 시점(CloseSUT 직전)에 단 1회 스냅샷을 캡처해 순수 클로저를 반환합니다.
+		// 클로저가 SUT를 참조하지 않으므로 synctest 버블 밖에서 실제 LinearizeTimeout으로 검증됩니다.
+		snap := sut.Snapshot()
+		return func(finalM kvModel) error {
+			if !maps.Equal(snap, finalM.data) {
+				return fmt.Errorf("final snapshot %v != model %v", snap, finalM.data)
+			}
+			return nil
+		}
+	},
+})
+```
+
+`RunParallel` 실전 팁:
+- **`EqualModel`(과 `HashModel`)을 꼭 지정하세요**: 충돌 안전 메모이제이션 캐시가 활성화되어 백트래킹 노드 수가 대폭 줄어듭니다.
+- **병렬 최종 상태 검증은 `FinalSnapshot`을 우선 사용하세요**: SUT를 정지 시점에 1회만 읽고 DFS는 순수 메모리 클로저로 수행합니다.
+- **가상 시간 TTL 테스트 (`UseSyncTest: true`)**: 액션 안의 `time.Sleep(2 * time.Hour)`도 `synctest` 버블 안에서 마이크로초 만에 완료됩니다. (`CloseSUT`가 백그라운드 고루틴을 종료·join하고 반환해야 합니다.)
+
+---
+
+## 7장: 정적 코드 생성 (`homun gen`)과 CI 통합
+
+생성기와 상태 테스트 보일러플레이트를 직접 작성하지 마세요. 프로덕션 구조체와 인터페이스에 태그와 지시어만 선언하면 되며, **프로덕션 파일은 `homun`을 전혀 import하지 않습니다.**
+
+```go
+package shop
+
+//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
+//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+
+type Order struct {
+	ID         string        `homun:"min_len=4,max_len=16"`
+	Email      string        `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
+	Tier       Tier          `homun:"oneof=FREE|PRO|ENTERPRISE"`
+	CouponCode string        `homun:"custom=genCouponCode"`
+	ClientIP   netip.Addr
+	Items      []LineItem    `homun:"min_len=1,max_len=5"`
+	Timeout    time.Duration `homun:"min=1s,max=30s"`
+	internalID int           `homun:"-"`
+}
+```
+
+`go generate ./...`를 실행하면 `go/types` 검증을 통과한 `order_homun_test.go`와 `cache_homun_test.go`가 생성됩니다.
+
+### CI 드리프트 검사
+
+CI 파이프라인에서 `-check`를 실행하면 도메인 타입 변경 후 `go generate`를 누락한 PR을 즉시 잡아낼 수 있습니다.
+
+```bash
+homun gen -type=Order,LineItem -out=order_homun_test.go -check
+homun gen -stateful=Cache -out=cache_homun_test.go -check
+```
+
+---
+
+## 다음 단계
+
+- 바로 실행 가능한 예제: [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), [`examples/codegen`](../examples/codegen/)
+- 아키텍처 상세 설계: [`docs/DESIGN.md`](DESIGN.md)

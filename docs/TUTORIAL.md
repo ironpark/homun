@@ -1,0 +1,332 @@
+# homun Tutorial
+
+English | [한국어](TUTORIAL.ko.md)
+
+This hands-on guide walks through every layer of `homun` — from writing your first property test to verifying concurrent linearizability with Go 1.27 `testing/synctest` and generating zero-reflection test suites with `homun gen`.
+
+All code patterns shown here have complete, runnable counterparts under [`examples/`](../examples/).
+
+---
+
+## Prerequisites
+
+```bash
+go version # Go 1.27+
+go get github.com/ironpark/homun
+go install github.com/ironpark/homun/cmd/homun@latest # optional: codegen & corpus CLI
+```
+
+---
+
+## Part 1: Your First Property Test
+
+Traditional unit tests check a handful of hand-picked inputs. A property test declares an **invariant** that must hold across *all* generated inputs:
+
+```go
+package mypkg_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestSortInvariants(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-1000, 1000), 0, 64))
+
+		sorted := slices.Clone(xs)
+		slices.Sort(sorted)
+
+		if len(sorted) != len(xs) {
+			t.Fatalf("length changed: %d != %d", len(sorted), len(xs))
+		}
+		if !slices.IsSorted(sorted) {
+			t.Fatalf("not sorted: %v", sorted)
+		}
+	})
+}
+```
+
+### Why Shadow `t *homun.T`?
+
+Always name the callback parameter `t *homun.T` (shadowing the outer `*testing.T`). Inside a property iteration:
+- `t.Fatalf`, `t.Errorf`, `t.Cleanup`, and `t.Logf` are **isolated** to that single iteration so the shrinker can safely re-run the property hundreds of times.
+- Calling the outer `*testing.T.Fatalf` directly invokes `runtime.Goexit()`, which aborts shrinking immediately.
+
+### Reading Failures & Instant Replay
+
+When a property fails, `homun` automatically shrinks the Choice-Tape to a minimal counterexample and prints a copy-pasteable replay command:
+
+```text
+homun: property failed after shrinking (assert(@calc_test.go:19), status=converged, runs=18, choices=25->3)
+drawn:
+  xs = []int{100}
+failure:
+  sum 100 >= 100
+reproduce:
+  HOMUN_REPLAY=v1:9f2a1c04:3:3a1204c98e71a021:01c80100 go test -run=^TestSum$
+  HOMUN_NO_CACHE=1 HOMUN_SEED=42 go test -run=^TestSum$
+```
+
+`homun` also caches the last failing tape outside your repo (`os.UserCacheDir()/homun/`), so after fixing your bug, simply running `go test` immediately replays that minimal counterexample first!
+
+---
+
+## Part 2: Building Domain Generators
+
+`homun` follows one simple Go 1.27 API rule:
+- **Constructors & combinators** live in `homun/gen` (`gen.IntRange`, `gen.SliceOf`, `gen.MapOf`, `gen.PtrOrNil`, `gen.OneOf`, `gen.Weighted`, `gen.Recursive`, `gen.SortedSliceOf`).
+- **Transformations** are generic methods on `homun.Gen[T]` (`g.Map`, `g.FlatMap`, `g.Filter`).
+
+### Imperative Struct Generators (`homun.Custom`)
+
+Use `homun.Custom` when combining multiple fields (note that `*homun.Source.Draw` takes only the generator — labels live on `*homun.T.Draw`):
+
+```go
+type Request struct {
+	ID       string
+	ClientIP netip.Addr
+	Endpoint string
+	Body     []byte
+}
+
+reqGen := homun.Custom(func(s *homun.Source) Request {
+	return Request{
+		ID:       s.Draw(gen.UUIDv7()).String(),
+		ClientIP: s.Draw(gen.IPAddr()),
+		Endpoint: s.Draw(gen.URL()),
+		Body:     s.Draw(gen.JSONValue(3)), // deterministic RFC 8259 JSON via encoding/json/v2
+	}
+})
+```
+
+### Dependent Generation (`FlatMap`)
+
+When one value constrains another — such as picking a valid index into a generated slice — chain with `.FlatMap`:
+
+```go
+pairGen := gen.SliceOf(gen.IntRange(0, 100), 1, 20).FlatMap(func(xs []int) homun.Gen[SliceAndIndex] {
+	return gen.IntRange(0, len(xs)-1).Map(func(idx int) SliceAndIndex {
+		return SliceAndIndex{Items: xs, Index: idx}
+	})
+})
+```
+
+### Depth-Bounded Recursive Data (`gen.Recursive`)
+
+`gen.Recursive(maxDepth, base, extend)` lazily builds recursive structures (ASTs, JSON trees, nested menus) while guaranteeing that all-zero tapes terminate at `base` and shrinking collapses deep trees to leaves:
+
+```go
+exprGen := gen.Recursive(3,
+	gen.IntRange(-10, 10).Map(func(v int) *Expr { return &Expr{Val: v} }),
+	func(sub homun.Gen[*Expr]) homun.Gen[*Expr] {
+		return homun.Custom(func(s *homun.Source) *Expr {
+			return &Expr{
+				Op:    s.Draw(gen.OneOf[byte]('+', '-')),
+				Left:  s.Draw(sub),
+				Right: s.Draw(sub),
+			}
+		})
+	},
+)
+```
+
+---
+
+## Part 3: Verifying Input Distributions (`Classify`, `Cover`, `WithStats`)
+
+A dangerous failure mode in property testing is a **vacuously passing test** where your generator never actually produces the interesting edge cases (empty slices, negative numbers, cache hits).
+
+Use `t.Classify` and `t.Cover`:
+
+```go
+homun.Check(t, func(t *homun.T) {
+	xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-100, 100), 0, 20))
+	t.Classify("empty", len(xs) == 0)
+	t.Cover("non_empty", 50, len(xs) > 0)
+	t.Cover("has_negative", 30, slices.ContainsFunc(xs, func(v int) bool { return v < 0 }))
+	// ... assertions ...
+}, homun.WithChecks(100), homun.WithStats())
+```
+
+- **No flaky CI noise**: `t.Cover` uses a **99.95% Wilson upper confidence bound**. If you run a quick smoke pass with `HOMUN_CHECKS=10`, small-sample variance will emit a `[WARN]` instead of falsely failing your build, while a genuine coverage deficit fails reliably.
+- Run `HOMUN_STATS=1 go test -v ./...` (or pass `homun.WithStats()`) to inspect the full distribution table:
+
+```text
+homun: label distribution (100 passing checks):
+  [PASS] has_negative                81/100   ( 81.00%, required >= 30.00%, 99.95% UB 90.60%)
+  [PASS] non_empty                   87/100   ( 87.00%, required >= 50.00%, 99.95% UB 94.50%)
+  [INFO] empty                       13/100   ( 13.00%)
+```
+
+---
+
+## Part 4: Native Go Fuzzing & Regression Corpora
+
+### Bridging into `go test -fuzz`
+
+Any `homun` property plugs directly into Go's coverage-guided fuzzer:
+
+```go
+func FuzzDecode(f *testing.F) {
+	homun.Fuzz(f, func(t *homun.T) {
+		doc := t.Draw("doc", gen.JSONValue(3))
+		// test your parser/decoder...
+	})
+}
+```
+
+- During `go test -fuzz=FuzzDecode`, `homun` skips its own shrinker so Go's native fuzzer runs at full speed.
+- During regular `go test`, failing seeds are automatically shrunk by `homun`.
+
+### Permanent Regression Corpora
+
+To lock a discovered counterexample into git as a permanent regression test:
+
+```bash
+HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
+# Saves to testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay (disabled automatically when CI=true)
+```
+
+Committed `.replay` files are always replayed **before** random exploration. Inspect or clean up corrupt/duplicate entries with the CLI:
+
+```bash
+homun corpus list
+homun corpus prune -dry-run
+homun corpus prune
+```
+
+---
+
+## Part 5: Sequential Stateful Testing (`stateful.Run`)
+
+Model-based testing compares your real **System Under Test (SUT)** against a tiny in-memory **reference model** across random sequences of operations.
+
+Each action implements `stateful.Action[S, M]`:
+- `Pre(m M) bool`: precondition against the current model (embed `stateful.AlwaysPre[M]` if always enabled).
+- `Invoke(sut S) stateful.Observation[M]`: executes the real operation on `sut` and captures an immutable `Observation` whose `Step(m *M) error` validates the result and advances the model.
+
+```go
+type getAction struct {
+	stateful.AlwaysPre[kvModel]
+	key string
+}
+
+func (a getAction) String() string { return fmt.Sprintf("Get(%q)", a.key) }
+func (a getAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
+	gotVal, gotOK := sut.Get(a.key)
+	desc := fmt.Sprintf("Get(%q) -> (%d, %v)", a.key, gotVal, gotOK)
+	return stateful.Observe(desc, func(m *kvModel) error {
+		wantVal, wantOK := m.data[a.key]
+		if gotOK != wantOK || gotVal != wantVal {
+			return fmt.Errorf("got (%d, %v), want (%d, %v)", gotVal, gotOK, wantVal, wantOK)
+		}
+		return nil
+	})
+}
+```
+
+Wire actions into `stateful.Run`:
+
+```go
+stateful.Run(t, stateful.Config[*KVStore, kvModel]{
+	MaxSteps: 30,
+	NewSUT:   NewKVStore,
+	NewModel: newKVModel,
+	Actions: []stateful.ActionSpec[*KVStore, kvModel]{
+		stateful.StaticSpec[*KVStore, kvModel]("Put", 3, putGen),
+		stateful.StaticSpec[*KVStore, kvModel]("Get", 2, getGen),
+		stateful.StaticSpec[*KVStore, kvModel]("Delete", 1, delGen),
+	},
+	CheckInvariant: func(sut *KVStore, m kvModel) error {
+		if !maps.Equal(sut.Snapshot(), m.data) {
+			return fmt.Errorf("state diverged")
+		}
+		return nil
+	},
+})
+```
+
+Because `stateful.Run` executes on top of `homun`'s unified Choice-Tape engine, a 35-step failing sequence automatically shrinks to the minimal 2–4 step trigger and gets `HOMUN_REPLAY`, corpus saving, and `Fuzz` support for free.
+
+---
+
+## Part 6: Concurrent Linearizability & `testing/synctest`
+
+Because `Action.Invoke` and `Observation.Step` are cleanly separated, you can feed the **exact same actions** into `stateful.RunParallel` to find race conditions and non-linearizable interleavings:
+
+```go
+stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
+	Config:           baseCfg,
+	Workers:          3,
+	MaxPrefixSteps:   3,
+	MaxParallelSteps: 4,
+	ParallelRetries:  5,
+	AttemptTimeout:   2 * time.Second, // catches mutex/channel deadlocks without hanging `go test`
+	CloneModel:       cloneKVModel,
+	EqualModel:       equalKVModel,    // enables collision-safe backtracking cache (10x+ faster)
+	HashModel:        hashKVModel,
+	UseSyncTest:      true,            // Go 1.27 testing/synctest virtual time bubble!
+	FinalSnapshot: func(sut *KVStore) func(kvModel) error {
+		// Captured ONCE at quiescence before CloseSUT; returned closure never touches sut,
+		// so linearizability search runs outside the synctest bubble with real LinearizeTimeout!
+		snap := sut.Snapshot()
+		return func(finalM kvModel) error {
+			if !maps.Equal(snap, finalM.data) {
+				return fmt.Errorf("final snapshot %v != model %v", snap, finalM.data)
+			}
+			return nil
+		}
+	},
+})
+```
+
+Key tips for `RunParallel`:
+- **Always set `EqualModel` (and `HashModel`)**: enables the collision-safe memoization cache (often reducing backtracking nodes by >10x).
+- **Prefer `FinalSnapshot` over `CheckInvariant`** for parallel final-state verification: it captures the quiescent SUT state once and runs the backtracking check purely in memory.
+- **Virtual-time TTLs with `UseSyncTest: true`**: a `time.Sleep(2 * time.Hour)` inside an action finishes in microseconds inside a Go 1.27 `synctest` bubble! (Remember `CloseSUT` must stop/join any background goroutines before returning.)
+
+---
+
+## Part 7: Static Code Generation (`homun gen`) & CI
+
+Avoid writing generator or stateful action boilerplate by hand. Annotate production structs and interfaces — **production files never import `homun`**:
+
+```go
+package shop
+
+//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
+//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+
+type Order struct {
+	ID         string        `homun:"min_len=4,max_len=16"`
+	Email      string        `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
+	Tier       Tier          `homun:"oneof=FREE|PRO|ENTERPRISE"`
+	CouponCode string        `homun:"custom=genCouponCode"`
+	ClientIP   netip.Addr
+	Items      []LineItem    `homun:"min_len=1,max_len=5"`
+	Timeout    time.Duration `homun:"min=1s,max=30s"`
+	internalID int           `homun:"-"`
+}
+```
+
+Run `go generate ./...` to emit `order_homun_test.go` and `cache_homun_test.go`, validated via `go/types` before writing to disk.
+
+### CI Drift Check
+
+In CI, pass `-check` to guarantee generated test files stay strictly in sync with domain types:
+
+```bash
+homun gen -type=Order,LineItem -out=order_homun_test.go -check
+homun gen -stateful=Cache -out=cache_homun_test.go -check
+```
+
+---
+
+## Next Steps
+
+- Explore the runnable examples in [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), and [`examples/codegen`](../examples/codegen/).
+- Read [`docs/DESIGN.md`](DESIGN.md) for the complete Choice-Tape, shrinking, and linearizability checker specification.

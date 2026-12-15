@@ -1,6 +1,8 @@
 package basic_test
 
 import (
+	"encoding/json/v2"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -134,4 +136,83 @@ func FuzzReverseRoundTrip(f *testing.F) {
 			t.Fatalf("double reverse mismatch: %v != %v", cp, xs)
 		}
 	})
+}
+
+// TestCoverageAndStats demonstrates t.Classify, Wilson-bounded t.Cover, and WithStats().
+// Run `go test -v ./examples/basic -run TestCoverageAndStats` to view the distribution table.
+func TestCoverageAndStats(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(-100, 100), 0, 20))
+		t.Classify("empty", len(xs) == 0)
+		t.Cover("non_empty", 50, len(xs) > 0)
+		t.Cover("has_negative", 30, slices.ContainsFunc(xs, func(v int) bool { return v < 0 }))
+
+		sorted := slices.Clone(xs)
+		slices.Sort(sorted)
+		if !slices.IsSorted(sorted) {
+			t.Fatalf("not sorted: %v", sorted)
+		}
+	}, homun.WithChecks(100), homun.WithStats())
+}
+
+// TestExtendedStdlibGenerators demonstrates gen.SortedSliceOf, gen.Recursive (AST),
+// gen.IPAddr, gen.URL, and Go 1.27 encoding/json/v2 gen.JSONValue.
+func TestExtendedStdlibGenerators(t *testing.T) {
+	// 1. Recursive arithmetic expression AST with depth bound.
+	type expr struct {
+		op          byte // 0 = literal, '+' or '-'
+		val         int
+		left, right *expr
+	}
+	var evalExpr func(*expr) int
+	evalExpr = func(e *expr) int {
+		switch e.op {
+		case '+':
+			return evalExpr(e.left) + evalExpr(e.right)
+		case '-':
+			return evalExpr(e.left) - evalExpr(e.right)
+		default:
+			return e.val
+		}
+	}
+	exprGen := gen.Recursive(3,
+		gen.IntRange(-10, 10).Map(func(v int) *expr { return &expr{val: v} }),
+		func(sub homun.Gen[*expr]) homun.Gen[*expr] {
+			return homun.Custom(func(s *homun.Source) *expr {
+				op := s.Draw(gen.OneOf[byte]('+', '-'))
+				return &expr{op: op, left: s.Draw(sub), right: s.Draw(sub)}
+			})
+		},
+	)
+
+	homun.Check(t, func(t *homun.T) {
+		// SortedSliceOf binary search property.
+		sorted := t.Draw("sorted", gen.SortedSliceOf(gen.IntRange(-50, 50), 1, 20))
+		target := sorted[len(sorted)/2]
+		if _, found := slices.BinarySearch(sorted, target); !found {
+			t.Fatalf("BinarySearch failed to find %d in %v", target, sorted)
+		}
+
+		// Recursive AST: adding 0 is an identity.
+		e := t.Draw("expr", exprGen)
+		plusZero := &expr{op: '+', left: e, right: &expr{val: 0}}
+		if evalExpr(plusZero) != evalExpr(e) {
+			t.Fatalf("e + 0 != e")
+		}
+
+		// IPAddr + URL + JSONValue round-trip.
+		ip := t.Draw("ip", gen.IPAddr())
+		if !ip.IsValid() {
+			t.Fatalf("invalid IP: %v", ip)
+		}
+		rawURL := t.Draw("url", gen.URL())
+		if u, err := url.Parse(rawURL); err != nil || u.Host == "" {
+			t.Fatalf("invalid URL %q: %v", rawURL, err)
+		}
+		doc := t.Draw("json", gen.JSONValue(3))
+		var parsed any
+		if err := json.Unmarshal(doc, &parsed); err != nil {
+			t.Fatalf("invalid JSON %q: %v", string(doc), err)
+		}
+	}, homun.WithChecks(60))
 }

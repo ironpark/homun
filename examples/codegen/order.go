@@ -2,6 +2,7 @@ package shop
 
 import (
 	"context"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -22,9 +23,11 @@ type LineItem struct {
 // Order is a domain aggregate. Note that this production file imports zero
 // homun packages — all generated generators live in order_homun_test.go.
 type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"custom=genEmail"`
-	Tier       Tier          `homun:"custom=genTier"`
+	ID         string `homun:"min_len=4,max_len=16"`
+	Email      string `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
+	Tier       Tier   `homun:"oneof=FREE|PRO|ENTERPRISE"`
+	CouponCode string `homun:"custom=genCouponCode"`
+	ClientIP   netip.Addr
 	Items      []LineItem    `homun:"min_len=1,max_len=5"`
 	Timeout    time.Duration `homun:"min=1s,max=30s"`
 	internalID int           `homun:"-"`

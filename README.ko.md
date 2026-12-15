@@ -230,7 +230,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
-| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표 출력 (`go test -v` 또는 실패 시 확인) |
+| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 
@@ -263,4 +263,4 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 └── docs/DESIGN.md                      # 상세 아키텍처 및 설계 문서
 ```
 
-Choice-Tape 불변식, 축소 전략, 선형화 검사기 설계 등 자세한 내용은 [`docs/DESIGN.md`](docs/DESIGN.md)를 참고하세요.
+단계별 실전 가이드는 [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md)를, Choice-Tape 불변식·축소 전략·선형화 검사기 설계 등 자세한 내용은 [`docs/DESIGN.md`](docs/DESIGN.md)를 참고하세요.
