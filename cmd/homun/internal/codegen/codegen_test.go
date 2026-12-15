@@ -448,3 +448,377 @@ type M interface {
 	runGo(t, dir, "vet", "./...")
 	runGo(t, dir, "test", "-count=1", ".")
 }
+
+// TestCodegenRegexOneOfNetipDeepSnapshotAndTypeValidation verifies Item 2 enhancements:
+//   - `regex=` tag (including `{m,n}` comma quantifiers) and `oneof=` tag (strings & ints)
+//   - `net/netip.Addr` well-known stdlib type
+//   - Deep snapshotting of nested mutable stateful params & results (`[][]byte`, `map[string][]byte`, `*int`, mutable struct)
+//   - Pre-write collision/visibility & `go/types` validation errors
+func TestCodegenRegexOneOfNetipDeepSnapshotAndTypeValidation(t *testing.T) {
+	dir := setupTempFixtureModule(t, map[string]string{
+		"adv.go": `package adv
+
+import (
+	"net/netip"
+	"sync"
+)
+
+type Tier string
+type Code int16
+
+type Record struct {
+	Code    string     ` + "`homun:\"regex=^[a-z]{3,6}-[0-9]{2,4}$\"`" + `
+	Tier    Tier       ` + "`homun:\"oneof=FREE|PRO|ENTERPRISE\"`" + `
+	Status  Code       ` + "`homun:\"oneof=200|400|404|500\"`" + `
+	Client  netip.Addr
+}
+
+type Packet struct {
+	Payload []byte
+}
+
+type Mutator interface {
+	Send(frames [][]byte, hdr map[string][]byte, p *int, pkt Packet) ([][]byte, map[string][]byte, *int, Packet)
+}
+
+type mutatingSUT struct {
+	mu           sync.Mutex
+	mutatePrev   bool
+	lastFrame    []byte
+	lastMap      map[string][]byte
+	lastPtr      *int
+	lastPkt      Packet
+}
+
+func (s *mutatingSUT) Send(frames [][]byte, hdr map[string][]byte, p *int, pkt Packet) ([][]byte, map[string][]byte, *int, Packet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Mutate all inputs aggressively; deep-cloned args must shield ModelSend and ParallelRetries!
+	for i := range frames {
+		if len(frames[i]) > 0 {
+			frames[i][0] ^= 0xff
+		}
+	}
+	for k, v := range hdr {
+		if len(v) > 0 {
+			v[0] ^= 0xff
+		}
+		hdr[k] = v
+	}
+	if p != nil {
+		*p = *p + 999
+	}
+	if len(pkt.Payload) > 0 {
+		pkt.Payload[0] ^= 0xff
+	}
+
+	// In sequential mode, mutate previously returned buffers on the next call to prove
+	// Observation captured a deep snapshot (not a shallow alias).
+	if s.mutatePrev {
+		if len(s.lastFrame) > 0 {
+			s.lastFrame[0] = 0xaa
+		}
+		if s.lastMap != nil && len(s.lastMap["k"]) > 0 {
+			s.lastMap["k"][0] = 0xcc
+		}
+		if s.lastPtr != nil {
+			*s.lastPtr = -777
+		}
+		if len(s.lastPkt.Payload) > 0 {
+			s.lastPkt.Payload[0] = 0xbb
+		}
+	}
+
+	s.lastFrame = []byte{1, 2, 3}
+	s.lastMap = map[string][]byte{"k": {4, 5}}
+	n := 42
+	s.lastPtr = &n
+	s.lastPkt = Packet{Payload: []byte{6, 7}}
+	return [][]byte{s.lastFrame}, s.lastMap, s.lastPtr, s.lastPkt
+}
+`,
+		"adv_test.go": `package adv
+
+import (
+	"bytes"
+	"fmt"
+	"regexp"
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/stateful"
+)
+
+func TestGeneratedTagsAndNetip(t *testing.T) {
+	re := regexp.MustCompile("^[a-z]{3,6}-[0-9]{2,4}$")
+	allowedTiers := []Tier{"FREE", "PRO", "ENTERPRISE"}
+	allowedCodes := []Code{200, 400, 404, 500}
+
+	homun.Check(t, func(t *homun.T) {
+		r := t.Draw("rec", DefaultRecordGens().Gen())
+		if !re.MatchString(r.Code) {
+			t.Fatalf("Code %q did not match regex", r.Code)
+		}
+		if !slices.Contains(allowedTiers, r.Tier) {
+			t.Fatalf("unexpected Tier %q", r.Tier)
+		}
+		if !slices.Contains(allowedCodes, r.Status) {
+			t.Fatalf("unexpected Status %d", r.Status)
+		}
+		if !r.Client.IsValid() {
+			t.Fatalf("expected valid netip.Addr")
+		}
+	}, homun.WithChecks(50), homun.WithSeed(11), homun.WithNoCache())
+}
+
+type mutSpec struct {
+	mutatePrev bool
+}
+
+func (ms mutSpec) InitSUT() Mutator { return &mutatingSUT{mutatePrev: ms.mutatePrev} }
+func (mutSpec) InitModel() int      { return 0 }
+func (mutSpec) ModelSend(m *int, args MutatorSendArgs, res0 [][]byte, res1 map[string][]byte, res2 *int, res3 Packet) error {
+	// Verify returned snapshots were NOT corrupted by subsequent SUT mutations.
+	if len(res0) != 1 || !bytes.Equal(res0[0], []byte{1, 2, 3}) {
+		return fmt.Errorf("res0 corrupted: %v", res0)
+	}
+	if !bytes.Equal(res1["k"], []byte{4, 5}) {
+		return fmt.Errorf("res1 corrupted: %v", res1)
+	}
+	if res2 == nil || *res2 != 42 {
+		return fmt.Errorf("res2 corrupted: %v", res2)
+	}
+	if !bytes.Equal(res3.Payload, []byte{6, 7}) {
+		return fmt.Errorf("res3 corrupted: %v", res3.Payload)
+	}
+	*m++
+	return nil
+}
+
+func TestStatefulDeepSnapshots(t *testing.T) {
+	// 1. Direct proof: Invoke -> verify original a.args untouched -> second Invoke mutates
+	//    all first-call returned buffers -> first Observation.Step still sees original snapshots!
+	sut := &mutatingSUT{mutatePrev: true}
+	pVal := 7
+	act := MutatorSendAction[int]{
+		spec: mutSpec{mutatePrev: true},
+		args: MutatorSendArgs{
+			Frames: [][]byte{{0x10, 0x20}},
+			Hdr:    map[string][]byte{"h": {0x30, 0x40}},
+			P:      &pVal,
+			Pkt:    Packet{Payload: []byte{0x50, 0x60}},
+		},
+	}
+	obs1 := act.Invoke(sut)
+	if !bytes.Equal(act.args.Frames[0], []byte{0x10, 0x20}) {
+		t.Fatalf("input Frames mutated by SUT: %x", act.args.Frames[0])
+	}
+	if !bytes.Equal(act.args.Hdr["h"], []byte{0x30, 0x40}) {
+		t.Fatalf("input Hdr mutated by SUT: %x", act.args.Hdr["h"])
+	}
+	if *act.args.P != 7 {
+		t.Fatalf("input P mutated by SUT: got %d, want 7", *act.args.P)
+	}
+	if !bytes.Equal(act.args.Pkt.Payload, []byte{0x50, 0x60}) {
+		t.Fatalf("input Pkt.Payload mutated by SUT: %x", act.args.Pkt.Payload)
+	}
+	// Second call aggressively mutates all buffers returned by the first call!
+	_ = act.Invoke(sut)
+	var model int
+	if err := obs1.Step(&model); err != nil {
+		t.Fatalf("first Observation was corrupted by second SUT call: %v", err)
+	}
+	if model != 1 {
+		t.Fatalf("expected model=1, got %d", model)
+	}
+
+	// 2. Sequential & Parallel suites via generated builder.
+	stateful.Run(t, NewMutatorSuite(mutSpec{mutatePrev: true}).MaxSteps(10).Config(), homun.WithChecks(20), homun.WithSeed(3), homun.WithNoCache())
+
+	cfg := NewMutatorSuite(mutSpec{mutatePrev: false}).MaxSteps(10).ParallelConfig(func(m int) int { return m })
+	cfg.Workers = 2
+	cfg.MaxPrefixSteps = 2
+	cfg.MaxParallelSteps = 3
+	cfg.ParallelRetries = 3
+	cfg.EqualModel = func(a, b int) bool { return a == b }
+	stateful.RunParallel(t, cfg, homun.WithChecks(10), homun.WithSeed(5), homun.WithNoCache())
+}
+`,
+	})
+
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"Record", "Packet"},
+		Stateful: []string{"Mutator"},
+	}); err != nil {
+		t.Fatalf("codegen.Run failed: %v", err)
+	}
+
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
+
+	// Non-test output file (`-out=record_gen.go`) in a fresh fixture must support
+	// generate -> regenerate -> `-check` without self-colliding with its own declarations,
+	// and have 0644 permissions.
+	nonTestDir := setupTempFixtureModule(t, map[string]string{
+		"rec.go": `package rec
+
+type Item struct {
+	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+}
+`,
+	})
+	genOut, _, err := codegen.Run(codegen.Options{
+		Dir:   nonTestDir,
+		Out:   "item_gen.go",
+		Types: []string{"Item"},
+	})
+	if err != nil {
+		t.Fatalf("first non-test codegen.Run failed: %v", err)
+	}
+	if fi, err := os.Stat(genOut); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("expected 0644 permissions on generated file, got %v (err=%v)", fi.Mode().Perm(), err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:   nonTestDir,
+		Out:   "item_gen.go",
+		Types: []string{"Item"},
+	}); err != nil {
+		t.Fatalf("second non-test codegen.Run self-collided: %v", err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:   nonTestDir,
+		Out:   "item_gen.go",
+		Types: []string{"Item"},
+		Check: true,
+	}); err != nil {
+		t.Fatalf("non-test -check failed: %v", err)
+	}
+
+	// Error validation cases:
+	errDir := setupTempFixtureModule(t, map[string]string{
+		"bad.go": `package bad
+
+import (
+	"bytes"
+	"sync"
+	"time"
+)
+
+type secret int
+type PublicAlias = secret
+
+type Collide interface{ Do() }
+type CollideModel struct{} // collides with generated CollideModel!
+
+type LeakType struct {
+	Secret secret
+}
+
+type ExportedAliasHolder struct {
+	Pub PublicAlias
+}
+
+type BadRegex struct {
+	S string ` + "`homun:\"regex=[unclosed\"`" + `
+}
+
+type BadEscapeTag struct {
+	S string ` + "`homun:\"regex=\\d{3}\"`" + `
+}
+
+type BadOneOfInt struct {
+	X int8 ` + "`homun:\"oneof=1|200\"`" + `
+}
+
+type BadOneOfFloat struct {
+	F float64 ` + "`homun:\"oneof=1.5|2.5\"`" + `
+}
+
+type MinOnlyFloat struct {
+	F float64 ` + "`homun:\"min=5000\"`" + `
+}
+
+type MinOnlyDur struct {
+	D time.Duration ` + "`homun:\"min=48h\"`" + `
+}
+
+type MinLenOnlySlice struct {
+	S []int ` + "`homun:\"min_len=20\"`" + `
+}
+
+type Locked struct {
+	mu sync.Mutex
+	V  int
+}
+
+type LockIface interface {
+	Use(l *Locked)
+}
+
+type Node struct {
+	Next *Node
+}
+
+type RecResultIface interface {
+	Head() *Node
+}
+
+type MutKeyIface interface {
+	Put(m map[*int]string)
+}
+
+type ExtMutResultIface interface {
+	Buf() bytes.Buffer
+}
+`,
+	})
+
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"Collide"}}); err == nil {
+		t.Errorf("expected collision error for pre-existing CollideModel")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"LeakType"}, Pkg: "bad_test"}); err == nil {
+		t.Errorf("expected unexported field type error when generating into external pkg bad_test")
+	}
+	// Exported alias hiding an unexported underlying type IS legally accessible from bad_test!
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"ExportedAliasHolder"}, Pkg: "bad_test"}); err != nil {
+		t.Errorf("expected exported alias to succeed in external pkg bad_test, got: %v", err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadRegex"}}); err == nil {
+		t.Errorf("expected invalid regex compile error")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadEscapeTag"}}); err == nil {
+		t.Errorf("expected malformed Go struct tag escape error for regex=\\d{3}")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadOneOfInt"}}); err == nil {
+		t.Errorf("expected int8 overflow error for oneof=200")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadOneOfFloat"}}); err == nil {
+		t.Errorf("expected error for oneof on float64")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinOnlyFloat"}}); err == nil {
+		t.Errorf("expected error for min=5000 without max on float64")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinOnlyDur"}}); err == nil {
+		t.Errorf("expected error for min=48h without max on time.Duration")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinLenOnlySlice"}}); err == nil {
+		t.Errorf("expected error for min_len=20 without max_len on []int")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"LockIface"}}); err == nil {
+		t.Errorf("expected error for non-copyable lock value in stateful param")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"RecResultIface"}}); err == nil {
+		t.Errorf("expected error for recursive stateful result *Node")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"MutKeyIface"}}); err == nil {
+		t.Errorf("expected error for mutable map key map[*int]string")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"ExtMutResultIface"}}); err == nil {
+		t.Errorf("expected error for external struct with unexported mutable field (bytes.Buffer)")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"LeakType", "LeakType"}}); err == nil {
+		t.Errorf("expected duplicate -type error")
+	}
+}

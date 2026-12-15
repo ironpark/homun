@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"go/types"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -34,7 +33,10 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 			if f.Name() == "_" {
 				continue
 			}
-			rawTag, _ := reflect.StructTag(st.Tag(i)).Lookup("homun")
+			rawTag, err := LookupHomunStructTag(st.Tag(i))
+			if err != nil {
+				return fmt.Errorf("homun gen: %s.%s: %w", tname, f.Name(), err)
+			}
 			ft, err := ParseFieldTag(rawTag)
 			if err != nil || ft.Ignore || ft.Custom != "" {
 				continue
@@ -121,8 +123,18 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		return fmt.Errorf("homun gen: %q is not a struct type", typeName)
 	}
 
+	if !tn.Exported() && !g.samePkg {
+		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", typeName, g.outPkg)
+	}
+
 	typeExpr := g.typeString(tn.Type())
 	gensName := typeName + "Gens"
+	if err := g.declareTopLevel(gensName); err != nil {
+		return err
+	}
+	if err := g.declareTopLevel("Default" + gensName); err != nil {
+		return err
+	}
 
 	type fieldIR struct {
 		name     string
@@ -136,7 +148,10 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		if f.Name() == "_" {
 			continue // Blank padding fields cannot be addressed or initialized by name.
 		}
-		rawTag, _ := reflect.StructTag(st.Tag(i)).Lookup("homun")
+		rawTag, err := LookupHomunStructTag(st.Tag(i))
+		if err != nil {
+			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+		}
 		ft, err := ParseFieldTag(rawTag)
 		if err != nil {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
@@ -150,6 +165,9 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		if !f.Exported() && !g.samePkg {
 			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (mark `homun:\"-\"` or generate in package %s)",
 				typeName, f.Name(), g.outPkg, g.srcPkg.Name())
+		}
+		if err := g.checkVisibleFromOutPkg(f.Type(), map[types.Type]bool{}); err != nil {
+			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
 
 		genExpr, err := g.genExprForType(f.Type(), ft, map[types.Type]bool{unaliased: true}, true)
@@ -192,6 +210,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 
 func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types.Type]bool, isStructField bool) (string, error) {
 	if ft.Custom != "" {
+		g.customFns[ft.Custom] = true
 		return ft.Custom + "()", nil
 	}
 
@@ -208,22 +227,30 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		objName := named.Obj().Name()
 		switch {
 		case pkgPath == "uuid" && objName == "UUID":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
-				return "", fmt.Errorf("min/max/len tags are not valid on uuid.UUID")
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on uuid.UUID")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".UUIDv4()", nil
+		case pkgPath == "net/netip" && objName == "Addr":
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.Addr")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			netipAlias := g.imports.add("net/netip", "netip")
+			return fmt.Sprintf("%s.Custom(func(s *%s.Source) %s.Addr { if s.DrawBool(0.75) { b := s.Draw(%s.Bytes(4, 4)); return %s.AddrFrom4([4]byte(b)) }; b := s.Draw(%s.Bytes(16, 16)); return %s.AddrFrom16([16]byte(b)) })",
+				g.homunAlias, g.homunAlias, netipAlias, genAlias, netipAlias, genAlias, netipAlias), nil
 		case pkgPath == "time" && objName == "Time":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
-				return "", fmt.Errorf("min/max/len tags are not valid on time.Time")
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on time.Time")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			timeAlias := g.imports.add("time", "time")
 			return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
 				genAlias, timeAlias, timeAlias, timeAlias), nil
 		case pkgPath == "time" && objName == "Duration":
-			if ft.HasMinLen || ft.HasMaxLen {
-				return "", fmt.Errorf("min_len/max_len tags are not valid on time.Duration")
+			if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min_len/max_len/regex/oneof tags are not valid on time.Duration")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			timeAlias := g.imports.add("time", "time")
@@ -236,7 +263,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				}
 				lo = d
 				if !ft.HasMax && lo > hi {
-					hi = lo
+					return "", fmt.Errorf("duration min (%s) exceeds default max (%s); specify an explicit max tag", lo, hi)
 				}
 			}
 			if ft.HasMax {
@@ -246,7 +273,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				}
 				hi = d
 				if !ft.HasMin && hi < lo {
-					lo = hi
+					return "", fmt.Errorf("duration max (%s) is below default min (%s); specify an explicit min tag", hi, lo)
 				}
 			}
 			if lo > hi {
@@ -256,8 +283,8 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		}
 
 		if pkgPath == g.srcPkg.Path() && g.siblings[objName] {
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
-				return "", fmt.Errorf("min/max/len tags are not valid on struct field %s", objName)
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
 			}
 			return fmt.Sprintf("Default%sGens().Gen()", objName), nil
 		}
@@ -296,8 +323,8 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		return base, nil
 
 	case *types.Slice:
-		if ft.HasMin || ft.HasMax {
-			return "", fmt.Errorf("min/max tags are not valid on slice type %s (use min_len/max_len)", typeExpr)
+		if ft.HasMin || ft.HasMax || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min/max/regex/oneof tags are not valid on slice type %s (use min_len/max_len)", typeExpr)
 		}
 		minLen, maxLen := 0, 8
 		if ft.HasMinLen {
@@ -307,7 +334,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			maxLen = ft.MaxLen
 		}
 		if !ft.HasMaxLen && minLen > maxLen {
-			maxLen = minLen
+			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit max_len tag", minLen, maxLen, typeExpr)
 		}
 
 		var base string
@@ -327,8 +354,8 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		return base, nil
 
 	case *types.Map:
-		if ft.HasMin || ft.HasMax {
-			return "", fmt.Errorf("min/max tags are not valid on map type %s (use min_len/max_len)", typeExpr)
+		if ft.HasMin || ft.HasMax || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min/max/regex/oneof tags are not valid on map type %s (use min_len/max_len)", typeExpr)
 		}
 		minLen, maxLen := 0, 8
 		if ft.HasMinLen {
@@ -338,7 +365,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			maxLen = ft.MaxLen
 		}
 		if !ft.HasMaxLen && minLen > maxLen {
-			maxLen = minLen
+			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit max_len tag", minLen, maxLen, typeExpr)
 		}
 		kExpr, err := g.genExprForType(u.Key(), FieldTag{}, visiting, isStructField)
 		if err != nil {
@@ -368,8 +395,8 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 
 	switch b.Kind() {
 	case types.Bool:
-		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
-			return "", fmt.Errorf("min/max/len tags are not valid on bool type %s", typeExpr)
+		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on bool type %s", typeExpr)
 		}
 		if isNamed {
 			return fmt.Sprintf("%s.Bool().Map(func(v bool) %s { return %s(v) })", genAlias, typeExpr, typeExpr), nil
@@ -377,10 +404,21 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 		return genAlias + ".Bool()", nil
 
 	case types.Int, types.Int8, types.Int16, types.Int32, types.Int64:
-		if ft.HasMinLen || ft.HasMaxLen {
-			return "", fmt.Errorf("min_len/max_len tags are not valid on signed integer type %s", typeExpr)
+		if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex {
+			return "", fmt.Errorf("min_len/max_len/regex tags are not valid on signed integer type %s", typeExpr)
 		}
-		bitSize, typeLo, typeHi := signedBitBounds(b.Kind())
+		bitSize, typeLo, typeHi := g.signedBitBounds(b.Kind())
+		if ft.HasOneOf {
+			var vals []string
+			for _, raw := range ft.OneOf {
+				v, err := strconv.ParseInt(strings.ReplaceAll(strings.TrimSpace(raw), "_", ""), 0, bitSize)
+				if err != nil || v < typeLo || v > typeHi {
+					return "", fmt.Errorf("invalid %s oneof option %q (out of range [%d, %d])", typeExpr, raw, typeLo, typeHi)
+				}
+				vals = append(vals, strconv.FormatInt(v, 10))
+			}
+			return fmt.Sprintf("%s.OneOf[%s](%s)", genAlias, typeExpr, strings.Join(vals, ", ")), nil
+		}
 		lo, hi := defaultSignedBounds(b.Kind())
 		if ft.HasMin {
 			v, err := strconv.ParseInt(strings.ReplaceAll(ft.MinRaw, "_", ""), 0, bitSize)
@@ -389,7 +427,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			}
 			lo = v
 			if !ft.HasMax && lo > hi {
-				hi = typeHi
+				return "", fmt.Errorf("min (%d) exceeds default max (%d) on %s; specify an explicit max tag", lo, hi, typeExpr)
 			}
 		}
 		if ft.HasMax {
@@ -399,7 +437,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			}
 			hi = v
 			if !ft.HasMin && hi < lo {
-				lo = typeLo
+				return "", fmt.Errorf("max (%d) is below default min (%d) on %s; specify an explicit min tag", hi, lo, typeExpr)
 			}
 		}
 		if lo > hi {
@@ -408,10 +446,21 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 		return fmt.Sprintf("%s.IntRange[%s](%d, %d)", genAlias, typeExpr, lo, hi), nil
 
 	case types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr:
-		if ft.HasMinLen || ft.HasMaxLen {
-			return "", fmt.Errorf("min_len/max_len tags are not valid on unsigned integer type %s", typeExpr)
+		if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex {
+			return "", fmt.Errorf("min_len/max_len/regex tags are not valid on unsigned integer type %s", typeExpr)
 		}
-		bitSize, typeHi := unsignedBitBounds(b.Kind())
+		bitSize, typeHi := g.unsignedBitBounds(b.Kind())
+		if ft.HasOneOf {
+			var vals []string
+			for _, raw := range ft.OneOf {
+				v, err := strconv.ParseUint(strings.ReplaceAll(strings.TrimSpace(raw), "_", ""), 0, bitSize)
+				if err != nil || v > typeHi {
+					return "", fmt.Errorf("invalid %s oneof option %q (out of range [0, %d])", typeExpr, raw, typeHi)
+				}
+				vals = append(vals, strconv.FormatUint(v, 10))
+			}
+			return fmt.Sprintf("%s.OneOf[%s](%s)", genAlias, typeExpr, strings.Join(vals, ", ")), nil
+		}
 		lo, hi := uint64(0), defaultUnsignedMax(b.Kind())
 		if ft.HasMin {
 			v, err := strconv.ParseUint(strings.ReplaceAll(ft.MinRaw, "_", ""), 0, bitSize)
@@ -420,7 +469,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			}
 			lo = v
 			if !ft.HasMax && lo > hi {
-				hi = typeHi
+				return "", fmt.Errorf("min (%d) exceeds default max (%d) on %s; specify an explicit max tag", lo, hi, typeExpr)
 			}
 		}
 		if ft.HasMax {
@@ -436,8 +485,8 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 		return fmt.Sprintf("%s.UintRange[%s](%d, %d)", genAlias, typeExpr, lo, hi), nil
 
 	case types.Float32, types.Float64:
-		if ft.HasMinLen || ft.HasMaxLen {
-			return "", fmt.Errorf("min_len/max_len tags are not valid on float type %s", typeExpr)
+		if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min_len/max_len/regex/oneof tags are not valid on float type %s", typeExpr)
 		}
 		bitSize := 64
 		if b.Kind() == types.Float32 {
@@ -451,7 +500,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			}
 			lo = v
 			if !ft.HasMax && lo > hi {
-				hi = lo
+				return "", fmt.Errorf("min (%g) exceeds default max (%g) on %s; specify an explicit max tag", lo, hi, typeExpr)
 			}
 		}
 		if ft.HasMax {
@@ -461,7 +510,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			}
 			hi = v
 			if !ft.HasMin && hi < lo {
-				lo = hi
+				return "", fmt.Errorf("max (%g) is below default min (%g) on %s; specify an explicit min tag", hi, lo, typeExpr)
 			}
 		}
 		if lo > hi {
@@ -473,14 +522,26 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 
 	case types.String:
 		if ft.HasMin || ft.HasMax {
-			return "", fmt.Errorf("min/max tags are not valid on string type %s (use min_len/max_len)", typeExpr)
+			return "", fmt.Errorf("min/max tags are not valid on string type %s (use min_len/max_len, regex, or oneof)", typeExpr)
+		}
+		if ft.HasOneOf {
+			var quoted []string
+			for _, opt := range ft.OneOf {
+				quoted = append(quoted, strconv.Quote(opt))
+			}
+			return fmt.Sprintf("%s.OneOf[%s](%s)", genAlias, typeExpr, strings.Join(quoted, ", ")), nil
 		}
 		base := genAlias + ".StringAlphaNum(0, 16)"
-		if ft.HasMinLen || ft.HasMaxLen {
+		if ft.HasRegex {
+			base = fmt.Sprintf("%s.StringRegex(%q)", genAlias, ft.Regex)
+		} else if ft.HasMinLen || ft.HasMaxLen {
 			minLen := ft.MinLen
 			maxLen := ft.MaxLen
 			if !ft.HasMaxLen {
-				maxLen = max(minLen, 16)
+				if minLen > 16 {
+					return "", fmt.Errorf("min_len (%d) exceeds default max_len (16) on %s; specify an explicit max_len tag", minLen, typeExpr)
+				}
+				maxLen = 16
 			}
 			base = fmt.Sprintf("%s.StringAlphaNum(%d, %d)", genAlias, minLen, maxLen)
 		}
@@ -494,7 +555,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 	}
 }
 
-func signedBitBounds(k types.BasicKind) (bits int, lo, hi int64) {
+func (g *generator) signedBitBounds(k types.BasicKind) (bits int, lo, hi int64) {
 	switch k {
 	case types.Int8:
 		return 8, math.MinInt8, math.MaxInt8
@@ -502,6 +563,11 @@ func signedBitBounds(k types.BasicKind) (bits int, lo, hi int64) {
 		return 16, math.MinInt16, math.MaxInt16
 	case types.Int32:
 		return 32, math.MinInt32, math.MaxInt32
+	case types.Int:
+		if g.sizes != nil && g.sizes.Sizeof(types.Typ[types.Int]) == 4 {
+			return 32, math.MinInt32, math.MaxInt32
+		}
+		return 64, math.MinInt64, math.MaxInt64
 	default:
 		return 64, math.MinInt64, math.MaxInt64
 	}
@@ -514,7 +580,7 @@ func defaultSignedBounds(k types.BasicKind) (int64, int64) {
 	return -1000, 1000
 }
 
-func unsignedBitBounds(k types.BasicKind) (bits int, hi uint64) {
+func (g *generator) unsignedBitBounds(k types.BasicKind) (bits int, hi uint64) {
 	switch k {
 	case types.Uint8:
 		return 8, math.MaxUint8
@@ -522,6 +588,11 @@ func unsignedBitBounds(k types.BasicKind) (bits int, hi uint64) {
 		return 16, math.MaxUint16
 	case types.Uint32:
 		return 32, math.MaxUint32
+	case types.Uint, types.Uintptr:
+		if g.sizes != nil && g.sizes.Sizeof(types.Typ[k]) == 4 {
+			return 32, math.MaxUint32
+		}
+		return 64, math.MaxUint64
 	default:
 		return 64, math.MaxUint64
 	}

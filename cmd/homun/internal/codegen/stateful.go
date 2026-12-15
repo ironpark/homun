@@ -50,6 +50,19 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	if iface.NumMethods() == 0 {
 		return fmt.Errorf("homun gen: interface %q has no methods", ifaceName)
 	}
+	if !tn.Exported() && !g.samePkg {
+		return fmt.Errorf("homun gen: interface %q is unexported and cannot be generated into package %s", ifaceName, g.outPkg)
+	}
+
+	if err := g.declareTopLevel(ifaceName + "Model"); err != nil {
+		return err
+	}
+	if err := g.declareTopLevel(ifaceName + "SuiteBuilder"); err != nil {
+		return err
+	}
+	if err := g.declareTopLevel("New" + ifaceName + "Suite"); err != nil {
+		return err
+	}
 
 	// Avoid shadowing when the interface itself is named "M".
 	modelTP := "M"
@@ -84,8 +97,16 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		usedFieldNames := make(map[string]bool)
 		for p := startIdx; p < pTuple.Len(); p++ {
 			v := pTuple.At(p)
+			if err := g.checkVisibleFromOutPkg(v.Type(), map[types.Type]bool{}); err != nil {
+				return fmt.Errorf("homun gen: %s.%s param %d: %w", ifaceName, fn.Name(), p, err)
+			}
 			if err := validateStatefulParamType(v.Type(), map[types.Type]bool{}); err != nil {
 				return fmt.Errorf("homun gen: %s.%s param %d: %w", ifaceName, fn.Name(), p, err)
+			}
+			if g.isMutableType(v.Type(), map[types.Type]bool{}) {
+				if err := g.validateCloneableType(v.Type(), map[types.Type]bool{}); err != nil {
+					return fmt.Errorf("homun gen: %s.%s param %d: %w", ifaceName, fn.Name(), p, err)
+				}
 			}
 			pname := v.Name()
 			if pname == "" || pname == "_" {
@@ -110,11 +131,17 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		rTuple := sig.Results()
 		for r := range rTuple.Len() {
 			v := rTuple.At(r)
+			if err := g.checkVisibleFromOutPkg(v.Type(), map[types.Type]bool{}); err != nil {
+				return fmt.Errorf("homun gen: %s.%s result %d: %w", ifaceName, fn.Name(), r, err)
+			}
 			isErr := isErrorType(v.Type())
 			if !isErr {
 				if _, isIface := types.Unalias(v.Type()).Underlying().(*types.Interface); isIface {
 					return fmt.Errorf("homun gen: %s.%s result %d (%s): interface/handle return types are not supported in v1",
 						ifaceName, fn.Name(), r, v.Type())
+				}
+				if err := g.validateCloneableType(v.Type(), map[types.Type]bool{}); err != nil {
+					return fmt.Errorf("homun gen: %s.%s result %d: %w", ifaceName, fn.Name(), r, err)
 				}
 			}
 			rname := v.Name()
@@ -148,6 +175,12 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	// 1. Emit per-method Args structs.
 	for _, m := range methods {
 		argsType := ifaceName + m.name + "Args"
+		if err := g.declareTopLevel(argsType); err != nil {
+			return err
+		}
+		if err := g.declareTopLevel(ifaceName + m.name + "Action"); err != nil {
+			return err
+		}
 		fmt.Fprintf(b, "// %s holds generated arguments for %s.%s.\n", argsType, ifaceName, m.name)
 		fmt.Fprintf(b, "type %s struct {\n", argsType)
 		for _, p := range m.params {
@@ -210,15 +243,11 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 		for _, p := range m.params {
 			argExpr := "a.args." + p.fieldName
-			// Clone slice/map inputs before passing to SUT so SUT mutation never corrupts
-			// a.args observed by Model<Method> or reused across ParallelRetries.
-			switch types.Unalias(p.rawType).Underlying().(type) {
-			case *types.Slice:
-				slAlias := g.imports.add("slices", "slices")
-				argExpr = fmt.Sprintf("%s.Clone(%s)", slAlias, argExpr)
-			case *types.Map:
-				mpAlias := g.imports.add("maps", "maps")
-				argExpr = fmt.Sprintf("%s.Clone(%s)", mpAlias, argExpr)
+			// Deep-clone mutable inputs (slices, maps, pointers, structs with mutable fields)
+			// before passing to SUT so SUT mutations cannot corrupt a.args observed by
+			// Model<Method> or reused across ParallelRetries.
+			if g.isMutableType(p.rawType, map[types.Type]bool{}) {
+				argExpr = g.deepCloneExpr(argExpr, p.rawType, 0)
 			}
 			callArgs = append(callArgs, argExpr)
 		}
@@ -232,13 +261,8 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			}
 			fmt.Fprintf(b, "\t%s := sut.%s(%s)\n", strings.Join(lhs, ", "), m.name, strings.Join(callArgs, ", "))
 			for _, r := range m.results {
-				switch types.Unalias(r.rawType).Underlying().(type) {
-				case *types.Slice:
-					slAlias := g.imports.add("slices", "slices")
-					fmt.Fprintf(b, "\t%s = %s.Clone(%s)\n", r.name, slAlias, r.name)
-				case *types.Map:
-					mpAlias := g.imports.add("maps", "maps")
-					fmt.Fprintf(b, "\t%s = %s.Clone(%s)\n", r.name, mpAlias, r.name)
+				if g.isMutableType(r.rawType, map[types.Type]bool{}) {
+					fmt.Fprintf(b, "\t%s = %s\n", r.name, g.deepCloneExpr(r.name, r.rawType, 0))
 				}
 			}
 			var rPlaceholders, rVals []string
@@ -396,4 +420,245 @@ func exportIdent(s string) string {
 	runes := []rune(s)
 	runes[0] = unicode.ToUpper(runes[0])
 	return string(runes)
+}
+
+func isWellKnownImmutable(t types.Type) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	pkg := named.Obj().Pkg().Path()
+	name := named.Obj().Name()
+	return (pkg == "time" && (name == "Time" || name == "Duration")) ||
+		(pkg == "uuid" && name == "UUID") ||
+		(pkg == "net/netip" && name == "Addr")
+}
+
+func isNoCopyType(t types.Type) bool {
+	u := types.Unalias(t)
+	named, ok := u.(*types.Named)
+	if !ok {
+		return false
+	}
+	if pkg := named.Obj().Pkg(); pkg != nil {
+		p := pkg.Path()
+		n := named.Obj().Name()
+		if p == "sync" {
+			switch n {
+			case "Mutex", "RWMutex", "WaitGroup", "Once", "Cond", "Map", "Pool":
+				return true
+			}
+		}
+		if p == "sync/atomic" {
+			return true
+		}
+	}
+	// Detect standard Go `noCopy` convention (type with Lock() and Unlock() methods).
+	hasLock, hasUnlock := false, false
+	mset := types.NewMethodSet(types.NewPointer(u))
+	for i := range mset.Len() {
+		name := mset.At(i).Obj().Name()
+		if name == "Lock" {
+			hasLock = true
+		} else if name == "Unlock" {
+			hasUnlock = true
+		}
+	}
+	return hasLock && hasUnlock
+}
+
+// validateCloneableType ensures a stateful param or result can be deeply snapshotted
+// without copying lock values, hitting recursive cycles, or leaving shared mutable references.
+func (g *generator) validateCloneableType(t types.Type, visiting map[types.Type]bool) error {
+	if t == nil || isWellKnownImmutable(t) {
+		return nil
+	}
+	u := types.Unalias(t)
+	if isNoCopyType(u) {
+		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.typeString(t))
+	}
+	if visiting[u] {
+		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.typeString(t))
+	}
+	visiting[u] = true
+	defer delete(visiting, u)
+
+	switch x := u.Underlying().(type) {
+	case *types.Basic:
+		return nil
+	case *types.Pointer:
+		return g.validateCloneableType(x.Elem(), visiting)
+	case *types.Slice:
+		return g.validateCloneableType(x.Elem(), visiting)
+	case *types.Array:
+		return g.validateCloneableType(x.Elem(), visiting)
+	case *types.Map:
+		if g.isMutableType(x.Key(), map[types.Type]bool{}) {
+			return fmt.Errorf("map key type %s in %s is mutable and cannot be safely snapshotted", g.typeString(x.Key()), g.typeString(t))
+		}
+		return g.validateCloneableType(x.Elem(), visiting)
+	case *types.Struct:
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			if f.Name() == "_" {
+				continue
+			}
+			if isNoCopyType(f.Type()) {
+				return fmt.Errorf("field %s.%s (%s) is a non-copyable lock/sync value", g.typeString(t), f.Name(), g.typeString(f.Type()))
+			}
+			accessible := f.Exported() || (g.samePkg && f.Pkg() != nil && f.Pkg().Path() == g.srcPkg.Path())
+			if !accessible {
+				if g.hasAnyMutableField(f.Type(), map[types.Type]bool{}) {
+					return fmt.Errorf("type %s has unexported mutable field %s (%s) from another package and cannot be deeply snapshotted",
+						g.typeString(t), f.Name(), g.typeString(f.Type()))
+				}
+				continue
+			}
+			if err := g.validateCloneableType(f.Type(), visiting); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *types.Interface, *types.Signature, *types.Chan:
+		return fmt.Errorf("nested %s in %s cannot be deeply snapshotted", u.String(), g.typeString(t))
+	default:
+		return nil
+	}
+}
+
+// hasAnyMutableField reports whether t contains any slice, map, pointer, chan, func, or interface
+// regardless of package visibility (used to detect external structs like bytes.Buffer).
+func (g *generator) hasAnyMutableField(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil || isWellKnownImmutable(t) {
+		return false
+	}
+	u := types.Unalias(t)
+	if seen[u] {
+		return true
+	}
+	seen[u] = true
+	switch x := u.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer, *types.Chan, *types.Signature, *types.Interface:
+		return true
+	case *types.Array:
+		return g.hasAnyMutableField(x.Elem(), seen)
+	case *types.Struct:
+		for i := range x.NumFields() {
+			if g.hasAnyMutableField(x.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (g *generator) isMutableType(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil || isWellKnownImmutable(t) {
+		return false
+	}
+	u := types.Unalias(t)
+	if seen[u] {
+		return false
+	}
+	seen[u] = true
+	switch x := u.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer:
+		return true
+	case *types.Array:
+		return g.isMutableType(x.Elem(), seen)
+	case *types.Struct:
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			if f.Name() == "_" {
+				continue
+			}
+			if !f.Exported() && (!g.samePkg || f.Pkg() == nil || f.Pkg().Path() != g.srcPkg.Path()) {
+				continue
+			}
+			if g.isMutableType(f.Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (g *generator) deepCloneExpr(expr string, t types.Type, depth int) string {
+	if depth > 8 || !g.isMutableType(t, map[types.Type]bool{}) {
+		return expr
+	}
+	u := types.Unalias(t)
+	typeExpr := g.typeString(t)
+
+	switch x := u.Underlying().(type) {
+	case *types.Slice:
+		if !g.isMutableType(x.Elem(), map[types.Type]bool{}) {
+			slAlias := g.imports.add("slices", "slices")
+			return fmt.Sprintf("%s.Clone(%s)", slAlias, expr)
+		}
+		src := fmt.Sprintf("src%d", depth)
+		dst := fmt.Sprintf("dst%d", depth)
+		idx := fmt.Sprintf("i%d", depth)
+		elemClone := g.deepCloneExpr(fmt.Sprintf("%s[%s]", src, idx), x.Elem(), depth+1)
+		return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; %s := make(%s, len(%s)); for %s := range %s { %s[%s] = %s }; return %s }(%s)",
+			src, typeExpr, typeExpr, src, dst, typeExpr, src, idx, src, dst, idx, elemClone, dst, expr)
+
+	case *types.Map:
+		if !g.isMutableType(x.Elem(), map[types.Type]bool{}) {
+			mpAlias := g.imports.add("maps", "maps")
+			return fmt.Sprintf("%s.Clone(%s)", mpAlias, expr)
+		}
+		src := fmt.Sprintf("src%d", depth)
+		dst := fmt.Sprintf("dst%d", depth)
+		k := fmt.Sprintf("k%d", depth)
+		v := fmt.Sprintf("v%d", depth)
+		valClone := g.deepCloneExpr(v, x.Elem(), depth+1)
+		return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; %s := make(%s, len(%s)); for %s, %s := range %s { %s[%s] = %s }; return %s }(%s)",
+			src, typeExpr, typeExpr, src, dst, typeExpr, src, k, v, src, dst, k, valClone, dst, expr)
+
+	case *types.Pointer:
+		src := fmt.Sprintf("src%d", depth)
+		cp := fmt.Sprintf("cp%d", depth)
+		elemClone := g.deepCloneExpr("*"+src, x.Elem(), depth+1)
+		if _, isDefined := u.(*types.Named); isDefined {
+			return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; %s := %s; return %s(&%s) }(%s)",
+				src, typeExpr, typeExpr, src, cp, elemClone, typeExpr, cp, expr)
+		}
+		return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; %s := %s; return &%s }(%s)",
+			src, typeExpr, typeExpr, src, cp, elemClone, cp, expr)
+
+	case *types.Array:
+		src := fmt.Sprintf("src%d", depth)
+		idx := fmt.Sprintf("i%d", depth)
+		elemClone := g.deepCloneExpr(fmt.Sprintf("%s[%s]", src, idx), x.Elem(), depth+1)
+		return fmt.Sprintf("func(%s %s) %s { for %s := range %s { %s[%s] = %s }; return %s }(%s)",
+			src, typeExpr, typeExpr, idx, src, src, idx, elemClone, src, expr)
+
+	case *types.Struct:
+		src := fmt.Sprintf("src%d", depth)
+		var stmts []string
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			if f.Name() == "_" {
+				continue
+			}
+			if !f.Exported() && (!g.samePkg || f.Pkg() == nil || f.Pkg().Path() != g.srcPkg.Path()) {
+				continue
+			}
+			if g.isMutableType(f.Type(), map[types.Type]bool{}) {
+				fieldRef := src + "." + f.Name()
+				stmts = append(stmts, fmt.Sprintf("%s = %s", fieldRef, g.deepCloneExpr(fieldRef, f.Type(), depth+1)))
+			}
+		}
+		if len(stmts) == 0 {
+			return expr
+		}
+		return fmt.Sprintf("func(%s %s) %s { %s; return %s }(%s)",
+			src, typeExpr, typeExpr, strings.Join(stmts, "; "), src, expr)
+	}
+	return expr
 }

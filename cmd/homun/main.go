@@ -25,11 +25,13 @@ func run(args []string) error {
 	switch args[0] {
 	case "gen":
 		return runGen(args[1:])
+	case "corpus":
+		return runCorpus(args[1:], os.Stdout)
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\" or \"corpus\")", args[0])
 	}
 }
 
@@ -82,12 +84,17 @@ func printUsage() {
 
 Usage:
   homun gen [flags]
+  homun corpus <list|prune> [flags]
 
-Flags:
+gen Flags:
   -type=TypeA,TypeB          Generate struct Gens & Default<Type>Gens()
   -stateful=IfaceA,IfaceB    Generate interface stateful Model, Actions & SuiteBuilder
   -out=<filename>            Output file path (default: <first>_homun_test.go)
   -pkg=<pkgname>             Output package name (default: source package name)
   -dir=<dir>                 Target package directory (default: ".")
-  -check                     CI drift check (exit 1 if existing file differs)`)
+  -check                     CI drift check (exit 1 if existing file differs)
+
+corpus Flags:
+  -dir=<dir>                 Corpus directory (default: "testdata/homun")
+  -dry-run                   Preview deletions without removing files (prune only)`)
 }

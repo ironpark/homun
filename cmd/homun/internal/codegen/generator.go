@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
+	"go/parser"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -31,7 +33,8 @@ type Options struct {
 	Check    bool
 }
 
-// Run loads the target Go package, generates formatted Go code, and writes (or checks) the output file.
+// Run loads the target Go package, generates formatted Go code, validates it with go/types,
+// and writes (or checks) the output file.
 func Run(opts Options) (outPath string, generated []byte, err error) {
 	if len(opts.Types) == 0 && len(opts.Stateful) == 0 {
 		return "", nil, errors.New("homun gen: specify at least one -type or -stateful target")
@@ -41,15 +44,46 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		dir = "."
 	}
 
+	outPath = opts.Out
+	if outPath == "" {
+		first := ""
+		if len(opts.Types) > 0 {
+			first = opts.Types[0]
+		} else {
+			first = opts.Stateful[0]
+		}
+		outPath = filepath.Join(dir, strings.ToLower(first)+"_homun_test.go")
+	} else if !filepath.IsAbs(outPath) && dir != "." {
+		outPath = filepath.Join(dir, outPath)
+	}
+
+	absDir, _ := filepath.Abs(dir)
+	absOutPath, _ := filepath.Abs(outPath)
+	absOutDir := filepath.Dir(absOutPath)
+
+	// If an existing generated output file (e.g., non-test `-out=foo_gen.go`) already lives in
+	// the target directory with our header, stub it out via Overlay during the initial load so
+	// regenerating or `-check` never self-collides with its own prior declarations or stale errors.
+	var initialOverlay map[string][]byte
+	if absOutDir == absDir {
+		if existing, readErr := os.ReadFile(absOutPath); readErr == nil && bytes.HasPrefix(existing, []byte(generatedHeader)) {
+			if pkgName := parsePackageClause(existing); pkgName != "" {
+				initialOverlay = map[string][]byte{
+					absOutPath: []byte(fmt.Sprintf("%s\n\npackage %s\n", generatedHeader, pkgName)),
+				}
+			}
+		}
+	}
+
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedFiles |
 			packages.NeedImports |
 			packages.NeedDeps |
 			packages.NeedTypes |
-			packages.NeedSyntax |
-			packages.NeedTypesInfo,
-		Dir: dir,
+			packages.NeedTypesSizes,
+		Dir:     dir,
+		Overlay: initialOverlay,
 	}
 	pkgs, err := packages.Load(cfg, ".")
 	if err != nil {
@@ -68,22 +102,7 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		outPkg = pkg.Name
 	}
 
-	outPath = opts.Out
-	if outPath == "" {
-		first := ""
-		if len(opts.Types) > 0 {
-			first = opts.Types[0]
-		} else {
-			first = opts.Stateful[0]
-		}
-		outPath = filepath.Join(dir, strings.ToLower(first)+"_homun_test.go")
-	} else if !filepath.IsAbs(outPath) && dir != "." {
-		outPath = filepath.Join(dir, outPath)
-	}
-
 	// Same package only when output directory resolves to the source directory AND package names match.
-	absDir, _ := filepath.Abs(dir)
-	absOutDir, _ := filepath.Abs(filepath.Dir(outPath))
 	samePkg := outPkg == pkg.Name && absOutDir == absDir
 
 	// Reserve existing package-level identifiers when generating into the same package
@@ -96,14 +115,27 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	g := &generator{
-		srcPkg:   pkg.Types,
-		outPkg:   outPkg,
-		samePkg:  samePkg,
-		imports:  newImportSet(reserved),
-		siblings: make(map[string]bool, len(opts.Types)),
+		srcPkg:    pkg.Types,
+		sizes:     pkg.TypesSizes,
+		outPkg:    outPkg,
+		samePkg:   samePkg,
+		imports:   newImportSet(reserved),
+		siblings:  make(map[string]bool, len(opts.Types)),
+		declared:  make(map[string]bool),
+		customFns: make(map[string]bool),
 	}
 	for _, tname := range opts.Types {
+		if g.siblings[tname] {
+			return "", nil, fmt.Errorf("homun gen: duplicate -type target %q", tname)
+		}
 		g.siblings[tname] = true
+	}
+	seenStateful := make(map[string]bool, len(opts.Stateful))
+	for _, iname := range opts.Stateful {
+		if seenStateful[iname] {
+			return "", nil, fmt.Errorf("homun gen: duplicate -stateful target %q", iname)
+		}
+		seenStateful[iname] = true
 	}
 
 	// Always import homun for homun.CodegenV1 guard and homun.Gen/Source.
@@ -138,6 +170,13 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		return "", full.Bytes(), fmt.Errorf("homun gen: gofmt failed: %w\n--- raw output ---\n%s", err, full.String())
 	}
 
+	// Pre-write go/types verification via in-memory overlay when writing into the target package directory.
+	if absOutDir == absDir && strings.HasSuffix(absOutPath, ".go") {
+		if err := validateGeneratedWithTypes(absDir, absOutPath, formatted, g.customFns, opts.Check); err != nil {
+			return "", formatted, err
+		}
+	}
+
 	if opts.Check {
 		existing, readErr := os.ReadFile(outPath)
 		if readErr != nil {
@@ -162,6 +201,106 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	return outPath, formatted, nil
 }
 
+func parsePackageClause(src []byte) string {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", src, parser.PackageClauseOnly)
+	if err != nil || f == nil || f.Name == nil {
+		return ""
+	}
+	return f.Name.Name
+}
+
+// validateGeneratedWithTypes type-checks the freshly generated file in memory against
+// the target package (including its *_test.go files) before writing anything to disk.
+func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, customFns map[string]bool, strictCustom bool) error {
+	cfg := &packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedDeps |
+			packages.NeedTypes,
+		Dir:   absDir,
+		Tests: true,
+		Overlay: map[string][]byte{
+			absOutPath: formatted,
+		},
+	}
+	pkgs, err := packages.Load(cfg, ".")
+	if err != nil {
+		return fmt.Errorf("homun gen: type-check load failed: %w", err)
+	}
+
+	cleanOut := filepath.Clean(absOutPath)
+	base := filepath.Base(cleanOut)
+	foundInCompiled := false
+	var genErrs []string
+
+	for _, p := range pkgs {
+		containsOut := false
+		for _, f := range p.CompiledGoFiles {
+			if filepath.Clean(f) == cleanOut {
+				containsOut = true
+				foundInCompiled = true
+				break
+			}
+		}
+		if !containsOut {
+			continue
+		}
+		for _, e := range p.Errors {
+			if !errorBelongsToFile(e.Pos, cleanOut, base) {
+				continue
+			}
+			// Allow undefined custom=<fn> when scaffolding before the user writes their test helper,
+			// except in strict `-check` mode where the codebase must already compile cleanly.
+			if !strictCustom && isUnwrittenCustomFnError(e.Msg, customFns) {
+				continue
+			}
+			genErrs = append(genErrs, fmt.Sprintf("%s: %s", e.Pos, e.Msg))
+		}
+	}
+	if !foundInCompiled {
+		return fmt.Errorf("homun gen: generated file %s was not included in package compilation unit", base)
+	}
+	if len(genErrs) > 0 {
+		return fmt.Errorf("homun gen: generated code failed go/types validation:\n  %s", strings.Join(genErrs, "\n  "))
+	}
+	return nil
+}
+
+func errorBelongsToFile(pos, cleanAbsPath, base string) bool {
+	if pos == "" {
+		return false
+	}
+	// Format is usually "/abs/path/file.go:line:col" or "file.go:line:col".
+	filePart := pos
+	if idx := strings.IndexByte(pos, ':'); idx > 0 {
+		// On Windows drive letters like C:\..., check after index 1.
+		if idx == 1 && len(pos) > 2 && (pos[2] == '\\' || pos[2] == '/') {
+			if next := strings.IndexByte(pos[2:], ':'); next >= 0 {
+				filePart = pos[:2+next]
+			}
+		} else {
+			filePart = pos[:idx]
+		}
+	}
+	cleanPos := filepath.Clean(filePart)
+	return cleanPos == cleanAbsPath || cleanPos == base
+}
+
+func isUnwrittenCustomFnError(msg string, customFns map[string]bool) bool {
+	if len(customFns) == 0 {
+		return false
+	}
+	const prefix = "undefined: "
+	if !strings.HasPrefix(msg, prefix) {
+		return false
+	}
+	ident := strings.TrimSpace(strings.TrimPrefix(msg, prefix))
+	return customFns[ident]
+}
+
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -173,6 +312,11 @@ func writeAtomic(path string, data []byte) error {
 	}
 	tmpPath := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -190,11 +334,78 @@ func writeAtomic(path string, data []byte) error {
 
 type generator struct {
 	srcPkg     *types.Package
+	sizes      types.Sizes
 	outPkg     string
 	samePkg    bool
 	homunAlias string
 	imports    *importSet
 	siblings   map[string]bool
+	declared   map[string]bool
+	customFns  map[string]bool
+}
+
+// declareTopLevel records a top-level declaration emitted into the output file and
+// rejects collisions with existing declarations in the same package or earlier targets.
+func (g *generator) declareTopLevel(name string) error {
+	if g.declared[name] {
+		return fmt.Errorf("homun gen: duplicate generated identifier %q", name)
+	}
+	if g.samePkg && g.srcPkg.Scope().Lookup(name) != nil {
+		return fmt.Errorf("homun gen: generated identifier %q collides with existing declaration in package %s", name, g.srcPkg.Name())
+	}
+	g.declared[name] = true
+	return nil
+}
+
+// checkVisibleFromOutPkg verifies that all named types referenced by t in generated type
+// expressions are accessible from outPkg (exported aliases legally hide unexported underlying types).
+func (g *generator) checkVisibleFromOutPkg(t types.Type, seen map[types.Type]bool) error {
+	if t == nil || seen[t] {
+		return nil
+	}
+	seen[t] = true
+	switch x := t.(type) {
+	case *types.Alias:
+		if x.Obj().Pkg() != nil && !x.Obj().Exported() {
+			if !g.samePkg || x.Obj().Pkg().Path() != g.srcPkg.Path() {
+				return fmt.Errorf("unexported type alias %s is not accessible from package %s", x.Obj().Name(), g.outPkg)
+			}
+		}
+		if targs := x.TypeArgs(); targs != nil {
+			for i := range targs.Len() {
+				if err := g.checkVisibleFromOutPkg(targs.At(i), seen); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case *types.Named:
+		if x.Obj().Pkg() != nil && !x.Obj().Exported() {
+			if !g.samePkg || x.Obj().Pkg().Path() != g.srcPkg.Path() {
+				return fmt.Errorf("unexported type %s is not accessible from package %s", x.Obj().Name(), g.outPkg)
+			}
+		}
+		if targs := x.TypeArgs(); targs != nil {
+			for i := range targs.Len() {
+				if err := g.checkVisibleFromOutPkg(targs.At(i), seen); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case *types.Pointer:
+		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	case *types.Slice:
+		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	case *types.Array:
+		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	case *types.Map:
+		if err := g.checkVisibleFromOutPkg(x.Key(), seen); err != nil {
+			return err
+		}
+		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	}
+	return nil
 }
 
 func (g *generator) typeString(t types.Type) string {
