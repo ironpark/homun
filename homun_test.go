@@ -212,6 +212,35 @@ func TestCleanupFailuresAndNestedCleanupAndCanceledContext(t *testing.T) {
 	if _, err := os.Stat(innerDir); !os.IsNotExist(err) {
 		t.Fatalf("nested TempDir %q registered during cleanup was not removed", innerDir)
 	}
+
+	// 4. Regression for Fable M2: discarded iteration (Assume/Skip) with a mock expectation
+	//    t.Errorf in Cleanup must stay OutcomeDiscard (NOT promoted to false failure!).
+	out4, _ := homun.EvalCheckSingleForTest(t, 1, func(t *homun.T) {
+		called := false
+		t.Cleanup(func() {
+			if !called {
+				t.Errorf("expected mock call")
+			}
+		})
+		t.Assume(false)
+		called = true
+	})
+	if out4 != tape.OutcomeDiscard {
+		t.Fatalf("expected OutcomeDiscard when Assume(false) precedes cleanup mock assertion, got %s", out4)
+	}
+
+	// 5. homun.Run must ignore HOMUN_* env vars and set t.Name() == propName.
+	t.Setenv("HOMUN_CHECKS", "1")
+	t.Setenv("HOMUN_SEED", "999999")
+	var seenName string
+	runRes := homun.Run("CustomPropName", func(t *homun.T) {
+		seenName = t.Name()
+		_ = t.Draw("x", gen.IntRange(0, 10))
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	if !runRes.Passed || runRes.Checks != 5 || runRes.Seed != 1 || seenName != "CustomPropName" {
+		t.Fatalf("homun.Run violated isolation: passed=%v checks=%d seed=%d name=%q",
+			runRes.Passed, runRes.Checks, runRes.Seed, seenName)
+	}
 }
 
 func assertViaHomunHelper(t *homun.T) {
@@ -589,12 +618,12 @@ func TestPublicCheckFuzzGoexitSubprocess(t *testing.T) {
 		case "goexit":
 			homun.Check(t, func(_ *homun.T) {
 				t.Fatalf("accidental outer fatal")
-			}, homun.WithChecks(5), homun.WithSeed(777))
+			}, homun.WithChecks(5), homun.WithSeed(777), homun.WithNoCache())
 		case "replay_invalid_prop_ignored":
 			// Unrelated HOMUN_REPLAY (valid format for another test) must NOT break this Check.
 			homun.Check(t, func(ht *homun.T) {
 				_ = ht.Draw("x", gen.IntRange(0, 10))
-			}, homun.WithChecks(5), homun.WithSeed(1))
+			}, homun.WithChecks(5), homun.WithSeed(1), homun.WithNoCache())
 		case "replay_prop_mismatch_fails":
 			rep := tape.EncodeReplay("TestOther", []tape.Choice{{Value: 1, Max: 10}}, nil)
 			homun.Replay(t, rep, func(ht *homun.T) {

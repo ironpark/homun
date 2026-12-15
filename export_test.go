@@ -14,7 +14,7 @@ func RunAndShrinkForTest(
 	prop func(t *T),
 	opts ...Option,
 ) (found bool, origLen int, sRes tape.ShrinkResult, replayStr string, drawn map[string]any) {
-	cfg := resolveConfig(opts)
+	cfg := resolveConfig(opts, false)
 	if !cfg.hasSeed {
 		cfg.seed = 1
 	}
@@ -32,7 +32,7 @@ func RunAndShrinkForTest(
 			size = float64(passed) / float64(cfg.checks-1)
 		}
 		src := tape.NewCheckSource(rng, size, limits)
-		out := runSingle(outer, src, prop, nil)
+		out := runSingle(outer, outer.Name(), src, prop, nil)
 		switch out.outcome {
 		case tape.OutcomePass:
 			passed++
@@ -58,7 +58,7 @@ func RunAndShrinkForTest(
 			}
 			res := tape.Shrink(initial, sCfg, func(cand []uint64) tape.EvalResult {
 				ss := tape.NewShrinkSource(cand, limits)
-				r := runSingle(outer, ss, prop, nil)
+				r := runSingle(outer, outer.Name(), ss, prop, nil)
 				return tape.EvalResult{
 					Outcome:   r.outcome,
 					Choices:   r.choices,
@@ -88,7 +88,7 @@ func ReplayRawForTest(outer testing.TB, encoded string, prop func(t *T)) (tape.O
 		return tape.OutcomeSchemaMismatch, tape.OutcomeSchemaMismatch, err
 	}
 	src := tape.NewReplaySource(rd.Values, tape.Limits{})
-	out := runSingle(outer, src, prop, nil)
+	out := runSingle(outer, outer.Name(), src, prop, nil)
 	schemaOut := src.ValidateReplay(rd.Count, rd.SchemaHash)
 	return out.outcome, schemaOut, nil
 }
@@ -96,14 +96,14 @@ func ReplayRawForTest(outer testing.TB, encoded string, prop func(t *T)) (tape.O
 // EvalFuzzBytesForTest executes prop once in ModeFuzz against data and returns Outcome.
 func EvalFuzzBytesForTest(outer testing.TB, data []byte, prop func(t *T)) tape.Outcome {
 	src := tape.NewFuzzSource(data, tape.Limits{MaxDraws: 2000})
-	return runSingle(outer, src, prop, nil).outcome
+	return runSingle(outer, outer.Name(), src, prop, nil).outcome
 }
 
 // EvalCheckSingleForTest runs prop once in ModeCheck and returns its Outcome and failure messages.
 func EvalCheckSingleForTest(outer testing.TB, seed uint64, prop func(t *T)) (tape.Outcome, []string) {
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 	src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
-	out := runSingle(outer, src, prop, nil)
+	out := runSingle(outer, outer.Name(), src, prop, nil)
 	return out.outcome, out.payload.failMsgs
 }
 
@@ -111,5 +111,5 @@ func EvalCheckSingleForTest(outer testing.TB, seed uint64, prop func(t *T)) (tap
 func RunGoexitProbeForTest(outer testing.TB, prop func(t *T)) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
-	_ = runSingle(outer, src, prop, func() string { return "\n  probe_hint=ok" })
+	_ = runSingle(outer, outer.Name(), src, prop, func() string { return "\n  probe_hint=ok" })
 }

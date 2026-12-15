@@ -1,0 +1,349 @@
+// Package stateful provides model-based stateful property testing integrated directly
+// on top of homun's unified Choice-Tape engine.
+//
+// Because stateful.Run executes as a standard homun property via (*homun.T).Repeat,
+// stateful tests automatically share unified shortlex shrinking (ddmin + pairwise + value +
+// equal-value passes), strict Replay, local failure caching, and native Go Fuzzing.
+package stateful
+
+import (
+	"fmt"
+	"runtime/debug"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/tape"
+)
+
+const defaultMaxSteps = 50
+
+// Observation holds an immutable snapshot of a single SUT call result together with
+// its reference-model transition and post-condition check.
+//
+// Contract:
+//   - Observation must be immutable; slices, maps, or pointers returned by the SUT must
+//     be copied at Invoke time.
+//   - Step must mutate ONLY the provided *M and must never touch the SUT.
+//   - Domain errors returned by the SUT belong inside the Observation value; Step returns
+//     a non-nil error ONLY when the observed result violates the reference specification.
+//   - If Step returns an error, the caller discards the modified model copy.
+type Observation[M any] interface {
+	fmt.Stringer
+	Step(m *M) error
+}
+
+type funcObservation[M any] struct {
+	desc string
+	step func(m *M) error
+}
+
+func (o funcObservation[M]) String() string { return o.desc }
+
+func (o funcObservation[M]) Step(m *M) error {
+	if o.step == nil {
+		return nil
+	}
+	return o.step(m)
+}
+
+// Observe creates a lightweight Observation[M] from a description and model transition function,
+// keeping hand-written stateful tests to a single type per action.
+func Observe[M any](desc string, step func(m *M) error) Observation[M] {
+	return funcObservation[M]{desc: desc, step: step}
+}
+
+// AlwaysPre can be embedded in an Action struct to provide a default `Pre(M) bool { return true }`.
+type AlwaysPre[M any] struct{}
+
+// Pre always returns true.
+func (AlwaysPre[M]) Pre(M) bool { return true }
+
+// Action represents a single command executed against a System Under Test (SUT).
+//
+// Separating Invoke(sut) from Observation.Step(&model) allows the same Action specification
+// to drive both sequential stateful.Run and (Phase 3) parallel linearizability verification.
+type Action[S any, M any] interface {
+	fmt.Stringer
+	Pre(m M) bool
+	Invoke(sut S) Observation[M]
+}
+
+// ActionSpec registers a fixed action kind in Config.Actions.
+//
+// Selecting action kinds from a fixed slice keeps action-kind choice indices stable
+// across deletions during Choice-Tape shrinking (when argument generators have compatible
+// choice layouts). Weight defaults to 1 if 0; negative weights panic.
+type ActionSpec[S any, M any] struct {
+	Name   string
+	Weight int
+	Gen    func(m M) homun.Gen[Action[S, M]]
+}
+
+// Spec constructs an ActionSpec for a concrete action type A implementing Action[S, M],
+// eliminating Go's generic invariance boilerplate when wrapping Gen[A] as Gen[Action[S, M]].
+func Spec[S any, M any, A Action[S, M]](name string, weight int, fn func(m M) homun.Gen[A]) ActionSpec[S, M] {
+	if fn == nil {
+		panic(fmt.Sprintf("stateful.Spec(%q): generator function must not be nil", name))
+	}
+	return ActionSpec[S, M]{
+		Name:   name,
+		Weight: weight,
+		Gen: func(m M) homun.Gen[Action[S, M]] {
+			return fn(m).Map(func(a A) Action[S, M] {
+				return a
+			})
+		},
+	}
+}
+
+// StaticSpec constructs an ActionSpec whose argument generator does not depend on model state.
+func StaticSpec[S any, M any, A Action[S, M]](name string, weight int, g homun.Gen[A]) ActionSpec[S, M] {
+	wrapped := g.Map(func(a A) Action[S, M] {
+		return a
+	})
+	return ActionSpec[S, M]{
+		Name:   name,
+		Weight: weight,
+		Gen:    func(M) homun.Gen[Action[S, M]] { return wrapped },
+	}
+}
+
+// Config configures sequential stateful testing via Run / Property.
+type Config[S any, M any] struct {
+	MaxSteps       int                    // Maximum generated action steps per run (default 50).
+	NewSUT         func() S               // Required: constructs a fresh isolated SUT per iteration.
+	CloseSUT       func(S)                // Optional: cleans up SUT resources in t.Cleanup.
+	NewModel       func() M               // Required: constructs a fresh initial reference model.
+	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
+	CheckInvariant func(sut S, m M) error // Optional: global invariant checked initially and after each step.
+}
+
+type validatedConfig[S any, M any] struct {
+	maxSteps int
+	weights  []int
+	names    []string
+}
+
+func validateConfig[S any, M any](cfg Config[S, M]) validatedConfig[S, M] {
+	if cfg.NewSUT == nil {
+		panic("stateful: Config.NewSUT must not be nil")
+	}
+	if cfg.NewModel == nil {
+		panic("stateful: Config.NewModel must not be nil")
+	}
+	if len(cfg.Actions) == 0 {
+		panic("stateful: Config.Actions must not be empty")
+	}
+	maxSteps := cfg.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = defaultMaxSteps
+	}
+	weights := make([]int, len(cfg.Actions))
+	names := make([]string, len(cfg.Actions))
+	for i, spec := range cfg.Actions {
+		if spec.Gen == nil {
+			panic(fmt.Sprintf("stateful: ActionSpec[%d] (%q) has nil Gen", i, spec.Name))
+		}
+		w := spec.Weight
+		if w == 0 {
+			w = 1
+		}
+		if w < 0 {
+			panic(fmt.Sprintf("stateful: ActionSpec[%d] (%q) has negative weight %d", i, spec.Name, w))
+		}
+		weights[i] = w
+		name := strings.TrimSpace(spec.Name)
+		if name == "" {
+			name = fmt.Sprintf("action_%d", i)
+		}
+		names[i] = name
+	}
+	return validatedConfig[S, M]{
+		maxSteps: maxSteps,
+		weights:  weights,
+		names:    names,
+	}
+}
+
+type drawnStep[S any, M any] struct {
+	specName string
+	act      Action[S, M]
+	actDesc  string
+	preOK    bool
+}
+
+// drawStep selects an action kind from the fixed spec slice, generates its arguments,
+// snapshots its string description, and evaluates Pre(model) under the model-panic guard.
+func drawStep[S any, M any](
+	t *homun.T,
+	s *homun.Source,
+	cfg Config[S, M],
+	vc validatedConfig[S, M],
+	model M,
+) drawnStep[S, M] {
+	idx := s.DrawWeighted(vc.weights)
+	spec := cfg.Actions[idx]
+	specName := vc.names[idx]
+
+	var actGen homun.Gen[Action[S, M]]
+	callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Gen", specName), fmt.Sprintf("ActionSpec(%s).Gen", specName), func() {
+		actGen = spec.Gen(model)
+	})
+
+	var act Action[S, M]
+	callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Draw", specName), fmt.Sprintf("ActionSpec(%s).Draw", specName), func() {
+		act = s.Draw(actGen)
+	})
+	if act == nil {
+		t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilAction", specName))
+		t.Fatalf("stateful: ActionSpec(%s).Gen returned nil Action", specName)
+	}
+
+	// Snapshot act.String() before Invoke so a panicking String() cannot mask a SUT panic.
+	var actDesc string
+	callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:String", specName), fmt.Sprintf("ActionSpec(%s).String", specName), func() {
+		actDesc = act.String()
+	})
+
+	var preOK bool
+	callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Pre", specName), fmt.Sprintf("%s.Pre", actDesc), func() {
+		preOK = act.Pre(model)
+	})
+
+	return drawnStep[S, M]{
+		specName: specName,
+		act:      act,
+		actDesc:  actDesc,
+		preOK:    preOK,
+	}
+}
+
+// Property converts a stateful Config into a standard homun property function that can be
+// passed to homun.Check, homun.Fuzz, or homun.Replay.
+func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
+	vc := validateConfig(cfg)
+
+	return func(t *homun.T) {
+		sut := cfg.NewSUT()
+		if cfg.CloseSUT != nil {
+			t.Cleanup(func() { cfg.CloseSUT(sut) })
+		}
+
+		var model M
+		callModelGuard(t, "stateful:model_panic:NewModel", "Config.NewModel", func() {
+			model = cfg.NewModel()
+		})
+
+		if cfg.CheckInvariant != nil {
+			checkInvariant(t, 0, "init", cfg.CheckInvariant, sut, model)
+		}
+
+		execCount := 0
+		t.Repeat(0, vc.maxSteps, func(s *homun.Source, _ int) bool {
+			ds := drawStep(t, s, cfg, vc, model)
+			if !ds.preOK {
+				// Skip inapplicable step instead of discarding the entire run;
+				// Choice-Tape Pass 1 deletes skipped step spans cleanly.
+				return true
+			}
+
+			// Execute SUT outside model-panic guard so SUT panics remain genuine SUT bugs,
+			// while recording the pre-snapshotted action description if Invoke panics.
+			var obs Observation[M]
+			invoked := false
+			func() {
+				defer func() {
+					if !invoked {
+						t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+					}
+				}()
+				obs = ds.act.Invoke(sut)
+				invoked = true
+			}()
+
+			if obs == nil {
+				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilObservation", ds.specName))
+				t.Fatalf("stateful: %s.Invoke returned nil Observation", ds.actDesc)
+			}
+
+			var obsDesc string
+			callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:ObsString", ds.specName), fmt.Sprintf("%s.Observation.String", ds.actDesc), func() {
+				obsDesc = obs.String()
+			})
+
+			execCount++
+			stepDesc := formatStep(ds.actDesc, obsDesc)
+			t.Logf("  %d. %s", execCount, stepDesc)
+
+			var stepErr error
+			callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Step", ds.specName), fmt.Sprintf("%s.Step", stepDesc), func() {
+				stepErr = obs.Step(&model)
+			})
+			if stepErr != nil {
+				t.FailureID(fmt.Sprintf("stateful:spec:%s", ds.specName))
+				t.Fatalf("stateful spec violation at step %d (%s): %v", execCount, stepDesc, stepErr)
+			}
+
+			if cfg.CheckInvariant != nil {
+				checkInvariant(t, execCount, stepDesc, cfg.CheckInvariant, sut, model)
+			}
+			return true
+		})
+	}
+}
+
+// Run executes a sequential stateful property test via homun.Check.
+func Run[S any, M any](t *testing.T, cfg Config[S, M], opts ...homun.Option) {
+	t.Helper()
+	homun.Check(t, Property(cfg), opts...)
+}
+
+func checkInvariant[S any, M any](t *homun.T, step int, desc string, fn func(S, M) error, sut S, m M) {
+	var invErr error
+	callModelGuard(t, "stateful:model_panic:CheckInvariant", fmt.Sprintf("CheckInvariant(step %d: %s)", step, desc), func() {
+		invErr = fn(sut, m)
+	})
+	if invErr != nil {
+		if step == 0 {
+			t.FailureID("stateful:invariant:init")
+		} else {
+			t.FailureID("stateful:invariant:step")
+		}
+		t.Fatalf("stateful invariant violation at step %d (%s): %v", step, desc, invErr)
+	}
+}
+
+// callModelGuard catches unexpected panics in model/harness code while ALWAYS re-panicking
+// internal homun control-flow signals (Assume, Filter discard, Overrun, FailNow, SkipNow).
+func callModelGuard(t *homun.T, failureID, where string, fn func()) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if tape.IsControlSignal(r) {
+			panic(r)
+		}
+		stack := tape.TrimPanicStack(string(debug.Stack()))
+		lines := strings.Split(stack, "\n")
+		if len(lines) > 8 {
+			lines = lines[:8]
+		}
+		t.FailureID(failureID)
+		t.Fatalf("stateful model/harness panic in %s: %v\n%s", where, r, strings.Join(lines, "\n"))
+	}()
+	fn()
+}
+
+func formatStep(actDesc, obsDesc string) string {
+	a := strings.TrimSpace(actDesc)
+	o := strings.TrimSpace(obsDesc)
+	if o == "" || o == a {
+		return a
+	}
+	if strings.HasPrefix(o, a) {
+		return o
+	}
+	return fmt.Sprintf("%s -> %s", a, o)
+}

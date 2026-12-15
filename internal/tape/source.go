@@ -79,6 +79,15 @@ func NewShrinkSource(values []uint64, limits Limits) *Source {
 // Mode returns the source's execution mode.
 func (s *Source) Mode() Mode { return s.mode }
 
+// AtReplayBoundary reports whether a strict ModeReplay source has consumed its exact
+// recorded tape at a clean loop-iteration boundary (e.g., after an early-abort failure
+// inside Repeat has since been fixed). It is NEVER true in ModeCheck/ModeFuzz/ModeShrink
+// and is checked only between completed Repeat iterations, so mid-step truncation still
+// triggers OverrunSignal.
+func (s *Source) AtReplayBoundary() bool {
+	return s.mode == ModeReplay && s.replayPos == len(s.replayVals)
+}
+
 // ChargeStep accounts for an element/loop step even when a generator draws zero choices
 // (e.g. SliceOf(Const(1), 1_000_000, 1_000_000)), preventing OOM/runaway loops.
 func (s *Source) ChargeStep() {

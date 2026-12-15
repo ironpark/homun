@@ -1,6 +1,9 @@
 package tape
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Mode defines the execution contract of a Choice-Tape Source.
 type Mode uint8
@@ -142,6 +145,12 @@ func (l Limits) normalized() Limits {
 	return l
 }
 
+// FailNowSignal is panicked internally by *homun.T.FailNow / Fatal*.
+type FailNowSignal struct{}
+
+// SkipNowSignal is panicked internally by *homun.T.SkipNow / Skip*.
+type SkipNowSignal struct{}
+
 // DiscardSignal is panicked internally when Assume/Filter/limits discard a run.
 type DiscardSignal struct {
 	Reason string
@@ -150,4 +159,29 @@ type DiscardSignal struct {
 // OverrunSignal is panicked internally when ModeReplay/ModeShrink hits EOF or value > Max.
 type OverrunSignal struct {
 	Reason string
+}
+
+// IsControlSignal reports whether a recovered panic value is an internal homun control
+// flow signal that must be re-panicked untouched rather than treated as a user/model panic.
+func IsControlSignal(r any) bool {
+	switch r.(type) {
+	case FailNowSignal, SkipNowSignal, DiscardSignal, OverrunSignal:
+		return true
+	default:
+		return false
+	}
+}
+
+// TrimPanicStack skips the debug.Stack/recover/runtime.gopanic preamble so the user's
+// panic site appears at the top of failure reports.
+func TrimPanicStack(stack string) string {
+	lines := strings.Split(stack, "\n")
+	for i, ln := range lines {
+		if strings.HasPrefix(ln, "panic(") || strings.Contains(ln, "runtime.gopanic(") {
+			if i+2 < len(lines) {
+				return strings.Join(lines[i+2:], "\n")
+			}
+		}
+	}
+	return stack
 }

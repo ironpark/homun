@@ -15,9 +15,6 @@ import (
 	"github.com/ironpark/homun/internal/tape"
 )
 
-type failNowSignal struct{}
-type skipNowSignal struct{}
-
 type drawnEntry struct {
 	label string
 	val   any
@@ -33,8 +30,9 @@ type drawnEntry struct {
 //   - T is safe for concurrent Log/Error/Fail/Cleanup calls from goroutines spawned within
 //     a single property iteration. Draw and Repeat must be called on the main test goroutine.
 type T struct {
-	outer testing.TB
-	src   *Source
+	outer    testing.TB
+	propName string
+	src      *Source
 
 	mu              sync.Mutex
 	drawn           []drawnEntry
@@ -52,12 +50,13 @@ type T struct {
 	cancelCtx       context.CancelFunc
 }
 
-func newT(outer testing.TB, src *tape.Source) *T {
+func newT(outer testing.TB, propName string, src *tape.Source) *T {
 	return &T{
-		outer:   outer,
-		src:     &Source{inner: src},
-		labels:  make(map[string]int),
-		helpers: make(map[string]struct{}),
+		outer:    outer,
+		propName: propName,
+		src:      &Source{inner: src},
+		labels:   make(map[string]int),
+		helpers:  make(map[string]struct{}),
 	}
 }
 
@@ -77,9 +76,12 @@ func (t *T) Draw[V any](label string, g Gen[V]) V {
 }
 
 // Repeat runs body between minLen and maxLen times inside homun's unified shrinkable
-// SpanElement sequence frame. Used by stateful.Run and imperative sequence properties.
-func (t *T) Repeat(minLen, maxLen int, body func(step int) bool) {
-	t.src.Repeat(minLen, maxLen, body)
+// SpanElement sequence frame, passing the iteration's *Source so callers (such as
+// stateful.Run) can draw step choices cleanly without cluttering top-level drawn logs.
+func (t *T) Repeat(minLen, maxLen int, body func(s *Source, step int) bool) {
+	t.src.Repeat(minLen, maxLen, func(step int) bool {
+		return body(t.src, step)
+	})
 }
 
 // Assume discards the current input if cond is false.
@@ -87,7 +89,7 @@ func (t *T) Repeat(minLen, maxLen int, body func(step int) bool) {
 func (t *T) Assume(cond bool) {
 	if !cond {
 		if t.Failed() {
-			panic(failNowSignal{})
+			panic(tape.FailNowSignal{})
 		}
 		panic(tape.DiscardSignal{Reason: "Assume(false)"})
 	}
@@ -129,12 +131,15 @@ func (t *T) helper(skip int) {
 	}
 }
 
-// Name returns the outer test name.
+// Name returns the property / outer test name.
 func (t *T) Name() string {
-	if t.outer == nil {
-		return "homun"
+	if t.propName != "" {
+		return t.propName
 	}
-	return t.outer.Name()
+	if t.outer != nil {
+		return t.outer.Name()
+	}
+	return "homun"
 }
 
 // Log formats its arguments using default formatting and records the text in the iteration log.
@@ -183,7 +188,7 @@ func (t *T) Failed() bool {
 // FailNow marks the iteration as failed and stops its execution immediately.
 func (t *T) FailNow() {
 	t.markFailed(1, "")
-	panic(failNowSignal{})
+	panic(tape.FailNowSignal{})
 }
 
 // Error is equivalent to Log followed by Fail.
@@ -202,14 +207,14 @@ func (t *T) Errorf(format string, args ...any) {
 func (t *T) Fatal(args ...any) {
 	msg := strings.TrimRight(fmt.Sprintln(args...), "\n")
 	t.markFailed(1, msg)
-	panic(failNowSignal{})
+	panic(tape.FailNowSignal{})
 }
 
 // Fatalf is equivalent to Logf followed by FailNow.
 func (t *T) Fatalf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	t.markFailed(1, msg)
-	panic(failNowSignal{})
+	panic(tape.FailNowSignal{})
 }
 
 // Skip discards the current iteration (same semantics as Assume(false)).
@@ -217,12 +222,12 @@ func (t *T) Fatalf(format string, args ...any) {
 func (t *T) Skip(args ...any) {
 	t.Log(args...)
 	if t.Failed() {
-		panic(failNowSignal{})
+		panic(tape.FailNowSignal{})
 	}
 	t.mu.Lock()
 	t.skipped = true
 	t.mu.Unlock()
-	panic(skipNowSignal{})
+	panic(tape.SkipNowSignal{})
 }
 
 // Skipf discards the current iteration with a formatted log message.
@@ -230,24 +235,24 @@ func (t *T) Skip(args ...any) {
 func (t *T) Skipf(format string, args ...any) {
 	t.Logf(format, args...)
 	if t.Failed() {
-		panic(failNowSignal{})
+		panic(tape.FailNowSignal{})
 	}
 	t.mu.Lock()
 	t.skipped = true
 	t.mu.Unlock()
-	panic(skipNowSignal{})
+	panic(tape.SkipNowSignal{})
 }
 
 // SkipNow discards the current iteration immediately.
 // If the iteration has already failed, the failure is preserved.
 func (t *T) SkipNow() {
 	if t.Failed() {
-		panic(failNowSignal{})
+		panic(tape.FailNowSignal{})
 	}
 	t.mu.Lock()
 	t.skipped = true
 	t.mu.Unlock()
-	panic(skipNowSignal{})
+	panic(tape.SkipNowSignal{})
 }
 
 // Skipped reports whether the iteration was skipped.
@@ -318,9 +323,9 @@ func (t *T) runCleanups() cleanupOutcome {
 					return
 				}
 				switch r.(type) {
-				case failNowSignal:
+				case tape.FailNowSignal:
 					// Failure already recorded on t via FailNow/Fatal*.
-				case skipNowSignal, tape.DiscardSignal:
+				case tape.SkipNowSignal, tape.DiscardSignal:
 					// Skip/Assume inside cleanup stops only this cleanup.
 				default:
 					out.errors = append(out.errors, r)

@@ -15,15 +15,55 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 )
 
 // CodegenV1 is referenced by generated files (var _ = homun.CodegenV1)
 // to guard against runtime/codegen version skew at compile time.
 const CodegenV1 = 1
+
+func init() {
+	testhook.EvalShrinkTape = func(propAny any, values []uint64) testhook.TapeEvalResult {
+		prop := propAny.(func(*T))
+		src := tape.NewShrinkSource(values, tape.Limits{})
+		out := runSingle(nil, "testhook", src, prop, nil)
+		return buildHookResult(out, tape.OutcomePass)
+	}
+	testhook.EvalStrictReplay = func(propName string, propAny any, encoded string) (testhook.TapeEvalResult, error) {
+		prop := propAny.(func(*T))
+		rd, err := tape.DecodeReplay(encoded, tape.DefaultMaxDraws)
+		if err != nil {
+			return testhook.TapeEvalResult{}, err
+		}
+		src := tape.NewReplaySource(rd.Values, tape.Limits{})
+		out := runSingle(nil, propName, src, prop, nil)
+		schema := src.ValidateReplay(rd.Count, rd.SchemaHash)
+		return buildHookResult(out, schema), nil
+	}
+}
+
+func buildHookResult(out runOutcome, schema tape.Outcome) testhook.TapeEvalResult {
+	var spans [][2]int
+	for _, sp := range out.spans {
+		if sp.Kind == tape.SpanElement && sp.Parent == -1 && sp.Start < sp.End {
+			spans = append(spans, [2]int{sp.Start, sp.End})
+		}
+	}
+	return testhook.TapeEvalResult{
+		Outcome:      out.outcome,
+		SchemaStatus: schema,
+		Sig:          out.sig,
+		Canonical:    out.canonical,
+		ElementSpans: spans,
+		Logs:         out.payload.logs,
+	}
+}
 
 type config struct {
 	checks         int
@@ -37,9 +77,11 @@ type config struct {
 	maxDraws       int
 	replayOverride string
 	ignorePropHash bool
+	noCache        bool
+	cacheDir       string
 }
 
-func resolveConfig(opts []Option) config {
+func resolveConfig(opts []Option, applyEnv bool) config {
 	cfg := config{
 		checks:        100,
 		maxShrinks:    1000,
@@ -51,8 +93,11 @@ func resolveConfig(opts []Option) config {
 			opt(&cfg)
 		}
 	}
-	// Environment variables override code-level Options so CI/CLI invocations can
-	// bump check counts, pin seeds, or replay counterexamples without editing tests.
+	if !applyEnv {
+		return cfg
+	}
+	// Environment variables override code-level Options in Check/Fuzz/Replay so CI/CLI
+	// invocations can adjust check counts, seeds, or replays without editing tests.
 	if v := os.Getenv("HOMUN_CHECKS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.checks = n
@@ -75,13 +120,16 @@ func resolveConfig(opts []Option) config {
 	if v := os.Getenv("HOMUN_REPLAY"); v != "" {
 		cfg.replayOverride = v
 	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_NO_CACHE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		cfg.noCache = true
+	}
 	return cfg
 }
 
-// Option customizes Check, Fuzz, or Replay behavior.
+// Option customizes Check, Run, Fuzz, or Replay behavior.
 type Option func(*config)
 
-// WithChecks sets the number of passing test cases required by Check (default 100).
+// WithChecks sets the number of passing test cases required by Check/Run (default 100).
 func WithChecks(n int) Option {
 	return func(c *config) {
 		if n > 0 {
@@ -90,7 +138,7 @@ func WithChecks(n int) Option {
 	}
 }
 
-// WithSeed pins the PRNG seed for deterministic Check runs.
+// WithSeed pins the PRNG seed for deterministic Check/Run execution.
 func WithSeed(seed uint64) Option {
 	return func(c *config) {
 		c.seed = seed
@@ -132,7 +180,7 @@ func WithShrinkAnyFailure() Option {
 	}
 }
 
-// WithMaxDiscards caps discarded inputs before failing Check.
+// WithMaxDiscards caps discarded inputs before giving up.
 func WithMaxDiscards(n int) Option {
 	return func(c *config) {
 		if n > 0 {
@@ -157,6 +205,36 @@ func WithIgnorePropHash() Option {
 	}
 }
 
+// WithNoCache disables reading and writing the out-of-tree local failure cache.
+func WithNoCache() Option {
+	return func(c *config) {
+		c.noCache = true
+	}
+}
+
+// WithCacheDir overrides the out-of-tree local failure cache directory (default: os.UserCacheDir()/homun).
+func WithCacheDir(dir string) Option {
+	return func(c *config) {
+		c.cacheDir = dir
+	}
+}
+
+// per-testing.T Check invocation counter so multiple Check calls inside a single test
+// function receive distinct property IDs ("TestFoo", "TestFoo#2", ...) for cache & replay.
+var checkCallCounts sync.Map // map[*testing.T]*atomic.Int64
+
+func nextPropID(t *testing.T) string {
+	val, loaded := checkCallCounts.LoadOrStore(t, &atomic.Int64{})
+	if !loaded {
+		t.Cleanup(func() { checkCallCounts.Delete(t) })
+	}
+	n := val.(*atomic.Int64).Add(1)
+	if n == 1 {
+		return t.Name()
+	}
+	return fmt.Sprintf("%s#%d", t.Name(), n)
+}
+
 type runPayload struct {
 	drawn       []drawnEntry
 	logs        []string
@@ -178,8 +256,8 @@ type runOutcome struct {
 // runSingle executes prop once on the caller's goroutine with sentinel panic isolation.
 // If prop invokes runtime.Goexit (e.g., outer *testing.T.Fatal), onGoexit (if non-nil) is
 // called directly inside the defer before the goroutine exits because Goexit cannot return.
-func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func() string) (res runOutcome) {
-	h := newT(outer, src)
+func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T), onGoexit func() string) (res runOutcome) {
+	h := newT(outer, propName, src)
 	normalExit := false
 	panicked := false
 	var overrunReason string
@@ -189,9 +267,8 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 
 		// Detect runtime.Goexit(): recover() is nil AND normalExit was never reached.
 		if !normalExit && !panicked {
-			// Still run cleanups so iteration resources (TempDir, Context) are released.
 			_ = h.runCleanups()
-			if outer != nil {
+			if outer != nil && !outer.Skipped() {
 				extra := ""
 				if onGoexit != nil {
 					extra = onGoexit()
@@ -201,7 +278,7 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 			return
 		}
 
-		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are never swallowed.
+		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are handled properly.
 		cOut := h.runCleanups()
 		drawn, logs, failMsgs, failed, skipped, failID, failLoc := h.snapshot()
 
@@ -216,7 +293,11 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 		res.payload.failMsgs = append(res.payload.failMsgs, failMsgs...)
 		res.payload.cleanupErrs = cOut.errors
 
-		// Promote Pass/Discard to Fail if a cleanup failed or panicked.
+		// Handle cleanup failures/panics:
+		//   - Body already Failed or Overrun: preserve primary outcome (cleanup errors attached above).
+		//   - Body Discarded (Assume/Skip): ignore cleanup assertions (e.g. mock expectations),
+		//     keeping Discard, while still promoting unexpected cleanup panics to Fail.
+		//   - Body Passed: promote both cleanup assertions and cleanup panics to Fail.
 		if res.outcome != tape.OutcomeFail && res.outcome != tape.OutcomeOverrun {
 			if cOut.panicked {
 				res.outcome = tape.OutcomeFail
@@ -227,6 +308,8 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 					PanicType: cOut.panicType,
 				}
 				res.payload.panicVal = cOut.panicVal
+			} else if res.outcome == tape.OutcomeDiscard {
+				// Keep OutcomeDiscard; do not promote cleanup assertion failures on discarded inputs.
 			} else if failed {
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -253,14 +336,14 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 			panicked = true
 			_, _, _, failed, _, failID, failLoc := h.snapshot()
 			switch sig := r.(type) {
-			case failNowSignal:
+			case tape.FailNowSignal:
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
 					ID:       failID,
 					Kind:     tape.FailureAssert,
 					Location: failLoc,
 				}
-			case skipNowSignal:
+			case tape.SkipNowSignal:
 				if failed {
 					res.outcome = tape.OutcomeFail
 					res.sig = tape.FailureSig{
@@ -294,7 +377,7 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 					PanicType: fmt.Sprintf("%T", r),
 				}
 				res.payload.panicVal = r
-				res.payload.panicStack = trimPanicStack(string(debug.Stack()))
+				res.payload.panicStack = tape.TrimPanicStack(string(debug.Stack()))
 			}
 		}()
 
@@ -320,26 +403,69 @@ func runSingle(outer testing.TB, src *tape.Source, prop func(*T), onGoexit func(
 	return res
 }
 
-// Check runs prop repeatedly against generated inputs, shrinking any counterexample
-// using the unified Choice-Tape shortlex shrinker before reporting to t.
-func Check(t *testing.T, prop func(t *T), opts ...Option) {
-	t.Helper()
-	cfg := resolveConfig(opts)
-
-	// When HOMUN_REPLAY is set via env, only intercept the test whose PropHash matches
-	// so `HOMUN_REPLAY=... go test ./...` doesn't break unrelated tests in the same binary.
-	if cfg.replayOverride != "" {
-		if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
-			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(t.Name()) {
-				runStrictReplay(t, t.Name(), cfg.replayOverride, cfg, prop)
-				return
-			}
-		} else if os.Getenv("HOMUN_REPLAY") != "" {
-			// Malformed HOMUN_REPLAY should be reported loudly.
-			t.Fatalf("%v", err)
+// shrinkFailure runs the unified Choice-Tape shrinker on an initial failing runOutcome.
+func shrinkFailure(
+	outer testing.TB,
+	propID string,
+	testName string,
+	seed uint64,
+	cfg config,
+	initialOut runOutcome,
+	prop func(*T),
+) tape.ShrinkResult {
+	limits := tape.Limits{MaxDraws: cfg.maxDraws}
+	bestSoFarReplay := tape.EncodeReplay(propID, initialOut.choices, initialOut.spans)
+	goexitShrinkHint := func() string {
+		if testName == "" {
+			return ""
 		}
+		return fmt.Sprintf("\n  (occurred during shrinking; last known failing tape)\n  HOMUN_REPLAY=%s go test -run=^%s$\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$",
+			bestSoFarReplay, testName, seed, testName)
 	}
 
+	initial := tape.EvalResult{
+		Outcome:   initialOut.outcome,
+		Choices:   initialOut.choices,
+		Canonical: initialOut.canonical,
+		Spans:     initialOut.spans,
+		Sig:       initialOut.sig,
+		Payload:   initialOut.payload,
+	}
+	sCfg := tape.ShrinkConfig{
+		MaxRuns:       cfg.maxShrinks,
+		MaxCandidates: cfg.maxCandidates,
+		Timeout:       cfg.shrinkTimeout,
+		AnyFailure:    cfg.shrinkAny,
+	}
+	return tape.Shrink(initial, sCfg, func(cand []uint64) tape.EvalResult {
+		ss := tape.NewShrinkSource(cand, limits)
+		r := runSingle(outer, propID, ss, prop, goexitShrinkHint)
+		if r.outcome == tape.OutcomeFail && tape.ShortlexLess(r.canonical, initial.Canonical) {
+			bestSoFarReplay = tape.EncodeReplay(propID, r.choices, r.spans)
+		}
+		return tape.EvalResult{
+			Outcome:   r.outcome,
+			Choices:   r.choices,
+			Canonical: r.canonical,
+			Spans:     r.spans,
+			Sig:       r.sig,
+			Payload:   r.payload,
+		}
+	})
+}
+
+type checkExecution struct {
+	passed    bool
+	gaveUp    bool
+	seed      uint64
+	checks    int
+	discards  int
+	origOut   runOutcome
+	shrinkRes tape.ShrinkResult
+}
+
+// executeCheck is the shared find+shrink core used by both Check and Run.
+func executeCheck(outer testing.TB, propID, testName string, cfg config, prop func(*T)) checkExecution {
 	if !cfg.hasSeed {
 		cfg.seed = rand.Uint64()
 	}
@@ -347,22 +473,24 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		cfg.maxDiscards = max(cfg.checks*10, 1000)
 	}
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
-
 	rng := rand.New(rand.NewPCG(cfg.seed, cfg.seed^0x9e3779b97f4a7c15))
-	passed := 0
-	discards := 0
 
 	goexitCheckHint := func() string {
-		return fmt.Sprintf("\n  seed: HOMUN_SEED=%d go test -run=^%s$", cfg.seed, t.Name())
+		if testName == "" {
+			return ""
+		}
+		return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$", cfg.seed, testName)
 	}
 
+	passed := 0
+	discards := 0
 	for passed < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
 			size = float64(passed) / float64(cfg.checks-1)
 		}
 		src := tape.NewCheckSource(rng, size, limits)
-		out := runSingle(t, src, prop, goexitCheckHint)
+		out := runSingle(outer, propID, src, prop, goexitCheckHint)
 
 		switch out.outcome {
 		case tape.OutcomePass:
@@ -370,51 +498,163 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		case tape.OutcomeDiscard:
 			discards++
 			if discards > cfg.maxDiscards {
-				t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_SEED=%d)",
-					discards, passed, cfg.seed)
+				return checkExecution{
+					passed:   false,
+					gaveUp:   true,
+					seed:     cfg.seed,
+					checks:   passed,
+					discards: discards,
+				}
 			}
 		case tape.OutcomeFail:
-			bestSoFarReplay := tape.EncodeReplay(t.Name(), out.choices, out.spans)
-			goexitShrinkHint := func() string {
-				return fmt.Sprintf("\n  (occurred during shrinking; last known failing tape)\n  HOMUN_REPLAY=%s go test -run=^%s$\n  HOMUN_SEED=%d go test -run=^%s$",
-					bestSoFarReplay, t.Name(), cfg.seed, t.Name())
+			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
+			return checkExecution{
+				passed:    false,
+				seed:      cfg.seed,
+				checks:    passed,
+				discards:  discards,
+				origOut:   out,
+				shrinkRes: sRes,
 			}
-
-			initial := tape.EvalResult{
-				Outcome:   out.outcome,
-				Choices:   out.choices,
-				Canonical: out.canonical,
-				Spans:     out.spans,
-				Sig:       out.sig,
-				Payload:   out.payload,
-			}
-			sCfg := tape.ShrinkConfig{
-				MaxRuns:       cfg.maxShrinks,
-				MaxCandidates: cfg.maxCandidates,
-				Timeout:       cfg.shrinkTimeout,
-				AnyFailure:    cfg.shrinkAny,
-			}
-			sRes := tape.Shrink(initial, sCfg, func(cand []uint64) tape.EvalResult {
-				ss := tape.NewShrinkSource(cand, limits)
-				r := runSingle(t, ss, prop, goexitShrinkHint)
-				if r.outcome == tape.OutcomeFail && tape.ShortlexLess(r.canonical, initial.Canonical) {
-					bestSoFarReplay = tape.EncodeReplay(t.Name(), r.choices, r.spans)
-				}
-				return tape.EvalResult{
-					Outcome:   r.outcome,
-					Choices:   r.choices,
-					Canonical: r.canonical,
-					Spans:     r.spans,
-					Sig:       r.sig,
-					Payload:   r.payload,
-				}
-			})
-			t.Fatalf("%s", formatFailureReport(t.Name(), cfg.seed, len(out.canonical), out, &sRes))
-			return
 		default:
-			t.Fatalf("homun: unexpected outcome %s during Check (HOMUN_SEED=%d)", out.outcome, cfg.seed)
+			return checkExecution{
+				passed:   false,
+				seed:     cfg.seed,
+				checks:   passed,
+				discards: discards,
+				origOut:  out,
+			}
 		}
 	}
+	return checkExecution{
+		passed:   true,
+		seed:     cfg.seed,
+		checks:   passed,
+		discards: discards,
+	}
+}
+
+// Result holds structured diagnostics returned by Run.
+// Most tests should call Check(t, prop, opts...) directly.
+type Result struct {
+	Passed          bool
+	Seed            uint64
+	Checks          int
+	Discards        int
+	ShrinkStatus    string
+	ShrinkRuns      int
+	OrigChoices     int
+	MinChoices      int
+	FailureSig      string
+	FailureReport   string
+	Logs            []string
+	Replay          string
+	AlsoFoundReplay string
+}
+
+// Run executes a property check without a *testing.T and returns structured results.
+// Unlike Check, Run is strictly deterministic from opts alone and does NOT read HOMUN_*
+// environment variables or the local failure cache.
+func Run(propName string, prop func(t *T), opts ...Option) Result {
+	cfg := resolveConfig(opts, false)
+	execRes := executeCheck(nil, propName, propName, cfg, prop)
+	if execRes.passed {
+		return Result{
+			Passed:   true,
+			Seed:     execRes.seed,
+			Checks:   execRes.checks,
+			Discards: execRes.discards,
+		}
+	}
+	if execRes.gaveUp {
+		return Result{
+			Passed:        false,
+			Seed:          execRes.seed,
+			Checks:        execRes.checks,
+			Discards:      execRes.discards,
+			FailureReport: fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
+		}
+	}
+	sRes := execRes.shrinkRes
+	res := Result{
+		Passed:        false,
+		Seed:          execRes.seed,
+		Checks:        execRes.checks,
+		Discards:      execRes.discards,
+		ShrinkStatus:  sRes.Status.String(),
+		ShrinkRuns:    sRes.Runs,
+		OrigChoices:   len(execRes.origOut.canonical),
+		MinChoices:    len(sRes.Best),
+		FailureSig:    sRes.BestSig.String(),
+		FailureReport: formatFailureReport(propName, propName, execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &sRes),
+		Replay:        tape.EncodeReplay(propName, sRes.BestChoices, sRes.BestSpans),
+	}
+	if p, ok := sRes.BestPayload.(runPayload); ok {
+		res.Logs = p.logs
+	}
+	if sRes.AlsoFound != nil {
+		res.AlsoFoundReplay = tape.EncodeReplay(propName, sRes.AlsoFound.Choices, sRes.AlsoFound.Spans)
+	}
+	return res
+}
+
+// Check runs prop repeatedly against generated inputs, shrinking any counterexample
+// using the unified Choice-Tape shortlex shrinker before reporting to t.
+func Check(t *testing.T, prop func(t *T), opts ...Option) {
+	t.Helper()
+	cfg := resolveConfig(opts, true)
+	propID := nextPropID(t)
+
+	// When HOMUN_REPLAY is set via env, only intercept the exact matching property ID
+	// so multi-Check tests and `go test ./...` are never disrupted by unrelated replays.
+	if cfg.replayOverride != "" {
+		if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
+			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
+				runStrictReplay(t, propID, cfg.replayOverride, cfg, prop)
+				return
+			}
+		} else if os.Getenv("HOMUN_REPLAY") != "" {
+			t.Fatalf("%v", err)
+		}
+	}
+
+	// Local Failure Cache: replay the last cached failing counterexample first (outside Checks budget).
+	limits := tape.Limits{MaxDraws: cfg.maxDraws}
+	cachePath := resolveCachePath(cfg, propID)
+	if cached, ok := loadCachedReplay(cachePath); ok {
+		if rd, err := tape.DecodeReplay(cached, cfg.maxDraws); err != nil || rd.PropHash != tape.PropHash(propID) {
+			removeCachedReplay(cachePath)
+		} else {
+			cSrc := tape.NewReplaySource(rd.Values, limits)
+			cOut := runSingle(t, propID, cSrc, prop, nil)
+			schemaOK := cSrc.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomePass
+			switch {
+			case cOut.outcome == tape.OutcomeFail && schemaOK:
+				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
+					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, cached, t.Name())
+				return
+			case cOut.outcome == tape.OutcomePass && schemaOK:
+				removeCachedReplay(cachePath)
+			default:
+				t.Logf("homun: skipping stale cached failure for %s (%s)", propID, cOut.outcome)
+				removeCachedReplay(cachePath)
+			}
+		}
+	}
+
+	execRes := executeCheck(t, propID, t.Name(), cfg, prop)
+	if execRes.passed {
+		return
+	}
+	if execRes.gaveUp {
+		t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_NO_CACHE=1 HOMUN_SEED=%d)",
+			execRes.discards, execRes.checks, execRes.seed)
+		return
+	}
+	if execRes.shrinkRes.Status != tape.ShrinkFlaky {
+		saveCachedReplay(cachePath, tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans))
+	}
+	t.Fatalf("%s", formatFailureReport(propID, t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
 }
 
 func isFuzzingWorker() bool {
@@ -435,11 +675,10 @@ func isFuzzingWorker() bool {
 //   - If HOMUN_REPLAY matches f.Name(), strict Replay runs against that recorded tape.
 func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 	f.Helper()
-	cfg := resolveConfig(opts)
+	cfg := resolveConfig(opts, true)
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
 	fuzzName := f.Name()
 
-	// Check if HOMUN_REPLAY targets this fuzz test.
 	replayForThisFuzz := false
 	if cfg.replayOverride != "" {
 		rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws)
@@ -466,7 +705,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 		}
 
 		src := tape.NewFuzzSource(data, limits)
-		out := runSingle(t, src, prop, nil)
+		out := runSingle(t, fuzzName, src, prop, nil)
 		switch out.outcome {
 		case tape.OutcomePass, tape.OutcomeDiscard:
 			return
@@ -477,34 +716,8 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 					out.sig, formatPayloadDetails(out.payload), replayStr, fuzzName)
 				return
 			}
-			// Regular `go test` seed replay: shrink with homun's unified shrinker.
-			initial := tape.EvalResult{
-				Outcome:   out.outcome,
-				Choices:   out.choices,
-				Canonical: out.canonical,
-				Spans:     out.spans,
-				Sig:       out.sig,
-				Payload:   out.payload,
-			}
-			sCfg := tape.ShrinkConfig{
-				MaxRuns:       cfg.maxShrinks,
-				MaxCandidates: cfg.maxCandidates,
-				Timeout:       cfg.shrinkTimeout,
-				AnyFailure:    cfg.shrinkAny,
-			}
-			sRes := tape.Shrink(initial, sCfg, func(cand []uint64) tape.EvalResult {
-				ss := tape.NewShrinkSource(cand, limits)
-				r := runSingle(t, ss, prop, nil)
-				return tape.EvalResult{
-					Outcome:   r.outcome,
-					Choices:   r.choices,
-					Canonical: r.canonical,
-					Spans:     r.spans,
-					Sig:       r.sig,
-					Payload:   r.payload,
-				}
-			})
-			t.Fatalf("%s", formatFailureReport(fuzzName, 0, len(out.canonical), out, &sRes))
+			sRes := shrinkFailure(t, fuzzName, fuzzName, 0, cfg, out, prop)
+			t.Fatalf("%s", formatFailureReport(fuzzName, fuzzName, 0, len(out.canonical), out, &sRes))
 		default:
 			t.Fatalf("homun: unexpected fuzz outcome %s", out.outcome)
 		}
@@ -520,23 +733,23 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 //     and regression tests).
 func Replay(t *testing.T, encoded string, prop func(t *T), opts ...Option) {
 	t.Helper()
-	cfg := resolveConfig(opts)
+	cfg := resolveConfig(opts, true)
 	runStrictReplay(t, t.Name(), encoded, cfg, prop)
 }
 
-func runStrictReplay(t *testing.T, propName string, encoded string, cfg config, prop func(t *T)) {
+func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, prop func(t *T)) {
 	t.Helper()
 	rd, err := tape.DecodeReplay(encoded, cfg.maxDraws)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	if want := tape.PropHash(propName); !cfg.ignorePropHash && rd.PropHash != want {
+	if want := tape.PropHash(propID); !cfg.ignorePropHash && rd.PropHash != want {
 		t.Fatalf("homun: replay prop hash mismatch: tape has %08x, test %q has %08x (pass homun.WithIgnorePropHash() to override)",
-			rd.PropHash, propName, want)
+			rd.PropHash, propID, want)
 	}
 
 	src := tape.NewReplaySource(rd.Values, tape.Limits{MaxDraws: cfg.maxDraws})
-	out := runSingle(t, src, prop, nil)
+	out := runSingle(t, propID, src, prop, nil)
 
 	if out.outcome == tape.OutcomeOverrun {
 		t.Fatalf("homun: replay overrun (generator schema likely changed): %s", strings.Join(out.payload.failMsgs, "; "))
@@ -557,31 +770,31 @@ func runStrictReplay(t *testing.T, propName string, encoded string, cfg config, 
 	t.Logf("homun: replay passed (recorded failure no longer reproduces)")
 }
 
-func formatFailureReport(testName string, seed uint64, origLen int, orig runOutcome, sRes *tape.ShrinkResult) string {
+func formatFailureReport(propID, testName string, seed uint64, origLen int, orig runOutcome, sRes *tape.ShrinkResult) string {
 	var b strings.Builder
 	if sRes == nil {
 		fmt.Fprintf(&b, "homun: property failed (%s)\n", orig.sig)
 		b.WriteString(formatPayloadDetails(orig.payload))
 		if seed != 0 {
-			fmt.Fprintf(&b, "\nseed: HOMUN_SEED=%d", seed)
+			fmt.Fprintf(&b, "\nseed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", seed)
 		}
 		return b.String()
 	}
 
 	payload, _ := sRes.BestPayload.(runPayload)
-	replayStr := tape.EncodeReplay(testName, sRes.BestChoices, sRes.BestSpans)
+	replayStr := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
 
 	fmt.Fprintf(&b, "homun: property failed after shrinking (%s, status=%s, runs=%d, choices=%d->%d)\n",
 		sRes.BestSig, sRes.Status, sRes.Runs, origLen, len(sRes.Best))
 	b.WriteString(formatPayloadDetails(payload))
 	fmt.Fprintf(&b, "\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$", replayStr, testName)
 	if seed != 0 {
-		fmt.Fprintf(&b, "\n  HOMUN_SEED=%d go test -run=^%s$", seed, testName)
+		fmt.Fprintf(&b, "\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$", seed, testName)
 	}
 
 	if sRes.AlsoFound != nil {
 		afPayload, _ := sRes.AlsoFound.Payload.(runPayload)
-		afReplay := tape.EncodeReplay(testName, sRes.AlsoFound.Choices, sRes.AlsoFound.Spans)
+		afReplay := tape.EncodeReplay(propID, sRes.AlsoFound.Choices, sRes.AlsoFound.Spans)
 		qualifier := "distinct"
 		if tape.ShortlexLess(sRes.AlsoFound.Tape, sRes.Best) {
 			qualifier = "smaller distinct"
@@ -633,8 +846,6 @@ func formatPayloadDetails(p runPayload) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// formatDrawnValue formats a drawn value for failure reports, dereferencing single-level
-// non-nil pointers so fields like *int64 print as &500 instead of raw memory addresses.
 func formatDrawnValue(v any) string {
 	if v == nil {
 		return "<nil>"
@@ -647,18 +858,4 @@ func formatDrawnValue(v any) string {
 		return fmt.Sprintf("&%#v", rv.Elem().Interface())
 	}
 	return fmt.Sprintf("%#v", v)
-}
-
-// trimPanicStack skips the debug.Stack/recover/runtime.gopanic preamble so the user's
-// panic site appears at the top of the failure report.
-func trimPanicStack(stack string) string {
-	lines := strings.Split(stack, "\n")
-	for i, ln := range lines {
-		if strings.HasPrefix(ln, "panic(") || strings.Contains(ln, "runtime.gopanic(") {
-			if i+2 < len(lines) {
-				return strings.Join(lines[i+2:], "\n")
-			}
-		}
-	}
-	return stack
 }
