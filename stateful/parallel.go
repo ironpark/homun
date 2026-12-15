@@ -2,6 +2,7 @@ package stateful
 
 import (
 	"fmt"
+	"math"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -19,6 +20,8 @@ const (
 	defaultWorkers          = 2
 	defaultMaxParallelSteps = 6
 	defaultParallelRetries  = 5
+	defaultAttemptTimeout   = 5 * time.Second
+	maxCloseGraceTimeout    = 250 * time.Millisecond
 )
 
 // ParallelConfig configures concurrent linearizability testing via RunParallel.
@@ -34,24 +37,34 @@ const (
 //     Observation rather than panicking when another worker races ahead).
 //   - Action values are reused across ParallelRetries and must be immutable; Observation.Step
 //     is invoked repeatedly across backtracking branches and must not mutate captured state.
-//   - CheckInvariant (if set) runs after each prefix step and as a quiescent final-state check
-//     on candidate linearizations; it must be pure/side-effect-free on the quiescent SUT.
+//   - FinalSnapshot (preferred over CheckInvariant for parallel final-state verification) is
+//     invoked ONCE at quiescence before CloseSUT and must return a non-nil pure func(M) error
+//     closure that does not touch the SUT. This allows linearizability search to run outside
+//     synctest bubbles with real wall-clock LinearizeTimeout and zero side-effect risk.
+//   - When both CheckInvariant and FinalSnapshot are set, CheckInvariant runs at init/prefix
+//     and FinalSnapshot runs for the quiescent parallel final check.
 //   - When UseSyncTest is true, CloseSUT must stop and join any background goroutines created
 //     by the SUT before returning so the synctest.Test bubble exits cleanly.
+//   - When UseSyncTest is false, AttemptTimeout bounds the concurrent worker phase (catching
+//     mutex/channel deadlocks without hanging `go test`). Prefix deadlocks and sync.Mutex
+//     deadlocks inside a synctest bubble are not covered by AttemptTimeout.
 type ParallelConfig[S any, M any] struct {
 	Config[S, M]
 
-	Workers           int               // Concurrent goroutines in parallel phase (default 2, min 2).
-	MaxPrefixSteps    int               // Sequential prefix steps before parallel phase (0 = no prefix).
-	MaxParallelSteps  int               // Max steps per worker in parallel phase (default 6).
-	ParallelRetries   int               // Fresh-SUT executions per plan during exploration (default 5).
-	ShrinkRetries     int               // Fresh-SUT executions per plan during shrink/replay (default max(ParallelRetries*4, 25)).
-	CloneModel        func(M) M         // Required: deep-copies model state per search branch.
-	EqualModel        func(a, b M) bool // Optional: enables linearizability failed-state cache.
-	HashModel         func(M) uint64    // Optional: bucket hash paired with EqualModel.
-	MaxLinearizeNodes int               // Optional: linearizability node cap (default 200_000).
-	LinearizeTimeout  time.Duration     // Optional: wall-clock search timeout (default 5s).
-	UseSyncTest       bool              // Run each attempt in a fresh Go 1.27 testing/synctest bubble.
+	Workers           int                         // Concurrent goroutines in parallel phase (default 2, min 2).
+	MaxPrefixSteps    int                         // Sequential prefix steps before parallel phase (0 = no prefix).
+	MaxParallelSteps  int                         // Max steps per worker in parallel phase (default 6).
+	ParallelRetries   int                         // Fresh-SUT executions per plan during exploration (default 5).
+	ShrinkRetries     int                         // Fresh-SUT executions per plan during shrink/replay (default max(ParallelRetries*4, 25)).
+	CloneModel        func(M) M                   // Required: deep-copies model state per search branch.
+	EqualModel        func(a, b M) bool           // Optional: enables linearizability failed-state cache.
+	HashModel         func(M) uint64              // Optional: bucket hash paired with EqualModel.
+	FinalSnapshot     func(sut S) func(m M) error // Optional: captures quiescent SUT state once and returns a non-nil pure final-model check.
+	MaxLinearizeNodes int                         // Optional: linearizability node cap (default 200_000).
+	LinearizeTimeout  time.Duration               // Optional: wall-clock search timeout (default 5s).
+	AttemptTimeout    time.Duration               // Optional: non-synctest worker deadlock watchdog timeout (default 5s; <0 disables).
+	MaxUnknownRatio   float64                     // Optional: RunParallel fails if unknown/total attempts exceeds this ratio in (0, 1].
+	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble.
 }
 
 type validatedParallelConfig[S any, M any] struct {
@@ -61,6 +74,7 @@ type validatedParallelConfig[S any, M any] struct {
 	maxParallelSteps int
 	retries          int
 	shrinkRetries    int
+	attemptTimeout   time.Duration
 }
 
 func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedParallelConfig[S, M] {
@@ -91,6 +105,13 @@ func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedPar
 	if shrinkRetries <= 0 {
 		shrinkRetries = max(retries*4, 25)
 	}
+	attemptTimeout := cfg.AttemptTimeout
+	if attemptTimeout == 0 {
+		attemptTimeout = defaultAttemptTimeout
+	}
+	if math.IsNaN(cfg.MaxUnknownRatio) || cfg.MaxUnknownRatio < 0 || cfg.MaxUnknownRatio > 1 {
+		panic(fmt.Sprintf("stateful: ParallelConfig.MaxUnknownRatio (%v) must be in [0, 1]", cfg.MaxUnknownRatio))
+	}
 	return validatedParallelConfig[S, M]{
 		vc:               vc,
 		workers:          workers,
@@ -98,13 +119,20 @@ func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedPar
 		maxParallelSteps: maxPar,
 		retries:          retries,
 		shrinkRetries:    shrinkRetries,
+		attemptTimeout:   attemptTimeout,
 	}
+}
+
+type parallelStats struct {
+	totalAttempts atomic.Int64
+	unknowns      atomic.Int64
 }
 
 type parallelAttempt[M any] struct {
 	prefixLogs      []string
 	ops             []linearize.Op[M]
 	prefixModel     M
+	finalCheck      func(M) error
 	linRes          linearize.Result[M]
 	linChecked      bool
 	prefixSpecErr   error
@@ -117,7 +145,9 @@ type parallelAttempt[M any] struct {
 	sutPanicDesc    string
 	workerGoexit    bool
 	bubbleDeadlock  string
+	workerTimeout   string
 	closePanic      any
+	closeBlocked    bool
 	modelPanic      any
 	modelPanicWhere string
 	modelPanicStack string
@@ -130,19 +160,42 @@ type parallelAttempt[M any] struct {
 // local failure cache by default (prepend WithNoCache; callers may override via opts).
 func RunParallel[S any, M any](t *testing.T, cfg ParallelConfig[S, M], opts ...homun.Option) {
 	t.Helper()
-	var unknowns atomic.Int64
-	prop := parallelProperty(t, cfg, &unknowns)
+	var stats parallelStats
+	prop := parallelProperty(t, cfg, &stats)
+	if cfg.EqualModel == nil {
+		t.Logf("homun: RunParallel: EqualModel is nil (failed-state memoization cache disabled); set EqualModel/HashModel for faster linearizability search")
+	}
+
+	// Report Unknown statistics in defer so even Fatal/discard-exhausted exits show why they stopped.
+	defer func() {
+		unk := stats.unknowns.Load()
+		tot := stats.totalAttempts.Load()
+		if unk == 0 {
+			return
+		}
+		ratio := float64(unk) / float64(max(tot, 1))
+		hint := "consider increasing MaxLinearizeNodes or LinearizeTimeout"
+		if cfg.EqualModel == nil {
+			hint = "EqualModel is nil — set EqualModel/HashModel to enable memoization, or increase MaxLinearizeNodes"
+		}
+		if !t.Failed() && cfg.MaxUnknownRatio > 0 && ratio > cfg.MaxUnknownRatio {
+			t.Errorf("homun: RunParallel exceeded MaxUnknownRatio: %d/%d attempts (%.1f%% > %.1f%%) returned Unknown (%s)",
+				unk, tot, ratio*100, cfg.MaxUnknownRatio*100, hint)
+		} else {
+			t.Logf("homun: RunParallel encountered %d/%d Unknown linearizability check(s) (%.1f%%); %s",
+				unk, tot, ratio*100, hint)
+		}
+	}()
+
 	allOpts := make([]homun.Option, 0, len(opts)+1)
 	allOpts = append(allOpts, homun.WithNoCache())
 	allOpts = append(allOpts, opts...)
 	homun.Check(t, prop, allOpts...)
-	if n := unknowns.Load(); n > 0 {
-		t.Logf("homun: RunParallel encountered %d Unknown linearizability check(s) (budget/timeout/incomplete); consider setting EqualModel or increasing MaxLinearizeNodes", n)
-	}
 }
 
 // ParallelProperty builds a homun property function for concurrent linearizability testing
 // without testing/synctest (suitable for homun.Run, homun.Fuzz, or homun.Replay).
+// Note: ParallelConfig.MaxUnknownRatio is enforced by RunParallel only.
 // When UseSyncTest is true, use ParallelPropertyWithT(t, cfg) or RunParallel(t, cfg, opts...).
 func ParallelProperty[S any, M any](cfg ParallelConfig[S, M]) func(t *homun.T) {
 	if cfg.UseSyncTest {
@@ -153,11 +206,78 @@ func ParallelProperty[S any, M any](cfg ParallelConfig[S, M]) func(t *homun.T) {
 
 // ParallelPropertyWithT builds a homun property function bound to outerT so UseSyncTest
 // properties can also be passed directly to homun.Replay(t, rep, stateful.ParallelPropertyWithT(t, cfg)).
+// Note: ParallelConfig.MaxUnknownRatio is enforced by RunParallel only.
 func ParallelPropertyWithT[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M]) func(t *homun.T) {
 	return parallelProperty(outerT, cfg, nil)
 }
 
-func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M], unknowns *atomic.Int64) func(t *homun.T) {
+// runInSyncTestBubble runs fn inside a Go 1.27 testing/synctest bubble while recovering
+// bubble deadlock panics (which synctest raises on the CALLING goroutine outside fn) and
+// snapshotting active worker state so deadlock reports include the full in-flight timeline.
+func runInSyncTestBubble[M any](
+	outerT *testing.T,
+	activeState **workerRunState[M],
+	res *parallelAttempt[M],
+	fn func(),
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			if isBubbleDeadlock(r) {
+				res.bubbleDeadlock = fmt.Sprint(r)
+				if activeState != nil && *activeState != nil {
+					copyWorkerSnapshot(*activeState, res)
+				}
+				return
+			}
+			res.sutPanic = r
+			res.sutPanicDesc = "synctest.Test"
+			res.sutPanicStack = trimStack(string(debug.Stack()))
+		}
+	}()
+	synctest.Test(outerT, func(_ *testing.T) {
+		fn()
+	})
+}
+
+// closeSUTSafe closes sut. In non-synctest mode with AttemptTimeout > 0, CloseSUT is always
+// bounded on a separate goroutine so a lock-contending CloseSUT (whether workers timed out or
+// leaked a mutex before returning) cannot hang `go test`.
+func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut bool, attemptTimeout time.Duration, res *parallelAttempt[M]) {
+	if closeFn == nil {
+		return
+	}
+	if inSyncTest || attemptTimeout <= 0 {
+		if pval, _, ok := guardRecover(func() { closeFn(sut) }); ok {
+			res.closePanic = pval
+		}
+		return
+	}
+
+	grace := attemptTimeout
+	if timedOut && grace > maxCloseGraceTimeout {
+		grace = maxCloseGraceTimeout
+	}
+	done := make(chan any, 1)
+	go func() {
+		if pval, _, ok := guardRecover(func() { closeFn(sut) }); ok {
+			done <- pval
+			return
+		}
+		done <- nil
+	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case pval := <-done:
+		if pval != nil {
+			res.closePanic = pval
+		}
+	case <-timer.C:
+		res.closeBlocked = true
+	}
+}
+
+func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M], stats *parallelStats) func(t *homun.T) {
 	vpc := validateParallelConfig(cfg)
 	if cfg.UseSyncTest && outerT == nil {
 		panic("stateful: ParallelConfig.UseSyncTest requires a non-nil *testing.T")
@@ -172,10 +292,11 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		// Attempt 0: execute prefix live while drawing prefix steps from the Choice-Tape
 		// so state-aware Gen(m) and worker Pre(m) observe the true post-prefix model state.
 		var (
-			prefixPlan  []drawnStep[S, M]
-			workerPlans [][]drawnStep[S, M]
-			attempt0    parallelAttempt[M]
-			ctrlSignal  any
+			prefixPlan   []drawnStep[S, M]
+			workerPlans  [][]drawnStep[S, M]
+			attempt0     parallelAttempt[M]
+			activeState0 *workerRunState[M]
+			ctrlSignal   any
 		)
 
 		runAttempt0 := func(inSyncTest bool) {
@@ -184,10 +305,8 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				sutReady bool
 			)
 			defer func() {
-				if sutReady && cfg.CloseSUT != nil {
-					if pval, _, ok := guardRecover(func() { cfg.CloseSUT(sut) }); ok {
-						attempt0.closePanic = pval
-					}
+				if sutReady {
+					closeSUTSafe(cfg.CloseSUT, sut, inSyncTest, attempt0.workerTimeout != "", vpc.attemptTimeout, &attempt0)
 				}
 			}()
 			defer func() {
@@ -201,7 +320,11 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 						return
 					}
 					attempt0.sutPanic = r
-					attempt0.sutPanicDesc = "synctest.Test"
+					if inSyncTest {
+						attempt0.sutPanicDesc = "synctest.Test"
+					} else {
+						attempt0.sutPanicDesc = "parallel harness"
+					}
 					attempt0.sutPanicStack = trimStack(string(debug.Stack()))
 				}
 			}()
@@ -272,11 +395,11 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 
 			// Execute attempt 0's parallel phase directly on `sut`.
-			runWorkersAndCheck(cfg, sut, model, workerPlans, inSyncTest, &attempt0)
+			runWorkersAndCheck(cfg, vpc.attemptTimeout, sut, model, workerPlans, inSyncTest, &activeState0, &attempt0)
 		}
 
 		if cfg.UseSyncTest {
-			synctest.Test(outerT, func(_ *testing.T) {
+			runInSyncTestBubble(outerT, &activeState0, &attempt0, func() {
 				runAttempt0(true)
 			})
 		} else {
@@ -291,6 +414,8 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
 			if !res.linChecked &&
 				res.bubbleDeadlock == "" &&
+				res.workerTimeout == "" &&
+				!res.closeBlocked &&
 				res.modelPanic == nil &&
 				res.sutPanic == nil &&
 				!res.workerGoexit &&
@@ -305,19 +430,32 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					HashModel:  cfg.HashModel,
 					MaxNodes:   cfg.MaxLinearizeNodes,
 					Timeout:    cfg.LinearizeTimeout,
+					FinalCheck: res.finalCheck,
 				})
 				res.linChecked = true
 			}
 
 			closeSuffix := ""
 			if res.closePanic != nil {
-				closeSuffix = fmt.Sprintf("\nCloseSUT panic: %v", res.closePanic)
+				closeSuffix += fmt.Sprintf("\nCloseSUT panic: %v", res.closePanic)
+			}
+			if res.closeBlocked {
+				closeSuffix += "\nCloseSUT also blocked past grace timeout (likely waiting on leaked lock; goroutine leaked)"
 			}
 
 			if res.bubbleDeadlock != "" {
 				t.FailureID("stateful:parallel:deadlock")
 				t.Fatalf("stateful parallel deadlock in synctest bubble: %s\nprefix:\n%s\ntimeline:\n%s%s",
 					res.bubbleDeadlock, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), closeSuffix)
+			}
+			if res.workerTimeout != "" {
+				panicSuffix := ""
+				if res.sutPanic != nil {
+					panicSuffix = fmt.Sprintf("\nSUT panic also observed in %s: %v", res.sutPanicDesc, res.sutPanic)
+				}
+				t.FailureID("stateful:parallel:deadlock")
+				t.Fatalf("stateful parallel worker timeout/deadlock (%s)\nprefix:\n%s\ntimeline:\n%s%s%s",
+					res.workerTimeout, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), panicSuffix, closeSuffix)
 			}
 			if res.modelPanic != nil {
 				t.FailureID("stateful:parallel:model_panic")
@@ -354,12 +492,20 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s\ntimeline:\n%s",
 					res.closePanic, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
 			}
+			if res.closeBlocked {
+				t.FailureID("stateful:parallel:deadlock")
+				t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s\ntimeline:\n%s",
+					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
+			}
 			if res.linRes.ModelPanic != nil {
 				t.FailureID("stateful:parallel:model_panic")
 				t.Fatalf("stateful parallel model panic during linearizability check (op %d): %v\ntimeline:\n%s",
 					res.linRes.ModelPanicOp, res.linRes.ModelPanic, linearize.FormatTimeline(res.ops))
 			}
 
+			if stats != nil {
+				stats.totalAttempts.Add(1)
+			}
 			switch res.linRes.Verdict {
 			case linearize.NonLinearizable:
 				allUnknown = false
@@ -368,8 +514,8 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					attemptIdx+1, targetRetries, res.linRes.Nodes, res.linRes.Reason,
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
 			case linearize.Unknown:
-				if unknowns != nil {
-					unknowns.Add(1)
+				if stats != nil {
+					stats.unknowns.Add(1)
 				}
 				t.Label("parallel:unknown")
 			case linearize.Linearizable:
@@ -388,13 +534,16 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		}
 		if activeWorkers >= 2 {
 			for attempt := 1; attempt < targetRetries; attempt++ {
-				var res parallelAttempt[M]
+				var (
+					res         parallelAttempt[M]
+					activeState *workerRunState[M]
+				)
 				if cfg.UseSyncTest {
-					synctest.Test(outerT, func(_ *testing.T) {
-						res = runParallelReplayAttempt(cfg, prefixPlan, workerPlans, true)
+					runInSyncTestBubble(outerT, &activeState, &res, func() {
+						runParallelReplayAttempt(cfg, vpc.attemptTimeout, prefixPlan, workerPlans, true, &activeState, &res)
 					})
 				} else {
-					res = runParallelReplayAttempt(cfg, prefixPlan, workerPlans, false)
+					runParallelReplayAttempt(cfg, vpc.attemptTimeout, prefixPlan, workerPlans, false, &activeState, &res)
 				}
 				handleAttempt(attempt, &res)
 			}
@@ -409,19 +558,20 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 
 func runParallelReplayAttempt[S any, M any](
 	cfg ParallelConfig[S, M],
+	attemptTimeout time.Duration,
 	prefixPlan []drawnStep[S, M],
 	workerPlans [][]drawnStep[S, M],
 	inSyncTest bool,
-) (res parallelAttempt[M]) {
+	activeState **workerRunState[M],
+	res *parallelAttempt[M],
+) {
 	var (
 		sut      S
 		sutReady bool
 	)
 	defer func() {
-		if sutReady && cfg.CloseSUT != nil {
-			if pval, _, ok := guardRecover(func() { cfg.CloseSUT(sut) }); ok {
-				res.closePanic = pval
-			}
+		if sutReady {
+			closeSUTSafe(cfg.CloseSUT, sut, inSyncTest, res.workerTimeout != "", attemptTimeout, res)
 		}
 	}()
 	defer func() {
@@ -431,7 +581,11 @@ func runParallelReplayAttempt[S any, M any](
 				return
 			}
 			res.sutPanic = r
-			res.sutPanicDesc = "synctest.Test"
+			if inSyncTest {
+				res.sutPanicDesc = "synctest.Test"
+			} else {
+				res.sutPanicDesc = "parallel harness"
+			}
 			res.sutPanicStack = trimStack(string(debug.Stack()))
 		}
 	}()
@@ -440,7 +594,7 @@ func runParallelReplayAttempt[S any, M any](
 		res.sutPanic = pval
 		res.sutPanicDesc = "Config.NewSUT"
 		res.sutPanicStack = stack
-		return res
+		return
 	}
 	sutReady = true
 
@@ -449,7 +603,7 @@ func runParallelReplayAttempt[S any, M any](
 		res.modelPanic = pval
 		res.modelPanicWhere = "Config.NewModel"
 		res.modelPanicStack = stack
-		return res
+		return
 	}
 
 	if cfg.CheckInvariant != nil {
@@ -458,11 +612,11 @@ func runParallelReplayAttempt[S any, M any](
 			res.modelPanic = pval
 			res.modelPanicWhere = "CheckInvariant(init)"
 			res.modelPanicStack = stack
-			return res
+			return
 		}
 		if invErr != nil {
 			res.initInvErr = invErr
-			return res
+			return
 		}
 	}
 
@@ -472,19 +626,18 @@ func runParallelReplayAttempt[S any, M any](
 			res.modelPanic = pval
 			res.modelPanicWhere = ds.actDesc + ".Pre"
 			res.modelPanicStack = stack
-			return res
+			return
 		}
 		if !preOK {
 			continue
 		}
-		if stop := execPrefixStep(cfg, sut, &model, ds, &res); stop {
-			return res
+		if stop := execPrefixStep(cfg, sut, &model, ds, res); stop {
+			return
 		}
 	}
 
 	res.prefixModel = model
-	runWorkersAndCheck(cfg, sut, model, workerPlans, inSyncTest, &res)
-	return res
+	runWorkersAndCheck(cfg, attemptTimeout, sut, model, workerPlans, inSyncTest, activeState, res)
 }
 
 func execPrefixStep[S any, M any](
@@ -569,16 +722,76 @@ func (b *stepBarrier) wait(cancelCh <-chan struct{}) {
 	}
 }
 
+// workerRunState isolates all mutable worker state behind a mutex so that if AttemptTimeout
+// or a synctest bubble deadlock fires while workers are still active, snapshotting never
+// races with workers and late-waking workers cannot start additional Invoke calls.
+type workerRunState[M any] struct {
+	mu              sync.Mutex
+	cancelled       bool
+	completed       [][]linearize.Op[M]
+	inFlight        []*linearize.Op[M]
+	sutPanic        any
+	sutPanicDesc    string
+	sutPanicStack   string
+	modelPanic      any
+	modelPanicWhere string
+	modelPanicStack string
+	workerGoexit    bool
+}
+
+func copyWorkerSnapshot[M any](st *workerRunState[M], res *parallelAttempt[M]) (stuckWorkers []string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	workers := len(st.completed)
+	totalOps := 0
+	for w := range workers {
+		totalOps += len(st.completed[w])
+		if st.inFlight[w] != nil {
+			totalOps++
+		}
+	}
+	allOps := make([]linearize.Op[M], 0, totalOps)
+	for w := range workers {
+		for _, op := range st.completed[w] {
+			op.ID = len(allOps)
+			allOps = append(allOps, op)
+		}
+		if inf := st.inFlight[w]; inf != nil {
+			op := *inf
+			op.ID = len(allOps)
+			allOps = append(allOps, op)
+			stuckWorkers = append(stuckWorkers, fmt.Sprintf("W%d:%s", w, op.Desc))
+		}
+	}
+	res.ops = allOps
+	res.sutPanic = st.sutPanic
+	res.sutPanicDesc = st.sutPanicDesc
+	res.sutPanicStack = st.sutPanicStack
+	res.modelPanic = st.modelPanic
+	res.modelPanicWhere = st.modelPanicWhere
+	res.modelPanicStack = st.modelPanicStack
+	res.workerGoexit = st.workerGoexit
+	return stuckWorkers
+}
+
 func runWorkersAndCheck[S any, M any](
 	cfg ParallelConfig[S, M],
+	attemptTimeout time.Duration,
 	sut S,
 	prefixModel M,
 	workerPlans [][]drawnStep[S, M],
 	inSyncTest bool,
+	activeState **workerRunState[M],
 	res *parallelAttempt[M],
 ) {
 	workers := len(workerPlans)
-	workerOps := make([][]linearize.Op[M], workers)
+	st := &workerRunState[M]{
+		completed: make([][]linearize.Op[M], workers),
+		inFlight:  make([]*linearize.Op[M], workers),
+	}
+	if activeState != nil {
+		*activeState = st
+	}
 
 	// Build per-step barriers so fast concurrent operations align and actually overlap in time.
 	maxSteps := 0
@@ -603,11 +816,13 @@ func runWorkersAndCheck[S any, M any](
 	var (
 		seq        atomic.Int64
 		wg         sync.WaitGroup
-		mu         sync.Mutex
 		cancelOnce sync.Once
 		cancelCh   = make(chan struct{})
 	)
-	cancelBarriers := func() {
+	cancelAll := func() {
+		st.mu.Lock()
+		st.cancelled = true
+		st.mu.Unlock()
 		cancelOnce.Do(func() { close(cancelCh) })
 	}
 
@@ -618,34 +833,23 @@ func runWorkersAndCheck[S any, M any](
 		}
 		wg.Add(1)
 		go func(workerID int, steps []drawnStep[S, M]) {
-			localOps := make([]linearize.Op[M], 0, len(steps))
 			finished := false
-			inFlight := false
-			var (
-				inFlightSeq  int64
-				inFlightDesc string
-			)
 
-			// Top-level defer ALWAYS publishes completed ops, releases barriers, and catches
-			// unexpected worker runtime.Goexit() so no history is silently lost.
+			// Top-level defer ALWAYS releases barriers and catches unexpected worker
+			// runtime.Goexit() so no history is silently lost.
 			defer func() {
 				if !finished {
-					cancelBarriers()
-					if inFlight {
-						localOps = append(localOps, linearize.Op[M]{
-							Worker:     workerID,
-							CallSeq:    inFlightSeq,
-							Incomplete: true,
-							Desc:       inFlightDesc,
-						})
+					cancelAll()
+					st.mu.Lock()
+					if inf := st.inFlight[workerID]; inf != nil {
+						st.completed[workerID] = append(st.completed[workerID], *inf)
+						st.inFlight[workerID] = nil
 					}
-					mu.Lock()
-					if res.sutPanic == nil && res.modelPanic == nil {
-						res.workerGoexit = true
+					if st.sutPanic == nil && st.modelPanic == nil {
+						st.workerGoexit = true
 					}
-					mu.Unlock()
+					st.mu.Unlock()
 				}
-				workerOps[workerID] = localOps
 				wg.Done()
 			}()
 
@@ -654,91 +858,161 @@ func runWorkersAndCheck[S any, M any](
 					b.wait(cancelCh)
 				}
 
+				// Atomically check cancellation and register inFlight under st.mu so once
+				// AttemptTimeout or another worker aborts, ZERO additional Invoke calls start.
+				st.mu.Lock()
+				if st.cancelled {
+					st.mu.Unlock()
+					finished = true
+					return
+				}
 				callSeq := seq.Add(1)
-				inFlight = true
-				inFlightSeq = callSeq
-				inFlightDesc = ds.actDesc
+				st.inFlight[workerID] = &linearize.Op[M]{
+					Worker:     workerID,
+					CallSeq:    callSeq,
+					Incomplete: true,
+					Desc:       ds.actDesc,
+				}
+				st.mu.Unlock()
 
 				var obs Observation[M]
 				if pval, stack, ok := guardRecover(func() { obs = ds.act.Invoke(sut) }); ok {
-					inFlight = false
-					localOps = append(localOps, linearize.Op[M]{
+					cancelAll()
+					st.mu.Lock()
+					st.inFlight[workerID] = nil
+					st.completed[workerID] = append(st.completed[workerID], linearize.Op[M]{
 						Worker:     workerID,
 						CallSeq:    callSeq,
 						Incomplete: true,
 						Desc:       ds.actDesc,
 					})
-					cancelBarriers()
-					mu.Lock()
-					if res.sutPanic == nil {
-						res.sutPanic = pval
-						res.sutPanicDesc = ds.actDesc
-						res.sutPanicStack = stack
+					if st.sutPanic == nil {
+						st.sutPanic = pval
+						st.sutPanicDesc = ds.actDesc
+						st.sutPanicStack = stack
 					}
-					mu.Unlock()
+					st.mu.Unlock()
 					finished = true
 					return
 				}
 				retSeq := seq.Add(1)
-				inFlight = false
 
+				// Clear inFlight immediately after Invoke returns so slow Observation.String()
+				// formatting is never misclassified as an in-flight SUT deadlock.
+				st.mu.Lock()
+				st.inFlight[workerID] = nil
 				if obs == nil {
-					cancelBarriers()
-					mu.Lock()
-					if res.modelPanic == nil {
-						res.modelPanic = "nil Observation returned from Invoke"
-						res.modelPanicWhere = ds.actDesc + ".Invoke"
+					if st.modelPanic == nil {
+						st.modelPanic = "nil Observation returned from Invoke"
+						st.modelPanicWhere = ds.actDesc + ".Invoke"
 					}
-					mu.Unlock()
+					st.mu.Unlock()
+					cancelAll()
 					finished = true
 					return
 				}
+				st.mu.Unlock()
 
 				var obsDesc string
 				if pval, stack, ok := guardRecover(func() { obsDesc = obs.String() }); ok {
-					cancelBarriers()
-					mu.Lock()
-					if res.modelPanic == nil {
-						res.modelPanic = pval
-						res.modelPanicWhere = ds.actDesc + ".Observation.String"
-						res.modelPanicStack = stack
+					cancelAll()
+					st.mu.Lock()
+					if st.modelPanic == nil {
+						st.modelPanic = pval
+						st.modelPanicWhere = ds.actDesc + ".Observation.String"
+						st.modelPanicStack = stack
 					}
-					mu.Unlock()
+					st.mu.Unlock()
 					finished = true
 					return
 				}
 
-				localOps = append(localOps, linearize.Op[M]{
+				st.mu.Lock()
+				st.completed[workerID] = append(st.completed[workerID], linearize.Op[M]{
 					Worker:    workerID,
 					CallSeq:   callSeq,
 					ReturnSeq: retSeq,
 					Desc:      formatStep(ds.actDesc, obsDesc),
 					Step:      obs.Step,
 				})
+				st.mu.Unlock()
 			}
 			finished = true
 		}(w, plan)
 	}
 
-	wg.Wait()
-
-	totalOps := 0
-	for _, wo := range workerOps {
-		totalOps += len(wo)
-	}
-	allOps := make([]linearize.Op[M], 0, totalOps)
-	for _, wo := range workerOps {
-		for _, op := range wo {
-			op.ID = len(allOps)
-			allOps = append(allOps, op)
+	timedOut := false
+	if !inSyncTest && attemptTimeout > 0 {
+		doneCh := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(doneCh)
+		}()
+		timer := time.NewTimer(attemptTimeout)
+		select {
+		case <-doneCh:
+			timer.Stop()
+		case <-timer.C:
+			// Double-check doneCh in case both channels became ready simultaneously.
+			select {
+			case <-doneCh:
+			default:
+				timedOut = true
+				cancelAll()
+			}
 		}
+	} else {
+		wg.Wait()
 	}
-	res.ops = allOps
+
+	stuckWorkers := copyWorkerSnapshot(st, res)
+
+	if timedOut {
+		if len(stuckWorkers) > 0 {
+			res.workerTimeout = fmt.Sprintf("exceeded AttemptTimeout (%s); stuck in-flight: %s", attemptTimeout, strings.Join(stuckWorkers, ", "))
+		} else {
+			res.workerTimeout = fmt.Sprintf("exceeded AttemptTimeout (%s)", attemptTimeout)
+		}
+		return
+	}
 
 	if res.sutPanic != nil || res.modelPanic != nil || res.workerGoexit {
 		return
 	}
 
+	// Preferred quiescent final-state verification: capture snapshot ONCE before CloseSUT,
+	// producing a non-nil pure closure that never touches `sut` so linearize.Check can run
+	// outside synctest bubbles with real wall-clock LinearizeTimeout.
+	if cfg.FinalSnapshot != nil {
+		var fn func(M) error
+		if pval, stack, ok := guardRecover(func() { fn = cfg.FinalSnapshot(sut) }); ok {
+			res.modelPanic = pval
+			res.modelPanicWhere = "ParallelConfig.FinalSnapshot"
+			res.modelPanicStack = stack
+			return
+		}
+		if fn == nil {
+			res.modelPanic = "ParallelConfig.FinalSnapshot returned nil check function"
+			res.modelPanicWhere = "ParallelConfig.FinalSnapshot"
+			return
+		}
+		res.finalCheck = fn
+		if !inSyncTest {
+			res.linRes = linearize.Check(res.ops, linearize.Config[M]{
+				InitModel:  prefixModel,
+				CloneModel: cfg.CloneModel,
+				EqualModel: cfg.EqualModel,
+				HashModel:  cfg.HashModel,
+				MaxNodes:   cfg.MaxLinearizeNodes,
+				Timeout:    cfg.LinearizeTimeout,
+				FinalCheck: res.finalCheck,
+			})
+			res.linChecked = true
+		}
+		return
+	}
+
+	// Legacy live-SUT CheckInvariant path (must run before CloseSUT while sut is alive).
 	if cfg.CheckInvariant != nil || !inSyncTest {
 		linCfg := linearize.Config[M]{
 			InitModel:  prefixModel,
@@ -762,7 +1036,15 @@ func runWorkersAndCheck[S any, M any](
 }
 
 func isBubbleDeadlock(r any) bool {
-	return strings.Contains(fmt.Sprint(r), "deadlock")
+	if r == nil {
+		return false
+	}
+	typeName := fmt.Sprintf("%T", r)
+	if strings.Contains(typeName, "synctestDeadlockError") {
+		return true
+	}
+	msg := fmt.Sprint(r)
+	return strings.Contains(msg, "all goroutines in bubble") && strings.Contains(msg, "deadlock")
 }
 
 func guardRecover(fn func()) (panicVal any, trimmedStack string, panicked bool) {

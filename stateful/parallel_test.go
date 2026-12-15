@@ -3,6 +3,9 @@ package stateful_test
 import (
 	"fmt"
 	"maps"
+	"math"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -531,4 +534,385 @@ func (parGoexitAct) String() string { return "Goexit()" }
 func (parGoexitAct) Invoke(struct{}) stateful.Observation[int] {
 	runtime.Goexit()
 	return nil
+}
+
+type blockSUT struct {
+	stopOnce     sync.Once
+	stopCh       chan struct{}
+	closed       atomic.Bool
+	afterCloseOp atomic.Int64
+}
+
+func newBlockSUT() *blockSUT { return &blockSUT{stopCh: make(chan struct{})} }
+func (b *blockSUT) Close() {
+	b.closed.Store(true)
+	b.stopOnce.Do(func() { close(b.stopCh) })
+}
+
+type blockAct struct{ stateful.AlwaysPre[int] }
+
+func (blockAct) String() string { return "Deadlock()" }
+func (blockAct) Invoke(s *blockSUT) stateful.Observation[int] {
+	if s.closed.Load() {
+		s.afterCloseOp.Add(1)
+		return stateful.Observe("Deadlock() -> after_close", func(m *int) error { return nil })
+	}
+	<-s.stopCh
+	return stateful.Observe("Deadlock() -> unblocked", func(m *int) error { return nil })
+}
+
+type mutexLeakSUT struct {
+	mu sync.Mutex
+}
+
+func (s *mutexLeakSUT) Leak() {
+	s.mu.Lock()
+	// Intentionally never unlocks -> next Lock or CloseSUT deadlocks!
+}
+
+func (s *mutexLeakSUT) Close() {
+	s.mu.Lock()
+	s.mu.Unlock()
+}
+
+type mutexLeakAct struct{ stateful.AlwaysPre[int] }
+
+func (mutexLeakAct) String() string { return "LeakLock()" }
+func (mutexLeakAct) Invoke(s *mutexLeakSUT) stateful.Observation[int] {
+	s.Leak()
+	return stateful.Observe("LeakLock()", func(m *int) error { return nil })
+}
+
+type chanBlockAct struct{ stateful.AlwaysPre[int] }
+
+func (chanBlockAct) String() string { return "ChanWait()" }
+func (chanBlockAct) Invoke(ch chan struct{}) stateful.Observation[int] {
+	<-ch
+	return stateful.Observe("ChanWait()", func(m *int) error { return nil })
+}
+
+type regSUT struct {
+	mu  sync.Mutex
+	val int
+}
+
+func (r *regSUT) Write(v int) {
+	r.mu.Lock()
+	r.val = v
+	r.mu.Unlock()
+}
+
+func (r *regSUT) Read() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.val
+}
+
+type regWriteAct struct {
+	stateful.AlwaysPre[int]
+	v int
+}
+
+func (a regWriteAct) String() string { return fmt.Sprintf("Write(%d)", a.v) }
+func (a regWriteAct) Invoke(r *regSUT) stateful.Observation[int] {
+	r.Write(a.v)
+	return stateful.Observe(a.String(), func(m *int) error {
+		*m = a.v
+		return nil
+	})
+}
+
+// TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics verifies Item 3 enhancements:
+//  1. Non-synctest AttemptTimeout watchdog catches hung workers without hanging `go test`,
+//     reports `stateful:parallel:deadlock` + stuck in-flight op timeline, and is -race clean.
+//  2. FinalSnapshot is called ONCE per attempt at quiescence (not per DFS leaf), works inside
+//     UseSyncTest bubbles while deferring linearize.Check outside the bubble, and catches panics.
+//  3. MaxUnknownRatio validation & diagnostic path.
+func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
+	t.Run("non_synctest_deadlock_watchdog", func(t *testing.T) {
+		var afterCloseTotal atomic.Int64
+		start := time.Now()
+		cfg := stateful.ParallelConfig[*blockSUT, int]{
+			Config: stateful.Config[*blockSUT, int]{
+				NewSUT: newBlockSUT,
+				CloseSUT: func(s *blockSUT) {
+					s.Close()
+					time.Sleep(5 * time.Millisecond)
+					afterCloseTotal.Add(s.afterCloseOp.Load())
+				},
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*blockSUT, int]{
+					stateful.StaticSpec[*blockSUT, int]("Deadlock", 1, gen.Const(blockAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 3,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   40 * time.Millisecond,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg),
+			homun.WithChecks(20), homun.WithMaxShrinks(5), homun.WithSeed(1))
+		elapsed := time.Since(start)
+		if res.Passed {
+			t.Fatalf("expected AttemptTimeout watchdog to catch deadlocked worker")
+		}
+		if !strings.Contains(res.FailureSig, "stateful:parallel:deadlock") {
+			t.Fatalf("expected FailureSig containing stateful:parallel:deadlock, got %q (report:\n%s)", res.FailureSig, res.FailureReport)
+		}
+		if !strings.Contains(res.FailureReport, "Deadlock()") || !strings.Contains(res.FailureReport, "AttemptTimeout") {
+			t.Fatalf("expected stuck in-flight op & AttemptTimeout in report, got:\n%s", res.FailureReport)
+		}
+		if afterCloseTotal.Load() != 0 {
+			t.Fatalf("expected ZERO Invoke calls after timeout/CloseSUT, got %d", afterCloseTotal.Load())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("watchdog took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("close_sut_blocks_on_leaked_mutex", func(t *testing.T) {
+		start := time.Now()
+		cfg := stateful.ParallelConfig[*mutexLeakSUT, int]{
+			Config: stateful.Config[*mutexLeakSUT, int]{
+				NewSUT:   func() *mutexLeakSUT { return &mutexLeakSUT{} },
+				CloseSUT: func(s *mutexLeakSUT) { s.Close() }, // blocks on leaked mutex!
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*mutexLeakSUT, int]{
+					stateful.StaticSpec[*mutexLeakSUT, int]("LeakLock", 1, gen.Const(mutexLeakAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   40 * time.Millisecond,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg),
+			homun.WithChecks(20), homun.WithMaxShrinks(2), homun.WithSeed(1))
+		elapsed := time.Since(start)
+		if res.Passed || !strings.Contains(res.FailureSig, "stateful:parallel:deadlock") {
+			t.Fatalf("expected deadlock failure when CloseSUT also blocks, passed=%v sig=%q report=%s",
+				res.Passed, res.FailureSig, res.FailureReport)
+		}
+		if !strings.Contains(res.FailureReport, "CloseSUT") || !strings.Contains(res.FailureReport, "blocked") {
+			t.Fatalf("expected CloseSUT blocked note in report, got:\n%s", res.FailureReport)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("blocked CloseSUT hung too long: %v", elapsed)
+		}
+	})
+
+	t.Run("synctest_channel_deadlock_classified_with_timeline", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[chan struct{}, int]{
+			Config: stateful.Config[chan struct{}, int]{
+				NewSUT:   func() chan struct{} { return make(chan struct{}) },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[chan struct{}, int]{
+					stateful.StaticSpec[chan struct{}, int]("ChanWait", 1, gen.Const(chanBlockAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			CloneModel:       func(m int) int { return m },
+			UseSyncTest:      true,
+		}
+		res := homun.Run(t.Name(), stateful.ParallelPropertyWithT(t, cfg),
+			homun.WithChecks(20), homun.WithMaxShrinks(2), homun.WithSeed(1))
+		if res.Passed || !strings.Contains(res.FailureSig, "stateful:parallel:deadlock") {
+			t.Fatalf("expected synctest bubble deadlock classification, passed=%v sig=%q report:\n%s",
+				res.Passed, res.FailureSig, res.FailureReport)
+		}
+		if !strings.Contains(res.FailureReport, "ChanWait()") {
+			t.Fatalf("expected in-flight ChanWait() timeline in synctest deadlock report, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("final_snapshot_once_per_attempt_with_synctest", func(t *testing.T) {
+		var snapshotCalls atomic.Int64
+		var attempts atomic.Int64
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT: func() *regSUT {
+					attempts.Add(1)
+					return &regSUT{}
+				},
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 3).Map(func(v int) regWriteAct {
+						return regWriteAct{v: v}
+					})),
+				},
+			},
+			Workers:          3,
+			MaxPrefixSteps:   1,
+			MaxParallelSteps: 3,
+			ParallelRetries:  3,
+			CloneModel:       func(m int) int { return m },
+			EqualModel:       func(a, b int) bool { return a == b },
+			HashModel:        func(m int) uint64 { return uint64(m) },
+			UseSyncTest:      true,
+			FinalSnapshot: func(sut *regSUT) func(int) error {
+				snapshotCalls.Add(1)
+				// Capture final register value ONCE at quiescence; returned closure never touches sut!
+				snapVal := sut.Read()
+				return func(finalM int) error {
+					if finalM != snapVal {
+						return fmt.Errorf("final register=%d != model=%d", snapVal, finalM)
+					}
+					return nil
+				}
+			},
+		}
+		stateful.RunParallel(t, cfg, homun.WithChecks(15), homun.WithSeed(7))
+		if snapshotCalls.Load() != attempts.Load() {
+			t.Fatalf("FinalSnapshot must be called exactly once per attempt: snapshots=%d attempts=%d",
+				snapshotCalls.Load(), attempts.Load())
+		}
+	})
+
+	t.Run("final_snapshot_failure_preserves_reason_and_catches_panic", func(t *testing.T) {
+		// 1. Failing FinalSnapshot preserves its error reason in NonLinearizable report.
+		failCfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			CloneModel:       func(m int) int { return m },
+			EqualModel:       func(a, b int) bool { return a == b },
+			UseSyncTest:      true,
+			FinalSnapshot: func(sut *regSUT) func(int) error {
+				return func(finalM int) error {
+					if finalM == 1 {
+						return fmt.Errorf("custom snapshot mismatch: got %d", finalM)
+					}
+					return nil
+				}
+			},
+		}
+		res := homun.Run(t.Name()+"/fail", stateful.ParallelPropertyWithT(t, failCfg),
+			homun.WithChecks(20), homun.WithMaxShrinks(10), homun.WithSeed(2))
+		if res.Passed || !strings.Contains(res.FailureReport, "custom snapshot mismatch") {
+			t.Fatalf("expected FinalSnapshot error in report, passed=%v report=%s", res.Passed, res.FailureReport)
+		}
+
+		// 2. Panic inside FinalSnapshot inside UseSyncTest bubble is caught as model_panic.
+		panicCfg := failCfg
+		panicCfg.FinalSnapshot = func(sut *regSUT) func(int) error {
+			panic("snapshot boom")
+		}
+		res2 := homun.Run(t.Name()+"/panic", stateful.ParallelPropertyWithT(t, panicCfg),
+			homun.WithChecks(5), homun.WithMaxShrinks(2), homun.WithSeed(2))
+		if res2.Passed || !strings.Contains(res2.FailureSig, "stateful:parallel:model_panic") || !strings.Contains(res2.FailureReport, "snapshot boom") {
+			t.Fatalf("expected model_panic from FinalSnapshot, got passed=%v sig=%q report=%s",
+				res2.Passed, res2.FailureSig, res2.FailureReport)
+		}
+
+		// 3. FinalSnapshot returning nil closure is rejected as model_panic (never silently skipped).
+		nilCfg := failCfg
+		nilCfg.FinalSnapshot = func(sut *regSUT) func(int) error { return nil }
+		res3 := homun.Run(t.Name()+"/nil", stateful.ParallelPropertyWithT(t, nilCfg),
+			homun.WithChecks(5), homun.WithMaxShrinks(2), homun.WithSeed(2))
+		if res3.Passed || !strings.Contains(res3.FailureSig, "stateful:parallel:model_panic") {
+			t.Fatalf("expected model_panic for nil FinalSnapshot closure, got passed=%v sig=%q report=%s",
+				res3.Passed, res3.FailureSig, res3.FailureReport)
+		}
+
+		// 4. CloseSUT runs BEFORE returned FinalSnapshot closure executes outside synctest bubble,
+		//    and a panic inside the returned closure is classified as model_panic.
+		var closedBeforeClosure atomic.Bool
+		var sutClosed atomic.Bool
+		orderCfg := failCfg
+		orderCfg.CloseSUT = func(_ *regSUT) { sutClosed.Store(true) }
+		orderCfg.FinalSnapshot = func(_ *regSUT) func(int) error {
+			return func(int) error {
+				if sutClosed.Load() {
+					closedBeforeClosure.Store(true)
+				}
+				panic("closure boom")
+			}
+		}
+		res4 := homun.Run(t.Name()+"/closure_panic", stateful.ParallelPropertyWithT(t, orderCfg),
+			homun.WithChecks(5), homun.WithMaxShrinks(2), homun.WithSeed(2))
+		if res4.Passed || !strings.Contains(res4.FailureSig, "stateful:parallel:model_panic") || !strings.Contains(res4.FailureReport, "closure boom") {
+			t.Fatalf("expected model_panic from FinalSnapshot closure, got passed=%v sig=%q report=%s",
+				res4.Passed, res4.FailureSig, res4.FailureReport)
+		}
+		if !closedBeforeClosure.Load() {
+			t.Fatalf("expected CloseSUT to finish before FinalSnapshot closure ran outside synctest bubble")
+		}
+	})
+
+	t.Run("max_unknown_ratio_nan_and_enforcement", func(t *testing.T) {
+		// NaN MaxUnknownRatio must panic immediately on validation.
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected panic for MaxUnknownRatio=NaN")
+				}
+			}()
+			stateful.ParallelProperty(stateful.ParallelConfig[*regSUT, int]{
+				Config: stateful.Config[*regSUT, int]{
+					NewSUT:   func() *regSUT { return &regSUT{} },
+					NewModel: func() int { return 0 },
+					Actions: []stateful.ActionSpec[*regSUT, int]{
+						stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
+					},
+				},
+				CloneModel:      func(m int) int { return m },
+				MaxUnknownRatio: math.NaN(),
+			})
+		}()
+
+		// Subprocess verifies RunParallel fails with clear message when MaxUnknownRatio is exceeded.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMaxUnknownRatioSubprocessHelper$")
+		cmd.Env = append(os.Environ(), "HOMUN_TEST_MAX_UNKNOWN_SUBPROC=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected RunParallel subprocess to fail on MaxUnknownRatio, output:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "exceeded MaxUnknownRatio") {
+			t.Fatalf("expected 'exceeded MaxUnknownRatio' in output, got:\n%s", string(out))
+		}
+	})
+}
+
+func TestMaxUnknownRatioSubprocessHelper(t *testing.T) {
+	if os.Getenv("HOMUN_TEST_MAX_UNKNOWN_SUBPROC") != "1" {
+		t.Skip("subprocess helper")
+	}
+	cfg := stateful.ParallelConfig[*regSUT, int]{
+		Config: stateful.Config[*regSUT, int]{
+			NewSUT:   func() *regSUT { return &regSUT{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*regSUT, int]{
+				stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 2).Map(func(v int) regWriteAct {
+					return regWriteAct{v: v}
+				})),
+			},
+		},
+		Workers:           3,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  4,
+		ParallelRetries:   2,
+		MaxLinearizeNodes: 2,
+		MaxUnknownRatio:   0.05,
+		CloneModel:        func(m int) int { return m },
+	}
+	stateful.RunParallel(t, cfg, homun.WithChecks(20), homun.WithMaxDiscards(200), homun.WithSeed(1))
 }
