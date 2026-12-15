@@ -162,16 +162,29 @@ func (t *T) FailureID(id string) {
 
 // Helper marks the calling function as a test helper so failure location attribution skips it.
 func (t *T) Helper() {
-	t.helper(2)
+	t.registerHelper()
 }
 
-func (t *T) helper(skip int) {
-	var pcs [1]uintptr
-	if runtime.Callers(skip+1, pcs[:]) == 1 {
-		if fn := runtime.FuncForPC(pcs[0]); fn != nil {
+// registerHelper uses runtime.CallersFrames (not runtime.FuncForPC) so compiler-inlined
+// helper functions and inlined (*T).Helper calls are resolved to their true logical frame
+// consistently across OS/arch and build flags.
+func (t *T) registerHelper() {
+	var pcs [8]uintptr
+	n := runtime.Callers(1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if fr.Function != "" &&
+			!strings.HasSuffix(fr.Function, ".(*T).Helper") &&
+			!strings.HasSuffix(fr.Function, ".(*T).registerHelper") &&
+			!strings.HasSuffix(fr.Function, ".(*tbAdapter).Helper") {
 			t.mu.Lock()
-			t.helpers[fn.Name()] = struct{}{}
+			t.helpers[fr.Function] = struct{}{}
 			t.mu.Unlock()
+			return
+		}
+		if !more {
+			break
 		}
 	}
 }
@@ -210,8 +223,8 @@ func (t *T) Logf(format string, args ...any) {
 	t.mu.Unlock()
 }
 
-func (t *T) markFailed(skip int, msg string) {
-	loc := t.captureUserLocation(skip + 1)
+func (t *T) markFailed(msg string) {
+	loc := t.captureUserLocation()
 	t.mu.Lock()
 	if msg != "" {
 		t.failMsgs = append(t.failMsgs, msg)
@@ -227,7 +240,7 @@ func (t *T) markFailed(skip int, msg string) {
 
 // Fail marks the iteration as failed while continuing execution.
 func (t *T) Fail() {
-	t.markFailed(1, "")
+	t.markFailed("")
 }
 
 // Failed reports whether the iteration has failed.
@@ -239,33 +252,33 @@ func (t *T) Failed() bool {
 
 // FailNow marks the iteration as failed and stops its execution immediately.
 func (t *T) FailNow() {
-	t.markFailed(1, "")
+	t.markFailed("")
 	panic(tape.FailNowSignal{})
 }
 
 // Error is equivalent to Log followed by Fail.
 func (t *T) Error(args ...any) {
 	msg := strings.TrimRight(fmt.Sprintln(args...), "\n")
-	t.markFailed(1, msg)
+	t.markFailed(msg)
 }
 
 // Errorf is equivalent to Logf followed by Fail.
 func (t *T) Errorf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	t.markFailed(1, msg)
+	t.markFailed(msg)
 }
 
 // Fatal is equivalent to Log followed by FailNow.
 func (t *T) Fatal(args ...any) {
 	msg := strings.TrimRight(fmt.Sprintln(args...), "\n")
-	t.markFailed(1, msg)
+	t.markFailed(msg)
 	panic(tape.FailNowSignal{})
 }
 
 // Fatalf is equivalent to Logf followed by FailNow.
 func (t *T) Fatalf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	t.markFailed(1, msg)
+	t.markFailed(msg)
 	panic(tape.FailNowSignal{})
 }
 
@@ -385,7 +398,7 @@ func (t *T) runCleanups() cleanupOutcome {
 						out.panicked = true
 						out.panicVal = r
 						out.panicType = fmt.Sprintf("%T", r)
-						out.panicLoc = t.captureUserLocation(3)
+						out.panicLoc = t.captureUserLocation()
 					}
 				}
 			}()
@@ -418,10 +431,10 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 	return labels, covers
 }
 
-// captureUserLocation finds the first non-homun, non-helper stack frame file:line.
-func (t *T) captureUserLocation(skip int) string {
+// captureUserLocation finds the first non-homun, non-helper logical stack frame file:line.
+func (t *T) captureUserLocation() string {
 	var pcs [32]uintptr
-	n := runtime.Callers(skip+1, pcs[:])
+	n := runtime.Callers(1, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		fr, more := frames.Next()
@@ -491,7 +504,7 @@ func (a *tbAdapter) FailNow()                        { a.h.FailNow() }
 func (a *tbAdapter) Failed() bool                    { return a.h.Failed() }
 func (a *tbAdapter) Fatal(args ...any)               { a.h.Fatal(args...) }
 func (a *tbAdapter) Fatalf(format string, a2 ...any) { a.h.Fatalf(format, a2...) }
-func (a *tbAdapter) Helper()                         { a.h.helper(2) }
+func (a *tbAdapter) Helper()                         { a.h.registerHelper() }
 func (a *tbAdapter) Log(args ...any)                 { a.h.Log(args...) }
 func (a *tbAdapter) Logf(format string, a2 ...any)   { a.h.Logf(format, a2...) }
 func (a *tbAdapter) Name() string                    { return a.h.Name() }

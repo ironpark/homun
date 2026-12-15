@@ -420,7 +420,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 				res.sig = tape.FailureSig{
 					ID:        failID,
 					Kind:      tape.FailurePanic,
-					Location:  h.captureUserLocation(3),
+					Location:  h.captureUserLocation(),
 					PanicType: fmt.Sprintf("%T", r),
 				}
 				res.payload.panicVal = r
