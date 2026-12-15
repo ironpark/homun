@@ -266,7 +266,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune (or preview) confirmed schema-stale corpus entries during `go test` (ignored when `CI=true`; use `homun.WithPropID` in multi-`Check` tests) |
-| `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any committed `testdata/homun/` entry is corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
+| `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any entry in an executed property's `testdata/homun/` directory is unverifiable, corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
 | `HOMUN_NO_TARGET=1` | Disable targeted hill-climbing (`t.Target`/`t.TargetNamed`) while keeping score validation and passive `Result.TargetBest` recording |

@@ -271,25 +271,34 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 
 	type pruneItem struct {
 		path      string
+		rel       string
+		origInfo  os.FileInfo
 		reason    string
 		rawBytes  []byte
 		keepPath  string // non-empty for duplicate removals
+		keepRel   string
+		keepInfo  os.FileInfo
 		keepBytes []byte
 	}
 	var toPrune []pruneItem
 	var warnings int
 	seenByDir := make(map[string]map[string]struct {
 		path  string
+		rel   string
+		info  os.FileInfo
 		bytes []byte
 	})
 
 	for _, path := range files {
 		rel, _ := filepath.Rel(absRoot, path)
+		origInfo, _ := os.Lstat(path)
 		tok := inspectCorpusFile(path)
 		switch tok.Status {
 		case statusCorruptV1:
 			toPrune = append(toPrune, pruneItem{
 				path:     path,
+				rel:      rel,
+				origInfo: origInfo,
 				reason:   fmt.Sprintf("corrupt v1: %s", tok.Reason),
 				rawBytes: tok.RawBytes,
 			})
@@ -298,23 +307,31 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 			if seenByDir[parent] == nil {
 				seenByDir[parent] = make(map[string]struct {
 					path  string
+					rel   string
+					info  os.FileInfo
 					bytes []byte
 				})
 			}
 			if prev, dup := seenByDir[parent][tok.Canonical]; dup {
 				toPrune = append(toPrune, pruneItem{
 					path:      path,
+					rel:       rel,
+					origInfo:  origInfo,
 					reason:    fmt.Sprintf("duplicate of %s", filepath.Base(prev.path)),
 					rawBytes:  tok.RawBytes,
 					keepPath:  prev.path,
+					keepRel:   prev.rel,
+					keepInfo:  prev.info,
 					keepBytes: prev.bytes,
 				})
 				continue
 			}
 			seenByDir[parent][tok.Canonical] = struct {
 				path  string
+				rel   string
+				info  os.FileInfo
 				bytes []byte
-			}{path: path, bytes: tok.RawBytes}
+			}{path: path, rel: rel, info: origInfo, bytes: tok.RawBytes}
 		default:
 			// Preserve unknown versions, non-v1 foreign files, oversized/unreadable files.
 			warnings++
@@ -322,30 +339,50 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 		}
 	}
 
+	var corpusRoot *os.Root
+	if !*dryRun && len(toPrune) > 0 {
+		var rErr error
+		corpusRoot, rErr = os.OpenRoot(absRoot)
+		if rErr != nil {
+			return fmt.Errorf("homun corpus prune: open root %s: %w", absRoot, rErr)
+		}
+		defer corpusRoot.Close()
+	}
+
 	// Track only direct parent directories of files actually targeted for pruning.
 	prunedCountByDir := make(map[string]int)
 	for _, item := range toPrune {
-		rel, _ := filepath.Rel(absRoot, item.path)
+		rel := item.rel
 		parent := filepath.Dir(item.path)
 		if *dryRun {
 			fmt.Fprintf(stdout, "[dry-run] prune %s (%s)\n", rel, item.reason)
 			prunedCountByDir[parent]++
 			continue
 		}
-		// Re-verify target file content (and kept original for duplicates) immediately before removal.
-		cur, err := os.ReadFile(item.path)
+		// Confine verification and deletion inside os.Root(absRoot) and re-check file identity + bytes.
+		fi, err := corpusRoot.Lstat(rel)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || (item.origInfo != nil && !os.SameFile(item.origInfo, fi)) {
+			fmt.Fprintf(stdout, "warning: skipping %s (identity or type changed during prune)\n", rel)
+			continue
+		}
+		cur, err := corpusRoot.ReadFile(rel)
 		if err != nil || !bytes.Equal(cur, item.rawBytes) {
 			fmt.Fprintf(stdout, "warning: skipping %s (changed during prune)\n", rel)
 			continue
 		}
-		if item.keepPath != "" {
-			keepCur, err := os.ReadFile(item.keepPath)
+		if item.keepRel != "" {
+			kfi, err := corpusRoot.Lstat(item.keepRel)
+			if err != nil || kfi.Mode()&os.ModeSymlink != 0 || !kfi.Mode().IsRegular() || (item.keepInfo != nil && !os.SameFile(item.keepInfo, kfi)) {
+				fmt.Fprintf(stdout, "warning: skipping %s (kept original %s identity changed)\n", rel, filepath.Base(item.keepPath))
+				continue
+			}
+			keepCur, err := corpusRoot.ReadFile(item.keepRel)
 			if err != nil || !bytes.Equal(keepCur, item.keepBytes) {
 				fmt.Fprintf(stdout, "warning: skipping %s (kept original %s changed)\n", rel, filepath.Base(item.keepPath))
 				continue
 			}
 		}
-		if err := os.Remove(item.path); err != nil {
+		if err := corpusRoot.Remove(rel); err != nil {
 			return fmt.Errorf("homun corpus prune: remove %s: %w", item.path, err)
 		}
 		fmt.Fprintf(stdout, "pruned %s (%s)\n", rel, item.reason)
@@ -361,19 +398,28 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 	}
 	slices.Sort(candidateDirs)
 	for _, dir := range candidateDirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
 		relDir, _ := filepath.Rel(absRoot, dir)
 		if *dryRun {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
 			if len(entries) == prunedCountByDir[dir] {
 				fmt.Fprintf(stdout, "[dry-run] rmdir %s (empty after prune)\n", relDir)
 			}
 			continue
 		}
-		if len(entries) == 0 {
-			if err := os.Remove(dir); err == nil {
+		if corpusRoot != nil {
+			df, err := corpusRoot.Open(relDir)
+			if err != nil {
+				continue
+			}
+			entries, rErr := df.ReadDir(1)
+			_ = df.Close()
+			if !errors.Is(rErr, io.EOF) || len(entries) > 0 {
+				continue
+			}
+			if err := corpusRoot.Remove(relDir); err == nil {
 				fmt.Fprintf(stdout, "rmdir %s (empty after prune)\n", relDir)
 			}
 		}

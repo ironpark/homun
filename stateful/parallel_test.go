@@ -1186,6 +1186,111 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 			t.Fatalf("expected CloseSUT to be skipped when workers did not join, got %d calls", closeCount.Load())
 		}
 	})
+
+	t.Run("timeout_without_abort_skips_close_no_overlap", func(t *testing.T) {
+		// Regression (Astra M5): even when AbortSUT is nil, CloseSUT must NOT overlap with
+		// still-running stuck workers; if workers do not exit within grace, CloseSUT is skipped.
+		var closeOverlap atomic.Int32
+		var closeCalled atomic.Int32
+		var leakChs []chan struct{}
+		var leakMu sync.Mutex
+		defer func() {
+			leakMu.Lock()
+			for _, ch := range leakChs {
+				close(ch)
+			}
+			leakMu.Unlock()
+		}()
+
+		cfg := stateful.ParallelConfig[*abortableSUT, int]{
+			NewSUT: func() *abortableSUT {
+				ch := make(chan struct{})
+				leakMu.Lock()
+				leakChs = append(leakChs, ch)
+				leakMu.Unlock()
+				return &abortableSUT{abortCh: ch}
+			},
+			CloseSUT: func(s *abortableSUT) {
+				closeCalled.Add(1)
+				if s.inWorker.Load() > 0 {
+					closeOverlap.Add(1)
+				}
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*abortableSUT, int]{
+				{
+					Name:   "Block",
+					Weight: 1,
+					Gen: func(int) homun.Gen[stateful.Action[*abortableSUT, int]] {
+						return gen.Const[stateful.Action[*abortableSUT, int]](abortBlockAct{})
+					},
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   30 * time.Millisecond,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run("timeout_no_abort_skip_close", stateful.ParallelProperty(cfg), homun.WithChecks(5), homun.WithMaxShrinks(1), homun.WithSeed(1))
+		if res.Passed || !strings.Contains(res.FailureReport, "CloseSUT skipped") {
+			t.Fatalf("expected 'CloseSUT skipped' when AbortSUT is nil and workers stay stuck, got:\n%s", res.FailureReport)
+		}
+		if closeOverlap.Load() != 0 || closeCalled.Load() != 0 {
+			t.Fatalf("expected CloseSUT skipped without overlap, got closeCalled=%d closeOverlap=%d", closeCalled.Load(), closeOverlap.Load())
+		}
+	})
+
+	t.Run("blocking_abort_sut_bounded_by_grace_timeout", func(t *testing.T) {
+		// Regression (Astra M5): a blocking AbortSUT itself must be bounded by the grace timer
+		// and never hang RunParallel indefinitely.
+		var closeCalled atomic.Int32
+		unblockAll := make(chan struct{})
+		defer close(unblockAll)
+
+		start := time.Now()
+		cfg := stateful.ParallelConfig[*abortableSUT, int]{
+			NewSUT: func() *abortableSUT {
+				return &abortableSUT{abortCh: unblockAll}
+			},
+			CloseSUT: func(*abortableSUT) {
+				closeCalled.Add(1)
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*abortableSUT, int]{
+				{
+					Name:   "Block",
+					Weight: 1,
+					Gen: func(int) homun.Gen[stateful.Action[*abortableSUT, int]] {
+						return gen.Const[stateful.Action[*abortableSUT, int]](abortBlockAct{})
+					},
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   30 * time.Millisecond,
+			AbortSUT: func(*abortableSUT) {
+				<-unblockAll // intentionally blocks until test ends
+			},
+			CloneModel: func(m int) int { return m },
+		}
+		res := homun.Run("blocking_abort_bounded", stateful.ParallelProperty(cfg), homun.WithChecks(5), homun.WithMaxShrinks(1), homun.WithSeed(1))
+		elapsed := time.Since(start)
+		if res.Passed || !strings.Contains(res.FailureReport, "CloseSUT skipped") {
+			t.Fatalf("expected bounded deadlock failure skipping CloseSUT, got:\n%s", res.FailureReport)
+		}
+		if closeCalled.Load() != 0 {
+			t.Fatalf("expected CloseSUT skipped when AbortSUT blocked, got %d calls", closeCalled.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("blocking AbortSUT hung too long: %v", elapsed)
+		}
+	})
 }
 
 type abortableSUT struct {

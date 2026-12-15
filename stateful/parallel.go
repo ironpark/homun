@@ -476,6 +476,8 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 			if res.abortIncomplete {
 				closeSuffix += "\nAbortSUT did not unblock stuck workers within grace timeout; CloseSUT skipped to avoid race"
+			} else if res.skipClose {
+				closeSuffix += "\nCloseSUT skipped because stuck workers did not exit within grace timeout (provide ParallelConfig.AbortSUT to unblock stuck workers)"
 			}
 			if res.closePanic != nil {
 				closeSuffix += fmt.Sprintf("\nCloseSUT panic: %v", res.closePanic)
@@ -1047,24 +1049,55 @@ func runWorkersAndCheck[S any, M any](
 		} else {
 			res.workerTimeout = fmt.Sprintf("exceeded AttemptTimeout (%s)", attemptTimeout)
 		}
-		// If the caller supplied a concurrency-safe AbortSUT hook, invoke it to unblock stuck
-		// workers and wait briefly for them to join before CloseSUT runs (skipping CloseSUT if
-		// workers still refuse to exit so CloseSUT never races with active workers).
-		if cfg.AbortSUT != nil && doneCh != nil {
-			if pval, _, ok := guardRecover(func() { cfg.AbortSUT(sut) }); ok {
-				res.abortPanic = pval
-			}
-			grace := attemptTimeout
-			if grace > maxCloseGraceTimeout {
-				grace = maxCloseGraceTimeout
-			}
+		// Always wait briefly for stuck workers to exit before CloseSUT runs (invoking optional
+		// AbortSUT concurrently inside the same grace window so a blocking AbortSUT cannot hang
+		// forever). If either workers or AbortSUT fail to finish within grace, skip CloseSUT so
+		// resource teardown never races with active worker Invoke calls.
+		grace := attemptTimeout
+		if grace > maxCloseGraceTimeout {
+			grace = maxCloseGraceTimeout
+		}
+		var abortDone chan any
+		if cfg.AbortSUT != nil {
+			abortDone = make(chan any, 1)
+			go func() {
+				if pval, _, ok := guardRecover(func() { cfg.AbortSUT(sut) }); ok {
+					abortDone <- pval
+					return
+				}
+				abortDone <- nil
+			}()
+		}
+		if doneCh != nil {
 			joinTimer := time.NewTimer(grace)
-			select {
-			case <-doneCh:
-				joinTimer.Stop()
-			case <-joinTimer.C:
-				res.abortIncomplete = true
-				res.skipClose = true
+			defer joinTimer.Stop()
+
+			workersJoined := false
+			abortFinished := abortDone == nil
+			for !workersJoined || !abortFinished {
+				var waitWorkers <-chan struct{}
+				if !workersJoined {
+					waitWorkers = doneCh
+				}
+				var waitAbort <-chan any
+				if !abortFinished {
+					waitAbort = abortDone
+				}
+				select {
+				case <-waitWorkers:
+					workersJoined = true
+				case pval := <-waitAbort:
+					abortFinished = true
+					if pval != nil {
+						res.abortPanic = pval
+					}
+				case <-joinTimer.C:
+					if cfg.AbortSUT != nil {
+						res.abortIncomplete = true
+					}
+					res.skipClose = true
+					return
+				}
 			}
 		}
 		return

@@ -84,7 +84,7 @@ func TestTargetEngineFlatScoreGuard(t *testing.T) {
 		})
 	}
 	for p := 20; p < 100; p++ {
-		if te.shouldMutate(p, false, 0) {
+		if te.shouldMutate(p, 100-p, false, 0) {
 			t.Fatalf("shouldMutate returned true at pass %d for flat score (best==min==0)", p)
 		}
 	}
@@ -97,7 +97,7 @@ func TestTargetEngineFlatScoreGuard(t *testing.T) {
 	})
 	sawMutate := false
 	for p := 20; p < 60; p++ {
-		if te.shouldMutate(p, false, 0) {
+		if te.shouldMutate(p, 100-p, false, 0) {
 			sawMutate = true
 			break
 		}

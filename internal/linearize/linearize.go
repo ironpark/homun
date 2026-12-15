@@ -212,9 +212,23 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 
 	// Precompute real-time precedence bitsets: preds[j] contains every COMPLETED op i with
 	// ReturnSeq(i) < CallSeq(j). Incomplete ops have no return barrier and never precede other ops.
+	// Guard both memory (<= 32 MiB) and deadline so huge histories return Unknown cleanly.
+	const maxPrecedenceBytes = 32 << 20
 	words := (n + 63) / 64
+	if int64(n)*int64(words)*8 > maxPrecedenceBytes {
+		return Result[M]{
+			Verdict: Unknown,
+			Reason:  fmt.Sprintf("history too large for precedence matrix (%d ops exceeds memory cap)", n),
+		}
+	}
 	preds := make([][]uint64, n)
 	for j := range n {
+		if isTimedOut() {
+			return Result[M]{
+				Verdict: Unknown,
+				Reason:  fmt.Sprintf("linearizability check timed out during precedence matrix construction (%s)", timeout),
+			}
+		}
 		p := make([]uint64, words)
 		for i := range n {
 			if i != j && !ops[i].Incomplete && ops[i].ReturnSeq < ops[j].CallSeq {

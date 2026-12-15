@@ -2,6 +2,7 @@ package homun
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -346,16 +347,70 @@ func appendPruneReport(reportPath, line string) {
 
 // saveCorpusEntry atomically writes a permanent regression corpus entry under testdata/homun
 // ONLY when explicitly opted in via HOMUN_SAVE_CORPUS=1 or WithSaveCorpus(true) (never in CI).
+// All directory creation, temporary file creation, and atomic renaming are confined via os.Root
+// to baseDir so a symlinked property subdirectory or target file can never escape the corpus tree.
 func saveCorpusEntry(cfg config, propID, replay string) (string, error) {
 	if !cfg.saveCorpus || isCIEnv() || replay == "" {
 		return "", nil
 	}
-	dir := resolveCorpusDir(cfg, propID)
-	sum := sha256.Sum256([]byte(replay))
-	name := hex.EncodeToString(sum[:8]) + ".replay"
-	path := filepath.Join(dir, name)
-	if err := writeFileAtomic(path, replay); err != nil {
+	baseDir, propSubdir := resolveCorpusBaseAndSubdir(cfg, propID)
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return "", err
 	}
-	return path, nil
+	baseRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return "", err
+	}
+	defer baseRoot.Close()
+
+	if dirInfo, err := baseRoot.Lstat(propSubdir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if err := baseRoot.Mkdir(propSubdir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	} else if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return "", errors.New("refusing to save corpus inside symlink or non-directory path")
+	}
+
+	propRoot, err := baseRoot.OpenRoot(propSubdir)
+	if err != nil {
+		return "", err
+	}
+	defer propRoot.Close()
+
+	sum := sha256.Sum256([]byte(replay))
+	name := hex.EncodeToString(sum[:8]) + ".replay"
+	if fi, err := propRoot.Lstat(name); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return "", errors.New("refusing to overwrite non-regular or symlink corpus file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	tmpName := ".homun-tmp-" + hex.EncodeToString(rnd[:])
+	f, err := propRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(replay + "\n"); err != nil {
+		_ = f.Close()
+		_ = propRoot.Remove(tmpName)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = propRoot.Remove(tmpName)
+		return "", err
+	}
+	if err := propRoot.Rename(tmpName, name); err != nil {
+		_ = propRoot.Remove(tmpName)
+		return "", err
+	}
+	return filepath.Join(baseDir, propSubdir, name), nil
 }

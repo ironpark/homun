@@ -308,3 +308,26 @@ func TestMutateRepeatStructuralInvariants(t *testing.T) {
 		t.Fatal("expected to observe normalized elem-0 duplication [1 4 1 4 1 7 0 9]")
 	}
 }
+
+func TestShrinkInitialReverifyDetectsSchemaDriftAsFlaky(t *testing.T) {
+	// Regression (Astra S4): if initial re-verification produces the same values and same FailureSig
+	// but different Choice.Max (schema drift), Shrink must report ShrinkFlaky instead of ShrinkConverged.
+	sig := FailureSig{Kind: FailureAssert, Location: "x.go:1"}
+	initial := EvalResult{
+		Outcome:   OutcomeFail,
+		Choices:   []Choice{{Value: 5, Max: 10}},
+		Canonical: []uint64{5},
+		Sig:       sig,
+	}
+	res := Shrink(initial, ShrinkConfig{MaxRuns: 10}, func(cand []uint64) EvalResult {
+		return EvalResult{
+			Outcome:   OutcomeFail,
+			Choices:   []Choice{{Value: 5, Max: 99}}, // different Max on identical values!
+			Canonical: []uint64{5},
+			Sig:       sig,
+		}
+	})
+	if res.Status != ShrinkFlaky {
+		t.Fatalf("expected ShrinkFlaky on initial schema drift, got %s", res.Status)
+	}
+}

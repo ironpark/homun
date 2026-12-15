@@ -415,41 +415,52 @@ func (t *T) runCleanups() cleanupOutcome {
 	}
 
 	var out cleanupOutcome
-	for {
-		t.mu.Lock()
-		n := len(t.cleanups)
-		if n == 0 {
+	var drain func()
+	drain = func() {
+		for {
+			t.mu.Lock()
+			n := len(t.cleanups)
+			if n == 0 {
+				t.mu.Unlock()
+				return
+			}
+			fn := t.cleanups[n-1]
+			t.cleanups = t.cleanups[:n-1]
 			t.mu.Unlock()
-			break
-		}
-		fn := t.cleanups[n-1]
-		t.cleanups = t.cleanups[:n-1]
-		t.mu.Unlock()
 
-		func() {
-			defer func() {
-				r := recover()
-				if r == nil {
-					return
-				}
-				switch r.(type) {
-				case tape.FailNowSignal:
-					// Failure already recorded on t via FailNow/Fatal*.
-				case tape.SkipNowSignal, tape.DiscardSignal:
-					// Skip/Assume inside cleanup stops only this cleanup.
-				default:
-					out.errors = append(out.errors, r)
-					if !out.panicked {
-						out.panicked = true
-						out.panicVal = r
-						out.panicType = fmt.Sprintf("%T", r)
-						out.panicLoc = t.captureUserLocation()
+			finished := false
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						finished = true
+						switch r.(type) {
+						case tape.FailNowSignal:
+							// Failure already recorded on t via FailNow/Fatal*.
+						case tape.SkipNowSignal, tape.DiscardSignal:
+							// Skip/Assume inside cleanup stops only this cleanup.
+						default:
+							out.errors = append(out.errors, r)
+							if !out.panicked {
+								out.panicked = true
+								out.panicVal = r
+								out.panicType = fmt.Sprintf("%T", r)
+								out.panicLoc = t.captureUserLocation()
+							}
+						}
+						return
 					}
-				}
+					if !finished {
+						// Cleanup exited via runtime.Goexit(): drain remaining LIFO cleanups
+						// before unwinding so earlier cleanups still release resources.
+						drain()
+					}
+				}()
+				fn()
+				finished = true
 			}()
-			fn()
-		}()
+		}
 	}
+	drain()
 	return out
 }
 

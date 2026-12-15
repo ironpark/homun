@@ -7,51 +7,66 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and attach CLI binaries to (e.g. v0.2.0)"
+        description: "Existing git tag to build and attach CLI binaries to (e.g. v0.3.0)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-publish:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       CI: "true"
-      CGO_ENABLED: "0"
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout tag
+      - name: Checkout existing release tag
         uses: actions/checkout@v5
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
 
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
-          cache-dependency-path: cmd/homun/go.sum
+          cache-dependency-path: |
+            go.sum
+            cmd/homun/go.sum
+            internal/difftest/go.sum
 
-      - name: Run full verification before release build
-        run: make fmt-check zero-dep-check vet codegen-check test-codegen
+      - name: Run full CI verification before release build
+        run: make ci
 
       - name: Cross-compile cmd/homun binaries on Linux
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.version }}"
           OUT_DIR="${PWD}/dist"
           mkdir -p "${OUT_DIR}"
 
@@ -101,21 +116,46 @@ jobs:
           )
 
       - name: Verify native Linux amd64 binary
+        env:
+          VER: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          VER="${{ steps.meta.outputs.version }}"
           TMP=$(mktemp -d)
           tar -C "${TMP}" -xzf "dist/homun_${VER}_linux_amd64.tar.gz"
           "${TMP}/homun" version
           rm -rf "${TMP}"
 
+      - name: Upload built release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: homun-release-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: homun-release-dist
+          path: dist
+
       - name: Upload release assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "${TAG}" --generate-notes
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
           fi
-          gh release upload "${TAG}" dist/homun_* dist/checksums.txt --clobber
+          if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${REPO}" --title "${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" dist/homun_* dist/checksums.txt --repo "${REPO}" --clobber

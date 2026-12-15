@@ -80,7 +80,7 @@ func newTargetEngine(seed uint64, checks, maxDraws int) *targetEngine {
 	}
 }
 
-func (te *targetEngine) shouldMutate(passed int, hasCover bool, unbiasedPostWarmup int) bool {
+func (te *targetEngine) shouldMutate(passed, remaining int, hasCover bool, unbiasedPostWarmup int) bool {
 	if passed < te.warmupChecks || len(te.order) == 0 {
 		return false
 	}
@@ -91,10 +91,16 @@ func (te *targetEngine) shouldMutate(passed int, hasCover bool, unbiasedPostWarm
 		te.forceRandom = false
 		return false
 	}
-	// If Cover is active and we have already done at least one targeted run, ensure at least
-	// one post-warmup unbiased check runs promptly so Cover always gets a valid sample.
-	if hasCover && te.targetedRuns >= 1 && unbiasedPostWarmup == 0 {
-		return false
+	// When Cover is present, never start the very first mutation on the final check (leaving
+	// zero room for a post-warmup unbiased Cover check), and once the first mutation finishes,
+	// force an immediate unbiased post-warmup check so Cover always gets a valid sample.
+	if hasCover {
+		if te.targetedRuns == 0 && remaining < 2 {
+			return false
+		}
+		if te.targetedRuns >= 1 && unbiasedPostWarmup == 0 {
+			return false
+		}
 	}
 
 	hasEligible := false

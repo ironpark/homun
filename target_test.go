@@ -388,4 +388,24 @@ func TestTargetInvariantsAndEdgeCases(t *testing.T) {
 			t.Fatalf("flat Target(0) CoverChecks=%d, want Checks=%d", resFlat.CoverChecks, resFlat.Checks)
 		}
 	})
+
+	t.Run("cover_checks_eq_warmup_plus_one_never_drops_cover", func(t *testing.T) {
+		// Regression (Astra M6): checks=9 (warmup=8, 1 check left) must NOT start the first
+		// mutation on the final check and drop existing Cover requirements with CoverChecks=0.
+		res := homun.Run("cover_edge_9", func(ht *homun.T) {
+			v := ht.Draw("v", gen.UintRange[uint64](0, 100))
+			ht.Target(float64(v))
+			ht.Cover("never", 100, false)
+		}, homun.WithSeed(1), homun.WithChecks(9), homun.WithStats())
+		if res.Passed || res.FailureSig != "coverage" {
+			t.Fatalf("expected coverage failure at checks=9, got passed=%v sig=%q coverChecks=%d",
+				res.Passed, res.FailureSig, res.CoverChecks)
+		}
+		if res.CoverChecks == 0 {
+			t.Fatalf("expected non-zero CoverChecks, got 0")
+		}
+		if !strings.Contains(res.StatsReport, "never") {
+			t.Fatalf("expected 'never' cover row in StatsReport, got:\n%s", res.StatsReport)
+		}
+	})
 }

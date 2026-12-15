@@ -174,7 +174,7 @@ func shrinkWithBudget(
 		res.Candidates = budget.candidates
 	}
 
-	// Step 0: Always verify initial counterexample reproduces (including empty tapes).
+	// Step 0: Always verify initial counterexample reproduces deterministically (including empty tapes).
 	if !budget.canRun() {
 		res.Status = ShrinkBudgetExhausted
 		syncCounts()
@@ -187,11 +187,19 @@ func shrinkWithBudget(
 		syncCounts()
 		return res
 	}
+	mutatedBest := false
 	if ShortlexLess(initCheck.Canonical, res.Best) {
 		res.Best = slices.Clone(initCheck.Canonical)
 		res.BestChoices = slices.Clone(initCheck.Choices)
 		res.BestSpans = slices.Clone(initCheck.Spans)
 		res.BestPayload = initCheck.Payload
+		mutatedBest = true
+	} else if !slices.Equal(initCheck.Canonical, res.Best) ||
+		SchemaHash(initCheck.Choices, initCheck.Spans) != SchemaHash(res.BestChoices, res.BestSpans) {
+		// Same tape produced a different choice sequence or schema (different Max/spans): flaky.
+		res.Status = ShrinkFlaky
+		syncCounts()
+		return res
 	}
 
 	if len(res.Best) == 0 {
@@ -204,7 +212,6 @@ func shrinkWithBudget(
 	seen.add(res.Best)
 
 	budgetHit := false
-	mutatedBest := false
 
 	// tryCandidate enumerates candidate once, checks dedup cache, and evaluates if unseen.
 	// Candidate budget is checked & incremented ONCE before checking run budget so the

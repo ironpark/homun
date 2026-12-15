@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Choice-Tape hill-climbing with `ModeMutate`, adaptive line search (doubling/halving), structure-aware `RepeatMeta` mutations (duplicate/delete/flip-stop/swap/truncate), flat-score guard (`bestScore == minScore`), and deterministic multi-label round-robin — with zero external dependencies and zero overhead when unused.
   - `homun.WithNoTargeting()` / `HOMUN_NO_TARGET=1`, `Result.TargetBest`, `Result.CoverChecks`, `WithStats()` target summary, and `stateful.Config.AfterStep` hook for guiding stateful & parallel prefix exploration.
   - Low-discrepancy post-warmup unbiased `ModeCheck` sampling for `t.Cover` when targeting is active (eliminating both hill-climbing bias and warmup `size` skew).
-- **Strict Corpus Validation (`HOMUN_CORPUS_STRICT=1`)**: fails loudly in CI when any committed `.replay` entry under `testdata/homun/` is corrupt, has a mismatched `PropHash`, or is schema-stale (instead of skipping quietly).
+- **Strict Corpus Validation (`HOMUN_CORPUS_STRICT=1`)**: fails loudly in CI when any `.replay` entry in an executed property's `testdata/homun/` directory is unverifiable (empty/unreadable/oversized/symlink), corrupt, has a mismatched `PropHash`, or is schema-stale (instead of skipping quietly).
 - **`stateful.ParallelConfig.AbortSUT`**: optional concurrency-safe abort hook invoked on `AttemptTimeout` to unblock stuck workers and join them cleanly before `CloseSUT` runs (skipping `CloseSUT` if workers fail to exit within the grace window).
 - **`homun gen` Extended Type Coverage**:
   - Fixed-length arrays (`[N]T`, `[0]T`, named array types like `type Digest [16]byte`) in structs and stateful parameters (capped at length 1024).

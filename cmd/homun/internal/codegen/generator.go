@@ -216,11 +216,21 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		return outPath, formatted, nil
 	}
 
-	// Safety guard: refuse to overwrite an existing hand-written file that lacks our header.
-	if existing, err := os.ReadFile(outPath); err == nil {
+	// Safety guard: refuse to overwrite an existing hand-written file, symlink, non-regular file,
+	// or any file whose contents cannot be verified. Only allow creation when the file does not exist.
+	if fi, lstatErr := os.Lstat(outPath); lstatErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-regular or symlink file %s", outPath)
+		}
+		existing, readErr := os.ReadFile(outPath)
+		if readErr != nil {
+			return outPath, formatted, fmt.Errorf("homun gen: cannot verify existing file %s before overwrite: %w", outPath, readErr)
+		}
 		if !bytes.HasPrefix(existing, []byte(generatedHeader)) {
 			return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-generated file %s", outPath)
 		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return outPath, formatted, fmt.Errorf("homun gen: cannot stat output file %s: %w", outPath, lstatErr)
 	}
 
 	if err := writeAtomic(outPath, formatted); err != nil {

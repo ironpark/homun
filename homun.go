@@ -705,6 +705,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 
 	passed := 0
 	discards := 0
+	preTargetingPassed := 0
 	unbiasedPostWarmup := 0
 	var (
 		labelHits         map[string]int
@@ -718,7 +719,12 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 
 	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
 		if te != nil && te.targetedRuns > 0 {
-			return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
+			if unbiasedPostWarmup > 0 {
+				return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
+			}
+			// Defense-in-depth: never silently drop Cover requirements if no post-warmup
+			// unbiased run occurred (e.g., early failure or late activation).
+			return coverReqs, coverHits, preTargetingPassed, false
 		}
 		return coverReqs, coverHits, passed, false
 	}
@@ -787,7 +793,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			activeMove  tape.ChoiceMove
 			src         *tape.Source
 		)
-		if te != nil && te.shouldMutate(passed, hasCover, unbiasedPostWarmup) {
+		if te != nil && te.shouldMutate(passed, cfg.checks-passed, hasCover, unbiasedPostWarmup) {
 			if lbl, seedVals, mv, ok := te.propose(cfg.checks - passed); ok {
 				isMutated = true
 				activeLabel = lbl
@@ -817,6 +823,8 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			passed++
 			if isUnbiasedPostWarmup {
 				unbiasedPostWarmup++
+			} else if !isMutated {
+				preTargetingPassed++
 			}
 			if len(out.payload.labels) > 0 {
 				if labelHits == nil {
@@ -1100,8 +1108,13 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
 	corpusBase, corpusSubdir := resolveCorpusBaseAndSubdir(cfg, propID)
 	corpusEntries, corpusWarnings := loadCorpusEntries(corpusBase, corpusSubdir)
+	var strictStaleMsgs []string
 	for _, w := range corpusWarnings {
-		t.Logf("homun: corpus warning: %s", w)
+		if cfg.strictCorpus && cfg.pruneMode == pruneOff {
+			strictStaleMsgs = append(strictStaleMsgs, fmt.Sprintf("unverifiable corpus entry (%s)", w))
+		} else {
+			t.Logf("homun: corpus warning: %s", w)
+		}
 	}
 	schedulePrune := func(entry corpusEntry, reason string) {
 		dryRun := cfg.pruneMode == pruneDryRun
@@ -1127,7 +1140,6 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			}
 		})
 	}
-	var strictStaleMsgs []string
 	for _, entry := range corpusEntries {
 		rd, err := tape.DecodeReplay(entry.replay, cfg.maxDraws)
 		if err != nil {

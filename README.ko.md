@@ -266,7 +266,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | 테스트 실행 중 확인된 스키마 만료(stale) 코퍼스 정리 또는 미리보기 (`CI=true`에서는 무시; 다중 `Check` 테스트는 `homun.WithPropID` 권장) |
-| `HOMUN_CORPUS_STRICT=1` | 커밋된 `testdata/homun/` 항목 중 손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
+| `HOMUN_CORPUS_STRICT=1` | 실행된 속성의 `testdata/homun/` 디렉터리 항목 중 검증 불가·손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |

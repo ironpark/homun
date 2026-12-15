@@ -632,3 +632,22 @@ func TestIncompleteOperationsAndHTMLTimeline(t *testing.T) {
 }
 
 func opsViolOrNil[M any](ops []linearize.Op[M]) []linearize.Op[M] { return ops }
+
+func TestPrecedenceMatrixMemoryCapAndTimeout(t *testing.T) {
+	// Regression (Astra S3): precedence matrix construction must enforce memory cap and timeout,
+	// returning Unknown cleanly instead of exhausting memory or stalling before DFS.
+	ops := make([]linearize.Op[regModel], 17000)
+	for i := range ops {
+		ops[i] = writeOp(i, 0, int64(i*2), int64(i*2+1), 1)
+	}
+	res := linearize.Check(ops, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+	})
+	if res.Verdict != linearize.Unknown {
+		t.Fatalf("expected Unknown on oversized history (%d ops), got %s", len(ops), res.Verdict)
+	}
+	if !strings.Contains(res.Reason, "memory cap") {
+		t.Fatalf("expected memory cap reason, got %q", res.Reason)
+	}
+}
