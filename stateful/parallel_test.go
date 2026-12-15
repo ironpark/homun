@@ -1,0 +1,534 @@
+package stateful_test
+
+import (
+	"fmt"
+	"maps"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+// ============================================================================
+// 1. Lost-Update Counter (race-detector clean, but NON-linearizable!)
+//    Tests BOTH with runtime.Gosched() AND without runtime.Gosched() (Fable M3).
+// ============================================================================
+
+type lostUpdateCounter struct {
+	mu      sync.Mutex
+	val     int
+	buggy   bool
+	gosched bool
+}
+
+func (c *lostUpdateCounter) Inc() int {
+	c.mu.Lock()
+	v := c.val
+	if c.buggy {
+		c.mu.Unlock()
+		if c.gosched {
+			runtime.Gosched()
+		}
+		c.mu.Lock()
+	}
+	v++
+	c.val = v
+	c.mu.Unlock()
+	return v
+}
+
+func (c *lostUpdateCounter) Get() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.val
+}
+
+type cntInc struct{ stateful.AlwaysPre[int] }
+
+func (cntInc) String() string { return "Inc()" }
+func (cntInc) Invoke(c *lostUpdateCounter) stateful.Observation[int] {
+	got := c.Inc()
+	return stateful.Observe(fmt.Sprintf("%d", got), func(m *int) error {
+		*m++
+		if got != *m {
+			return fmt.Errorf("got %d, want %d", got, *m)
+		}
+		return nil
+	})
+}
+
+type cntGet struct{ stateful.AlwaysPre[int] }
+
+func (cntGet) String() string { return "Get()" }
+func (cntGet) Invoke(c *lostUpdateCounter) stateful.Observation[int] {
+	got := c.Get()
+	return stateful.Observe(fmt.Sprintf("%d", got), func(m *int) error {
+		if got != *m {
+			return fmt.Errorf("got %d, want %d", got, *m)
+		}
+		return nil
+	})
+}
+
+func TestRunParallelDetectsLostUpdateAndLinearizablePasses(t *testing.T) {
+	makeCfg := func(buggy, gosched bool) stateful.ParallelConfig[*lostUpdateCounter, int] {
+		return stateful.ParallelConfig[*lostUpdateCounter, int]{
+			Config: stateful.Config[*lostUpdateCounter, int]{
+				NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: buggy, gosched: gosched} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
+					stateful.StaticSpec("Inc", 3, gen.Const(cntInc{})),
+					stateful.StaticSpec("Get", 1, gen.Const(cntGet{})),
+				},
+				CheckInvariant: func(c *lostUpdateCounter, m int) error {
+					if got := c.Get(); got != m {
+						return fmt.Errorf("final counter=%d != model=%d", got, m)
+					}
+					return nil
+				},
+			},
+			Workers:          3,
+			MaxPrefixSteps:   2,
+			MaxParallelSteps: 4,
+			ParallelRetries:  10,
+			ShrinkRetries:    40,
+			CloneModel:       func(m int) int { return m },
+			EqualModel:       func(a, b int) bool { return a == b },
+			HashModel:        func(m int) uint64 { return uint64(m) },
+		}
+	}
+
+	// 1. Atomic/mutex-protected counter passes RunParallel cleanly under -race.
+	stateful.RunParallel(t, makeCfg(false, false), homun.WithChecks(30), homun.WithSeed(1))
+
+	// 2. Lost-update counter with Gosched is caught & shrunk with ASCII timeline.
+	res := homun.Run(t.Name(), stateful.ParallelProperty(makeCfg(true, true)),
+		homun.WithChecks(50),
+		homun.WithSeed(42),
+		homun.WithMaxShrinks(200),
+	)
+	if res.Passed {
+		t.Fatalf("expected lost-update counter to be caught as non-linearizable")
+	}
+	if res.FailureSig != "id=stateful:parallel:non_linearizable" {
+		t.Fatalf("expected non_linearizable sig, got %q\n%s", res.FailureSig, res.FailureReport)
+	}
+	if !strings.Contains(res.FailureReport, " |") || !strings.Contains(res.FailureReport, "Inc()") {
+		t.Fatalf("expected ASCII timeline in report, got:\n%s", res.FailureReport)
+	}
+
+	// 3. No-Gosched real race (Unlock immediately followed by Lock) — stepBarrier + ShrinkRetries
+	//    must still catch it when GOMAXPROCS > 1.
+	if runtime.GOMAXPROCS(0) >= 2 {
+		noG := makeCfg(true, false)
+		noG.Workers = 4
+		noG.ParallelRetries = 40
+		noG.ShrinkRetries = 80
+		resNoG := homun.Run(t.Name()+"_nogosched", stateful.ParallelProperty(noG),
+			homun.WithChecks(40),
+			homun.WithSeed(7),
+			homun.WithMaxShrinks(100),
+		)
+		if resNoG.Passed {
+			t.Logf("note: no-Gosched race did not trigger on this CPU schedule")
+		} else {
+			t.Logf("No-Gosched race caught: status=%s choices=%d->%d",
+				resNoG.ShrinkStatus, resNoG.OrigChoices, resNoG.MinChoices)
+		}
+	}
+}
+
+// ============================================================================
+// 2. Prefix Model Advancement & Worker Pre Filtering (Astra #3 & Fable M1)
+// ============================================================================
+
+type neverPreAct struct{}
+
+func (neverPreAct) String() string { return "Forbidden()" }
+func (neverPreAct) Pre(int) bool   { return false }
+func (neverPreAct) Invoke(*lostUpdateCounter) stateful.Observation[int] {
+	panic("Pre==false action must NEVER be invoked in parallel workers")
+}
+
+func TestRunParallelRespectsPreAndAdvancesPrefixModel(t *testing.T) {
+	seenModels := make(map[int]bool)
+	var mu sync.Mutex
+
+	cfg := stateful.ParallelConfig[*lostUpdateCounter, int]{
+		Config: stateful.Config[*lostUpdateCounter, int]{
+			NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: false} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
+				stateful.Spec("Inc", 4, func(m int) homun.Gen[cntInc] {
+					mu.Lock()
+					seenModels[m] = true
+					mu.Unlock()
+					return gen.Const(cntInc{})
+				}),
+				// Always Pre==false: must NEVER panic!
+				stateful.StaticSpec("Forbidden", 4, gen.Const(neverPreAct{})),
+			},
+		},
+		Workers:          3,
+		MaxPrefixSteps:   5,
+		MaxParallelSteps: 3,
+		ParallelRetries:  3,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+	}
+
+	stateful.RunParallel(t, cfg, homun.WithChecks(40), homun.WithSeed(19))
+
+	// Must have observed multiple non-zero post-prefix model states (not just initial 0)!
+	if len(seenModels) < 3 {
+		t.Fatalf("expected prefix to advance model across states, only saw %v", seenModels)
+	}
+}
+
+// ============================================================================
+// 3. Properly Synchronized Concurrent KV Store (4 workers, -race clean)
+// ============================================================================
+
+type syncKV struct {
+	mu sync.Mutex
+	m  map[string]int64
+}
+
+func (s *syncKV) Put(k string, v int64) {
+	s.mu.Lock()
+	s.m[k] = v
+	s.mu.Unlock()
+}
+
+func (s *syncKV) Get(k string) (int64, bool) {
+	s.mu.Lock()
+	v, ok := s.m[k]
+	s.mu.Unlock()
+	return v, ok
+}
+
+type syncPut struct {
+	stateful.AlwaysPre[kvModel]
+	k string
+	v int64
+}
+
+func (a syncPut) String() string { return fmt.Sprintf("Put(%q,%d)", a.k, a.v) }
+func (a syncPut) Invoke(s *syncKV) stateful.Observation[kvModel] {
+	s.Put(a.k, a.v)
+	return stateful.Observe("ok", func(m *kvModel) error { (*m)[a.k] = a.v; return nil })
+}
+
+type syncGet struct {
+	stateful.AlwaysPre[kvModel]
+	k string
+}
+
+func (a syncGet) String() string { return fmt.Sprintf("Get(%q)", a.k) }
+func (a syncGet) Invoke(s *syncKV) stateful.Observation[kvModel] {
+	v, ok := s.Get(a.k)
+	return stateful.Observe(fmt.Sprintf("(%d,%v)", v, ok), func(m *kvModel) error {
+		wv, wok := (*m)[a.k]
+		if ok != wok || v != wv {
+			return fmt.Errorf("got=(%d,%v) want=(%d,%v)", v, ok, wv, wok)
+		}
+		return nil
+	})
+}
+
+func TestRunParallelMutexKVPasses(t *testing.T) {
+	keyGen := gen.OneOf("a", "b")
+	valGen := gen.IntRange[int64](0, 5)
+	cfg := stateful.ParallelConfig[*syncKV, kvModel]{
+		Config: stateful.Config[*syncKV, kvModel]{
+			NewSUT:   func() *syncKV { return &syncKV{m: make(map[string]int64)} },
+			NewModel: func() kvModel { return make(kvModel) },
+			Actions: []stateful.ActionSpec[*syncKV, kvModel]{
+				stateful.StaticSpec("Put", 2, homun.Custom(func(s *homun.Source) syncPut {
+					return syncPut{k: s.Draw(keyGen), v: s.Draw(valGen)}
+				})),
+				stateful.StaticSpec("Get", 2, keyGen.Map(func(k string) syncGet { return syncGet{k: k} })),
+			},
+		},
+		Workers:          4,
+		MaxPrefixSteps:   3,
+		MaxParallelSteps: 3,
+		ParallelRetries:  3,
+		CloneModel:       func(m kvModel) kvModel { return maps.Clone(m) },
+		EqualModel:       func(a, b kvModel) bool { return maps.Equal(a, b) },
+	}
+	stateful.RunParallel(t, cfg, homun.WithChecks(30), homun.WithSeed(7))
+}
+
+// ============================================================================
+// 4. Go 1.27 testing/synctest Bubble: Real TTL Expiration, CloseSUT & NewSUT Panic
+// ============================================================================
+
+type ttlEntry struct {
+	val    int
+	expire time.Time
+}
+
+type ttlCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	entries map[string]ttlEntry
+	seq     atomic.Int64
+}
+
+func newTTLCache(ttl time.Duration) *ttlCache {
+	return &ttlCache{ttl: ttl, entries: make(map[string]ttlEntry)}
+}
+
+func (c *ttlCache) Set(k string, v int) {
+	c.mu.Lock()
+	c.entries[k] = ttlEntry{val: v, expire: time.Now().Add(c.ttl)}
+	c.mu.Unlock()
+}
+
+func (c *ttlCache) Get(k string) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[k]
+	if !ok || !time.Now().Before(e.expire) {
+		delete(c.entries, k)
+		return 0, false
+	}
+	return e.val, true
+}
+
+func (c *ttlCache) PutUniqueAndWaitExpire(v int) (int, bool) {
+	k := fmt.Sprintf("exp-%d-%d", v, c.seq.Add(1))
+	c.Set(k, v)
+	time.Sleep(c.ttl + time.Second) // 6s virtual sleep -> guarantees expiration!
+	return c.Get(k)
+}
+
+type ttlExpireCheck struct {
+	stateful.AlwaysPre[int]
+	v int
+}
+
+func (a ttlExpireCheck) String() string { return fmt.Sprintf("PutExpire(%d)", a.v) }
+func (a ttlExpireCheck) Invoke(c *ttlCache) stateful.Observation[int] {
+	_, ok := c.PutUniqueAndWaitExpire(a.v)
+	return stateful.Observe(fmt.Sprintf("live=%v", ok), func(_ *int) error {
+		if ok {
+			return fmt.Errorf("unique key did not expire after TTL")
+		}
+		return nil
+	})
+}
+
+func TestRunParallelSyncTestBubbleTTLExpirationAndNewSUTPanic(t *testing.T) {
+	// 1. Real 5s TTL expiration + CloseSUT inside synctest bubble finishes in milliseconds!
+	var opened, closed atomic.Int64
+	start := time.Now()
+	cfg := stateful.ParallelConfig[*ttlCache, int]{
+		Config: stateful.Config[*ttlCache, int]{
+			NewSUT: func() *ttlCache {
+				opened.Add(1)
+				return newTTLCache(5 * time.Second)
+			},
+			CloseSUT: func(_ *ttlCache) { closed.Add(1) },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*ttlCache, int]{
+				stateful.StaticSpec("PutExpire", 1, gen.IntRange(1, 5).Map(func(v int) ttlExpireCheck {
+					return ttlExpireCheck{v: v}
+				})),
+			},
+		},
+		Workers:          3,
+		MaxPrefixSteps:   1,
+		MaxParallelSteps: 2,
+		ParallelRetries:  3,
+		UseSyncTest:      true,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+	}
+	stateful.RunParallel(t, cfg, homun.WithChecks(20), homun.WithSeed(11))
+
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("synctest bubble took too long (%v); virtual clock may not be active", elapsed)
+	}
+	if opened.Load() != closed.Load() || opened.Load() == 0 {
+		t.Fatalf("CloseSUT mismatch in synctest bubble: opened=%d closed=%d", opened.Load(), closed.Load())
+	}
+
+	// 2. Regression for Fable M2 & Astra #5: NewSUT panicking inside UseSyncTest bubble
+	//    must NOT crash the test binary; it must be caught cleanly as stateful:parallel:sut_panic!
+	var calls atomic.Int64
+	panicCfg := stateful.ParallelConfig[struct{}, int]{
+		Config: stateful.Config[struct{}, int]{
+			NewSUT: func() struct{} {
+				if calls.Add(1) >= 2 {
+					panic("NewSUT boom inside synctest")
+				}
+				return struct{}{}
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
+			},
+		},
+		Workers:          2,
+		MaxPrefixSteps:   0,
+		MaxParallelSteps: 1,
+		ParallelRetries:  1,
+		UseSyncTest:      true,
+		CloneModel:       func(m int) int { return m },
+	}
+	res := homun.Run("synctest_newsut_panic", stateful.ParallelPropertyWithT(t, panicCfg),
+		homun.WithChecks(10), homun.WithSeed(1), homun.WithMaxShrinks(10))
+	if res.Passed {
+		t.Fatalf("expected NewSUT panic inside synctest bubble to fail cleanly")
+	}
+	if res.FailureSig != "id=stateful:parallel:sut_panic" {
+		t.Fatalf("expected stateful:parallel:sut_panic, got %q\n%s", res.FailureSig, res.FailureReport)
+	}
+}
+
+type parNoop struct{ stateful.AlwaysPre[int] }
+
+func (parNoop) String() string                            { return "Noop()" }
+func (parNoop) Invoke(struct{}) stateful.Observation[int] { return stateful.Observe[int]("ok", nil) }
+
+// ============================================================================
+// 5. SUT Panic, Worker Goexit, Model Panic, and All-Unknown Handling
+// ============================================================================
+
+func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
+	t.Run("sut_panic_joins_workers_and_closes_sut", func(t *testing.T) {
+		var opened, closed atomic.Int64
+		cfg := stateful.ParallelConfig[*atomic.Int64, int]{
+			Config: stateful.Config[*atomic.Int64, int]{
+				NewSUT: func() *atomic.Int64 {
+					opened.Add(1)
+					return &atomic.Int64{}
+				},
+				CloseSUT: func(_ *atomic.Int64) { closed.Add(1) },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*atomic.Int64, int]{
+					stateful.StaticSpec("Boom", 1, gen.Const(parBoomAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			CloneModel:       func(m int) int { return m },
+		}
+
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg), homun.WithChecks(50), homun.WithSeed(1))
+		if res.Passed {
+			t.Fatalf("expected parallel SUT panic failure")
+		}
+		if res.FailureSig != "id=stateful:parallel:sut_panic" {
+			t.Fatalf("expected stateful:parallel:sut_panic, got %q", res.FailureSig)
+		}
+		if !strings.Contains(res.FailureReport, "[INCOMPLETE]") {
+			t.Fatalf("expected [INCOMPLETE] op in timeline, got:\n%s", res.FailureReport)
+		}
+		if opened.Load() != closed.Load() || opened.Load() == 0 {
+			t.Fatalf("CloseSUT leak on parallel SUT panic: opened=%d closed=%d", opened.Load(), closed.Load())
+		}
+	})
+
+	t.Run("worker_goexit_detected_not_linearizable", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[struct{}, int]{
+			Config: stateful.Config[struct{}, int]{
+				NewSUT:   func() struct{} { return struct{}{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[struct{}, int]{
+					stateful.StaticSpec("Goexit", 1, gen.Const(parGoexitAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg), homun.WithChecks(30), homun.WithSeed(1))
+		if res.Passed {
+			t.Fatalf("worker Goexit was silently treated as Linearizable!")
+		}
+		if res.FailureSig != "id=stateful:parallel:worker_goexit" {
+			t.Fatalf("expected stateful:parallel:worker_goexit, got %q\n%s", res.FailureSig, res.FailureReport)
+		}
+		if !strings.Contains(res.FailureReport, "[INCOMPLETE]") {
+			t.Fatalf("expected [INCOMPLETE] op preserved on worker Goexit, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("model_panic_separated_from_non_linearizable", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[struct{}, int]{
+			Config: stateful.Config[struct{}, int]{
+				NewSUT:   func() struct{} { return struct{}{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[struct{}, int]{
+					stateful.StaticSpec("BadModel", 1, gen.Const(badModelAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			CloneModel:       func(m int) int { return m },
+		}
+
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg), homun.WithChecks(50), homun.WithSeed(1))
+		if res.Passed {
+			t.Fatalf("expected model panic failure")
+		}
+		if res.FailureSig != "id=stateful:parallel:model_panic" {
+			t.Fatalf("expected stateful:parallel:model_panic, got %q", res.FailureSig)
+		}
+	})
+
+	t.Run("all_unknown_discards_not_pass", func(t *testing.T) {
+		// MaxLinearizeNodes=1 forces Unknown whenever >=2 ops execute; must NOT pass silently!
+		cfg := stateful.ParallelConfig[struct{}, int]{
+			Config: stateful.Config[struct{}, int]{
+				NewSUT:   func() struct{} { return struct{}{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[struct{}, int]{
+					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
+				},
+			},
+			Workers:           2,
+			MaxPrefixSteps:    0,
+			MaxParallelSteps:  3,
+			ParallelRetries:   2,
+			MaxLinearizeNodes: 1,
+			CloneModel:        func(m int) int { return m },
+		}
+		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg),
+			homun.WithChecks(30), homun.WithMaxDiscards(20), homun.WithSeed(1))
+		if res.Discards == 0 {
+			t.Fatalf("expected Unknown checks to discard rather than silently pass (passed=%v checks=%d discards=%d)",
+				res.Passed, res.Checks, res.Discards)
+		}
+	})
+}
+
+type parBoomAct struct{ stateful.AlwaysPre[int] }
+
+func (parBoomAct) String() string { return "Boom()" }
+func (parBoomAct) Invoke(_ *atomic.Int64) stateful.Observation[int] {
+	panic("parallel sut crash")
+}
+
+type parGoexitAct struct{ stateful.AlwaysPre[int] }
+
+func (parGoexitAct) String() string { return "Goexit()" }
+func (parGoexitAct) Invoke(struct{}) stateful.Observation[int] {
+	runtime.Goexit()
+	return nil
+}

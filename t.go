@@ -142,6 +142,13 @@ func (t *T) Name() string {
 	return "homun"
 }
 
+// Replaying reports whether the current iteration is shrinking or replaying a recorded tape
+// rather than exploring fresh random inputs (useful for raising retry counts in concurrent tests).
+func (t *T) Replaying() bool {
+	m := t.src.inner.Mode()
+	return m == tape.ModeShrink || m == tape.ModeReplay
+}
+
 // Log formats its arguments using default formatting and records the text in the iteration log.
 func (t *T) Log(args ...any) {
 	msg := fmt.Sprintln(args...)
