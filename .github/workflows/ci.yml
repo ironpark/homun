@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Format check
+        run: make fmt-check
+
+      - name: Verify zero external dependencies in root module
+        run: make zero-dep-check
+
+      - name: Go vet (all modules)
+        run: make vet
+
+      - name: Verify generated examples have no drift
+        run: make codegen-check
+
+      - name: Test root module and examples (-race)
+        run: make test-root
+
+      - name: Test cmd/homun codegen CLI (-race)
+        run: make test-codegen
+
+      - name: Test internal/difftest vs porcupine (-race)
+        run: make test-difftest
