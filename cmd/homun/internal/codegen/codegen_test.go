@@ -1546,3 +1546,54 @@ type Sample struct {
 		t.Fatal("expected codegen.Run to refuse overwriting symlink -out path")
 	}
 }
+
+func TestCodegenConcreteGenericAliasAndArrayOnlyGeneric(t *testing.T) {
+	// Regressions (Astra M2 + Subagent M1/M2):
+	//  - Non-generic alias to an instantiated generic type (`ConcretePair = Pair[int, string]`,
+	//    `StringIntRepo = Repo[string, int]`) must generate non-generic wrappers.
+	//  - Generic struct containing only `[N]T` (`ArrBox[T any]`) must NOT emit unused `homun/gen` import.
+	dir := setupTempFixtureModule(t, map[string]string{
+		"types.go": `package aliasfx
+
+type Pair[A, B any] struct {
+	First  A
+	Second B
+}
+
+type ConcretePair = Pair[int, string]
+
+type ArrBox[T any] struct {
+	Data [2]T
+}
+
+type Repo[K comparable, V any] interface {
+	Put(k K, v V)
+	Get(k K) (V, bool)
+}
+
+type StringIntRepo = Repo[string, int]
+`,
+	})
+
+	// Test ArrBox standalone so no other type pulls in homun/gen!
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:   dir,
+		Types: []string{"ArrBox"},
+		Out:   "arrbox_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen ArrBox failed: %v", err)
+	}
+
+	// Test ConcretePair and StringIntRepo!
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"ConcretePair"},
+		Stateful: []string{"StringIntRepo"},
+		Out:      "concrete_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen ConcretePair/StringIntRepo failed: %v", err)
+	}
+
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", ".")
+}

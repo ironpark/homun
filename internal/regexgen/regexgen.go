@@ -26,12 +26,15 @@ const (
 )
 
 // Compile parses pattern using syntax.Perl and returns a homun.Gen[string] guaranteed
-// to emit only strings accepted by regexp.MustCompile(pattern).MatchString.
+// to emit only strings whose entire content matches pattern (`\A(?:pattern)\z`).
 // Panics if pattern is not a valid Go regular expression.
 func Compile(pattern string) homun.Gen[string] {
-	matcher, err := regexp.Compile(pattern)
-	if err != nil {
+	if _, err := regexp.Compile(pattern); err != nil {
 		panic(fmt.Sprintf("gen.StringRegex: invalid regexp %q: %v", pattern, err))
+	}
+	fullMatcher, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
+	if err != nil {
+		panic(fmt.Sprintf("gen.StringRegex: compile anchored regexp %q: %v", pattern, err))
 	}
 	re, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
@@ -42,7 +45,7 @@ func Compile(pattern string) homun.Gen[string] {
 			var b strings.Builder
 			emit(s, re, &b)
 			out := b.String()
-			if matcher.MatchString(out) {
+			if fullMatcher.MatchString(out) {
 				return out
 			}
 		}

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -101,6 +102,7 @@ type config struct {
 	strictCorpus    bool
 	pruneMode       pruneMode
 	pruneReportPath string
+	pruneEventsPath string
 	stats           bool
 	noTarget        bool
 }
@@ -169,6 +171,7 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 			cfg.pruneMode = pruneApply
 		}
 		cfg.pruneReportPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_REPORT"))
+		cfg.pruneEventsPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_EVENTS"))
 	}
 	return cfg
 }
@@ -436,11 +439,11 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		res.payload.cleanupErrs = cOut.errors
 
 		// Handle cleanup failures/panics:
-		//   - Body already Failed or Overrun: preserve primary outcome (cleanup errors attached above).
-		//   - Body Discarded (Assume/Skip): ignore cleanup assertions (e.g. mock expectations),
-		//     keeping Discard, while still promoting unexpected cleanup panics to Fail.
+		//   - Body already Failed: preserve primary failure (cleanup errors attached above).
+		//   - Cleanup panicked: ALWAYS promote to OutcomeFail (even after Discard or Overrun).
+		//   - Body Overrun or Discarded (Assume/Skip): ignore non-panic cleanup assertions.
 		//   - Body Passed: promote both cleanup assertions and cleanup panics to Fail.
-		if res.outcome != tape.OutcomeFail && res.outcome != tape.OutcomeOverrun {
+		if res.outcome != tape.OutcomeFail {
 			if cOut.panicked {
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -450,8 +453,8 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 					PanicType: cOut.panicType,
 				}
 				res.payload.panicVal = cOut.panicVal
-			} else if res.outcome == tape.OutcomeDiscard {
-				// Keep OutcomeDiscard; do not promote cleanup assertion failures on discarded inputs.
+			} else if res.outcome == tape.OutcomeOverrun || res.outcome == tape.OutcomeDiscard {
+				// Keep OutcomeOverrun / OutcomeDiscard; do not promote non-panic cleanup assertions.
 			} else if failed {
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -508,8 +511,19 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 					res.outcome = tape.OutcomeDiscard
 				}
 			case tape.OverrunSignal:
-				res.outcome = tape.OutcomeOverrun
 				overrunReason = sig.Reason
+				if failed {
+					// Preserve any failure already recorded on t before hitting tape EOF/overrun
+					// so a schema change after a failing assertion never masks a real regression.
+					res.outcome = tape.OutcomeFail
+					res.sig = tape.FailureSig{
+						ID:       failID,
+						Kind:     tape.FailureAssert,
+						Location: failLoc,
+					}
+				} else {
+					res.outcome = tape.OutcomeOverrun
+				}
 			default:
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -720,7 +734,21 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
 		if te != nil && te.targetedRuns > 0 {
 			if unbiasedPostWarmup > 0 {
-				return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
+				if len(coverReqs) == 0 {
+					return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
+				}
+				// Merge warmup ModeCheck Cover requirements so conditional Cover seen during
+				// warmup is never silently dropped if that branch is missed post-warmup.
+				merged := make(map[string]float64, len(coverReqs)+len(unbiasedCoverReqs))
+				for k, v := range coverReqs {
+					merged[k] = v
+				}
+				for k, v := range unbiasedCoverReqs {
+					if prev, ok := merged[k]; !ok || v > prev {
+						merged[k] = v
+					}
+				}
+				return merged, unbiasedCoverHits, unbiasedPostWarmup, true
 			}
 			// Defense-in-depth: never silently drop Cover requirements if no post-warmup
 			// unbiased run occurred (e.g., early failure or late activation).
@@ -748,17 +776,28 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				parts = append(parts, ts)
 			}
 		} else {
-			if len(labelHits) > 0 || len(cReqs) > 0 {
+			if cDenom != passed {
+				if len(cReqs) > 0 {
+					rep, _ := formatDistributionReport("homun: coverage (pre-targeting sample)", cDenom, nil, cReqs, cHits)
+					parts = append(parts, rep)
+				}
+				if len(labelHits) > 0 {
+					rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, nil, nil)
+					parts = append(parts, rep)
+				}
+			} else if len(labelHits) > 0 || len(cReqs) > 0 {
 				rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, cReqs, cHits)
 				parts = append(parts, rep)
 			}
 			best := passiveTargetBest
+			targetedRuns := 0
 			skipped := 0
 			if te != nil && len(te.bestScores) > 0 {
 				best = te.bestScores
+				targetedRuns = te.targetedRuns
 				skipped = te.skippedOversized
 			}
-			if ts := formatTargetSummary(best, 0, skipped); ts != "" {
+			if ts := formatTargetSummary(best, targetedRuns, skipped); ts != "" {
 				parts = append(parts, ts)
 			}
 		}
@@ -956,6 +995,8 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		)
 		if targetedActive {
 			rep, failed = formatDistributionReport("homun: coverage thresholds not met (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
+		} else if cDenom != passed {
+			rep, failed = formatDistributionReport("homun: coverage thresholds not met (pre-targeting sample)", cDenom, nil, cReqs, cHits)
 		} else {
 			rep, failed = formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, cReqs, cHits)
 		}
@@ -1083,13 +1124,17 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	if !isExplicitPropID {
 		propID, ordinalCounter = nextPropID(t)
 	} else if recordExplicitPropIDCallSite(propID) {
+		appendPruneReport(cfg.pruneEventsPath, "DUP_PROPID\t"+propID)
 		t.Logf("homun: warning: duplicate WithPropID(%q) used across multiple call sites; auto-pruning disabled for this ID", propID)
 	}
 
 	// When HOMUN_REPLAY is set via env, only intercept the exact matching property ID
-	// so multi-Check tests and `go test ./...` are never disrupted by unrelated replays.
+	// so multi-Check tests and `go test ./...` are never disrupted by unrelated replays
+	// (including unrelated tests with smaller WithMaxDraws limits).
 	if cfg.replayOverride != "" && cfg.pruneMode == pruneOff {
-		if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
+		if peekHash, ok := tape.PeekReplayPropHash(cfg.replayOverride); ok && !cfg.ignorePropHash && peekHash != tape.PropHash(propID) {
+			// Belongs to another property; ignore cleanly.
+		} else if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
 			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
 				runStrictReplay(t, propID, cfg.replayOverride, cfg, prop)
 				return
@@ -1119,18 +1164,39 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	schedulePrune := func(entry corpusEntry, reason string) {
 		dryRun := cfg.pruneMode == pruneDryRun
 		reportPath := cfg.pruneReportPath
+		eventsPath := cfg.pruneEventsPath
 		t.Cleanup(func() {
 			if _, protected := protectedCorpusFiles.Load(entry.absPath); protected {
+				appendPruneReport(eventsPath, "PROTECT\t"+entry.absPath)
 				t.Logf("homun: preserving corpus file %s (validated by another Check in this run)", entry.path)
 				return
 			}
 			if isExplicitPropID {
 				if _, dup := duplicatePropIDs.Load(propID); dup {
+					appendPruneReport(eventsPath, "DUP_PROPID\t"+propID)
 					t.Logf("homun: refusing to prune %s because WithPropID(%q) is reused across multiple call sites", entry.path, propID)
 					return
 				}
 			} else if ordinalCounter != nil && ordinalCounter.Load() > 1 {
+				appendPruneReport(eventsPath, "PROTECT\t"+entry.absPath)
 				t.Logf("homun: refusing to auto-prune %s because %s has multiple Check calls without explicit WithPropID(...)", entry.path, t.Name())
+				return
+			}
+			if eventsPath != "" {
+				// CLI-orchestrated cross-test prune: emit structured STALE event and defer actual
+				// deletion until the entire `go test` invocation completes and events are aggregated.
+				appendPruneReport(eventsPath, fmt.Sprintf("STALE\t%s\t%s\t%s\t%s\t%s\t%s",
+					entry.absPath, entry.baseDir, entry.propSubdir, entry.fileName, propID, reason))
+				if dryRun {
+					appendPruneReport(reportPath, fmt.Sprintf("[dry-run] prune stale %s (%s)", entry.path, reason))
+				}
+				return
+			}
+			if !dryRun && isExplicitPropID && strings.Contains(t.Name(), "/") {
+				// Sequential subtests run t.Cleanup before later sibling subtests execute, so a
+				// duplicate WithPropID in a later subtest cannot be detected in time. Refuse
+				// per-subtest deletion here and direct callers to `homun corpus prune -stale`.
+				t.Logf("homun: refusing per-subtest auto-prune for %s with explicit WithPropID(%q); run `homun corpus prune -stale` for cross-subtest safe pruning", entry.path, propID)
 				return
 			}
 			if msg, pErr := pruneStaleCorpusEntry(entry, dryRun, reportPath, reason); pErr != nil {
@@ -1171,20 +1237,24 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			// A reproduced failure MUST ALWAYS fail (and is permanently protected from pruning),
 			// even if the generator schema changed since the corpus was saved.
 			protectedCorpusFiles.Store(entry.absPath, true)
+			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
 			note := ""
 			if !schemaOK {
 				note = " (note: generator schema changed since corpus was saved; re-encoded replay below)"
 			}
 			freshReplay := tape.EncodeReplay(propID, cOut.choices, cOut.spans)
 			htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
-			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), htmlNote, freshReplay, t.Name())
+			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
+				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), htmlNote, freshReplay, formatGoTestRunPattern(t.Name()))
 			return
 		case cOut.outcome == tape.OutcomePass && schemaOK:
 			// Valid passing regression guard — always preserved and protected!
 			protectedCorpusFiles.Store(entry.absPath, true)
+			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
 		case cOut.outcome == tape.OutcomeDiscard:
 			// Discard (e.g., Assume/flaky parallel all-Unknown) is NOT proof of staleness; preserve.
+			protectedCorpusFiles.Store(entry.absPath, true)
+			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
 			t.Logf("homun: preserving discarded corpus file %s (discard, schemaOK=%v)", entry.path, schemaOK)
 		default:
 			// Confirmed structural stale for this exact PropHash: Overrun or Pass+!schemaOK.
@@ -1351,12 +1421,16 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 
 	replayForThisFuzz := false
 	if cfg.replayOverride != "" {
-		rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws)
-		if err != nil {
-			f.Fatalf("%v", err)
-		}
-		if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
-			replayForThisFuzz = true
+		if peekHash, ok := tape.PeekReplayPropHash(cfg.replayOverride); ok && !cfg.ignorePropHash && peekHash != tape.PropHash(propID) {
+			// Belongs to another property; ignore cleanly.
+		} else {
+			rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws)
+			if err != nil {
+				f.Fatalf("%v", err)
+			}
+			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
+				replayForThisFuzz = true
+			}
 		}
 	}
 
@@ -1440,15 +1514,29 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 	if out.outcome == tape.OutcomeFail {
 		htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, out.payload)
 		if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {
-			t.Fatalf("homun: replay failed, but tape schema/consumption mismatched recorded trace (got %d choices, want %d)\n%s%s",
-				len(out.choices), rd.Count, formatPayloadDetails(out.payload), htmlNote)
+			gotHash := tape.SchemaHash(out.choices, out.spans)
+			t.Fatalf("homun: replay failed, but tape schema/consumption mismatched recorded trace (got %d choices, want %d; schema %016x != %016x)\n%s%s",
+				len(out.choices), rd.Count, gotHash, rd.SchemaHash, formatPayloadDetails(out.payload), htmlNote)
 		}
 		t.Fatalf("homun: replay reproduced failure (%s)\n%s%s", out.sig, formatPayloadDetails(out.payload), htmlNote)
 	}
 	if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {
-		t.Fatalf("homun: replay passed with schema mismatch (got %d choices, want %d)", len(out.choices), rd.Count)
+		gotHash := tape.SchemaHash(out.choices, out.spans)
+		t.Fatalf("homun: replay passed with schema mismatch (got %d choices, want %d; schema %016x != %016x)",
+			len(out.choices), rd.Count, gotHash, rd.SchemaHash)
 	}
 	t.Logf("homun: replay passed (recorded failure no longer reproduces)")
+}
+
+func formatGoTestRunPattern(testName string) string {
+	if testName == "" {
+		return "^$"
+	}
+	parts := strings.Split(testName, "/")
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return "^" + strings.Join(parts, "/") + "$"
 }
 
 func formatFailureReport(propID, testName string, seed uint64, origLen int, orig runOutcome, sRes *tape.ShrinkResult) string {
@@ -1464,13 +1552,14 @@ func formatFailureReport(propID, testName string, seed uint64, origLen int, orig
 
 	payload, _ := sRes.BestPayload.(runPayload)
 	replayStr := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
+	runPat := formatGoTestRunPattern(testName)
 
 	fmt.Fprintf(&b, "homun: property failed after shrinking (%s, status=%s, runs=%d, choices=%d->%d)\n",
 		sRes.BestSig, sRes.Status, sRes.Runs, origLen, len(sRes.Best))
 	b.WriteString(formatPayloadDetails(payload))
-	fmt.Fprintf(&b, "\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$", replayStr, testName)
+	fmt.Fprintf(&b, "\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s", replayStr, runPat)
 	if seed != 0 {
-		fmt.Fprintf(&b, "\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$", seed, testName)
+		fmt.Fprintf(&b, "\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s", seed, runPat)
 	}
 
 	if sRes.AlsoFound != nil {
@@ -1480,8 +1569,8 @@ func formatFailureReport(propID, testName string, seed uint64, origLen int, orig
 		if tape.ShortlexLess(sRes.AlsoFound.Tape, sRes.Best) {
 			qualifier = "smaller distinct"
 		}
-		fmt.Fprintf(&b, "\n\nalso found %s failure (%s, choices=%d):\n%s\n  HOMUN_REPLAY=%s go test -run=^%s$",
-			qualifier, sRes.AlsoFound.Sig, len(sRes.AlsoFound.Tape), formatPayloadDetails(afPayload), afReplay, testName)
+		fmt.Fprintf(&b, "\n\nalso found %s failure (%s, choices=%d):\n%s\n  HOMUN_REPLAY=%s go test -run=%s",
+			qualifier, sRes.AlsoFound.Sig, len(sRes.AlsoFound.Tape), formatPayloadDetails(afPayload), afReplay, runPat)
 	}
 	return b.String()
 }
@@ -1528,6 +1617,10 @@ func formatPayloadDetails(p runPayload) string {
 }
 
 func formatDrawnValue(v any) string {
+	return formatDrawnValueDepth(v, 0)
+}
+
+func formatDrawnValueDepth(v any, depth int) string {
 	if v == nil {
 		return "<nil>"
 	}
@@ -1536,7 +1629,13 @@ func formatDrawnValue(v any) string {
 		if rv.IsNil() {
 			return fmt.Sprintf("(%T)(nil)", v)
 		}
-		return fmt.Sprintf("&%s", formatDrawnValue(rv.Elem().Interface()))
+		if s, ok := v.(fmt.Stringer); ok {
+			return fmt.Sprintf("%s (%T)", s.String(), v)
+		}
+		if depth >= 8 {
+			return fmt.Sprintf("(%T)(...)", v)
+		}
+		return fmt.Sprintf("&%s", formatDrawnValueDepth(rv.Elem().Interface(), depth+1))
 	}
 	if tm, ok := v.(time.Time); ok {
 		return tm.Format(time.RFC3339Nano)

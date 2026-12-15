@@ -408,4 +408,44 @@ func TestTargetInvariantsAndEdgeCases(t *testing.T) {
 			t.Fatalf("expected 'never' cover row in StatsReport, got:\n%s", res.StatsReport)
 		}
 	})
+
+	t.Run("conditional_warmup_cover_not_dropped", func(t *testing.T) {
+		// Regression (Subagent M3): a conditional Cover registered during warmup
+		// must NOT be silently dropped when that branch is not hit in post-warmup unbiased checks.
+		calls := 0
+		res := homun.Run("cond_warmup_cover", func(ht *homun.T) {
+			calls++
+			x := ht.Draw("x", gen.IntRange(0, 100))
+			if calls <= 3 {
+				ht.Cover("warmup_only_impossible", 99, false)
+			}
+			ht.Target(float64(x))
+		}, homun.WithSeed(1), homun.WithChecks(100))
+		if res.Passed || res.FailureSig != "coverage" {
+			t.Fatalf("expected conditional warmup Cover to fail coverage, got passed=%v sig=%q coverChecks=%d",
+				res.Passed, res.FailureSig, res.CoverChecks)
+		}
+	})
+
+	t.Run("signed_int_zigzag_shrink_converges", func(t *testing.T) {
+		// Regression (Opus M2): gen.Int() uses zigzag encoding where positives are odd ranks;
+		// parity-preserving binary search must converge cleanly to 1001 across all seeds.
+		for seed := uint64(1); seed <= 10; seed++ {
+			var shrunkVal int
+			res := homun.Run("int_zigzag_shrink", func(ht *homun.T) {
+				x := ht.Draw("x", gen.Int())
+				if x > 1000 {
+					shrunkVal = x
+					ht.Fatalf("x=%d > 1000", x)
+				}
+			}, homun.WithSeed(seed), homun.WithChecks(200))
+			if res.Passed {
+				continue
+			}
+			if res.ShrinkStatus != "converged" || shrunkVal != 1001 {
+				t.Fatalf("seed %d: expected converged x=1001, got status=%s x=%d (runs=%d)",
+					seed, res.ShrinkStatus, shrunkVal, res.ShrinkRuns)
+			}
+		}
+	})
 }

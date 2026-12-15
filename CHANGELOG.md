@@ -6,21 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
 - **Targeted Property-Based Testing (`t.Target` / `t.TargetNamed`)**:
   - Choice-Tape hill-climbing with `ModeMutate`, adaptive line search (doubling/halving), structure-aware `RepeatMeta` mutations (duplicate/delete/flip-stop/swap/truncate), flat-score guard (`bestScore == minScore`), and deterministic multi-label round-robin — with zero external dependencies and zero overhead when unused.
   - `homun.WithNoTargeting()` / `HOMUN_NO_TARGET=1`, `Result.TargetBest`, `Result.CoverChecks`, `WithStats()` target summary, and `stateful.Config.AfterStep` hook for guiding stateful & parallel prefix exploration.
-  - Low-discrepancy post-warmup unbiased `ModeCheck` sampling for `t.Cover` when targeting is active (eliminating both hill-climbing bias and warmup `size` skew).
+  - Low-discrepancy post-warmup unbiased `ModeCheck` sampling for `t.Cover` when targeting is active (eliminating both hill-climbing bias and warmup `size` skew, while merging warmup conditional `Cover` requirements).
 - **Strict Corpus Validation (`HOMUN_CORPUS_STRICT=1`)**: fails loudly in CI when any `.replay` entry in an executed property's `testdata/homun/` directory is unverifiable (empty/unreadable/oversized/symlink), corrupt, has a mismatched `PropHash`, or is schema-stale (instead of skipping quietly).
-- **`stateful.ParallelConfig.AbortSUT`**: optional concurrency-safe abort hook invoked on `AttemptTimeout` to unblock stuck workers and join them cleanly before `CloseSUT` runs (skipping `CloseSUT` if workers fail to exit within the grace window).
+- **`stateful.ParallelConfig.AbortSUT`**: optional concurrency-safe abort hook invoked on `AttemptTimeout` inside a unified grace window alongside worker join before `CloseSUT` runs (skipping `CloseSUT` if workers or `AbortSUT` fail to exit in time, and detecting `runtime.Goexit` inside `CloseSUT`/`AbortSUT`).
 - **`homun gen` Extended Type Coverage**:
   - Fixed-length arrays (`[N]T`, `[0]T`, named array types like `type Digest [16]byte`) in structs and stateful parameters (capped at length 1024).
   - `time.Time` struct tag bounds (`min=`/`max=` in RFC3339 or `YYYY-MM-DD` UTC).
-  - Go 1.24+ generic struct and interface type aliases (`type BoxAlias[T any] = Box[T]`, `type StoreAlias[K comparable, V any] = Store[K, V]`).
+  - Go 1.24+ generic struct/interface type aliases (`type BoxAlias[T any] = Box[T]`) AND non-generic aliases to instantiated generics (`type ConcretePair = Pair[int, string]`).
 - **`homun version` CLI subcommand** with release ldflags injection.
 - **GoDoc Runnable Examples**: testable `Example*` functions across `homun`, `gen`, and `stateful`.
-- **v0.2.0 Runnable Examples**: generic `Page[T]`/`Repository[K, V]`/`BlobStore` codegen showcase under `examples/codegen/`, `ObserveIndeterminate` under `examples/stateful/`, and clean float / `SpanNode` unwrap demos under `examples/basic/`.
-- **CI & Release Automation**: Linux + macOS CI matrix and Linux-hosted cross-compilation release workflow (`.github/workflows/release.yml`) producing `CGO_ENABLED=0` binaries for `linux`/`darwin`/`windows` (`amd64`/`arm64`) with SHA-256 checksums.
+- **v0.2.0 / v0.3.0 Runnable Examples**: generic `Page[T]`/`Repository[K, V]`/`BlobStore` codegen showcase under `examples/codegen/`, `ObserveIndeterminate` under `examples/stateful/`, and clean float / `SpanNode` unwrap / targeted demos.
+- **CI & Release Automation**: Linux + macOS CI matrix with minimal `contents: read` permissions, and split `build`/`publish` Linux cross-compilation release workflow (`.github/workflows/release.yml`) producing `CGO_ENABLED=0` binaries for `linux`/`darwin`/`windows` (`amd64`/`arm64`) with SHA-256 checksums.
+
+### Fixed
+- **Signed integer (`gen.Int`/`gen.Int64`) shrinking**: added parity-preserving binary search in `runValueShrink` so zigzag-encoded signed integers reliably converge to minimal thresholds without exhausting shrink budget.
+- **Replay & corpus integrity**:
+  - `Source.Repeat` now checks `AtReplayBoundary()` only when `i >= minLen`, preventing stale replays from returning shorter-than-`minLen` slices.
+  - Prior `t.Error` assertions and cleanup panics now take precedence over subsequent `OverrunSignal` (tape EOF), protecting genuine regressions from accidental pruning.
+  - `saveCorpusEntry` and `homun corpus prune` confine all operations inside `os.Root`; `homun corpus prune -stale` aggregates cross-subtest events after `go test` completes so shared `WithPropID` entries in later subtests are never prematurely deleted.
+  - `HOMUN_REPLAY` checks `PropHash` before rejecting unrelated tests with smaller `WithMaxDraws`.
+- **Generators & regex**: excluded zero-weight indices from `DrawWeighted`'s choice space in all modes, anchored `gen.StringRegex` validation with `\A(?:...)\z`, and rejected `NaN` in `gen.PtrOrNil`.
+- **Stateful parallel teardown**: `CloseSUT` panics, `Goexit`, and deadlocks are no longer swallowed on `Assume(false)` or `prefixIndeterminate` discards.
+- **Codegen safety**: enforced `os.Lstat` regular-file checks before reading `-out` (blocking FIFOs/symlinks/unreadable files), `os.SameFile` directory comparison, lazy `homun/gen` import for `[N]T` structs, and declared-package-name import alias handling.
 
 ## [0.2.0] - 2026-12-15
 

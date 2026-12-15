@@ -1291,6 +1291,66 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 			t.Fatalf("blocking AbortSUT hung too long: %v", elapsed)
 		}
 	})
+
+	t.Run("close_panic_not_swallowed_on_afterstep_assume", func(t *testing.T) {
+		// Regression (Astra M5): CloseSUT panic when AfterStep(init) calls Assume(false)
+		// must fail with stateful:parallel:close_panic instead of being silently discarded.
+		cfg := stateful.ParallelConfig[struct{}, int]{
+			Config: stateful.Config[struct{}, int]{
+				NewSUT:   func() struct{} { return struct{}{} },
+				CloseSUT: func(struct{}) { panic("close boom on discard") },
+				NewModel: func() int { return 0 },
+				AfterStep: func(ht *homun.T, _ struct{}, _ int) {
+					if ht.Draw("skip", gen.Bool()) {
+						ht.Assume(false)
+					}
+				},
+				Actions: []stateful.ActionSpec[struct{}, int]{
+					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run("close_panic_afterstep_assume", stateful.ParallelProperty(cfg), homun.WithChecks(20), homun.WithSeed(1))
+		if res.Passed || res.FailureSig != "id=stateful:parallel:close_panic" {
+			t.Fatalf("expected stateful:parallel:close_panic, got passed=%v sig=%q\n%s", res.Passed, res.FailureSig, res.FailureReport)
+		}
+	})
+
+	t.Run("close_sut_goexit_detected_without_timeout", func(t *testing.T) {
+		// Regression (Opus S7): runtime.Goexit inside CloseSUT must report immediately as
+		// stateful:parallel:close_goexit rather than hanging until AttemptTimeout.
+		start := time.Now()
+		cfg := stateful.ParallelConfig[struct{}, int]{
+			Config: stateful.Config[struct{}, int]{
+				NewSUT:   func() struct{} { return struct{}{} },
+				CloseSUT: func(struct{}) { runtime.Goexit() },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[struct{}, int]{
+					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   2 * time.Second,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run("close_goexit_fast", stateful.ParallelProperty(cfg), homun.WithChecks(5), homun.WithMaxShrinks(2), homun.WithSeed(1))
+		elapsed := time.Since(start)
+		if res.Passed || res.FailureSig != "id=stateful:parallel:close_goexit" {
+			t.Fatalf("expected stateful:parallel:close_goexit, got passed=%v sig=%q\n%s", res.Passed, res.FailureSig, res.FailureReport)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("CloseSUT Goexit blocked instead of failing fast: %v", elapsed)
+		}
+	})
 }
 
 type abortableSUT struct {

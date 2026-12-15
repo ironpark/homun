@@ -153,6 +153,7 @@ type parallelAttempt[M any] struct {
 	abortIncomplete     bool
 	skipClose           bool
 	closePanic          any
+	closeGoexit         bool
 	closeBlocked        bool
 	modelPanic          any
 	modelPanicWhere     string
@@ -245,9 +246,15 @@ func runInSyncTestBubble[M any](
 	})
 }
 
+type hookRunOutcome struct {
+	panicVal any
+	goexit   bool
+}
+
 // closeSUTSafe closes sut. In non-synctest mode with AttemptTimeout > 0, CloseSUT is always
 // bounded on a separate goroutine so a lock-contending CloseSUT (whether workers timed out or
-// leaked a mutex before returning) cannot hang `go test`.
+// leaked a mutex before returning) cannot hang `go test`. Goexit inside CloseSUT is also
+// detected immediately instead of blocking until AttemptTimeout.
 func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut bool, attemptTimeout time.Duration, res *parallelAttempt[M]) {
 	if closeFn == nil || res.skipClose {
 		return
@@ -263,20 +270,30 @@ func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut boo
 	if timedOut && grace > maxCloseGraceTimeout {
 		grace = maxCloseGraceTimeout
 	}
-	done := make(chan any, 1)
+	done := make(chan hookRunOutcome, 1)
 	go func() {
+		completed := false
+		defer func() {
+			if !completed {
+				done <- hookRunOutcome{goexit: true}
+			}
+		}()
 		if pval, _, ok := guardRecover(func() { closeFn(sut) }); ok {
-			done <- pval
+			completed = true
+			done <- hookRunOutcome{panicVal: pval}
 			return
 		}
-		done <- nil
+		completed = true
+		done <- hookRunOutcome{}
 	}()
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
-	case pval := <-done:
-		if pval != nil {
-			res.closePanic = pval
+	case out := <-done:
+		if out.goexit {
+			res.closeGoexit = true
+		} else if out.panicVal != nil {
+			res.closePanic = out.panicVal
 		}
 	case <-timer.C:
 		res.closeBlocked = true
@@ -435,22 +452,64 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			runAttempt0(false)
 		}
 		if ctrlSignal != nil {
+			// If a discard/skip control signal (e.g. Assume(false)) triggered teardown and CloseSUT
+			// panicked, Goexited, or blocked, report the teardown failure rather than discarding it.
+			// Primary FailNow / Overrun signals keep precedence while logging teardown context.
+			_, isFailNow := ctrlSignal.(tape.FailNowSignal)
+			_, isOverrun := ctrlSignal.(tape.OverrunSignal)
+			if !isFailNow && !isOverrun {
+				if attempt0.closePanic != nil {
+					t.FailureID("stateful:parallel:close_panic")
+					t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s",
+						attempt0.closePanic, formatPrefixLogs(attempt0.prefixLogs))
+				}
+				if attempt0.closeGoexit {
+					t.FailureID("stateful:parallel:close_goexit")
+					t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s",
+						formatPrefixLogs(attempt0.prefixLogs))
+				}
+				if attempt0.closeBlocked {
+					t.FailureID("stateful:parallel:deadlock")
+					t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s",
+						formatPrefixLogs(attempt0.prefixLogs))
+				}
+			} else if attempt0.closePanic != nil {
+				t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
+			}
 			panic(ctrlSignal)
 		}
 
 		allUnknown := true
 		handleAttempt := func(attemptIdx int, res *parallelAttempt[M]) {
-			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
+			// Check CloseSUT teardown failures BEFORE prefixIndeterminate early return so a
+			// CloseSUT panic/Goexit/deadlock is never swallowed as a discard.
 			if res.prefixIndeterminate {
+				if res.closePanic != nil {
+					t.FailureID("stateful:parallel:close_panic")
+					t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s",
+						res.closePanic, formatPrefixLogs(res.prefixLogs))
+				}
+				if res.closeGoexit {
+					t.FailureID("stateful:parallel:close_goexit")
+					t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s",
+						formatPrefixLogs(res.prefixLogs))
+				}
+				if res.closeBlocked {
+					t.FailureID("stateful:parallel:deadlock")
+					t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s",
+						formatPrefixLogs(res.prefixLogs))
+				}
 				// Prefix hit an indeterminate/ambiguous outcome; skip this attempt rather than
 				// reporting a false prefix spec violation. If all attempts are indeterminate/Unknown,
 				// allUnknown remains true and the iteration is discarded via Assume(false).
 				return
 			}
+			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
 			if !res.linChecked &&
 				res.bubbleDeadlock == "" &&
 				res.workerTimeout == "" &&
 				!res.closeBlocked &&
+				!res.closeGoexit &&
 				res.modelPanic == nil &&
 				res.sutPanic == nil &&
 				!res.workerGoexit &&
@@ -481,6 +540,9 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 			if res.closePanic != nil {
 				closeSuffix += fmt.Sprintf("\nCloseSUT panic: %v", res.closePanic)
+			}
+			if res.closeGoexit {
+				closeSuffix += "\nCloseSUT exited via runtime.Goexit"
 			}
 			if res.closeBlocked {
 				closeSuffix += "\nCloseSUT also blocked past grace timeout (likely waiting on leaked lock; goroutine leaked)"
@@ -549,6 +611,12 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.FailureID("stateful:parallel:close_panic")
 				t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s\ntimeline:\n%s",
 					res.closePanic, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
+			}
+			if res.closeGoexit {
+				attachTimeline(res)
+				t.FailureID("stateful:parallel:close_goexit")
+				t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s\ntimeline:\n%s",
+					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
 			}
 			if res.closeBlocked {
 				attachTimeline(res)
@@ -1057,15 +1125,23 @@ func runWorkersAndCheck[S any, M any](
 		if grace > maxCloseGraceTimeout {
 			grace = maxCloseGraceTimeout
 		}
-		var abortDone chan any
+		var abortDone chan hookRunOutcome
 		if cfg.AbortSUT != nil {
-			abortDone = make(chan any, 1)
+			abortDone = make(chan hookRunOutcome, 1)
 			go func() {
+				completed := false
+				defer func() {
+					if !completed {
+						abortDone <- hookRunOutcome{goexit: true}
+					}
+				}()
 				if pval, _, ok := guardRecover(func() { cfg.AbortSUT(sut) }); ok {
-					abortDone <- pval
+					completed = true
+					abortDone <- hookRunOutcome{panicVal: pval}
 					return
 				}
-				abortDone <- nil
+				completed = true
+				abortDone <- hookRunOutcome{}
 			}()
 		}
 		if doneCh != nil {
@@ -1079,17 +1155,19 @@ func runWorkersAndCheck[S any, M any](
 				if !workersJoined {
 					waitWorkers = doneCh
 				}
-				var waitAbort <-chan any
+				var waitAbort <-chan hookRunOutcome
 				if !abortFinished {
 					waitAbort = abortDone
 				}
 				select {
 				case <-waitWorkers:
 					workersJoined = true
-				case pval := <-waitAbort:
+				case out := <-waitAbort:
 					abortFinished = true
-					if pval != nil {
-						res.abortPanic = pval
+					if out.goexit {
+						res.abortPanic = "runtime.Goexit()"
+					} else if out.panicVal != nil {
+						res.abortPanic = out.panicVal
 					}
 				case <-joinTimer.C:
 					if cfg.AbortSUT != nil {

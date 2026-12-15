@@ -397,12 +397,12 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 	visiting[visitKey] = true
 	defer delete(visiting, visitKey)
 
-	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 	typeExpr := g.typeString(t)
 	_, isDefined := unaliased.(*types.Named)
 
 	switch u := unaliased.Underlying().(type) {
 	case *types.Basic:
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		return g.genExprForBasic(unaliased, u, typeExpr, genAlias, ft)
 
 	case *types.Pointer:
@@ -422,6 +422,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		if err != nil {
 			return "", err
 		}
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		base := fmt.Sprintf("%s.PtrOrNil(0.3, %s)", genAlias, elemExpr)
 		if isDefined {
 			underExpr := g.typeString(u)
@@ -439,6 +440,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				typeExpr, u.Len(), maxAutoArrayLen)
 		}
 		if u.Len() == 0 {
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return fmt.Sprintf("%s.Const(%s{})", genAlias, typeExpr), nil
 		}
 		elemExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
@@ -463,6 +465,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit max_len tag", minLen, maxLen, typeExpr)
 		}
 
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		var base string
 		if basic, ok := types.Unalias(u.Elem()).(*types.Basic); ok && basic.Kind() == types.Byte {
 			base = fmt.Sprintf("%s.Bytes(%d, %d)", genAlias, minLen, maxLen)
@@ -501,6 +504,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		if err != nil {
 			return "", err
 		}
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		base := fmt.Sprintf("%s.MapOf(%s, %s, %d, %d)", genAlias, kExpr, vExpr, minLen, maxLen)
 		if isDefined {
 			underExpr := g.typeString(u)

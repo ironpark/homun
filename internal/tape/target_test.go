@@ -331,3 +331,43 @@ func TestShrinkInitialReverifyDetectsSchemaDriftAsFlaky(t *testing.T) {
 		t.Fatalf("expected ShrinkFlaky on initial schema drift, got %s", res.Status)
 	}
 }
+
+func TestDrawWeightedExcludesZeroWeightsAllModes(t *testing.T) {
+	// Regression (Opus S1): zero-weight indices must NEVER be selected in Fuzz, Shrink, or Mutate.
+	weights := []int{0, 1, 0, 2}
+	for _, src := range []*Source{
+		NewFuzzSource([]byte{0, 0, 0, 0}, Limits{}),
+		NewShrinkSource([]uint64{0}, Limits{}),
+		NewMutateSource([]uint64{0}, rand.New(rand.NewPCG(1, 2)), 0.5, Limits{}),
+	} {
+		idx := src.DrawWeighted(weights)
+		if weights[idx] == 0 {
+			t.Fatalf("mode %v selected zero-weight index %d from %v", src.Mode(), idx, weights)
+		}
+	}
+}
+
+func TestShrinkMutatedEmptyTapeStillReverified(t *testing.T) {
+	// Regression (Astra S2): adopting a shorter empty tape during Step 0 must still run
+	// final re-verification so flaky non-deterministic properties are marked ShrinkFlaky.
+	sig := FailureSig{Kind: FailureAssert, Location: "f.go:1"}
+	initial := EvalResult{
+		Outcome:   OutcomeFail,
+		Choices:   []Choice{{Value: 1, Max: 10}},
+		Canonical: []uint64{1},
+		Sig:       sig,
+	}
+	calls := 0
+	res := Shrink(initial, ShrinkConfig{MaxRuns: 10}, func(cand []uint64) EvalResult {
+		calls++
+		if calls == 1 {
+			// Step 0 returns shorter empty tape -> mutatedBest=true
+			return EvalResult{Outcome: OutcomeFail, Sig: sig}
+		}
+		// Final re-verification passes -> must be ShrinkFlaky!
+		return EvalResult{Outcome: OutcomePass}
+	})
+	if res.Status != ShrinkFlaky {
+		t.Fatalf("expected ShrinkFlaky when mutated empty tape fails re-verification, got %s (calls=%d)", res.Status, calls)
+	}
+}

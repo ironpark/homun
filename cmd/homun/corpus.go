@@ -442,49 +442,143 @@ func isCIEnv() bool {
 }
 
 func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) error {
-	repFile, err := os.CreateTemp("", "homun-prune-report-*")
+	evFile, err := os.CreateTemp("", "homun-prune-events-*")
 	if err != nil {
-		return fmt.Errorf("homun corpus prune -stale: create report file: %w", err)
+		return fmt.Errorf("homun corpus prune -stale: create events file: %w", err)
 	}
-	repPath := repFile.Name()
-	_ = repFile.Close()
-	defer os.Remove(repPath)
-
-	modeVal := "1"
-	if dryRun {
-		modeVal = "dry-run"
-	}
+	evPath := evFile.Name()
+	_ = evFile.Close()
+	defer os.Remove(evPath)
 
 	var env []string
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOMUN_REPLAY=") ||
 			strings.HasPrefix(kv, "HOMUN_SAVE_CORPUS=") ||
 			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE=") ||
-			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_REPORT=") {
+			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_REPORT=") ||
+			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_EVENTS=") {
 			continue
 		}
 		env = append(env, kv)
 	}
+	// Always execute `go test` in read-only dry-run mode and aggregate events across ALL tests
+	// and sequential subtests before removing any file, so a shared WithPropID in a later
+	// subtest can protect corpus files before deletion occurs.
 	env = append(env,
-		"HOMUN_CORPUS_PRUNE="+modeVal,
-		"HOMUN_CORPUS_PRUNE_REPORT="+repPath,
+		"HOMUN_CORPUS_PRUNE=dry-run",
+		"HOMUN_CORPUS_PRUNE_EVENTS="+evPath,
 		"HOMUN_NO_CACHE=1",
 	)
 
 	cmd := exec.Command("go", "test", "-count=1", pkgPattern)
 	cmd.Env = env
 	out, runErr := cmd.CombinedOutput()
-
-	if repBytes, rErr := os.ReadFile(repPath); rErr == nil && len(bytes.TrimSpace(repBytes)) > 0 {
-		_, _ = stdout.Write(repBytes)
-	} else if runErr == nil {
-		fmt.Fprintf(stdout, "no stale corpus entries found in %s\n", pkgPattern)
-	}
-
 	if runErr != nil {
 		return fmt.Errorf("homun corpus prune -stale: go test %s failed: %w\n%s", pkgPattern, runErr, string(out))
 	}
+
+	evBytes, err := os.ReadFile(evPath)
+	if err != nil {
+		return fmt.Errorf("homun corpus prune -stale: read events file: %w", err)
+	}
+
+	type staleEvent struct {
+		absPath    string
+		baseDir    string
+		propSubdir string
+		fileName   string
+		propID     string
+		reason     string
+	}
+	protected := make(map[string]bool)
+	dupPropIDs := make(map[string]bool)
+	seenStale := make(map[string]bool)
+	var staleList []staleEvent
+
+	for _, line := range strings.Split(string(evBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		switch parts[0] {
+		case "PROTECT":
+			if len(parts) >= 2 {
+				protected[parts[1]] = true
+			}
+		case "DUP_PROPID":
+			if len(parts) >= 2 {
+				dupPropIDs[parts[1]] = true
+			}
+		case "STALE":
+			if len(parts) >= 7 && !seenStale[parts[1]] {
+				seenStale[parts[1]] = true
+				staleList = append(staleList, staleEvent{
+					absPath:    parts[1],
+					baseDir:    parts[2],
+					propSubdir: parts[3],
+					fileName:   parts[4],
+					propID:     parts[5],
+					reason:     parts[6],
+				})
+			}
+		}
+	}
+
+	acted := 0
+	for _, st := range staleList {
+		if protected[st.absPath] {
+			fmt.Fprintf(stdout, "preserving %s (validated by another Check in this run)\n", st.absPath)
+			continue
+		}
+		if dupPropIDs[st.propID] {
+			fmt.Fprintf(stdout, "preserving %s (duplicate WithPropID %q across multiple call sites)\n", st.absPath, st.propID)
+			continue
+		}
+		if dryRun {
+			fmt.Fprintf(stdout, "[dry-run] prune stale %s (%s)\n", st.absPath, st.reason)
+			acted++
+			continue
+		}
+		if err := removeStaleEventConfined(st.baseDir, st.propSubdir, st.fileName); err != nil {
+			fmt.Fprintf(stdout, "warning: failed to prune %s: %v\n", st.absPath, err)
+			continue
+		}
+		fmt.Fprintf(stdout, "pruned stale %s (%s)\n", st.absPath, st.reason)
+		acted++
+	}
+	if acted == 0 {
+		fmt.Fprintf(stdout, "no stale corpus entries found in %s\n", pkgPattern)
+	}
 	return nil
+}
+
+func removeStaleEventConfined(baseDir, propSubdir, fileName string) error {
+	baseRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return err
+	}
+	defer baseRoot.Close()
+	dirInfo, err := baseRoot.Lstat(propSubdir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return errors.New("refusing to prune inside symlink or non-directory path")
+	}
+	propRoot, err := baseRoot.OpenRoot(propSubdir)
+	if err != nil {
+		return err
+	}
+	defer propRoot.Close()
+	fi, err := propRoot.Lstat(fileName)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return errors.New("refusing to prune non-regular or symlink file")
+	}
+	return propRoot.Remove(fileName)
 }
 
 func collectReplayFiles(root string) ([]string, error) {

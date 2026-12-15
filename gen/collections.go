@@ -3,6 +3,7 @@ package gen
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/ironpark/homun"
@@ -90,7 +91,7 @@ func MapOf[K comparable, V any](keyGen homun.Gen[K], valGen homun.Gen[V], minLen
 // PtrOrNil generates either nil (choice 0) or a pointer to a value drawn from elem (choice 1).
 // nilProb affects Check mode distribution only; shrinking always prefers nil.
 func PtrOrNil[E any](nilProb float64, elem homun.Gen[E]) homun.Gen[*E] {
-	if nilProb < 0 || nilProb > 1 {
+	if math.IsNaN(nilProb) || nilProb < 0 || nilProb > 1 {
 		panic(fmt.Sprintf("gen.PtrOrNil: nilProb (%g) must be in [0, 1]", nilProb))
 	}
 	nonNilProb := 1.0 - nilProb

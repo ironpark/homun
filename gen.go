@@ -99,7 +99,7 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 		// stop bit. Once the bug is fixed, stopping cleanly at the exact step boundary allows
 		// strict Replay to validate the full schema and pass, while mid-step truncation still
 		// triggers OverrunSignal inside body.
-		if s.inner.AtReplayBoundary() {
+		if i >= minLen && s.inner.AtReplayBoundary() {
 			return
 		}
 		s.inner.ChargeStep()

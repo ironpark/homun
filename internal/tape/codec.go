@@ -79,6 +79,21 @@ func EncodeReplay(propName string, choices []Choice, spans []Span) string {
 	)
 }
 
+// PeekReplayPropHash extracts the 32-bit PropHash from a v1 replay token header
+// without enforcing maxDraws or decoding the choice payload. Returns (0, false) if
+// the header is malformed or has an unsupported version.
+func PeekReplayPropHash(encoded string) (uint32, bool) {
+	parts := strings.Split(strings.TrimSpace(encoded), ":")
+	if len(parts) != 5 || parts[0] != replayVersion || len(parts[1]) != 8 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(parts[1], 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
 // DecodeReplay parses a single-line replay string produced by EncodeReplay.
 // maxDraws caps the allowed choice count (defaults to DefaultMaxDraws if <= 0).
 func DecodeReplay(encoded string, maxDraws int) (ReplayData, error) {

@@ -279,39 +279,44 @@ func (s *Source) DrawContinue(maxExtra int) bool {
 	return s.DrawBool(p)
 }
 
-// DrawWeighted draws an index in [0, len(weights)-1].
-// weights are validated across ALL modes; distribution weighting applies in ModeCheck only.
+// DrawWeighted draws an index in [0, len(weights)-1] with weights[index] > 0.
+// weights are validated across ALL modes; zero-weight entries are excluded from the choice
+// space so Fuzz/Shrink/Mutate can never select a zero-weight branch.
 func (s *Source) DrawWeighted(weights []int) int {
 	if len(weights) == 0 {
 		panic("tape: DrawWeighted requires non-empty weights")
 	}
+	posIdx := make([]int, 0, len(weights))
+	posWeights := make([]int, 0, len(weights))
 	var total uint64
 	for i, w := range weights {
 		if w < 0 {
 			panic(fmt.Sprintf("tape: DrawWeighted negative weight %d at index %d", w, i))
 		}
+		if w == 0 {
+			continue
+		}
 		if uint64(w) > math.MaxUint64-total {
 			panic("tape: DrawWeighted total weight overflows uint64")
 		}
 		total += uint64(w)
+		posIdx = append(posIdx, i)
+		posWeights = append(posWeights, w)
 	}
 	if total == 0 {
 		panic("tape: DrawWeighted requires at least one positive weight")
 	}
 
-	max := uint64(len(weights) - 1)
+	max := uint64(len(posIdx) - 1)
 	if !s.isLiveDraw() {
-		return int(s.Draw(max))
+		return posIdx[int(s.Draw(max))]
 	}
 
 	s.checkDrawLimit()
 	pick := s.rng.N(total)
 	var acc uint64
 	var chosen uint64
-	for i, w := range weights {
-		if w == 0 {
-			continue
-		}
+	for i, w := range posWeights {
 		acc += uint64(w)
 		if pick < acc {
 			chosen = uint64(i)
@@ -319,7 +324,7 @@ func (s *Source) DrawWeighted(weights []int) int {
 		}
 	}
 	s.choices = append(s.choices, Choice{Value: chosen, Max: max})
-	return int(chosen)
+	return posIdx[int(chosen)]
 }
 
 func (s *Source) checkDrawLimit() {

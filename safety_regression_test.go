@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ironpark/homun/internal/tape"
 )
 
 func TestSaveCorpusEntryRejectsSymlinkEscape(t *testing.T) {
@@ -104,5 +106,145 @@ func TestStrictCorpusFailsOnEmptyReplayFile(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "empty corpus file") {
 		t.Fatalf("expected empty corpus file diagnostic in strict failure, got:\n%s", string(out))
+	}
+}
+
+func TestIndependentReviewRegressions(t *testing.T) {
+	t.Run("repeat_minLen_respected_on_short_replay", func(t *testing.T) {
+		// Regression (Astra + Opus M1): AtReplayBoundary() must NOT trigger while i < minLen,
+		// so replaying a short/old tape against Repeat(minLen=3, maxLen=5) triggers Overrun
+		// instead of returning a 0-length slice that violates minLen and causes false panics.
+		shortFail := Run("repeat_min_prop", func(ht *T) {
+			_ = ht.src.DrawUint64(10)
+			ht.Fatalf("old bug before Repeat")
+		}, WithPropID("repeat_min_prop"), WithChecks(5), WithSeed(1))
+		if shortFail.Passed {
+			t.Fatal("expected initial failure")
+		}
+		rd, err := tape.DecodeReplay(shortFail.Replay, tape.DefaultMaxDraws)
+		if err != nil {
+			t.Fatalf("decode replay: %v", err)
+		}
+		src := tape.NewReplaySource(rd.Values, tape.Limits{})
+		var gotLen int
+		out := runSingle(nil, "repeat_min_prop", src, func(ht *T) {
+			_ = ht.src.DrawUint64(10)
+			ht.src.Repeat(3, 5, func(_ int) bool {
+				_ = ht.src.DrawUint64(9)
+				gotLen++
+				return true
+			})
+			if gotLen < 3 {
+				ht.Fatalf("minLen contract violated: gotLen=%d", gotLen)
+			}
+		}, nil)
+		if out.outcome != tape.OutcomeOverrun {
+			t.Fatalf("expected OutcomeOverrun on short tape for Repeat(3,5), got %s (gotLen=%d)", out.outcome, gotLen)
+		}
+	})
+
+	t.Run("error_before_overrun_preserves_failure", func(t *testing.T) {
+		// Regression (Astra M3): t.Error("regression") followed by a Draw hitting tape EOF
+		// must preserve OutcomeFail rather than turning into OutcomeOverrun.
+		shortFail := Run("err_overrun_prop", func(ht *T) {
+			if ht.src.DrawUint64(1) == 0 {
+				ht.Error("regression")
+			}
+		}, WithPropID("err_overrun_prop"), WithChecks(20), WithSeed(1))
+		if shortFail.Passed {
+			t.Fatal("expected initial failure")
+		}
+		rd, err := tape.DecodeReplay(shortFail.Replay, tape.DefaultMaxDraws)
+		if err != nil {
+			t.Fatalf("decode replay: %v", err)
+		}
+		src := tape.NewReplaySource(rd.Values, tape.Limits{})
+		out := runSingle(nil, "err_overrun_prop", src, func(ht *T) {
+			if ht.src.DrawUint64(1) == 0 {
+				ht.Error("regression")
+			}
+			_ = ht.src.DrawUint64(1) // new field -> hits EOF after Error!
+		}, nil)
+		if out.outcome != tape.OutcomeFail {
+			t.Fatalf("expected OutcomeFail preserved over subsequent Overrun, got %s", out.outcome)
+		}
+	})
+
+	t.Run("formatDrawnValue_cyclic_pointer_safe", func(t *testing.T) {
+		// Regression (Subagent S4): cyclic pointer must not stack-overflow formatDrawnValue.
+		type cycPtr *cycPtr
+		var p cycPtr
+		p = &p
+		got := formatDrawnValue(p)
+		if !strings.Contains(got, "(...)") {
+			t.Fatalf("expected depth-capped cyclic pointer format, got %q", got)
+		}
+	})
+
+	t.Run("homun_replay_ignores_unrelated_max_draws", func(t *testing.T) {
+		// Regression (Subagent S2): HOMUN_REPLAY token with 20 choices for PropA must not
+		// fail unrelated PropB that specifies WithMaxDraws(5).
+		bigChoices := make([]tape.Choice, 20)
+		for i := range bigChoices {
+			bigChoices[i] = tape.Choice{Value: 1, Max: 10}
+		}
+		tok := tape.EncodeReplay("PropA_Target", bigChoices, nil)
+		t.Setenv("HOMUN_REPLAY", tok)
+		Check(t, func(ht *T) {
+			_ = ht.src.DrawUint64(5)
+		}, WithPropID("PropB_Unrelated"), WithMaxDraws(5), WithChecks(5), WithSeed(1), WithNoCache())
+	})
+}
+
+func TestSubtestSharedWithPropIDRefusesPrematurePrune(t *testing.T) {
+	// Regression (Astra M4): sequential subtests sharing WithPropID("same") must not let
+	// subtest 1's t.Cleanup delete a corpus file before subtest 2 executes.
+	if os.Getenv("HOMUN_SUBTEST_PRUNE_SUBPROC") == "1" {
+		corpusDir := os.Getenv("HOMUN_SUBTEST_PRUNE_DIR")
+		t.Run("sub1_different_schema", func(t *testing.T) {
+			Check(t, func(ht *T) {
+				_ = ht.src.DrawUint64(10)
+				_ = ht.src.DrawUint64(10)
+			}, WithPropID("shared_subtest_id"), WithCorpusDir(corpusDir), WithChecks(2), WithSeed(1), WithNoCache())
+		})
+		t.Run("sub2_matching_schema", func(t *testing.T) {
+			Check(t, func(ht *T) {
+				_ = ht.src.DrawUint64(10)
+			}, WithPropID("shared_subtest_id"), WithCorpusDir(corpusDir), WithChecks(2), WithSeed(1), WithNoCache())
+		})
+		return
+	}
+
+	corpusDir := t.TempDir()
+	_, propSubdir := resolveCorpusBaseAndSubdir(config{corpusDir: corpusDir}, "shared_subtest_id")
+	propDir := filepath.Join(corpusDir, propSubdir)
+	if err := os.MkdirAll(propDir, 0o755); err != nil {
+		t.Fatalf("mkdir propDir: %v", err)
+	}
+	tok := tape.EncodeReplay("shared_subtest_id", []tape.Choice{{Value: 3, Max: 10}}, nil)
+	entryPath := filepath.Join(propDir, "keep.replay")
+	if err := os.WriteFile(entryPath, []byte(tok+"\n"), 0o644); err != nil {
+		t.Fatalf("write keep.replay: %v", err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSubtestSharedWithPropIDRefusesPrematurePrune$", "-test.v")
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOMUN_") && !strings.HasPrefix(kv, "CI=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env,
+		"HOMUN_SUBTEST_PRUNE_SUBPROC=1",
+		"HOMUN_SUBTEST_PRUNE_DIR="+corpusDir,
+		"HOMUN_CORPUS_PRUNE=1",
+	)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subtest prune subprocess failed: %v\n%s", err, string(out))
+	}
+	if _, statErr := os.Stat(entryPath); statErr != nil {
+		t.Fatalf("subtest 1 prematurely pruned shared WithPropID corpus file %s! Output:\n%s", entryPath, string(out))
 	}
 }

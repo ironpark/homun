@@ -68,4 +68,15 @@ func TestRegexGenMatchSoundnessAndEdgeClasses(t *testing.T) {
 	if res.Passed || !strings.Contains(res.FailureReport, `s = "b"`) {
 		t.Fatalf("expected exact shrink to \"b\", got:\n%s", res.FailureReport)
 	}
+
+	// 5. Regression (Opus S2): anchored full-string validation prevents x\by|x from emitting "xy".
+	rAnc := homun.Run("regex_anchored", func(t *homun.T) {
+		s := t.Draw("s", regexgen.Compile(`x\by|x`))
+		if s != "x" {
+			t.Fatalf("anchored regex `x\\by|x` emitted non-matching string %q", s)
+		}
+	}, homun.WithChecks(200), homun.WithSeed(1))
+	if !rAnc.Passed {
+		t.Fatalf("anchored regexgen failed:\n%s", rAnc.FailureReport)
+	}
 }

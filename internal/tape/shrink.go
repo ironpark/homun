@@ -202,7 +202,7 @@ func shrinkWithBudget(
 		return res
 	}
 
-	if len(res.Best) == 0 {
+	if len(res.Best) == 0 && !mutatedBest {
 		res.Status = ShrinkConverged
 		syncCounts()
 		return res
@@ -666,6 +666,58 @@ func runValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *b
 				}
 			} else {
 				lo = mid
+			}
+		}
+
+		// Parity-preserving binary search (stride 2) for zigzag-encoded signed integers where
+		// opposite-sign midpoints pass and stall standard binary search. Gate with a single
+		// (v - 2) probe so already-minimal monotonic values pay at most 1 evaluation instead
+		// of an extra O(log v) loop.
+		if !*budgetHit && i < len(res.Best) && res.Best[i] >= 2 {
+			probe := slices.Clone(res.Best)
+			probe[i] = res.Best[i] - 2
+			if tryCand(probe) {
+				improved = true
+				if i < len(res.Best) && res.Best[i] >= 2 {
+					parity := res.Best[i] & 1
+					if parity == 1 {
+						cand := slices.Clone(res.Best)
+						cand[i] = 1
+						if tryCand(cand) {
+							improved = true
+							if i >= len(res.Best) {
+								break
+							}
+						}
+					}
+					if !*budgetHit && i < len(res.Best) && res.Best[i] >= 2 && (res.Best[i]&1) == parity {
+						loK := uint64(0)
+						hiK := (res.Best[i] - parity) / 2
+						for hiK-loK > 1 && !*budgetHit {
+							midK := loK + (hiK-loK)/2
+							if i >= len(res.Best) {
+								break
+							}
+							cand := slices.Clone(res.Best)
+							cand[i] = parity + midK*2
+							if tryCand(cand) {
+								improved = true
+								if i >= len(res.Best) {
+									break
+								}
+								if (res.Best[i] & 1) != parity {
+									break
+								}
+								hiK = (res.Best[i] - parity) / 2
+								if hiK <= loK {
+									break
+								}
+							} else {
+								loK = midK
+							}
+						}
+					}
+				}
 			}
 		}
 

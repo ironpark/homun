@@ -62,17 +62,26 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	absDir, _ := filepath.Abs(dir)
 	absOutPath, _ := filepath.Abs(outPath)
 	absOutDir := filepath.Dir(absOutPath)
+	sameOutDir := sameDirPath(absOutDir, absDir)
+
+	// Guard against symlink / FIFO / non-regular output files BEFORE any ReadFile
+	// (including initial overlay preparation, -check, and write).
+	existingOut, outExists, outReadErr := readRegularFileIfExists(absOutPath)
+	if outReadErr != nil {
+		if opts.Check {
+			return outPath, nil, fmt.Errorf("%w: %s (%v)", ErrDrift, outPath, outReadErr)
+		}
+		return outPath, nil, fmt.Errorf("homun gen: cannot read output file %s: %w", outPath, outReadErr)
+	}
 
 	// If an existing generated output file (e.g., non-test `-out=foo_gen.go`) already lives in
 	// the target directory with our header, stub it out via Overlay during the initial load so
 	// regenerating or `-check` never self-collides with its own prior declarations or stale errors.
 	var initialOverlay map[string][]byte
-	if absOutDir == absDir {
-		if existing, readErr := os.ReadFile(absOutPath); readErr == nil && bytes.HasPrefix(existing, []byte(generatedHeader)) {
-			if pkgName := parsePackageClause(existing); pkgName != "" {
-				initialOverlay = map[string][]byte{
-					absOutPath: []byte(fmt.Sprintf("%s\n\npackage %s\n", generatedHeader, pkgName)),
-				}
+	if sameOutDir && outExists && bytes.HasPrefix(existingOut, []byte(generatedHeader)) {
+		if pkgName := parsePackageClause(existingOut); pkgName != "" {
+			initialOverlay = map[string][]byte{
+				absOutPath: []byte(fmt.Sprintf("%s\n\npackage %s\n", generatedHeader, pkgName)),
 			}
 		}
 	}
@@ -105,11 +114,11 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	// Same package only when output directory resolves to the source directory AND package names match.
-	samePkg := outPkg == pkg.Name && absOutDir == absDir
+	samePkg := outPkg == pkg.Name && sameOutDir
 
-	// Reserve existing package-level identifiers when generating into the same package
-	// so generated import aliases never collide with package variables/types named `gen` or `stateful`.
-	reserved := map[string]bool{"m": true, "s": true, "g": true, "a": true, "b": true, "sut": true}
+	// Reserve existing package-level identifiers and local generated identifiers so generated
+	// import aliases never collide with package variables/types or local helper variables.
+	reserved := map[string]bool{"m": true, "s": true, "g": true, "a": true, "b": true, "sut": true, "spec": true, "v": true}
 	if samePkg {
 		for _, name := range pkg.Types.Scope().Names() {
 			reserved[name] = true
@@ -199,16 +208,19 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	// Pre-write go/types verification via in-memory overlay when writing into the target package directory.
-	if absOutDir == absDir && strings.HasSuffix(absOutPath, ".go") {
+	if sameOutDir && strings.HasSuffix(absOutPath, ".go") {
 		if err := validateGeneratedWithTypes(absDir, absOutPath, formatted, g.customFns, opts.Check); err != nil {
 			return "", formatted, err
 		}
 	}
 
 	if opts.Check {
-		existing, readErr := os.ReadFile(outPath)
+		existing, exists, readErr := readRegularFileIfExists(outPath)
 		if readErr != nil {
 			return outPath, formatted, fmt.Errorf("%w: %s (%v)", ErrDrift, outPath, readErr)
+		}
+		if !exists {
+			return outPath, formatted, fmt.Errorf("%w: %s (%v)", ErrDrift, outPath, os.ErrNotExist)
 		}
 		if !bytes.Equal(existing, formatted) {
 			return outPath, formatted, fmt.Errorf("%w: %s differs from freshly generated output", ErrDrift, outPath)
@@ -218,25 +230,53 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 
 	// Safety guard: refuse to overwrite an existing hand-written file, symlink, non-regular file,
 	// or any file whose contents cannot be verified. Only allow creation when the file does not exist.
-	if fi, lstatErr := os.Lstat(outPath); lstatErr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-regular or symlink file %s", outPath)
-		}
-		existing, readErr := os.ReadFile(outPath)
-		if readErr != nil {
-			return outPath, formatted, fmt.Errorf("homun gen: cannot verify existing file %s before overwrite: %w", outPath, readErr)
-		}
-		if !bytes.HasPrefix(existing, []byte(generatedHeader)) {
-			return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-generated file %s", outPath)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return outPath, formatted, fmt.Errorf("homun gen: cannot stat output file %s: %w", outPath, lstatErr)
+	existing, exists, readErr := readRegularFileIfExists(outPath)
+	if readErr != nil {
+		return outPath, formatted, fmt.Errorf("homun gen: cannot verify existing file %s before overwrite: %w", outPath, readErr)
+	}
+	if exists && !bytes.HasPrefix(existing, []byte(generatedHeader)) {
+		return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-generated file %s", outPath)
 	}
 
 	if err := writeAtomic(outPath, formatted); err != nil {
 		return outPath, formatted, err
 	}
 	return outPath, formatted, nil
+}
+
+func sameDirPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(fa, fb)
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA == nil && errB == nil {
+		return ra == rb
+	}
+	return false
+}
+
+func readRegularFileIfExists(path string) ([]byte, bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("refusing non-regular or symlink file %s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, err
+	}
+	return data, true, nil
 }
 
 func parsePackageClause(src []byte) string {
@@ -483,10 +523,15 @@ func (g *generator) auditFlagHeader() string {
 }
 
 func typeParamsOf(t types.Type) *types.TypeParamList {
-	if alias, ok := t.(*types.Alias); ok && alias.TypeParams() != nil && alias.TypeParams().Len() > 0 {
-		return alias.TypeParams()
+	if alias, ok := t.(*types.Alias); ok {
+		if alias.TypeParams() != nil && alias.TypeParams().Len() > 0 {
+			return alias.TypeParams()
+		}
+		// Non-generic alias to an instantiated generic type (e.g. `type Concrete = Pair[int, string]`)
+		// has zero type parameters of its own and must NOT inherit the underlying generic's params.
+		return nil
 	}
-	if named, ok := types.Unalias(t).(*types.Named); ok && named.TypeParams() != nil && named.TypeParams().Len() > 0 {
+	if named, ok := t.(*types.Named); ok && named.TypeArgs() == nil && named.TypeParams() != nil && named.TypeParams().Len() > 0 {
 		return named.TypeParams()
 	}
 	return nil
@@ -724,14 +769,16 @@ func (g *generator) typeString(t types.Type) string {
 }
 
 type importSpec struct {
-	alias string
-	path  string
+	alias   string
+	pkgName string
+	path    string
 }
 
 type importSet struct {
 	reserved map[string]bool
 	byPath   map[string]string
 	byAlias  map[string]string
+	pkgNames map[string]string
 }
 
 func newImportSet(reserved map[string]bool) *importSet {
@@ -739,6 +786,7 @@ func newImportSet(reserved map[string]bool) *importSet {
 		reserved: reserved,
 		byPath:   make(map[string]string),
 		byAlias:  make(map[string]string),
+		pkgNames: make(map[string]string),
 	}
 }
 
@@ -760,6 +808,7 @@ func (is *importSet) add(pkgPath, preferredName string) string {
 	}
 	is.byPath[pkgPath] = alias
 	is.byAlias[alias] = pkgPath
+	is.pkgNames[pkgPath] = name
 	return alias
 }
 
@@ -769,7 +818,7 @@ func (is *importSet) write(b *bytes.Buffer) {
 	}
 	var stdlib, ext []importSpec
 	for p, alias := range is.byPath {
-		spec := importSpec{alias: alias, path: p}
+		spec := importSpec{alias: alias, pkgName: is.pkgNames[p], path: p}
 		if !strings.Contains(p, ".") {
 			stdlib = append(stdlib, spec)
 		} else {
@@ -787,8 +836,10 @@ func (is *importSet) write(b *bytes.Buffer) {
 	b.WriteString("import (\n")
 	writeGroup := func(specs []importSpec) {
 		for _, sp := range specs {
-			base := filepath.Base(sp.path)
-			if sp.alias != base {
+			// Compare alias against actual declared package name (not just filepath.Base(path))
+			// so packages whose directory name differs from package name (e.g. b/foo2 declaring
+			// `package foo` imported under alias `foo2`) still emit an explicit alias.
+			if sp.alias != sp.pkgName {
 				fmt.Fprintf(b, "\t%s %q\n", sp.alias, sp.path)
 			} else {
 				fmt.Fprintf(b, "\t%q\n", sp.path)

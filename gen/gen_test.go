@@ -630,4 +630,18 @@ func TestPillar1SpanNodeUnwrapAndCleanFloatShrinking(t *testing.T) {
 	if !f32Big.Passed {
 		t.Fatalf("FloatRange[float32](0, 2e6) failed:\n%s", f32Big.FailureReport)
 	}
+
+	// Regression (Subagent S3): PtrOrNil(NaN, ...) must panic instead of silently emitting nil.
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		_ = gen.PtrOrNil(math.NaN(), gen.Int())
+	}()
+	if !didPanic {
+		t.Fatal("expected gen.PtrOrNil(NaN, ...) to panic")
+	}
 }

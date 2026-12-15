@@ -268,7 +268,7 @@ func WriteHTMLTimeline[M any](path, title string, prefixLogs []string, ops []Op[
 // WriteHTMLFile atomically writes pre-rendered HTML content to path with 0600 permissions.
 func WriteHTMLFile(path, content string) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".homun-timeline-*.html")
