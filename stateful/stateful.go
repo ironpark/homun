@@ -33,12 +33,18 @@ type Observation[M any] interface {
 	Step(m *M) error
 }
 
-type funcObservation[M any] struct {
-	desc string
-	step func(m *M) error
+type indeterminateChecker interface {
+	isIndeterminate() bool
 }
 
-func (o funcObservation[M]) String() string { return o.desc }
+type funcObservation[M any] struct {
+	desc          string
+	step          func(m *M) error
+	indeterminate bool
+}
+
+func (o funcObservation[M]) String() string        { return o.desc }
+func (o funcObservation[M]) isIndeterminate() bool { return o.indeterminate }
 
 func (o funcObservation[M]) Step(m *M) error {
 	if o.step == nil {
@@ -51,6 +57,21 @@ func (o funcObservation[M]) Step(m *M) error {
 // keeping hand-written stateful tests to a single type per action.
 func Observe[M any](desc string, step func(m *M) error) Observation[M] {
 	return funcObservation[M]{desc: desc, step: step}
+}
+
+// ObserveIndeterminate creates an Observation[M] for an operation whose outcome is ambiguous
+// (e.g., an RPC timeout or dropped response): during parallel linearizability verification
+// (RunParallel), the operation may EITHER take effect via step at some point after its
+// invocation OR not take effect at all.
+//
+// step must be non-nil (panics otherwise). In sequential stateful.Run and RunParallel's
+// sequential prefix, encountering an indeterminate observation discards the iteration via
+// Assume(false) rather than producing a false spec violation.
+func ObserveIndeterminate[M any](desc string, step func(m *M) error) Observation[M] {
+	if step == nil {
+		panic("stateful.ObserveIndeterminate: step function must not be nil")
+	}
+	return funcObservation[M]{desc: desc, step: step, indeterminate: true}
 }
 
 // AlwaysPre can be embedded in an Action struct to provide a default `Pre(M) bool { return true }`.
@@ -265,6 +286,10 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			if obs == nil {
 				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilObservation", ds.specName))
 				t.Fatalf("stateful: %s.Invoke returned nil Observation", ds.actDesc)
+			}
+			if ic, ok := obs.(indeterminateChecker); ok && ic.isIndeterminate() {
+				// Sequential execution cannot branch on ambiguous outcomes; discard cleanly.
+				t.Assume(false)
 			}
 
 			var obsDesc string

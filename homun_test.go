@@ -63,7 +63,6 @@ func TestTestingTBMethodDriftGuard(t *testing.T) {
 	tbType := reflect.TypeFor[testing.TB]()
 	actual := make(map[string]bool, tbType.NumMethod())
 	for m := range tbType.Methods() {
-		m := m
 		if !m.IsExported() {
 			continue
 		}

@@ -103,4 +103,20 @@ func TestCorpusListAndPruneSafety(t *testing.T) {
 			t.Fatalf("expected %s to be pruned, err=%v", removed, err)
 		}
 	}
+
+	// 4. Regression for Astra M2 & Fable S7:
+	//    - -stale combined with custom -dir must be rejected.
+	//    - -stale with flag-like -pkg must be rejected.
+	//    - -stale without -dry-run under CI=true must refuse loudly instead of printing "no stale".
+	var errOut bytes.Buffer
+	if err := runCorpus([]string{"prune", "-stale", "-dir=" + root, "-pkg=."}, &errOut); err == nil {
+		t.Fatalf("expected error when combining -stale with custom -dir")
+	}
+	if err := runCorpus([]string{"prune", "-stale", "-pkg=-v"}, &errOut); err == nil {
+		t.Fatalf("expected error for flag-like -pkg")
+	}
+	t.Setenv("CI", "true")
+	if err := runCorpus([]string{"prune", "-stale", "-pkg=."}, &errOut); err == nil || !strings.Contains(err.Error(), "CI") {
+		t.Fatalf("expected CI refusal error for -stale without -dry-run, got: %v", err)
+	}
 }

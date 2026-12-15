@@ -106,27 +106,34 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	}
 
 	// Validate history completeness and logical timestamp sanity.
+	// Incomplete ops WITH a Step are indeterminate/in-flight operations (e.g. timed-out RPCs):
+	// they may either linearize at any point after CallSeq or not take effect at all.
+	// Incomplete ops WITHOUT a Step (e.g. panicked/deadlocked worker) remain opaque Unknown.
+	numCompleted := 0
 	for i, op := range ops {
-		if op.Incomplete {
-			return Result[M]{
-				Verdict:      Unknown,
-				Reason:       fmt.Sprintf("incomplete operation %d (%s)", i, op.Desc),
-				ModelPanicOp: -1,
-			}
-		}
-		if op.ReturnSeq < op.CallSeq {
-			return Result[M]{
-				Verdict:      Unknown,
-				Reason:       fmt.Sprintf("invalid timestamps for op %d (%s): return %d < call %d", i, op.Desc, op.ReturnSeq, op.CallSeq),
-				ModelPanicOp: -1,
-			}
-		}
 		if op.Step == nil {
+			if op.Incomplete {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("incomplete operation %d (%s) has no model transition", i, op.Desc),
+					ModelPanicOp: -1,
+				}
+			}
 			return Result[M]{
 				Verdict:      Unknown,
 				Reason:       fmt.Sprintf("nil Step for op %d (%s)", i, op.Desc),
 				ModelPanicOp: -1,
 			}
+		}
+		if !op.Incomplete {
+			if op.ReturnSeq < op.CallSeq {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("invalid timestamps for op %d (%s): return %d < call %d", i, op.Desc, op.ReturnSeq, op.CallSeq),
+					ModelPanicOp: -1,
+				}
+			}
+			numCompleted++
 		}
 	}
 
@@ -175,12 +182,20 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		}
 	}
 
+	// Order completed operations first (by ReturnSeq, CallSeq, ID), followed by incomplete
+	// operations (by CallSeq, ID) so valid complete-only linearizations are found quickly.
 	sorted := make([]int, n)
 	for i := range n {
 		sorted[i] = i
 	}
 	slices.SortFunc(sorted, func(a, b int) int {
-		if ops[a].ReturnSeq != ops[b].ReturnSeq {
+		if ops[a].Incomplete != ops[b].Incomplete {
+			if !ops[a].Incomplete {
+				return -1
+			}
+			return 1
+		}
+		if !ops[a].Incomplete && ops[a].ReturnSeq != ops[b].ReturnSeq {
 			if ops[a].ReturnSeq < ops[b].ReturnSeq {
 				return -1
 			}
@@ -195,13 +210,14 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		return a - b
 	})
 
-	// Precompute real-time precedence bitsets: preds[j] contains every i with ReturnSeq(i) < CallSeq(j).
+	// Precompute real-time precedence bitsets: preds[j] contains every COMPLETED op i with
+	// ReturnSeq(i) < CallSeq(j). Incomplete ops have no return barrier and never precede other ops.
 	words := (n + 63) / 64
 	preds := make([][]uint64, n)
 	for j := range n {
 		p := make([]uint64, words)
 		for i := range n {
-			if i != j && ops[i].ReturnSeq < ops[j].CallSeq {
+			if i != j && !ops[i].Incomplete && ops[i].ReturnSeq < ops[j].CallSeq {
 				p[i/64] |= 1 << uint(i%64)
 			}
 		}
@@ -232,33 +248,40 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		return budgetExhausted || timedOut || modelPanicked
 	}
 
-	var dfs func(state M, count int) bool
-	dfs = func(state M, count int) bool {
+	var dfs func(state M, doneCompleted int) bool
+	dfs = func(state M, doneCompleted int) bool {
 		if isTimedOut() {
 			timedOut = true
 			return false
 		}
-		if count == n {
-			if cfg.FinalCheck != nil {
-				err, panicked, pval := runFinalCheck(cfg.FinalCheck, state)
-				if panicked {
-					modelPanicked = true
-					modelPanicVal = pval
-					modelPanicOp = -1
-					modelPanicAt = "FinalCheck"
-					return false
-				}
-				if isTimedOut() {
-					timedOut = true
-					return false
-				}
-				if err != nil {
-					lastFinalErr = err
-					return false
-				}
+		if doneCompleted == numCompleted {
+			if cfg.FinalCheck == nil {
+				finalModel = state
+				return true
 			}
-			finalModel = state
-			return true
+			err, panicked, pval := runFinalCheck(cfg.FinalCheck, state)
+			if panicked {
+				modelPanicked = true
+				modelPanicVal = pval
+				modelPanicOp = -1
+				modelPanicAt = "FinalCheck"
+				return false
+			}
+			if isTimedOut() {
+				timedOut = true
+				return false
+			}
+			if err == nil {
+				finalModel = state
+				return true
+			}
+			lastFinalErr = err
+			// If all operations (completed + incomplete) have already been applied, backtrack.
+			if len(order) == n {
+				return false
+			}
+			// Otherwise continue exploring remaining eligible incomplete operations so an
+			// in-flight write can take effect to satisfy FinalCheck.
 		}
 
 		if nodes >= maxNodes {
@@ -322,7 +345,11 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 
 			completed[w] |= bit
 			order = append(order, idx)
-			if dfs(next, count+1) {
+			nextDone := doneCompleted
+			if !ops[idx].Incomplete {
+				nextDone++
+			}
+			if dfs(next, nextDone) {
 				return true
 			}
 			order = order[:len(order)-1]

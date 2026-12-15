@@ -342,6 +342,7 @@ func TestCodegenTagAndUnsupportedErrors(t *testing.T) {
 import "time"
 
 type GenericBox[T any] struct{ V T }
+type GenericAlias[T any] = GenericBox[T]
 type ChanStruct struct{ Ch chan int }
 type VariadicIface interface{ Log(args ...string) }
 type HandleIface interface{ Begin() VariadicIface }
@@ -360,7 +361,7 @@ type BadDur struct{ D time.Duration ` + "`homun:\"min=notadur\"`" + ` }
 		name string
 		opts codegen.Options
 	}{
-		{"generic_struct", codegen.Options{Dir: dir, Types: []string{"GenericBox"}}},
+		{"generic_alias", codegen.Options{Dir: dir, Types: []string{"GenericAlias"}}},
 		{"chan_field", codegen.Options{Dir: dir, Types: []string{"ChanStruct"}}},
 		{"variadic_method", codegen.Options{Dir: dir, Stateful: []string{"VariadicIface"}}},
 		{"handle_return", codegen.Options{Dir: dir, Stateful: []string{"HandleIface"}}},
@@ -820,5 +821,553 @@ type ExtMutResultIface interface {
 	}
 	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"LeakType", "LeakType"}}); err == nil {
 		t.Errorf("expected duplicate -type error")
+	}
+}
+
+// TestPillar2GenericsSkipMethodsAndCustomArgs verifies v0.2.0 Pillar 2:
+//   - Generic structs (Page[T any], Pair[K Key, V any]) and nested sibling generic instantiations (Catalog -> Page[Item], Box[Box[int]])
+//   - Generic interfaces (Repo[K comparable, V any]) with immutable types (zero boilerplate) and mutable []byte (WithCloneV / NoCloneV / Validate)
+//   - -skip-methods and -custom-args with Prepare<Method> rebuilding single-use io.Reader across ParallelRetries
+//   - Polymorphic recursion, unexported constraint, and flag validation errors
+func TestPillar2GenericsSkipMethodsAndCustomArgs(t *testing.T) {
+	dir := setupTempFixtureModule(t, map[string]string{
+		"generic.go": `package genfx
+
+import (
+	"bytes"
+	"io"
+	"slices"
+	"sync"
+)
+
+type Key interface {
+	~string | ~int
+}
+
+type Item struct {
+	ID int ` + "`homun:\"min=1,max=100\"`" + `
+}
+
+type Box[T any] struct {
+	Val T
+}
+
+type Page[T any] struct {
+	Items []T ` + "`homun:\"min_len=0,max_len=4\"`" + `
+	Total int ` + "`homun:\"min=0,max=50\"`" + `
+}
+
+type Pair[K Key, V any] struct {
+	Key K
+	Val V
+}
+
+type Catalog struct {
+	Pages  Page[Item]
+	Nested Box[Box[int]]
+}
+
+type Repo[K comparable, V any] interface {
+	Put(k K, v V) error
+	Get(k K) (V, bool)
+	Delete(k K)
+}
+
+type MemRepo[K comparable, V any] struct {
+	mu          sync.Mutex
+	m           map[K]V
+	mutateBytes bool
+}
+
+func NewMemRepo[K comparable, V any](mutateBytes bool) *MemRepo[K, V] {
+	return &MemRepo[K, V]{m: make(map[K]V), mutateBytes: mutateBytes}
+}
+
+func (r *MemRepo[K, V]) Put(k K, v V) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b, ok := any(v).([]byte); ok && r.mutateBytes {
+		cp := slices.Clone(b)
+		if len(b) > 0 {
+			b[0] ^= 0xff // aggressively mutate caller slice to test WithCloneV!
+		}
+		r.m[k] = any(cp).(V)
+		return nil
+	}
+	r.m[k] = v
+	return nil
+}
+
+func (r *MemRepo[K, V]) Get(k K) (V, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.m[k]
+	return v, ok
+}
+
+func (r *MemRepo[K, V]) Delete(k K) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.m, k)
+}
+
+type BlobStore interface {
+	Put(key string, r io.Reader) error
+	Get(key string) ([]byte, bool)
+	Close() error
+}
+
+type MemBlobStore struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func NewMemBlobStore() *MemBlobStore { return &MemBlobStore{m: make(map[string][]byte)} }
+
+func (s *MemBlobStore) Put(key string, r io.Reader) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.m[key] = bytes.Clone(data)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *MemBlobStore) Get(key string) ([]byte, bool) {
+	s.mu.Lock()
+	v, ok := s.m[key]
+	s.mu.Unlock()
+	return bytes.Clone(v), ok
+}
+
+func (s *MemBlobStore) Close() error { return nil }
+`,
+		"generic_test.go": `package genfx
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+func TestGenericStructsCompileAndDraw(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		p := t.Draw("page", DefaultPageGens(gen.IntRange(1, 10)).Gen())
+		if len(p.Items) > 4 || p.Total < 0 || p.Total > 50 {
+			t.Fatalf("unexpected page: %+v", p)
+		}
+		pr := t.Draw("pair", DefaultPairGens(gen.OneOf("a", "b"), gen.Bool()).Gen())
+		if pr.Key != "a" && pr.Key != "b" {
+			t.Fatalf("unexpected key: %q", pr.Key)
+		}
+		cat := t.Draw("cat", DefaultCatalogGens().Gen())
+		for _, it := range cat.Pages.Items {
+			if it.ID < 1 || it.ID > 100 {
+				t.Fatalf("unexpected item ID: %d", it.ID)
+			}
+		}
+		_ = cat.Nested.Val.Val
+	}, homun.WithChecks(30), homun.WithSeed(1), homun.WithNoCache())
+}
+
+type repoIntModel map[string]int
+type repoIntSpec struct{}
+
+func (repoIntSpec) InitSUT() Repo[string, int] { return NewMemRepo[string, int](false) }
+func (repoIntSpec) InitModel() repoIntModel    { return make(repoIntModel) }
+func (repoIntSpec) ModelPut(m *repoIntModel, args RepoPutArgs[string, int], gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	(*m)[args.K] = args.V
+	return nil
+}
+func (repoIntSpec) ModelGet(m *repoIntModel, args RepoGetArgs[string, int], gotRes0 int, gotRes1 bool) error {
+	want, ok := (*m)[args.K]
+	if gotRes1 != ok || gotRes0 != want {
+		return fmt.Errorf("Get(%q) got=(%d,%v) want=(%d,%v)", args.K, gotRes0, gotRes1, want, ok)
+	}
+	return nil
+}
+func (repoIntSpec) ModelDelete(m *repoIntModel, args RepoDeleteArgs[string, int]) error {
+	delete(*m, args.K)
+	return nil
+}
+
+type repoBytesModel map[string][]byte
+type repoBytesSpec struct{}
+
+func (repoBytesSpec) InitSUT() Repo[string, []byte] { return NewMemRepo[string, []byte](true) }
+func (repoBytesSpec) InitModel() repoBytesModel     { return make(repoBytesModel) }
+func (repoBytesSpec) ModelPut(m *repoBytesModel, args RepoPutArgs[string, []byte], gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	(*m)[args.K] = slices.Clone(args.V)
+	return nil
+}
+func (repoBytesSpec) ModelGet(m *repoBytesModel, args RepoGetArgs[string, []byte], gotRes0 []byte, gotRes1 bool) error {
+	want, ok := (*m)[args.K]
+	if gotRes1 != ok || !bytes.Equal(gotRes0, want) {
+		return fmt.Errorf("Get(%q) got=(%x,%v) want=(%x,%v)", args.K, gotRes0, gotRes1, want, ok)
+	}
+	return nil
+}
+func (repoBytesSpec) ModelDelete(m *repoBytesModel, args RepoDeleteArgs[string, []byte]) error {
+	delete(*m, args.K)
+	return nil
+}
+
+func TestGenericInterfaceImmutableAndMutableClone(t *testing.T) {
+	// 1. Immutable V=int requires zero WithClone boilerplate.
+	intSuite := NewRepoSuite[string, int, repoIntModel](repoIntSpec{}, gen.OneOf("a", "b"), gen.IntRange(0, 10)).MaxSteps(15)
+	if err := intSuite.Validate(); err != nil {
+		t.Fatalf("immutable generic suite Validate failed: %v", err)
+	}
+	stateful.Run(t, intSuite.Config(), homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+
+	// 2. Mutable V=[]byte MUST fail Validate() / panic Config() when neither WithCloneV nor NoCloneV is set.
+	bytesSuite := NewRepoSuite[string, []byte, repoBytesModel](repoBytesSpec{}, gen.OneOf("k1", "k2"), gen.Bytes(1, 4)).MaxSteps(15)
+	if err := bytesSuite.Validate(); err == nil {
+		t.Fatalf("expected Validate() error for mutable V=[]byte without WithCloneV/NoCloneV")
+	}
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		_ = bytesSuite.Config()
+	}()
+	if !didPanic {
+		t.Fatalf("expected Config() panic for mutable V=[]byte without WithCloneV/NoCloneV")
+	}
+
+	// 3. WithCloneV(slices.Clone) protects inputs against mutating SUT in both sequential & parallel modes!
+	bytesSuite.WithCloneV(slices.Clone)
+	stateful.Run(t, bytesSuite.Config(), homun.WithChecks(20), homun.WithSeed(2), homun.WithNoCache())
+
+	pCfg := bytesSuite.ParallelConfig(func(m repoBytesModel) repoBytesModel {
+		cp := make(repoBytesModel, len(m))
+		for k, v := range m {
+			cp[k] = slices.Clone(v)
+		}
+		return cp
+	})
+	pCfg.Workers = 2
+	pCfg.MaxPrefixSteps = 2
+	pCfg.MaxParallelSteps = 3
+	pCfg.ParallelRetries = 3
+	pCfg.EqualModel = func(a, b repoBytesModel) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for k, v := range a {
+			bv, ok := b[k]
+			if !ok || !bytes.Equal(v, bv) {
+				return false
+			}
+		}
+		return true
+	}
+	stateful.RunParallel(t, pCfg, homun.WithChecks(15), homun.WithSeed(3), homun.WithNoCache())
+
+	// 4. NoCloneV() explicitly opts out of Validate() error.
+	optOut := NewRepoSuite[string, []byte, repoBytesModel](repoBytesSpec{}, gen.OneOf("k1"), gen.Bytes(0, 2)).NoCloneV()
+	if err := optOut.Validate(); err != nil {
+		t.Fatalf("NoCloneV() should satisfy Validate(): %v", err)
+	}
+}
+
+type blobModel map[string][]byte
+type blobSpec struct{}
+
+func (blobSpec) InitSUT() BlobStore  { return NewMemBlobStore() }
+func (blobSpec) InitModel() blobModel { return make(blobModel) }
+func (blobSpec) ModelPut(m *blobModel, args BlobStorePutArgs, gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	// args.R holds a rewindable *bytes.Reader whose original slice wasn't consumed because PreparePut rebuilt it!
+	br, ok := args.R.(*bytes.Reader)
+	if !ok {
+		return fmt.Errorf("expected *bytes.Reader")
+	}
+	if _, err := br.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(br)
+	if err != nil {
+		return err
+	}
+	(*m)[args.Key] = data
+	return nil
+}
+func (blobSpec) ModelGet(m *blobModel, args BlobStoreGetArgs, gotRes0 []byte, gotRes1 bool) error {
+	want, ok := (*m)[args.Key]
+	if gotRes1 != ok || !bytes.Equal(gotRes0, want) {
+		return fmt.Errorf("Get(%q) got=(%x,%v) want=(%x,%v)", args.Key, gotRes0, gotRes1, want, ok)
+	}
+	return nil
+}
+
+func TestCustomArgsAndPrepareAcrossParallelRetries(t *testing.T) {
+	// Passing nil custom arg generator must fail Validate().
+	nilSuite := NewBlobStoreSuite[blobModel](blobSpec{}, nil)
+	if err := nilSuite.Validate(); err == nil {
+		t.Fatalf("expected Validate() error for nil custom arg generator")
+	}
+
+	genPut := func(blobModel) homun.Gen[BlobStorePutArgs] {
+		return homun.Custom(func(s *homun.Source) BlobStorePutArgs {
+			key := s.Draw(gen.OneOf("x", "y"))
+			payload := s.Draw(gen.Bytes(1, 6))
+			return BlobStorePutArgs{Key: key, R: bytes.NewReader(payload)}
+		})
+	}
+	suite := NewBlobStoreSuite[blobModel](blobSpec{}, genPut).
+		PreparePut(func(args BlobStorePutArgs) BlobStorePutArgs {
+			// Rebuild a fresh reader from the original payload on every retry!
+			br := args.R.(*bytes.Reader)
+			raw := make([]byte, br.Size())
+			_, _ = br.ReadAt(raw, 0)
+			args.R = bytes.NewReader(raw)
+			return args
+		}).
+		WithGetArgs(func(blobModel) homun.Gen[BlobStoreGetArgs] {
+			return gen.OneOf("x", "y").Map(func(k string) BlobStoreGetArgs { return BlobStoreGetArgs{Key: k} })
+		}).
+		MaxSteps(15)
+
+	stateful.Run(t, suite.Config(), homun.WithChecks(20), homun.WithSeed(4), homun.WithNoCache())
+
+	pCfg := suite.ParallelConfig(func(m blobModel) blobModel {
+		cp := make(blobModel, len(m))
+		for k, v := range m {
+			cp[k] = bytes.Clone(v)
+		}
+		return cp
+	})
+	pCfg.Workers = 2
+	pCfg.MaxPrefixSteps = 2
+	pCfg.MaxParallelSteps = 3
+	pCfg.ParallelRetries = 4
+	pCfg.EqualModel = func(a, b blobModel) bool {
+		return maps.EqualFunc(a, b, bytes.Equal)
+	}
+	stateful.RunParallel(t, pCfg, homun.WithChecks(15), homun.WithSeed(5), homun.WithNoCache())
+}
+`,
+	})
+
+	_, code, err := codegen.Run(codegen.Options{
+		Dir:         dir,
+		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
+		Stateful:    []string{"Repo", "BlobStore"},
+		SkipMethods: []string{"BlobStore.Close"},
+		CustomArgs:  []string{"BlobStore.Put"},
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run Pillar 2 failed: %v", err)
+	}
+	if !strings.Contains(string(code), "// Options: -skip-methods=BlobStore.Close -custom-args=BlobStore.Put") {
+		t.Fatalf("missing audit header line in generated output:\n%s", string(code)[:300])
+	}
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:         dir,
+		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
+		Stateful:    []string{"Repo", "BlobStore"},
+		SkipMethods: []string{"BlobStore.Close"},
+		CustomArgs:  []string{"BlobStore.Put"},
+		Check:       true,
+	}); err != nil {
+		t.Fatalf("-check failed on Pillar 2 generated file: %v", err)
+	}
+
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
+
+	// Also verify external test package (-pkg=genfx_test) works for exported generic structs & interfaces!
+	extOut := filepath.Join(dir, "ext_homun_test.go")
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:         dir,
+		Out:         extOut,
+		Pkg:         "genfx_test",
+		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
+		Stateful:    []string{"Repo", "BlobStore"},
+		SkipMethods: []string{"BlobStore.Close"},
+		CustomArgs:  []string{"BlobStore.Put"},
+	}); err != nil {
+		t.Fatalf("external pkg Pillar 2 codegen failed: %v", err)
+	}
+	runGo(t, dir, "test", "-count=1", ".")
+
+	// Pillar 2 review regressions:
+	//   - Fable M2: -custom-args with func(V) param passes `go vet` & `go test` cleanly
+	//   - Astra M4 + Fable S4: Prepare<M> still preserves WithClone<T> on other params
+	//   - Astra M4b: >8 nested mutable slice rejected at codegen time
+	//   - Astra M5: 34-deep mutual recursion cycle caught (no depth>32 silent drop)
+	//   - Astra Should-fix: separate gen calls for 2 generic interfaces don't collide + lowercase type param `a` compiles
+	revDir := setupTempFixtureModule(t, map[string]string{
+		"rev.go": `package revfx
+
+import (
+	"io"
+	"slices"
+)
+
+type Watcher[V any] interface {
+	Watch(r io.Reader, payload V, cb func(V)) error
+}
+
+type Lower[a any] interface {
+	Put(x a)
+}
+
+type mutWatcher struct {
+	seen []byte
+}
+
+func (w *mutWatcher) Watch(r io.Reader, payload []byte, cb func([]byte)) error {
+	_, _ = io.ReadAll(r)
+	w.seen = slices.Clone(payload)
+	if len(payload) > 0 {
+		payload[0] ^= 0xff // mutate payload to verify WithCloneV still runs even with PrepareWatch!
+	}
+	if cb != nil {
+		cb(w.seen)
+	}
+	return nil
+}
+
+type Deep9Iface interface {
+	Send(x [][][][][][][][][][]byte)
+}
+
+type DeepNest[T any] struct {
+	X [][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]DeepB[T]
+}
+
+type DeepB[T any] struct {
+	Y *DeepNest[T]
+}
+`,
+		"rev_test.go": `package revfx
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+type watchSpec struct{}
+func (watchSpec) InitSUT() Watcher[[]byte] { return &mutWatcher{} }
+func (watchSpec) InitModel() int           { return 0 }
+func (watchSpec) ModelWatch(m *int, args WatcherWatchArgs[[]byte], gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	// Verify original payload byte 0x42 was NOT mutated by SUT despite PrepareWatch being set!
+	if len(args.Payload) > 0 && args.Payload[0] != 0x42 {
+		return &badMutErr{}
+	}
+	*m++
+	return nil
+}
+
+type badMutErr struct{}
+func (*badMutErr) Error() string { return "payload was mutated through PrepareWatch" }
+
+func TestPreparePreservesWithCloneAndFuncParamPassesVet(t *testing.T) {
+	genWatch := func(int) homun.Gen[WatcherWatchArgs[[]byte]] {
+		return gen.Const(WatcherWatchArgs[[]byte]{
+			R:       bytes.NewReader([]byte("hi")),
+			Payload: []byte{0x42, 0x43},
+			Cb:      func([]byte) {},
+		})
+	}
+	suite := NewWatcherSuite[[]byte, int](watchSpec{}, gen.Bytes(1, 2), genWatch).
+		WithCloneV(slices.Clone).
+		PrepareWatch(func(args WatcherWatchArgs[[]byte]) WatcherWatchArgs[[]byte] {
+			args.R = bytes.NewReader([]byte("hi"))
+			return args
+		}).
+		MaxSteps(5)
+	stateful.Run(t, suite.Config(), homun.WithChecks(10), homun.WithSeed(1), homun.WithNoCache())
+}
+`,
+	})
+	// Generate Watcher and Lower into TWO separate files in the same package -> must NOT collide on reflect helper!
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:        revDir,
+		Out:        "watcher_homun_test.go",
+		Stateful:   []string{"Watcher"},
+		CustomArgs: []string{"Watch"},
+	}); err != nil {
+		t.Fatalf("codegen Watcher failed: %v", err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      revDir,
+		Out:      "lower_homun_test.go",
+		Stateful: []string{"Lower"},
+	}); err != nil {
+		t.Fatalf("codegen Lower (second generic iface + lowercase tp `a`) failed: %v", err)
+	}
+	runGo(t, revDir, "vet", "./...")
+	runGo(t, revDir, "test", "-count=1", "-race", "-v", ".")
+
+	if _, _, err := codegen.Run(codegen.Options{Dir: revDir, Stateful: []string{"Deep9Iface"}}); err == nil {
+		t.Errorf("expected error for >8 nested mutable slice in Deep9Iface")
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: revDir, Types: []string{"DeepNest", "DeepB"}}); err == nil {
+		t.Errorf("expected cycle error for 34-deep mutual recursion DeepNest <-> DeepB")
+	}
+
+	// Pillar 2 error cases:
+	errDir := setupTempFixtureModule(t, map[string]string{
+		"err.go": `package errfx
+
+type hiddenConstraint interface{ ~int }
+
+type UnexportedConstraintBox[T hiddenConstraint] struct{ V T }
+type PolyRec[T any] struct{ Next *PolyRec[[]T] }
+type TaggedTP[T any] struct{ V T ` + "`homun:\"min=1\"`" + ` }
+
+type I1 interface{ A(); B() }
+type I2 interface{ C() }
+`,
+	})
+	for _, tc := range []struct {
+		name string
+		opts codegen.Options
+	}{
+		{"poly_recursion", codegen.Options{Dir: errDir, Types: []string{"PolyRec"}}},
+		{"unexported_constraint_ext_pkg", codegen.Options{Dir: errDir, Types: []string{"UnexportedConstraintBox"}, Pkg: "errfx_test"}},
+		{"tag_on_type_param", codegen.Options{Dir: errDir, Types: []string{"TaggedTP"}}},
+		{"skip_without_stateful", codegen.Options{Dir: errDir, Types: []string{"TaggedTP"}, SkipMethods: []string{"A"}}},
+		{"unqualified_multi_iface", codegen.Options{Dir: errDir, Stateful: []string{"I1", "I2"}, SkipMethods: []string{"A"}}},
+		{"unknown_skip_method", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"Nope"}}},
+		{"unknown_custom_method", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, CustomArgs: []string{"Nope"}}},
+		{"duplicate_skip", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A", "A"}}},
+		{"overlap_skip_custom", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A"}, CustomArgs: []string{"A"}}},
+		{"skip_all_methods", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A", "B"}}},
+	} {
+		if _, _, err := codegen.Run(tc.opts); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
 	}
 }

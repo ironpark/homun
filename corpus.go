@@ -1,8 +1,11 @@
 package homun
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,28 +126,96 @@ func sanitizePropDir(propID string) string {
 	return prefix + "_" + hex.EncodeToString(sum[:4])
 }
 
-func resolveCorpusDir(cfg config, propID string) string {
+// timelineFilename computes a safe, cross-package collision-resistant HTML filename
+// by hashing (cwd, propID) so `go test ./...` with HOMUN_HTML_TIMELINE=<dir> never overwrites
+// identically-named tests from different packages.
+func timelineFilename(propID string) string {
+	cwd, _ := os.Getwd()
+	var b strings.Builder
+	for _, r := range propID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	prefix := b.String()
+	if prefix == "" {
+		prefix = "homun"
+	}
+	sum := sha256.Sum256([]byte(cwd + "\x00" + propID))
+	return prefix + "_" + hex.EncodeToString(sum[:6]) + ".html"
+}
+
+func resolveCorpusBaseAndSubdir(cfg config, propID string) (baseDir, propSubdir string) {
 	base := cfg.corpusDir
 	if base == "" {
 		base = filepath.Join("testdata", "homun")
 	}
-	return filepath.Join(base, sanitizePropDir(propID))
+	return base, sanitizePropDir(propID)
+}
+
+func resolveCorpusDir(cfg config, propID string) string {
+	base, sub := resolveCorpusBaseAndSubdir(cfg, propID)
+	return filepath.Join(base, sub)
 }
 
 type corpusEntry struct {
-	path   string
-	replay string
+	baseDir    string
+	propSubdir string
+	fileName   string
+	path       string
+	absPath    string
+	replay     string
+	rawBytes   []byte
+	origInfo   os.FileInfo
 }
 
 const maxCorpusFileBytes = 4 * 1024 * 1024 // 4 MiB
 
-// loadCorpusEntries reads all regular *.replay files in the permanent regression corpus directory
-// in deterministic sorted filename order. Returns nil if the directory does not exist.
-func loadCorpusEntries(dir string) ([]corpusEntry, []string) {
-	entries, err := os.ReadDir(dir)
+// loadCorpusEntries reads all regular *.replay files in baseDir/propSubdir in deterministic
+// sorted filename order using os.Root confinement so neither propSubdir nor any file inside
+// it can escape via symlinks. Returns nil if the directory does not exist.
+func loadCorpusEntries(baseDir, propSubdir string) ([]corpusEntry, []string) {
+	baseRoot, err := os.OpenRoot(baseDir)
 	if err != nil {
-		return nil, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []string{baseDir + ": " + err.Error()}
 	}
+	defer baseRoot.Close()
+
+	dirInfo, err := baseRoot.Lstat(propSubdir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": skipping symlink or non-directory property corpus path"}
+	}
+
+	propRoot, err := baseRoot.OpenRoot(propSubdir)
+	if err != nil {
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
+	}
+	defer propRoot.Close()
+
+	dirFile, err := propRoot.Open(".")
+	if err != nil {
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
+	}
+
 	var names []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".replay") {
@@ -153,16 +224,18 @@ func loadCorpusEntries(dir string) ([]corpusEntry, []string) {
 	}
 	slices.Sort(names)
 
+	displayDir := filepath.Join(baseDir, propSubdir)
+	absDir, _ := filepath.Abs(displayDir)
 	out := make([]corpusEntry, 0, len(names))
 	var warnings []string
 	for _, name := range names {
-		p := filepath.Join(dir, name)
-		fi, err := os.Lstat(p)
+		p := filepath.Join(displayDir, name)
+		fi, err := propRoot.Lstat(name)
 		if err != nil {
 			warnings = append(warnings, p+": "+err.Error())
 			continue
 		}
-		if !fi.Mode().IsRegular() {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			warnings = append(warnings, p+": skipping non-regular file")
 			continue
 		}
@@ -170,9 +243,13 @@ func loadCorpusEntries(dir string) ([]corpusEntry, []string) {
 			warnings = append(warnings, p+": exceeds 4 MiB size cap")
 			continue
 		}
-		b, err := os.ReadFile(p)
+		b, err := propRoot.ReadFile(name)
 		if err != nil {
 			warnings = append(warnings, p+": "+err.Error())
+			continue
+		}
+		if int64(len(b)) > maxCorpusFileBytes {
+			warnings = append(warnings, p+": exceeds 4 MiB size cap")
 			continue
 		}
 		s := strings.TrimSpace(string(b))
@@ -180,9 +257,91 @@ func loadCorpusEntries(dir string) ([]corpusEntry, []string) {
 			warnings = append(warnings, p+": empty corpus file")
 			continue
 		}
-		out = append(out, corpusEntry{path: p, replay: s})
+		absP := filepath.Join(absDir, name)
+		out = append(out, corpusEntry{
+			baseDir:    baseDir,
+			propSubdir: propSubdir,
+			fileName:   name,
+			path:       p,
+			absPath:    absP,
+			replay:     s,
+			rawBytes:   b,
+			origInfo:   fi,
+		})
 	}
 	return out, warnings
+}
+
+// pruneStaleCorpusEntry safely previews or removes a single confirmed-stale corpus file
+// strictly confined via os.Root to entry.baseDir/entry.propSubdir.
+// It rejects symlinks at ANY path component (propSubdir or file), non-regular files,
+// replaced files (os.SameFile check), or files modified since they were read.
+func pruneStaleCorpusEntry(entry corpusEntry, dryRun bool, reportPath, reason string) (string, error) {
+	if !dryRun && isCIEnv() {
+		return "", nil
+	}
+	baseRoot, err := os.OpenRoot(entry.baseDir)
+	if err != nil {
+		return "", err
+	}
+	defer baseRoot.Close()
+
+	dirInfo, err := baseRoot.Lstat(entry.propSubdir)
+	if err != nil {
+		return "", err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return "", errors.New("refusing to prune inside symlink or non-directory corpus path")
+	}
+
+	propRoot, err := baseRoot.OpenRoot(entry.propSubdir)
+	if err != nil {
+		return "", err
+	}
+	defer propRoot.Close()
+
+	fi, err := propRoot.Lstat(entry.fileName)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", errors.New("refusing to prune non-regular file")
+	}
+	if entry.origInfo != nil && !os.SameFile(entry.origInfo, fi) {
+		return "", errors.New("file identity changed during prune; skipping")
+	}
+	cur, err := propRoot.ReadFile(entry.fileName)
+	if err != nil {
+		return "", err
+	}
+	if !bytes.Equal(cur, entry.rawBytes) {
+		return "", errors.New("file content changed during prune; skipping")
+	}
+
+	if dryRun {
+		line := fmt.Sprintf("[dry-run] prune stale %s (%s)", entry.path, reason)
+		appendPruneReport(reportPath, line)
+		return line, nil
+	}
+
+	if err := propRoot.Remove(entry.fileName); err != nil {
+		return "", err
+	}
+	line := fmt.Sprintf("pruned stale %s (%s)", entry.path, reason)
+	appendPruneReport(reportPath, line)
+	return line, nil
+}
+
+func appendPruneReport(reportPath, line string) {
+	if reportPath == "" || line == "" {
+		return
+	}
+	f, err := os.OpenFile(reportPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintln(f, line)
+	_ = f.Close()
 }
 
 // saveCorpusEntry atomically writes a permanent regression corpus entry under testdata/homun

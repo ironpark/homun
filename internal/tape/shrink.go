@@ -290,6 +290,15 @@ func shrinkWithBudget(
 			break
 		}
 
+		// Pass 2.5: Recursive SpanNode unwrap (replace outer SpanNode with descendant SpanNode).
+		if runSpanUnwrap(&res, tryCandidate, &budgetHit) {
+			changed = true
+			continue
+		}
+		if budgetHit {
+			break
+		}
+
 		// Pass 3: Individual choice value reduction (0, binary search, explicit v-1).
 		if runValueShrink(&res, tryCandidate, &budgetHit) {
 			changed = true
@@ -498,6 +507,110 @@ func runSpanPairwise(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *
 			}
 			if *budgetHit {
 				return false
+			}
+		}
+	}
+	return false
+}
+
+// runSpanUnwrap replaces an outer SpanNode with a strictly nested descendant SpanNode
+// sharing the same tag (e.g., collapsing [{"a": 500}] -> 500 in one step).
+// Uses Span.Parent chains to avoid O(N^2) pairwise scans and enforces tight per-outer (8)
+// and per-pass (64) candidate caps so large trees cannot exhaust MaxCandidates.
+func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+	const (
+		maxPerOuter = 8
+		maxPerPass  = 64
+	)
+	spans := res.BestSpans
+	tapeLen := len(res.Best)
+	if len(spans) < 2 || tapeLen == 0 {
+		return false
+	}
+
+	// Build ancestor -> descendant SpanNode adjacency by walking Span.Parent chains upward.
+	descendants := make(map[int][]int)
+	var outerOrder []int
+	seenOuter := make(map[int]bool)
+
+	for childIdx, child := range spans {
+		if child.Kind != SpanNode || child.Start < 0 || child.End > tapeLen || child.Start >= child.End {
+			continue
+		}
+		childLen := child.End - child.Start
+		anc := child.Parent
+		hops := 0
+		for anc >= 0 && anc < len(spans) && hops < 128 {
+			hops++
+			p := spans[anc]
+			if p.Kind == SpanNode &&
+				p.Label == child.Label &&
+				p.Start >= 0 && p.End <= tapeLen &&
+				p.Start <= child.Start && child.End <= p.End &&
+				childLen < p.End-p.Start {
+				if !seenOuter[anc] {
+					seenOuter[anc] = true
+					outerOrder = append(outerOrder, anc)
+				}
+				descendants[anc] = append(descendants[anc], childIdx)
+			}
+			anc = p.Parent
+		}
+	}
+	if len(outerOrder) == 0 {
+		return false
+	}
+
+	// Try larger (outermost) SpanNodes first so unwrapping sheds the most structure at once.
+	slices.SortFunc(outerOrder, func(a, b int) int {
+		la := spans[a].End - spans[a].Start
+		lb := spans[b].End - spans[b].Start
+		if la != lb {
+			return lb - la
+		}
+		return spans[a].Start - spans[b].Start
+	})
+
+	passTries := 0
+	for _, outerIdx := range outerOrder {
+		if *budgetHit || passTries >= maxPerPass {
+			break
+		}
+		outer := spans[outerIdx]
+		inners := descendants[outerIdx]
+		// Order descendants smallest-first (leaves jump straight to minimum) while also mixing
+		// direct/largest children if there are more than maxPerOuter descendants.
+		slices.SortFunc(inners, func(a, b int) int {
+			la := spans[a].End - spans[a].Start
+			lb := spans[b].End - spans[b].Start
+			if la != lb {
+				return la - lb
+			}
+			return spans[a].Start - spans[b].Start
+		})
+		if len(inners) > maxPerOuter {
+			// Mix half smallest (deepest leaves) + half largest (direct children).
+			half := maxPerOuter / 2
+			mixed := make([]int, 0, maxPerOuter)
+			mixed = append(mixed, inners[:half]...)
+			mixed = append(mixed, inners[len(inners)-(maxPerOuter-half):]...)
+			inners = mixed
+		}
+
+		for _, innerIdx := range inners {
+			if *budgetHit || passTries >= maxPerPass {
+				break
+			}
+			inner := spans[innerIdx]
+			innerLen := inner.End - inner.Start
+			newLen := tapeLen - (outer.End - outer.Start) + innerLen
+			cand := make([]uint64, 0, newLen)
+			cand = append(cand, res.Best[:outer.Start]...)
+			cand = append(cand, res.Best[inner.Start:inner.End]...)
+			cand = append(cand, res.Best[outer.End:]...)
+			passTries++
+			if tryCand(cand) {
+				return true
 			}
 		}
 	}

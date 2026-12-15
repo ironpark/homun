@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -197,13 +199,13 @@ func TestClassicLinearizableAndNonLinearizableHistories(t *testing.T) {
 }
 
 func TestUnknownIncompleteBudgetAndModelPanic(t *testing.T) {
-	// 1. Incomplete op -> Unknown.
+	// 1. Opaque incomplete op (Step == nil, e.g. panicked/deadlocked worker) -> Unknown.
 	inc := []linearize.Op[regModel]{
-		{ID: 0, Worker: 0, CallSeq: 1, Incomplete: true, Desc: "Put(1)", Step: func(*regModel) error { return nil }},
+		{ID: 0, Worker: 0, CallSeq: 1, Incomplete: true, Desc: "Put(1)", Step: nil},
 	}
 	r1 := linearize.Check(inc, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg})
 	if r1.Verdict != linearize.Unknown {
-		t.Fatalf("expected Unknown for incomplete op, got %s", r1.Verdict)
+		t.Fatalf("expected Unknown for opaque incomplete op, got %s", r1.Verdict)
 	}
 
 	// 2. Budget exhaustion -> Unknown (NOT NonLinearizable!).
@@ -365,3 +367,268 @@ func TestQuiescentFinalCheckAndTimeline(t *testing.T) {
 		t.Fatalf("expected Linearizable for kv ops, got %s", rKV.Verdict)
 	}
 }
+
+// bruteForceIncompleteLinearizable is an independent exhaustive permutation oracle
+// supporting both completed and optional incomplete operations, plus optional FinalCheck.
+func bruteForceIncompleteLinearizable[M any](ops []linearize.Op[M], init M, clone func(M) M, finalCheck func(M) error) bool {
+	var compIdx, incIdx []int
+	for i, op := range ops {
+		if op.Incomplete {
+			incIdx = append(incIdx, i)
+		} else {
+			compIdx = append(compIdx, i)
+		}
+	}
+	// Enumerate every subset of incomplete ops to execute alongside all completed ops.
+	for mask := range 1 << len(incIdx) {
+		active := make([]int, 0, len(compIdx)+len(incIdx))
+		active = append(active, compIdx...)
+		for b, idx := range incIdx {
+			if (mask & (1 << b)) != 0 {
+				active = append(active, idx)
+			}
+		}
+		used := make([]bool, len(active))
+		var search func(state M, depth int) bool
+		search = func(state M, depth int) bool {
+			if depth == len(active) {
+				return finalCheck == nil || finalCheck(state) == nil
+			}
+			for j, opJ := range active {
+				if used[j] {
+					continue
+				}
+				// Precedence: every completed op i with ReturnSeq < CallSeq(opJ) must already be placed.
+				ok := true
+				for i, opI := range active {
+					if !used[i] && !ops[opI].Incomplete && ops[opI].ReturnSeq < ops[opJ].CallSeq {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+				next := clone(state)
+				if ops[opJ].Step(&next) != nil {
+					continue
+				}
+				used[j] = true
+				if search(next, depth+1) {
+					return true
+				}
+				used[j] = false
+			}
+			return false
+		}
+		if search(clone(init), 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestIncompleteOperationsAndHTMLTimeline(t *testing.T) {
+	incWrite := func(id, w int, call int64, v int) linearize.Op[regModel] {
+		return linearize.Op[regModel]{
+			ID:         id,
+			Worker:     w,
+			CallSeq:    call,
+			Incomplete: true,
+			Desc:       fmt.Sprintf("Write(%d) [timeout]", v),
+			Step:       func(m *regModel) error { *m = regModel(v); return nil },
+		}
+	}
+
+	// 1. Pending write taken before completed read -> Linearizable!
+	opsTaken := []linearize.Op[regModel]{
+		incWrite(0, 0, 1, 7),
+		readOp(1, 1, 2, 3, 7),
+	}
+	rTaken := linearize.Check(opsTaken, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg, EqualModel: equalReg})
+	if rTaken.Verdict != linearize.Linearizable || len(rTaken.Order) != 2 || rTaken.Order[0] != 0 || rTaken.Order[1] != 1 {
+		t.Fatalf("expected Linearizable with pending write taken [0,1], got %+v", rTaken)
+	}
+
+	// 2. Pending write NOT taken -> Linearizable!
+	opsOmitted := []linearize.Op[regModel]{
+		incWrite(0, 0, 1, 7),
+		readOp(1, 1, 2, 3, 0),
+	}
+	rOmit := linearize.Check(opsOmitted, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg, EqualModel: equalReg})
+	if rOmit.Verdict != linearize.Linearizable || len(rOmit.Order) != 1 || rOmit.Order[0] != 1 {
+		t.Fatalf("expected Linearizable with pending write omitted [1], got %+v", rOmit)
+	}
+
+	// 3. Completed Read->7 finished strictly BEFORE incomplete Write(7) started -> NonLinearizable!
+	opsRealTimeViolation := []linearize.Op[regModel]{
+		readOp(0, 0, 1, 2, 7),
+		incWrite(1, 1, 3, 7),
+	}
+	rViol := linearize.Check(opsRealTimeViolation, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg, EqualModel: equalReg})
+	if rViol.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable when completed read precedes incomplete write, got %+v", rViol)
+	}
+
+	// 4. FinalCheck requires incomplete write to take effect (all-incomplete history).
+	onlyInc := []linearize.Op[regModel]{
+		incWrite(0, 0, 1, 5),
+		incWrite(1, 1, 2, 9),
+	}
+	rFC := linearize.Check(onlyInc, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		FinalCheck: func(m regModel) error {
+			if m != 9 {
+				return fmt.Errorf("want 9, got %d", m)
+			}
+			return nil
+		},
+	})
+	if rFC.Verdict != linearize.Linearizable || rFC.FinalModel != 9 {
+		t.Fatalf("expected Linearizable via incomplete write satisfying FinalCheck=9, got %+v", rFC)
+	}
+
+	// 5. FinalCheck impossible under all subsets of incomplete ops -> NonLinearizable preserving FinalErr.
+	rFCFail := linearize.Check(onlyInc, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		FinalCheck: func(m regModel) error {
+			if m != 42 {
+				return fmt.Errorf("want 42, got %d", m)
+			}
+			return nil
+		},
+	})
+	if rFCFail.Verdict != linearize.NonLinearizable || rFCFail.FinalErr == nil {
+		t.Fatalf("expected NonLinearizable with FinalErr, got %+v", rFCFail)
+	}
+
+	// 6. Opaque incomplete op (Step == nil) STILL returns Unknown.
+	opaqueInc := []linearize.Op[regModel]{
+		{ID: 0, Worker: 0, CallSeq: 1, Incomplete: true, Desc: "PanickedOp()", Step: nil},
+	}
+	if r := linearize.Check(opaqueInc, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg}); r.Verdict != linearize.Unknown {
+		t.Fatalf("expected Unknown for opaque incomplete op (Step==nil), got %+v", r)
+	}
+
+	// 7. 65-op word-boundary test with incomplete op at index 64 required by FinalCheck.
+	ops65 := make([]linearize.Op[regModel], 65)
+	for i := range 64 {
+		seq := int64(i * 2)
+		ops65[i] = writeOp(i, 0, seq, seq+1, i+1)
+	}
+	ops65[64] = incWrite(64, 1, 130, 999)
+	r65 := linearize.Check(ops65, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		FinalCheck: func(m regModel) error {
+			if m != 999 {
+				return errors.New("not 999")
+			}
+			return nil
+		},
+	})
+	if r65.Verdict != linearize.Linearizable || r65.FinalModel != 999 {
+		t.Fatalf("expected 65-op word-boundary incomplete op to linearize, got %+v", r65)
+	}
+
+	// 8. Exhaustive permutation oracle comparison over 200 random mixed histories (with & without FinalCheck).
+	rng := rand.New(rand.NewPCG(20260202, 777))
+	linCount, nonLinCount := 0, 0
+	for trial := range 200 {
+		nComp := 1 + rng.N(4) // 1..4 completed ops
+		nInc := 1 + rng.N(3)  // 1..3 incomplete ops
+		ops := make([]linearize.Op[regModel], 0, nComp+nInc)
+		for range nComp {
+			call := int64(rng.N(10))
+			ret := call + int64(rng.N(5))
+			if rng.N(2) == 0 {
+				ops = append(ops, writeOp(len(ops), rng.N(3), call, ret, rng.N(4)))
+			} else {
+				ops = append(ops, readOp(len(ops), rng.N(3), call, ret, rng.N(4)))
+			}
+		}
+		for range nInc {
+			call := int64(rng.N(10))
+			ops = append(ops, incWrite(len(ops), rng.N(3), call, rng.N(4)))
+		}
+		var fc func(regModel) error
+		if trial%2 == 0 {
+			wantFinal := regModel(rng.N(4))
+			fc = func(m regModel) error {
+				if m != wantFinal {
+					return errors.New("final mismatch")
+				}
+				return nil
+			}
+		}
+		want := bruteForceIncompleteLinearizable(ops, 0, cloneReg, fc)
+		gotRes := linearize.Check(ops, linearize.Config[regModel]{
+			InitModel:  0,
+			CloneModel: cloneReg,
+			EqualModel: equalReg,
+			HashModel:  hashReg,
+			FinalCheck: fc,
+		})
+		if gotRes.Verdict == linearize.Unknown {
+			t.Fatalf("trial %d: unexpected Unknown: %s", trial, gotRes.Reason)
+		}
+		got := gotRes.Verdict == linearize.Linearizable
+		if got != want {
+			t.Fatalf("trial %d: disagreement with exhaustive oracle: got=%v want=%v (fc=%v)\n%s",
+				trial, got, want, fc != nil, linearize.FormatTimeline(ops))
+		}
+		if got {
+			linCount++
+		} else {
+			nonLinCount++
+		}
+	}
+	if linCount == 0 || nonLinCount == 0 {
+		t.Fatalf("expected both linearizable and non-linearizable random trials, got lin=%d nonLin=%d", linCount, nonLinCount)
+	}
+
+	// 9. Self-contained HTML timeline rendering, escaping, !checked badge, and 0600 atomic write.
+	xssOps := []linearize.Op[regModel]{
+		writeOp(0, 0, 1, 3, 1),
+		incWrite(1, 1, 2, 2),
+	}
+	xssOps[0].Desc = `Put("<script>alert(1)</script>")`
+
+	uncheckedHTML := linearize.FormatHTMLTimeline(`<img src=x>`, []string{`1. <b>prefix</b>`}, xssOps, false, linearize.Result[regModel]{})
+	if !strings.Contains(uncheckedHTML, "Not Checked") {
+		t.Fatalf("expected 'Not Checked' badge when checked==false")
+	}
+	if strings.Contains(uncheckedHTML, ">Linearizable<") {
+		t.Fatalf("unchecked timeline must NEVER display Linearizable badge")
+	}
+	if strings.Contains(uncheckedHTML, "<script>") || strings.Contains(uncheckedHTML, "<img src=x>") {
+		t.Fatalf("HTML output failed to escape raw HTML/script tags")
+	}
+	if strings.Contains(uncheckedHTML, "http://") || strings.Contains(uncheckedHTML, "https://") {
+		t.Fatalf("HTML timeline must be 100%% self-contained with zero external URLs")
+	}
+
+	linHTML := linearize.FormatHTMLTimeline("witness-test", nil, opsTaken, true, rTaken)
+	if !strings.Contains(linHTML, ">Linearizable<") || !strings.Contains(linHTML, "op-indet-exec") || !strings.Contains(linHTML, "#1") {
+		t.Fatalf("expected Linearizable badge, executed-incomplete style, and witness markers in HTML")
+	}
+
+	htmlPath := filepath.Join(t.TempDir(), "timeline.html")
+	if err := linearize.WriteHTMLTimeline(htmlPath, "file-test", nil, opsViolOrNil(opsRealTimeViolation), true, rViol); err != nil {
+		t.Fatalf("WriteHTMLTimeline failed: %v", err)
+	}
+	fi, err := os.Stat(htmlPath)
+	if err != nil {
+		t.Fatalf("stat HTML timeline: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on HTML timeline, got %o", fi.Mode().Perm())
+	}
+}
+
+func opsViolOrNil[M any](ops []linearize.Op[M]) []linearize.Op[M] { return ops }

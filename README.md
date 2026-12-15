@@ -26,9 +26,9 @@ English | [한국어](README.ko.md)
 
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
 - **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
-- **Unified Choice-Tape Engine**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, and permanent regression corpora. Shortlex shrinking (delta debugging `ddmin` + pairwise deletion + binary value reduction + equal-value reduction) works identically for scalar, nested struct, and stateful action-sequence tests.
-- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with optional Go 1.27 `testing/synctest` virtual-time bubbles).
-- **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs and Go interfaces. Production files never import `homun`.
+- **Unified Choice-Tape Engine**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, and permanent regression corpora. Shortlex shrinking (delta debugging `ddmin` + `SpanNode` recursive subtree unwrap + pairwise deletion + clean decimal float shrinking + binary value reduction + equal-value reduction) works identically for scalar, recursive tree/JSON, nested struct, and stateful action-sequence tests.
+- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
+- **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
 
 ---
 
@@ -151,7 +151,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization.
+When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` so the linearizability checker explores both "took effect" and "did not take effect".
 
 ### 5. Static Code Generation (`homun gen`)
 
@@ -186,8 +186,10 @@ homun.Check(t, func(t *homun.T) {
 
 | Flag | Description |
 | --- | --- |
-| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens()` for comma-separated structs |
-| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, actions, and `New<Iface>Suite` builder for interfaces |
+| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens(...)` for structs (including generic structs like `Page[T]`) |
+| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, actions, and `New<Iface>Suite` builder (including generic interfaces like `Repo[K, V]` with `WithClone<T>`/`NoClone<T>` safety guards) |
+| `-skip-methods=M1,I.M2` | Skip specific stateful interface methods (unqualified only when one `-stateful` target is given) |
+| `-custom-args=M1,I.M2` | Allow arbitrary parameter types (e.g. `io.Reader`, `func(...)`) by requiring a custom arg generator and providing an optional `Prepare<M>` per-retry hook |
 | `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
 | `-pkg=<name>` | Output package name (default: source package name; supports `_test` external test packages) |
 | `-dir=<dir>` | Target package directory (default: `.`) |
@@ -207,8 +209,9 @@ homun.Check(t, func(t *homun.T) {
 #### Corpus CLI (`homun corpus`)
 
 ```bash
-homun corpus list [-dir=testdata/homun]            # Inspect committed .replay files
-homun corpus prune [-dir=testdata/homun] [-dry-run] # Safely remove corrupt v1 or duplicate entries
+homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
+homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
+homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
 ```
 
 ---
@@ -243,6 +246,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_SEED=<uint64>` | Pin the PRNG seed for deterministic exploration |
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
+| `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune (or preview) confirmed schema-stale corpus entries during `go test` (ignored when `CI=true`; use `homun.WithPropID` in multi-`Check` tests) |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
 | `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |

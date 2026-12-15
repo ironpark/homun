@@ -56,6 +56,7 @@ type T struct {
 	helpers         map[string]struct{}
 	ctx             context.Context
 	cancelCtx       context.CancelFunc
+	htmlTimeline    func(title string) string
 }
 
 func newT(outer testing.TB, propName string, src *tape.Source) *T {
@@ -157,6 +158,15 @@ func (t *T) FailureID(id string) {
 	if !t.failed || t.failureID == "" {
 		t.failureID = id
 	}
+	t.mu.Unlock()
+}
+
+// AttachHTMLTimeline registers a lazy HTML timeline renderer for this iteration.
+// When HOMUN_HTML_TIMELINE is set (e.g. HOMUN_HTML_TIMELINE=1 or HOMUN_HTML_TIMELINE=/tmp/out),
+// homun invokes render ONCE on the final shrunk failure reported to *testing.T (never during shrinking).
+func (t *T) AttachHTMLTimeline(render func(title string) string) {
+	t.mu.Lock()
+	t.htmlTimeline = render
 	t.mu.Unlock()
 }
 
@@ -408,13 +418,13 @@ func (t *T) runCleanups() cleanupOutcome {
 	return out
 }
 
-func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string) {
+func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title string) string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	drawn = append([]drawnEntry(nil), t.drawn...)
 	logs = append([]string(nil), t.logs...)
 	failMsgs = append([]string(nil), t.failMsgs...)
-	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc
+	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc, t.htmlTimeline
 }
 
 func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry) {

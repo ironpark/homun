@@ -3,6 +3,7 @@ package tape
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -12,6 +13,9 @@ import (
 )
 
 const replayVersion = "v1"
+
+// ErrTooManyChoices is wrapped by DecodeReplay when a valid replay token exceeds maxDraws.
+var ErrTooManyChoices = errors.New("replay choice count exceeds maxDraws")
 
 // ReplayData holds a decoded Replay header and raw choice sequence.
 type ReplayData struct {
@@ -93,8 +97,11 @@ func DecodeReplay(encoded string, maxDraws int) (ReplayData, error) {
 		return ReplayData{}, fmt.Errorf("homun: invalid replay prop hash: %w", err)
 	}
 	count, err := strconv.Atoi(parts[2])
-	if err != nil || count < 0 || count > maxDraws {
-		return ReplayData{}, fmt.Errorf("homun: invalid replay choice count %q (limit %d)", parts[2], maxDraws)
+	if err != nil || count < 0 {
+		return ReplayData{}, fmt.Errorf("homun: invalid replay choice count %q", parts[2])
+	}
+	if count > maxDraws {
+		return ReplayData{}, fmt.Errorf("homun: %w: %d > %d", ErrTooManyChoices, count, maxDraws)
 	}
 	sh, err := strconv.ParseUint(parts[3], 16, 64)
 	if err != nil {

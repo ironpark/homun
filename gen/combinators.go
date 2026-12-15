@@ -89,18 +89,28 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 	}
 	var atDepth func(depth int) homun.Gen[T]
 	atDepth = func(depth int) homun.Gen[T] {
-		if depth == 0 {
-			return base
-		}
-		extendProb := 0.6
-		if depth == 1 {
-			extendProb = 0.5
-		}
 		return homun.Custom(func(s *homun.Source) T {
-			if !s.DrawBool(extendProb) {
-				return s.Draw(base)
-			}
-			return s.Draw(extend(atDepth(depth - 1)))
+			var out T
+			s.Node("recursive", func() {
+				if depth == 0 {
+					// Emit zero-max sentinel so depth-0 leaves share the exact same leading
+					// branch choice (`0` = base) as depth > 0 nodes, allowing direct unwrap
+					// from any depth to any ancestor SpanNode without desynchronization.
+					_ = s.DrawUint64(0)
+					out = s.Draw(base)
+					return
+				}
+				extendProb := 0.6
+				if depth == 1 {
+					extendProb = 0.5
+				}
+				if !s.DrawBool(extendProb) {
+					out = s.Draw(base)
+					return
+				}
+				out = s.Draw(extend(atDepth(depth - 1)))
+			})
+			return out
 		})
 	}
 	return atDepth(maxDepth)

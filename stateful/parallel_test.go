@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -883,4 +884,245 @@ func TestMaxUnknownRatioSubprocessHelper(t *testing.T) {
 		CloneModel:        func(m int) int { return m },
 	}
 	stateful.RunParallel(t, cfg, homun.WithChecks(20), homun.WithMaxDiscards(200), homun.WithSeed(1))
+}
+
+// ============================================================================
+// 5. Pillar 3: ObserveIndeterminate & Single-Write HOMUN_HTML_TIMELINE
+// ============================================================================
+
+type ambiguousReg struct {
+	mu    sync.Mutex
+	val   int
+	apply bool // whether timed-out writes actually took effect on the server
+}
+
+func (r *ambiguousReg) writeMaybeTimeout(v int) (timedOut bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.apply {
+		r.val = v
+	}
+	return true // Simulate ambiguous RPC timeout
+}
+
+func (r *ambiguousReg) read() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.val
+}
+
+type ambigWriteAct struct {
+	stateful.AlwaysPre[int]
+	v int
+}
+
+func (a ambigWriteAct) String() string { return fmt.Sprintf("AmbigWrite(%d)", a.v) }
+func (a ambigWriteAct) Invoke(s *ambiguousReg) stateful.Observation[int] {
+	_ = s.writeMaybeTimeout(a.v)
+	return stateful.ObserveIndeterminate("timeout", func(m *int) error {
+		*m = a.v
+		return nil
+	})
+}
+
+type ambigReadAct struct {
+	stateful.AlwaysPre[int]
+}
+
+func (ambigReadAct) String() string { return "Read()" }
+func (ambigReadAct) Invoke(s *ambiguousReg) stateful.Observation[int] {
+	got := s.read()
+	return stateful.Observe(fmt.Sprintf("%d", got), func(m *int) error {
+		if *m != got {
+			return fmt.Errorf("got %d, want %d", got, *m)
+		}
+		return nil
+	})
+}
+
+func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
+	// 1. ObserveIndeterminate linearizes BOTH when server applied the timed-out write AND when it dropped it!
+	for _, tc := range []struct {
+		name  string
+		apply bool
+	}{
+		{"timeout_applied_on_server", true},
+		{"timeout_dropped_on_server", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := stateful.ParallelConfig[*ambiguousReg, int]{
+				NewSUT:   func() *ambiguousReg { return &ambiguousReg{apply: tc.apply} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*ambiguousReg, int]{
+					stateful.StaticSpec[*ambiguousReg, int]("AmbigWrite", 1, gen.IntRange(1, 3).Map(func(v int) ambigWriteAct {
+						return ambigWriteAct{v: v}
+					})),
+					stateful.StaticSpec[*ambiguousReg, int]("Read", 1, gen.Const(ambigReadAct{})),
+				},
+				Workers:          2,
+				MaxPrefixSteps:   0,
+				MaxParallelSteps: 3,
+				ParallelRetries:  3,
+				CloneModel:       func(m int) int { return m },
+				EqualModel:       func(a, b int) bool { return a == b },
+				FinalSnapshot: func(s *ambiguousReg) func(int) error {
+					finalV := s.read()
+					return func(m int) error {
+						if m != finalV {
+							return fmt.Errorf("final sut=%d model=%d", finalV, m)
+						}
+						return nil
+					}
+				},
+			}
+			stateful.RunParallel(t, cfg, homun.WithChecks(20), homun.WithSeed(7))
+		})
+	}
+
+	// 2. HOMUN_HTML_TIMELINE=<dir> writes EXACTLY ONE self-contained HTML file (0600 perms)
+	//    on the final shrunk failure (never during shrinking!), and dry-run writes ZERO files.
+	outDir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHTMLTimelineSubprocessHelper$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"HOMUN_TEST_HTML_SUBPROC=1",
+		"HOMUN_HTML_TIMELINE="+outDir,
+		"HOMUN_CORPUS_PRUNE=",
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected HTML timeline subprocess to fail on buggy lost-update counter, output:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "html timeline:") {
+		t.Fatalf("expected 'html timeline:' log line in output:\n%s", string(out))
+	}
+
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", outDir, err)
+	}
+	var htmlFiles []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".html") {
+			htmlFiles = append(htmlFiles, filepath.Join(outDir, e.Name()))
+		}
+	}
+	if len(htmlFiles) != 1 {
+		t.Fatalf("expected EXACTLY 1 HTML timeline file written on final shrunk failure, got %d: %v", len(htmlFiles), htmlFiles)
+	}
+	fi, err := os.Stat(htmlFiles[0])
+	if err != nil {
+		t.Fatalf("stat html file: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on HTML file, got %o", fi.Mode().Perm())
+	}
+	raw, err := os.ReadFile(htmlFiles[0])
+	if err != nil {
+		t.Fatalf("read html file: %v", err)
+	}
+	htmlStr := string(raw)
+	if !strings.Contains(htmlStr, "Non-Linearizable") || !strings.Contains(htmlStr, "<!DOCTYPE html>") {
+		t.Fatalf("unexpected HTML timeline content:\n%s", htmlStr[:min(len(htmlStr), 400)])
+	}
+	if strings.Contains(htmlStr, "http://") || strings.Contains(htmlStr, "https://") {
+		t.Fatalf("HTML timeline must contain zero external URLs")
+	}
+
+	// 3. HOMUN_CORPUS_PRUNE=dry-run must suppress HTML writes too.
+	dryDir := t.TempDir()
+	cmdDry := exec.Command(os.Args[0], "-test.run=^TestHTMLTimelineSubprocessHelper$")
+	cmdDry.Env = append(os.Environ(),
+		"HOMUN_TEST_HTML_SUBPROC=1",
+		"HOMUN_HTML_TIMELINE="+dryDir,
+		"HOMUN_CORPUS_PRUNE=dry-run",
+	)
+	_, _ = cmdDry.CombinedOutput()
+	dryEntries, _ := os.ReadDir(dryDir)
+	if len(dryEntries) != 0 {
+		t.Fatalf("expected 0 HTML files in dry-run mode, got %d", len(dryEntries))
+	}
+	// 4. HOMUN_HTML_TIMELINE=1 without -artifacts persists HTML file after subprocess exits (Fable M3).
+	cmdArt := exec.Command(os.Args[0], "-test.run=^TestHTMLTimelineSubprocessHelper$", "-test.v")
+	cmdArt.Env = append(os.Environ(),
+		"HOMUN_TEST_HTML_SUBPROC=1",
+		"HOMUN_HTML_TIMELINE=1",
+		"HOMUN_CORPUS_PRUNE=",
+	)
+	outArt, errArt := cmdArt.CombinedOutput()
+	if errArt == nil {
+		t.Fatalf("expected artifact-dir subprocess to fail on buggy counter")
+	}
+	outArtStr := string(outArt)
+	_, after, ok := strings.Cut(outArtStr, "html timeline: ")
+	if !ok {
+		t.Fatalf("expected 'html timeline:' with HOMUN_HTML_TIMELINE=1, got:\n%s", outArtStr)
+	}
+	persistedPath := strings.TrimSpace(strings.SplitN(after, "\n", 2)[0])
+	if _, err := os.Stat(persistedPath); err != nil {
+		t.Fatalf("expected HOMUN_HTML_TIMELINE=1 file %q to persist after test exit: %v", persistedPath, err)
+	}
+	_ = os.Remove(persistedPath)
+
+	// 5. ObserveIndeterminate(desc, nil) panics loudly (Astra M7).
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("expected panic for ObserveIndeterminate with nil step")
+			}
+		}()
+		_ = stateful.ObserveIndeterminate[int]("opaque", nil)
+	}()
+
+	// 6. ObserveIndeterminate in sequential stateful.Run and RunParallel prefix discards cleanly
+	//    instead of reporting a false spec/prefix_spec violation (Fable M4).
+	seqCfg := stateful.Config[*ambiguousReg, int]{
+		NewSUT:   func() *ambiguousReg { return &ambiguousReg{apply: false} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*ambiguousReg, int]{
+			stateful.StaticSpec[*ambiguousReg, int]("AmbigWrite", 1, gen.Const(ambigWriteAct{v: 1})),
+			stateful.StaticSpec[*ambiguousReg, int]("Read", 1, gen.Const(ambigReadAct{})),
+		},
+		MaxSteps: 4,
+	}
+	seqRes := homun.Run("indet_seq", stateful.Property(seqCfg), homun.WithChecks(20), homun.WithMaxDiscards(200), homun.WithSeed(1))
+	if strings.Contains(seqRes.FailureSig, "stateful:spec:") {
+		t.Fatalf("sequential Run must NOT falsely fail with spec violation on ObserveIndeterminate: %+v", seqRes)
+	}
+
+	prefCfg := stateful.ParallelConfig[*ambiguousReg, int]{
+		Config:           seqCfg,
+		Workers:          2,
+		MaxPrefixSteps:   3,
+		MaxParallelSteps: 2,
+		ParallelRetries:  2,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+	}
+	prefRes := homun.Run("indet_prefix", stateful.ParallelProperty(prefCfg), homun.WithChecks(15), homun.WithMaxDiscards(200), homun.WithSeed(1))
+	if strings.Contains(prefRes.FailureSig, "prefix_spec") {
+		t.Fatalf("RunParallel prefix must NOT falsely fail with prefix_spec on ObserveIndeterminate: %+v", prefRes)
+	}
+}
+
+func TestHTMLTimelineSubprocessHelper(t *testing.T) {
+	if os.Getenv("HOMUN_TEST_HTML_SUBPROC") != "1" {
+		t.Skip("subprocess helper")
+	}
+	cfg := stateful.ParallelConfig[*lostUpdateCounter, int]{
+		NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: true, gosched: true} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
+			stateful.StaticSpec("Inc", 3, gen.Const(cntInc{})),
+			stateful.StaticSpec("Get", 1, gen.Const(cntGet{})),
+		},
+		Workers:          3,
+		MaxPrefixSteps:   1,
+		MaxParallelSteps: 3,
+		ParallelRetries:  8,
+		ShrinkRetries:    10,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+		HashModel:        func(m int) uint64 { return uint64(m) },
+	}
+	stateful.RunParallel(t, cfg, homun.WithChecks(30), homun.WithMaxShrinks(25), homun.WithSeed(1))
 }

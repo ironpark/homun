@@ -279,3 +279,190 @@ func TestPorcupineTieAndZeroDurationBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// TestDifferentialIncompleteOpsAgainstPorcupine verifies homun's incomplete-operation
+// linearizability search across 500 random concurrent KV histories (each with 1..3
+// indeterminate/in-flight operations) against an exact subset-OR Porcupine oracle.
+//
+// Because porcupine v1.3.1 treats unmatched CallEvents as returns rather than optional
+// in-flight calls, the oracle enumerates every subset I' ⊆ I of incomplete operations,
+// assigns each chosen op a synthetic Return = maxSeq + 1, and checks whether ANY subset
+// is linearizable in Porcupine.
+func TestDifferentialIncompleteOpsAgainstPorcupine(t *testing.T) {
+	porcModel := porcupine.Model{
+		Init: func() any { return kvState{} },
+		Step: func(state any, input any, output any) (bool, any) {
+			st := cloneKV(state.(kvState))
+			in := input.(kvInput)
+			out := output.(kvOutput)
+			switch in.op {
+			case 0: // Put
+				st[in.key] = in.val
+				return true, st
+			case 1: // Get
+				v, ok := st[in.key]
+				return ok == out.ok && (!ok || v == out.val), st
+			case 2: // Delete
+				_, existed := st[in.key]
+				delete(st, in.key)
+				return existed == out.ok, st
+			default:
+				return false, st
+			}
+		},
+		Equal: func(a, b any) bool { return equalKV(a.(kvState), b.(kvState)) },
+	}
+
+	keys := []string{"a", "b"}
+	rng := rand.New(rand.NewPCG(20260203, 98765))
+
+	linCount := 0
+	nonLinCount := 0
+	neededIncompleteCount := 0
+
+	for trial := range 500 {
+		nComp := 2 + rng.N(5) // 2..6 completed ops
+		nInc := 1 + rng.N(3)  // 1..3 incomplete ops
+		nWorkers := 2 + rng.N(3)
+
+		var (
+			homunOps    []linearize.Op[kvState]
+			compPorcOps []porcupine.Operation
+			incPorcOps  []porcupine.Operation
+			maxSeq      int64
+			workerTime  = make([]int64, nWorkers)
+		)
+
+		makeStep := func(in kvInput, out kvOutput) func(*kvState) error {
+			return func(m *kvState) error {
+				switch in.op {
+				case 0:
+					(*m)[in.key] = in.val
+					return nil
+				case 1:
+					v, ok := (*m)[in.key]
+					if ok != out.ok || (ok && v != out.val) {
+						return errors.New("get mismatch")
+					}
+					return nil
+				case 2:
+					_, existed := (*m)[in.key]
+					delete(*m, in.key)
+					if existed != out.ok {
+						return errors.New("del mismatch")
+					}
+					return nil
+				default:
+					return errors.New("bad op")
+				}
+			}
+		}
+
+		for range nComp {
+			w := rng.N(nWorkers)
+			call := workerTime[w] + int64(rng.N(4))
+			ret := call + 1 + int64(rng.N(4))
+			workerTime[w] = ret + 1
+			if ret > maxSeq {
+				maxSeq = ret
+			}
+
+			in := kvInput{op: uint8(rng.N(3)), key: keys[rng.N(len(keys))], val: rng.N(3)}
+			out := kvOutput{val: rng.N(3), ok: rng.N(2) == 1}
+			if in.op == 0 {
+				out = kvOutput{}
+			} else if in.op == 2 {
+				out.val = 0
+			}
+
+			compPorcOps = append(compPorcOps, porcupine.Operation{
+				ClientId: w, Input: in, Output: out, Call: call, Return: ret,
+			})
+			homunOps = append(homunOps, linearize.Op[kvState]{
+				ID: len(homunOps), Worker: w, CallSeq: call, ReturnSeq: ret,
+				Desc: fmt.Sprintf("op%d(%s,%d)->(%d,%v)", in.op, in.key, in.val, out.val, out.ok),
+				Step: makeStep(in, out),
+			})
+		}
+
+		for idx := range nInc {
+			// Put each incomplete op on its own worker ID so Porcupine client ordering is clean.
+			w := nWorkers + idx
+			call := int64(rng.N(int(max(maxSeq, 2))))
+			if call > maxSeq {
+				maxSeq = call
+			}
+			// Incomplete ops are mostly writes/deletes so taking effect changes state observed by reads.
+			in := kvInput{op: 0, key: keys[rng.N(len(keys))], val: rng.N(3)}
+			out := kvOutput{}
+			if rng.N(4) == 0 {
+				in.op = 2
+				out = kvOutput{ok: rng.N(2) == 1}
+			}
+			incPorcOps = append(incPorcOps, porcupine.Operation{
+				ClientId: w, Input: in, Output: out, Call: call,
+			})
+			homunOps = append(homunOps, linearize.Op[kvState]{
+				ID: len(homunOps), Worker: w, CallSeq: call, Incomplete: true,
+				Desc: fmt.Sprintf("inc_op%d(%s,%d)", in.op, in.key, in.val),
+				Step: makeStep(in, out),
+			})
+		}
+
+		hRes := linearize.Check(homunOps, linearize.Config[kvState]{
+			InitModel:  make(kvState),
+			CloneModel: cloneKV,
+			EqualModel: equalKV,
+			MaxNodes:   200_000,
+			Timeout:    2 * time.Second,
+		})
+		if hRes.Verdict == linearize.Unknown {
+			t.Fatalf("trial %d: unexpected Unknown: %s", trial, hRes.Reason)
+		}
+		hLin := hRes.Verdict == linearize.Linearizable
+
+		// Subset-OR Porcupine oracle over all 2^nInc subsets of incomplete operations.
+		synthRet := maxSeq + 10
+		pLin := false
+		emptySubsetLin := false
+		for mask := range 1 << len(incPorcOps) {
+			subset := make([]porcupine.Operation, 0, len(compPorcOps)+len(incPorcOps))
+			subset = append(subset, compPorcOps...)
+			for b, op := range incPorcOps {
+				if (mask & (1 << b)) != 0 {
+					op.Return = synthRet
+					subset = append(subset, op)
+				}
+			}
+			pRes, _ := porcupine.CheckOperationsVerbose(porcModel, subset, 2*time.Second)
+			if pRes == porcupine.Unknown {
+				t.Fatalf("trial %d mask %d: unexpected Porcupine Unknown", trial, mask)
+			}
+			if pRes == porcupine.Ok {
+				pLin = true
+				if mask == 0 {
+					emptySubsetLin = true
+				}
+			}
+		}
+
+		if hLin != pLin {
+			t.Fatalf("DISAGREEMENT on incomplete trial %d: homun=%s porcupine_subset_or=%v\n%s",
+				trial, hRes.Verdict, pLin, linearize.FormatTimeline(homunOps))
+		}
+		if hLin {
+			linCount++
+			if !emptySubsetLin {
+				neededIncompleteCount++
+			}
+		} else {
+			nonLinCount++
+		}
+	}
+
+	t.Logf("Porcupine incomplete-op differential test: linearizable=%d (needed_incomplete=%d) non-linearizable=%d (0 disagreements)",
+		linCount, neededIncompleteCount, nonLinCount)
+	if linCount == 0 || nonLinCount == 0 || neededIncompleteCount == 0 {
+		t.Fatalf("expected non-trivial coverage (lin=%d needed_incomplete=%d nonLin=%d)", linCount, neededIncompleteCount, nonLinCount)
+	}
+}

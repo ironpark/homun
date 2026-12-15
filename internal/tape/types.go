@@ -27,6 +27,8 @@ const (
 	SpanLabel SpanKind = iota
 	// SpanElement marks a deletable sibling unit (slice element, map entry, stateful step).
 	SpanElement
+	// SpanNode marks a self-similar recursive node that may be unwrapped to a descendant SpanNode.
+	SpanNode
 )
 
 // Choice records a single normalized primitive decision in [0, Max].

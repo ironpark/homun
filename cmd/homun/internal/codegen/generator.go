@@ -25,12 +25,14 @@ var ErrDrift = errors.New("generated code is out of date; re-run `go generate`")
 
 // Options configures a `homun gen` invocation.
 type Options struct {
-	Dir      string
-	Out      string
-	Pkg      string
-	Types    []string
-	Stateful []string
-	Check    bool
+	Dir         string
+	Out         string
+	Pkg         string
+	Types       []string
+	Stateful    []string
+	SkipMethods []string
+	CustomArgs  []string
+	Check       bool
 }
 
 // Run loads the target Go package, generates formatted Go code, validates it with go/types,
@@ -113,16 +115,31 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 			reserved[name] = true
 		}
 	}
+	// Reserve generic type parameter names declared on requested targets so import aliases
+	// never collide with type parameters (e.g. `type Box[gen any] struct`).
+	for _, targetName := range append(slices.Clone(opts.Types), opts.Stateful...) {
+		if obj := pkg.Types.Scope().Lookup(targetName); obj != nil {
+			if tn, ok := obj.(*types.TypeName); ok {
+				if named, ok := types.Unalias(tn.Type()).(*types.Named); ok && named.TypeParams() != nil {
+					for tp := range named.TypeParams().TypeParams() {
+						reserved[tp.Obj().Name()] = true
+					}
+				}
+			}
+		}
+	}
 
 	g := &generator{
-		srcPkg:    pkg.Types,
-		sizes:     pkg.TypesSizes,
-		outPkg:    outPkg,
-		samePkg:   samePkg,
-		imports:   newImportSet(reserved),
-		siblings:  make(map[string]bool, len(opts.Types)),
-		declared:  make(map[string]bool),
-		customFns: make(map[string]bool),
+		srcPkg:      pkg.Types,
+		sizes:       pkg.TypesSizes,
+		outPkg:      outPkg,
+		samePkg:     samePkg,
+		imports:     newImportSet(reserved),
+		siblings:    make(map[string]bool, len(opts.Types)),
+		declared:    make(map[string]bool),
+		customFns:   make(map[string]bool),
+		skipMethods: make(map[string]map[string]bool),
+		customArgs:  make(map[string]map[string]bool),
 	}
 	for _, tname := range opts.Types {
 		if g.siblings[tname] {
@@ -136,6 +153,10 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 			return "", nil, fmt.Errorf("homun gen: duplicate -stateful target %q", iname)
 		}
 		seenStateful[iname] = true
+	}
+
+	if err := g.parseMethodFlags(opts.Stateful, seenStateful, opts.SkipMethods, opts.CustomArgs); err != nil {
+		return "", nil, err
 	}
 
 	// Always import homun for homun.CodegenV1 guard and homun.Gen/Source.
@@ -157,9 +178,16 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 			return "", nil, err
 		}
 	}
+	if g.needsMutableReflectHelper {
+		g.emitMutableReflectHelper(&body)
+	}
 
 	var full bytes.Buffer
-	fmt.Fprintf(&full, "%s\n\n", generatedHeader)
+	fmt.Fprintf(&full, "%s\n", generatedHeader)
+	if flagLine := g.auditFlagHeader(); flagLine != "" {
+		fmt.Fprintf(&full, "%s\n", flagLine)
+	}
+	full.WriteByte('\n')
 	fmt.Fprintf(&full, "package %s\n\n", outPkg)
 	g.imports.write(&full)
 	fmt.Fprintf(&full, "var _ = %s.CodegenV1\n\n", g.homunAlias)
@@ -333,15 +361,222 @@ func writeAtomic(path string, data []byte) error {
 }
 
 type generator struct {
-	srcPkg     *types.Package
-	sizes      types.Sizes
-	outPkg     string
-	samePkg    bool
-	homunAlias string
-	imports    *importSet
-	siblings   map[string]bool
-	declared   map[string]bool
-	customFns  map[string]bool
+	srcPkg                    *types.Package
+	sizes                     types.Sizes
+	outPkg                    string
+	samePkg                   bool
+	homunAlias                string
+	imports                   *importSet
+	siblings                  map[string]bool
+	declared                  map[string]bool
+	customFns                 map[string]bool
+	skipMethods               map[string]map[string]bool
+	customArgs                map[string]map[string]bool
+	typeParamGenVars          map[string]string
+	needsMutableReflectHelper bool
+	mutableReflectHelperName  string
+}
+
+type typeParamIR struct {
+	name       string
+	constraint string
+}
+
+func (g *generator) parseMethodFlags(stateful []string, seenStateful map[string]bool, skipList, customList []string) error {
+	if len(stateful) == 0 && (len(skipList) > 0 || len(customList) > 0) {
+		return errors.New("homun gen: -skip-methods and -custom-args require at least one -stateful target")
+	}
+	parseOne := func(flagName, raw string) (string, string, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", "", fmt.Errorf("homun gen: empty entry in %s", flagName)
+		}
+		parts := strings.Split(raw, ".")
+		switch len(parts) {
+		case 1:
+			if len(stateful) != 1 {
+				return "", "", fmt.Errorf("homun gen: %s entry %q must be qualified as Iface.Method when multiple -stateful interfaces are specified", flagName, raw)
+			}
+			return stateful[0], parts[0], nil
+		case 2:
+			iface, method := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			if iface == "" || method == "" {
+				return "", "", fmt.Errorf("homun gen: invalid %s entry %q (expected Iface.Method)", flagName, raw)
+			}
+			if !seenStateful[iface] {
+				return "", "", fmt.Errorf("homun gen: %s references unknown -stateful interface %q", flagName, iface)
+			}
+			return iface, method, nil
+		default:
+			return "", "", fmt.Errorf("homun gen: invalid %s entry %q (expected Method or Iface.Method)", flagName, raw)
+		}
+	}
+
+	for _, raw := range skipList {
+		iface, method, err := parseOne("-skip-methods", raw)
+		if err != nil {
+			return err
+		}
+		if g.skipMethods[iface] == nil {
+			g.skipMethods[iface] = make(map[string]bool)
+		}
+		if g.skipMethods[iface][method] {
+			return fmt.Errorf("homun gen: duplicate -skip-methods entry %s.%s", iface, method)
+		}
+		g.skipMethods[iface][method] = true
+	}
+	for _, raw := range customList {
+		iface, method, err := parseOne("-custom-args", raw)
+		if err != nil {
+			return err
+		}
+		if g.customArgs[iface] == nil {
+			g.customArgs[iface] = make(map[string]bool)
+		}
+		if g.customArgs[iface][method] {
+			return fmt.Errorf("homun gen: duplicate -custom-args entry %s.%s", iface, method)
+		}
+		if g.skipMethods[iface][method] {
+			return fmt.Errorf("homun gen: %s.%s cannot appear in both -skip-methods and -custom-args", iface, method)
+		}
+		g.customArgs[iface][method] = true
+	}
+	return nil
+}
+
+func (g *generator) auditFlagHeader() string {
+	var parts []string
+	var skips []string
+	for iface, ms := range g.skipMethods {
+		for m := range ms {
+			skips = append(skips, iface+"."+m)
+		}
+	}
+	slices.Sort(skips)
+	if len(skips) > 0 {
+		parts = append(parts, "-skip-methods="+strings.Join(skips, ","))
+	}
+	var customs []string
+	for iface, ms := range g.customArgs {
+		for m := range ms {
+			customs = append(customs, iface+"."+m)
+		}
+	}
+	slices.Sort(customs)
+	if len(customs) > 0 {
+		parts = append(parts, "-custom-args="+strings.Join(customs, ","))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "// Options: " + strings.Join(parts, " ")
+}
+
+func (g *generator) extractTypeParams(named *types.Named, targetName string) ([]typeParamIR, error) {
+	if named == nil || named.TypeParams() == nil || named.TypeParams().Len() == 0 {
+		return nil, nil
+	}
+	out := make([]typeParamIR, 0, named.TypeParams().Len())
+	for tp := range named.TypeParams().TypeParams() {
+		constraint := tp.Constraint()
+		if err := g.checkVisibleFromOutPkg(constraint, map[types.Type]bool{}); err != nil {
+			return nil, fmt.Errorf("homun gen: %s type parameter %s constraint: %w", targetName, tp.Obj().Name(), err)
+		}
+		out = append(out, typeParamIR{
+			name:       tp.Obj().Name(),
+			constraint: g.typeString(constraint),
+		})
+	}
+	return out, nil
+}
+
+func (g *generator) namedTypeExpr(typeName string, tps []typeParamIR) string {
+	base := typeName
+	if !g.samePkg {
+		base = g.imports.add(g.srcPkg.Path(), g.srcPkg.Name()) + "." + typeName
+	}
+	return base + formatTypeParamArgs(tps)
+}
+
+func formatTypeParamDecl(tps []typeParamIR) string {
+	if len(tps) == 0 {
+		return ""
+	}
+	parts := make([]string, len(tps))
+	for i, tp := range tps {
+		parts[i] = tp.name + " " + tp.constraint
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatTypeParamArgs(tps []typeParamIR) string {
+	if len(tps) == 0 {
+		return ""
+	}
+	parts := make([]string, len(tps))
+	for i, tp := range tps {
+		parts[i] = tp.name
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatTypeParamDeclWithExtra(tps []typeParamIR, extraDecl string) string {
+	parts := make([]string, 0, len(tps)+1)
+	for _, tp := range tps {
+		parts = append(parts, tp.name+" "+tp.constraint)
+	}
+	parts = append(parts, extraDecl)
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatTypeParamArgsWithExtra(tps []typeParamIR, extraArg string) string {
+	parts := make([]string, 0, len(tps)+1)
+	for _, tp := range tps {
+		parts = append(parts, tp.name)
+	}
+	parts = append(parts, extraArg)
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func (g *generator) uniqueTopLevelHelper(base string) string {
+	name := base
+	for i := 2; g.declared[name] || (g.samePkg && g.srcPkg.Scope().Lookup(name) != nil); i++ {
+		name = fmt.Sprintf("%s%d", base, i)
+	}
+	g.declared[name] = true
+	return name
+}
+
+func (g *generator) ensureMutableReflectHelper(firstIface string) string {
+	if !g.needsMutableReflectHelper {
+		g.needsMutableReflectHelper = true
+		base := "homunIsMutableReflectType"
+		if firstIface != "" {
+			base += "_" + firstIface
+		}
+		g.mutableReflectHelperName = g.uniqueTopLevelHelper(base)
+		g.imports.add("reflect", "reflect")
+	}
+	return g.mutableReflectHelperName
+}
+
+func (g *generator) emitMutableReflectHelper(b *bytes.Buffer) {
+	refAlias := g.imports.add("reflect", "reflect")
+	fmt.Fprintf(b, "func %s(rt %s.Type, seen map[%s.Type]bool) bool {\n", g.mutableReflectHelperName, refAlias, refAlias)
+	fmt.Fprintf(b, "\tif rt == nil || seen[rt] {\n\t\treturn false\n\t}\n")
+	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && rt.Name() == \"Time\") || (rt.PkgPath() == \"net/netip\" && rt.Name() == \"Addr\") {\n\t\treturn false\n\t}\n")
+	// Reject sync/sync/atomic and noCopy (Lock+Unlock) types so they are never treated as safely copyable.
+	fmt.Fprintf(b, "\tif rt.PkgPath() == \"sync\" || rt.PkgPath() == \"sync/atomic\" {\n\t\treturn true\n\t}\n")
+	fmt.Fprintf(b, "\tif rt.Kind() == %s.Struct {\n", refAlias)
+	fmt.Fprintf(b, "\t\tpt := %s.PointerTo(rt)\n", refAlias)
+	fmt.Fprintf(b, "\t\tif _, hasLock := pt.MethodByName(\"Lock\"); hasLock {\n\t\t\tif _, hasUnlock := pt.MethodByName(\"Unlock\"); hasUnlock {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t}\n")
+	fmt.Fprintf(b, "\tswitch rt.Kind() {\n")
+	fmt.Fprintf(b, "\tcase %s.Slice, %s.Map, %s.Pointer, %s.Chan, %s.Func, %s.Interface, %s.UnsafePointer:\n\t\treturn true\n",
+		refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias)
+	fmt.Fprintf(b, "\tcase %s.Array:\n\t\tseen[rt] = true\n\t\treturn %s(rt.Elem(), seen)\n", refAlias, g.mutableReflectHelperName)
+	fmt.Fprintf(b, "\tcase %s.Struct:\n\t\tseen[rt] = true\n\t\tfor i := range rt.NumField() {\n\t\t\tif %s(rt.Field(i).Type, seen) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n",
+		refAlias, g.mutableReflectHelperName)
+	fmt.Fprintf(b, "\tdefault:\n\t\treturn false\n\t}\n}\n\n")
 }
 
 // declareTopLevel records a top-level declaration emitted into the output file and
@@ -404,6 +639,53 @@ func (g *generator) checkVisibleFromOutPkg(t types.Type, seen map[types.Type]boo
 			return err
 		}
 		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	case *types.Chan:
+		return g.checkVisibleFromOutPkg(x.Elem(), seen)
+	case *types.Signature:
+		if x.Params() != nil {
+			for p := range x.Params().Variables() {
+				if err := g.checkVisibleFromOutPkg(p.Type(), seen); err != nil {
+					return err
+				}
+			}
+		}
+		if x.Results() != nil {
+			for r := range x.Results().Variables() {
+				if err := g.checkVisibleFromOutPkg(r.Type(), seen); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case *types.Interface:
+		for emb := range x.EmbeddedTypes() {
+			if err := g.checkVisibleFromOutPkg(emb, seen); err != nil {
+				return err
+			}
+		}
+		for m := range x.ExplicitMethods() {
+			if err := g.checkVisibleFromOutPkg(m.Type(), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *types.Union:
+		for term := range x.Terms() {
+			if err := g.checkVisibleFromOutPkg(term.Type(), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *types.Struct:
+		for f := range x.Fields() {
+			if f.Name() == "_" {
+				continue
+			}
+			if err := g.checkVisibleFromOutPkg(f.Type(), seen); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	return nil
 }

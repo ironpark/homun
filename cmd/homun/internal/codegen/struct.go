@@ -80,21 +80,45 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 }
 
 func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, emit func(string)) {
-	u := types.Unalias(t)
-	if seen[u] {
+	if t == nil {
 		return
 	}
-	seen[u] = true
-	if named, ok := u.(*types.Named); ok && named.Obj().Pkg() != nil {
-		if named.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[named.Obj().Name()] {
+	u := types.Unalias(t)
+	if _, isTP := u.(*types.TypeParam); isTP {
+		return
+	}
+	if named, ok := u.(*types.Named); ok {
+		orig := named.Origin()
+		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[named.Obj().Name()] {
 			emit(named.Obj().Name())
+			if targs := named.TypeArgs(); targs != nil {
+				for ta := range targs.Types() {
+					g.collectSiblingRefs(ta, seen, emit)
+				}
+			}
 			return
 		}
+		if seen[orig] {
+			return
+		}
+		seen[orig] = true
+		if targs := named.TypeArgs(); targs != nil {
+			for ta := range targs.Types() {
+				g.collectSiblingRefs(ta, seen, emit)
+			}
+		}
+	} else {
+		if seen[u] {
+			return
+		}
+		seen[u] = true
 	}
 	switch x := u.Underlying().(type) {
 	case *types.Pointer:
 		g.collectSiblingRefs(x.Elem(), seen, emit)
 	case *types.Slice:
+		g.collectSiblingRefs(x.Elem(), seen, emit)
+	case *types.Array:
 		g.collectSiblingRefs(x.Elem(), seen, emit)
 	case *types.Map:
 		g.collectSiblingRefs(x.Key(), seen, emit)
@@ -112,12 +136,10 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		return fmt.Errorf("homun gen: %q is not a type", typeName)
 	}
 	if alias, ok := tn.Type().(*types.Alias); ok && alias.TypeParams().Len() > 0 {
-		return fmt.Errorf("homun gen: generic type alias %q is not supported in v1", typeName)
+		return fmt.Errorf("homun gen: generic type alias %q is not supported", typeName)
 	}
 	unaliased := types.Unalias(tn.Type())
-	if named, ok := unaliased.(*types.Named); ok && named.TypeParams().Len() > 0 {
-		return fmt.Errorf("homun gen: generic struct %q is not supported in v1", typeName)
-	}
+	named, _ := unaliased.(*types.Named)
 	st, ok := unaliased.Underlying().(*types.Struct)
 	if !ok {
 		return fmt.Errorf("homun gen: %q is not a struct type", typeName)
@@ -127,7 +149,36 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", typeName, g.outPkg)
 	}
 
-	typeExpr := g.typeString(tn.Type())
+	tps, err := g.extractTypeParams(named, typeName)
+	if err != nil {
+		return err
+	}
+	tpDecl := formatTypeParamDecl(tps)
+	tpArgs := formatTypeParamArgs(tps)
+
+	tpSet := make(map[string]bool, len(tps))
+	tpGenVars := make(map[string]string, len(tps))
+	usedParamVars := make(map[string]bool, len(tps))
+	genParamDecls := make([]string, 0, len(tps))
+	for _, tp := range tps {
+		tpSet[tp.name] = true
+		vname := uniqueIdent("gen"+tp.name, usedParamVars)
+		tpGenVars[tp.name] = vname
+		genParamDecls = append(genParamDecls, fmt.Sprintf("%s %s.Gen[%s]", vname, g.homunAlias, tp.name))
+	}
+	g.typeParamGenVars = tpGenVars
+	defer func() { g.typeParamGenVars = nil }()
+
+	recvName := "g"
+	for tpSet[recvName] {
+		recvName += "g"
+	}
+	srcName := "s"
+	for tpSet[srcName] || srcName == recvName {
+		srcName += "s"
+	}
+
+	typeExpr := g.namedTypeExpr(typeName, tps)
 	gensName := typeName + "Gens"
 	if err := g.declareTopLevel(gensName); err != nil {
 		return err
@@ -140,6 +191,11 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		name     string
 		typeExpr string
 		genExpr  string
+	}
+
+	rootVisitKey := unaliased
+	if named != nil {
+		rootVisitKey = named.Origin()
 	}
 
 	fields := make([]fieldIR, 0, st.NumFields())
@@ -170,7 +226,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
 
-		genExpr, err := g.genExprForType(f.Type(), ft, map[types.Type]bool{unaliased: true}, true)
+		genExpr, err := g.genExprForType(f.Type(), ft, map[types.Type]bool{rootVisitKey: true}, true)
 		if err != nil {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
@@ -182,26 +238,26 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	}
 
 	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, typeName)
-	fmt.Fprintf(b, "type %s struct {\n", gensName)
+	fmt.Fprintf(b, "type %s%s struct {\n", gensName, tpDecl)
 	for _, f := range fields {
 		fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
 	}
 	fmt.Fprintf(b, "}\n\n")
 
 	fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun tags.\n", gensName, typeName)
-	fmt.Fprintf(b, "func Default%s() %s {\n", gensName, gensName)
-	fmt.Fprintf(b, "\treturn %s{\n", gensName)
+	fmt.Fprintf(b, "func Default%s%s(%s) %s%s {\n", gensName, tpDecl, strings.Join(genParamDecls, ", "), gensName, tpArgs)
+	fmt.Fprintf(b, "\treturn %s%s{\n", gensName, tpArgs)
 	for _, f := range fields {
 		fmt.Fprintf(b, "\t\t%s: %s,\n", f.name, f.genExpr)
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
 
 	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, typeExpr)
-	fmt.Fprintf(b, "func (g %s) Gen() %s.Gen[%s] {\n", gensName, g.homunAlias, typeExpr)
-	fmt.Fprintf(b, "\treturn %s.Custom(func(s *%s.Source) %s {\n", g.homunAlias, g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", recvName, gensName, tpArgs, g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
 	fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
 	for _, f := range fields {
-		fmt.Fprintf(b, "\t\t\t%s: s.Draw(g.%s),\n", f.name, f.name)
+		fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
 	}
 	fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
 
@@ -215,13 +271,25 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 	}
 
 	unaliased := types.Unalias(t)
-	if visiting[unaliased] {
+	if tp, ok := unaliased.(*types.TypeParam); ok {
+		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on generic type parameter %s", tp.Obj().Name())
+		}
+		if vname, ok := g.typeParamGenVars[tp.Obj().Name()]; ok {
+			return vname, nil
+		}
+		return "", fmt.Errorf("unexpected generic type parameter %s", tp.Obj().Name())
+	}
+
+	visitKey := unaliased
+	if named, ok := unaliased.(*types.Named); ok {
+		visitKey = named.Origin()
+	}
+	if visiting[visitKey] {
 		return "", fmt.Errorf("recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
 	}
-	visiting[unaliased] = true
-	defer delete(visiting, unaliased)
 
-	// Recognize well-known Go 1.27 standard library types after unwrapping type aliases.
+	// Recognize well-known Go 1.27 standard library types and sibling structs after unwrapping type aliases.
 	if named, ok := unaliased.(*types.Named); ok && named.Obj().Pkg() != nil {
 		pkgPath := named.Obj().Pkg().Path()
 		objName := named.Obj().Name()
@@ -284,9 +352,24 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
 			}
+			if targs := named.TypeArgs(); targs != nil && targs.Len() > 0 {
+				var typeArgStrs, genArgStrs []string
+				for ta := range targs.Types() {
+					typeArgStrs = append(typeArgStrs, g.typeString(ta))
+					ge, err := g.genExprForType(ta, FieldTag{}, visiting, isStructField)
+					if err != nil {
+						return "", err
+					}
+					genArgStrs = append(genArgStrs, ge)
+				}
+				return fmt.Sprintf("Default%sGens[%s](%s).Gen()", objName, strings.Join(typeArgStrs, ", "), strings.Join(genArgStrs, ", ")), nil
+			}
 			return fmt.Sprintf("Default%sGens().Gen()", objName), nil
 		}
 	}
+
+	visiting[visitKey] = true
+	defer delete(visiting, visitKey)
 
 	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 	typeExpr := g.typeString(t)

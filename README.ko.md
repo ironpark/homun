@@ -26,9 +26,9 @@
 
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`은 Go 표준 라이브러리만 사용합니다. 코드 생성 CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`가 애플리케이션 `go.mod`에 유입되지 않습니다.
 - **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
-- **통합 Choice-Tape 엔진**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스를 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + 인접 쌍 삭제 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 중첩 구조체, 상태 기반 액션 시퀀스 전체에 일관되게 동작합니다.
-- **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, Go 1.27 `testing/synctest` 가상 시간 버블 지원)을 모두 실행할 수 있습니다.
-- **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체와 인터페이스에서 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
+- **통합 Choice-Tape 엔진**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스를 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + `SpanNode` 재귀 서브트리 unwrap + 인접 쌍 삭제 + 깔끔한 십진 실수 축소 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 상태 기반 액션 시퀀스 전체에 일관되게 동작합니다.
+- **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
+- **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
 
 ---
 
@@ -151,7 +151,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다.
+동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 `stateful.ObserveIndeterminate(desc, step)`으로 반환하면 선형화 검사기가 "반영됨"과 "미반영" 경로를 모두 탐색합니다.
 
 ### 5. 정적 코드 생성 (`homun gen`)
 
@@ -186,8 +186,10 @@ homun.Check(t, func(t *homun.T) {
 
 | 플래그 | 설명 |
 | --- | --- |
-| `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens()` 생성 |
-| `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, 액션, `New<Iface>Suite` 빌더 생성 |
+| `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens(...)` 생성 (`Page[T]` 등 제네릭 구조체 지원) |
+| `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, 액션, `New<Iface>Suite` 빌더 생성 (`Repo[K, V]` 등 제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 가드 지원) |
+| `-skip-methods=M1,I.M2` | 특정 상태 인터페이스 메서드 제외 (단일 `-stateful` 대상일 때만 무접두사 허용) |
+| `-custom-args=M1,I.M2` | `io.Reader`·`func(...)` 등 임의 파라미터 메서드를 커스텀 인자 생성기 필수 + 선택적 `Prepare<M>` 재시도 훅으로 지원 |
 | `-out=<file>` | 출력 파일 경로 (기본값: `<첫번째타입>_homun_test.go`) |
 | `-pkg=<name>` | 출력 패키지 이름 (기본값: 소스 패키지 이름, `_test` 외부 테스트 패키지 지원) |
 | `-dir=<dir>` | 대상 패키지 디렉터리 (기본값: `.`) |
@@ -207,8 +209,9 @@ homun.Check(t, func(t *homun.T) {
 #### 코퍼스 CLI (`homun corpus`)
 
 ```bash
-homun corpus list [-dir=testdata/homun]             # 커밋된 .replay 파일 상태 조회
-homun corpus prune [-dir=testdata/homun] [-dry-run] # 손상된 v1 파일·중복 항목 안전 정리
+homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
+homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
+homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
 ```
 
 ---
@@ -243,6 +246,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_SEED=<uint64>` | 결정론적 탐색을 위한 PRNG 시드 고정 |
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
+| `HOMUN_CORPUS_PRUNE=1\|dry-run` | 테스트 실행 중 확인된 스키마 만료(stale) 코퍼스 정리 또는 미리보기 (`CI=true`에서는 무시; 다중 `Check` 테스트는 `homun.WithPropID` 권장) |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |

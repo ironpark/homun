@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,28 +130,29 @@ type parallelStats struct {
 }
 
 type parallelAttempt[M any] struct {
-	prefixLogs      []string
-	ops             []linearize.Op[M]
-	prefixModel     M
-	finalCheck      func(M) error
-	linRes          linearize.Result[M]
-	linChecked      bool
-	prefixSpecErr   error
-	prefixSpecName  string
-	prefixStepDesc  string
-	initInvErr      error
-	prefixInvErr    error
-	sutPanic        any
-	sutPanicStack   string
-	sutPanicDesc    string
-	workerGoexit    bool
-	bubbleDeadlock  string
-	workerTimeout   string
-	closePanic      any
-	closeBlocked    bool
-	modelPanic      any
-	modelPanicWhere string
-	modelPanicStack string
+	prefixLogs          []string
+	ops                 []linearize.Op[M]
+	prefixModel         M
+	finalCheck          func(M) error
+	linRes              linearize.Result[M]
+	linChecked          bool
+	prefixSpecErr       error
+	prefixSpecName      string
+	prefixStepDesc      string
+	prefixIndeterminate bool
+	initInvErr          error
+	prefixInvErr        error
+	sutPanic            any
+	sutPanicStack       string
+	sutPanicDesc        string
+	workerGoexit        bool
+	bubbleDeadlock      string
+	workerTimeout       string
+	closePanic          any
+	closeBlocked        bool
+	modelPanic          any
+	modelPanicWhere     string
+	modelPanicStack     string
 }
 
 // RunParallel executes concurrent linearizability testing using the same Action/Observation
@@ -412,6 +414,12 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		allUnknown := true
 		handleAttempt := func(attemptIdx int, res *parallelAttempt[M]) {
 			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
+			if res.prefixIndeterminate {
+				// Prefix hit an indeterminate/ambiguous outcome; skip this attempt rather than
+				// reporting a false prefix spec violation. If all attempts are indeterminate/Unknown,
+				// allUnknown remains true and the iteration is discarded via Assume(false).
+				return
+			}
 			if !res.linChecked &&
 				res.bubbleDeadlock == "" &&
 				res.workerTimeout == "" &&
@@ -443,12 +451,24 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				closeSuffix += "\nCloseSUT also blocked past grace timeout (likely waiting on leaked lock; goroutine leaked)"
 			}
 
+			attachTimeline := func(res *parallelAttempt[M]) {
+				prefixCopy := slices.Clone(res.prefixLogs)
+				opsCopy := slices.Clone(res.ops)
+				checked := res.linChecked
+				linRes := res.linRes
+				t.AttachHTMLTimeline(func(title string) string {
+					return linearize.FormatHTMLTimeline(title, prefixCopy, opsCopy, checked, linRes)
+				})
+			}
+
 			if res.bubbleDeadlock != "" {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:deadlock")
 				t.Fatalf("stateful parallel deadlock in synctest bubble: %s\nprefix:\n%s\ntimeline:\n%s%s",
 					res.bubbleDeadlock, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), closeSuffix)
 			}
 			if res.workerTimeout != "" {
+				attachTimeline(res)
 				panicSuffix := ""
 				if res.sutPanic != nil {
 					panicSuffix = fmt.Sprintf("\nSUT panic also observed in %s: %v", res.sutPanicDesc, res.sutPanic)
@@ -463,11 +483,13 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					res.modelPanicWhere, res.modelPanic, res.modelPanicStack, closeSuffix)
 			}
 			if res.workerGoexit {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:worker_goexit")
 				t.Fatalf("stateful parallel worker exited via runtime.Goexit\nprefix:\n%s\ntimeline:\n%s%s",
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), closeSuffix)
 			}
 			if res.sutPanic != nil {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:sut_panic")
 				t.Fatalf("stateful parallel SUT panic in %s: %v\n%s\nprefix:\n%s\ntimeline:\n%s%s",
 					res.sutPanicDesc, res.sutPanic, res.sutPanicStack,
@@ -488,16 +510,19 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					res.prefixInvErr, formatPrefixLogs(res.prefixLogs), closeSuffix)
 			}
 			if res.closePanic != nil {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:close_panic")
 				t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s\ntimeline:\n%s",
 					res.closePanic, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
 			}
 			if res.closeBlocked {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:deadlock")
 				t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s\ntimeline:\n%s",
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
 			}
 			if res.linRes.ModelPanic != nil {
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:model_panic")
 				t.Fatalf("stateful parallel model panic during linearizability check (op %d): %v\ntimeline:\n%s",
 					res.linRes.ModelPanicOp, res.linRes.ModelPanic, linearize.FormatTimeline(res.ops))
@@ -509,6 +534,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			switch res.linRes.Verdict {
 			case linearize.NonLinearizable:
 				allUnknown = false
+				attachTimeline(res)
 				t.FailureID("stateful:parallel:non_linearizable")
 				t.Fatalf("stateful parallel non-linearizable execution (attempt %d/%d, nodes=%d): %s\nprefix:\n%s\ntimeline:\n%s",
 					attemptIdx+1, targetRetries, res.linRes.Nodes, res.linRes.Reason,
@@ -657,6 +683,10 @@ func execPrefixStep[S any, M any](
 	if obs == nil {
 		res.modelPanic = "nil Observation returned from Invoke"
 		res.modelPanicWhere = ds.actDesc + ".Invoke"
+		return true
+	}
+	if ic, ok := obs.(indeterminateChecker); ok && ic.isIndeterminate() {
+		res.prefixIndeterminate = true
 		return true
 	}
 	var obsDesc string
@@ -927,14 +957,24 @@ func runWorkersAndCheck[S any, M any](
 					return
 				}
 
+				indet := false
+				if ic, ok := obs.(indeterminateChecker); ok && ic.isIndeterminate() {
+					indet = true
+				}
+				op := linearize.Op[M]{
+					Worker:     workerID,
+					CallSeq:    callSeq,
+					ReturnSeq:  retSeq,
+					Incomplete: indet,
+					Desc:       formatStep(ds.actDesc, obsDesc),
+					Step:       obs.Step,
+				}
+				if indet {
+					op.ReturnSeq = 0
+				}
+
 				st.mu.Lock()
-				st.completed[workerID] = append(st.completed[workerID], linearize.Op[M]{
-					Worker:    workerID,
-					CallSeq:   callSeq,
-					ReturnSeq: retSeq,
-					Desc:      formatStep(ds.actDesc, obsDesc),
-					Step:      obs.Step,
-				})
+				st.completed[workerID] = append(st.completed[workerID], op)
 				st.mu.Unlock()
 			}
 			finished = true

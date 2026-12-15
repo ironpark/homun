@@ -476,3 +476,158 @@ func TestItem5ExtendedStdlibGenerators(t *testing.T) {
 		t.Fatalf("expected gen.JSONValue to shrink to \"null\", got %q", replayedJSON)
 	}
 }
+
+func TestPillar1SpanNodeUnwrapAndCleanFloatShrinking(t *testing.T) {
+	// 1. SpanNode Unwrap: JSONValue(5) containing any number >= 500 must unwrap
+	//    all enclosing arrays/objects to a bare top-level scalar!
+	var containsNumAtLeast func(v any, thr float64) bool
+	containsNumAtLeast = func(v any, thr float64) bool {
+		switch x := v.(type) {
+		case float64:
+			return x >= thr
+		case []any:
+			for _, elem := range x {
+				if containsNumAtLeast(elem, thr) {
+					return true
+				}
+			}
+		case map[string]any:
+			for _, val := range x {
+				if containsNumAtLeast(val, thr) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	unwrapped := 0
+	found := 0
+	for seed := uint64(1); seed <= 30; seed++ {
+		res := homun.Run("json_unwrap", func(ht *homun.T) {
+			raw := ht.Draw("doc", gen.JSONValue(5))
+			var parsed any
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				ht.Fatalf("bad json: %v", err)
+			}
+			if containsNumAtLeast(parsed, 500) {
+				ht.Fatalf("found number >= 500")
+			}
+		}, homun.WithChecks(200), homun.WithSeed(seed))
+		if res.Passed {
+			continue
+		}
+		found++
+		var minDoc []byte
+		homun.Replay(t, res.Replay, func(ht *homun.T) {
+			minDoc = ht.Draw("doc", gen.JSONValue(5))
+		}, homun.WithIgnorePropHash())
+		if len(minDoc) > 0 && minDoc[0] != '[' && minDoc[0] != '{' {
+			unwrapped++
+		} else {
+			t.Errorf("seed %d: SpanNode unwrap left container around scalar: %s", seed, string(minDoc))
+		}
+	}
+	if found < 15 || unwrapped != found {
+		t.Fatalf("expected 100%% SpanNode unwrap on JSONValue(5): unwrapped=%d/%d", unwrapped, found)
+	}
+
+	// 2. Clean FloatRange shrinking via [tier, sign, mag] across 5 key predicates.
+	floatCases := []struct {
+		name string
+		lo   float64
+		hi   float64
+		fail func(float64) bool
+		want float64
+	}{
+		{"ge_500", -1000, 1000, func(x float64) bool { return x >= 500 }, 500},
+		{"le_neg500", -1000, 1000, func(x float64) bool { return x <= -500 }, -500},
+		{"band_500_600", -1000, 1000, func(x float64) bool { return x >= 500 && x <= 600 }, 500},
+		{"ge_500_25", -1000, 1000, func(x float64) bool { return x >= 500.25 }, 501},
+		{"narrow_05_06", 0, 1, func(x float64) bool { return x > 0.5 && x < 0.6 }, 0.51},
+		{"narrow_upper_055", 0, 0.55, func(x float64) bool { return x > 0.5 }, 0.51},
+		{"neg_only_to_hi", -10, -2, func(x float64) bool { return true }, -2},
+	}
+	for _, tc := range floatCases {
+		t.Run("float_"+tc.name, func(t *testing.T) {
+			res := homun.Run("flt_"+tc.name, func(ht *homun.T) {
+				x := ht.Draw("x", gen.FloatRange(tc.lo, tc.hi))
+				if tc.fail(x) {
+					ht.Fatalf("hit %g", x)
+				}
+			}, homun.WithChecks(400), homun.WithSeed(7))
+			if res.Passed {
+				t.Fatalf("expected failure for %s", tc.name)
+			}
+			var got float64
+			homun.Replay(t, res.Replay, func(ht *homun.T) {
+				got = ht.Draw("x", gen.FloatRange(tc.lo, tc.hi))
+			}, homun.WithIgnorePropHash())
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("%s: expected clean shrunk float %g, got %g (runs=%d status=%s)",
+					tc.name, tc.want, got, res.ShrinkRuns, res.ShrinkStatus)
+			}
+		})
+	}
+
+	// 3. Edge float intervals: tiny [0, 1e-9], huge [1e20, Nextafter(1e20, +Inf)], and float32 [0.03, 0.29].
+	edgeRes := homun.Run("float_edges", func(ht *homun.T) {
+		a := ht.Draw("tiny", gen.FloatRange(0.0, 1e-9))
+		if math.IsNaN(a) || a < 0 || a > 1e-9 {
+			ht.Fatalf("tiny out of bounds: %g", a)
+		}
+		hiBig := math.Nextafter(1e20, math.Inf(1))
+		b := ht.Draw("big", gen.FloatRange(1e20, hiBig))
+		if math.IsNaN(b) || b < 1e20 || b > hiBig {
+			ht.Fatalf("big out of bounds: %g", b)
+		}
+		c := ht.Draw("f32", gen.FloatRange[float32](0.03, 0.29))
+		if math.IsNaN(float64(c)) || c < 0.03 || c > 0.29 {
+			ht.Fatalf("f32 out of bounds: %g", c)
+		}
+	}, homun.WithChecks(100), homun.WithSeed(11))
+	if !edgeRes.Passed {
+		t.Fatalf("float edge intervals failed:\n%s", edgeRes.FailureReport)
+	}
+
+	// 4. Regression tests for Astra M3 & Fable S1/S2:
+	//    - float32 above 1e6 uses full-continuum tier only (choice 0 has Max == 0).
+	//    - All-zero tape [0, 0, 0] returns exact closest endpoint on positive-only & negative-only intervals.
+	var zeroPos, zeroNeg float64
+	zeroReplay := homun.Run("zero_tape_pos", func(ht *homun.T) {
+		v := ht.Draw("x", gen.FloatRange(0.2, 3.2))
+		if v >= 0.2 {
+			ht.Fatalf("always")
+		}
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	homun.Replay(t, zeroReplay.Replay, func(ht *homun.T) {
+		zeroPos = ht.Draw("x", gen.FloatRange(0.2, 3.2))
+	}, homun.WithIgnorePropHash())
+	if math.Abs(zeroPos-0.2) > 1e-12 {
+		t.Fatalf("expected all-zero/shrunk FloatRange(0.2, 3.2) == 0.2, got %g", zeroPos)
+	}
+
+	zeroNegReplay := homun.Run("zero_tape_neg", func(ht *homun.T) {
+		v := ht.Draw("x", gen.FloatRange(-3.2, -0.2))
+		if v <= -0.2 {
+			ht.Fatalf("always")
+		}
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	homun.Replay(t, zeroNegReplay.Replay, func(ht *homun.T) {
+		zeroNeg = ht.Draw("x", gen.FloatRange(-3.2, -0.2))
+	}, homun.WithIgnorePropHash())
+	if math.Abs(zeroNeg-(-0.2)) > 1e-12 {
+		t.Fatalf("expected all-zero/shrunk FloatRange(-3.2, -0.2) == -0.2, got %g", zeroNeg)
+	}
+
+	// Verify FloatRange[float32](0, 2e6) detects float32 properly and emits valid values without grid overflow.
+	f32Big := homun.Run("f32_big_range", func(ht *homun.T) {
+		x := ht.Draw("x", gen.FloatRange[float32](0, 2e6))
+		if math.IsNaN(float64(x)) || x < 0 || x > 2e6 {
+			ht.Fatalf("f32 out of bounds: %g", x)
+		}
+	}, homun.WithChecks(100), homun.WithSeed(19))
+	if !f32Big.Passed {
+		t.Fatalf("FloatRange[float32](0, 2e6) failed:\n%s", f32Big.FailureReport)
+	}
+}

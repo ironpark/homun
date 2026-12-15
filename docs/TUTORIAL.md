@@ -191,12 +191,13 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 # Saves to testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay (disabled automatically when CI=true)
 ```
 
-Committed `.replay` files are always replayed **before** random exploration. Inspect or clean up corrupt/duplicate entries with the CLI:
+Committed `.replay` files are always replayed **before** random exploration. When a test has multiple `homun.Check` calls, give each a stable ID via `homun.WithPropID("my_prop")` so inserting a new `Check` never shifts corpus identities. Inspect or clean up corrupt, duplicate, or schema-stale entries with the CLI:
 
 ```bash
 homun corpus list
 homun corpus prune -dry-run
-homun corpus prune
+homun corpus prune -stale -dry-run
+homun corpus prune -stale
 ```
 
 ---
@@ -287,6 +288,8 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 Key tips for `RunParallel`:
 - **Always set `EqualModel` (and `HashModel`)**: enables the collision-safe memoization cache (often reducing backtracking nodes by >10x).
 - **Prefer `FinalSnapshot` over `CheckInvariant`** for parallel final-state verification: it captures the quiescent SUT state once and runs the backtracking check purely in memory.
+- **Ambiguous timeouts (`stateful.ObserveIndeterminate`)**: If a concurrent RPC times out and may or may not have taken effect on the server, return `stateful.ObserveIndeterminate("timeout", step)` so the checker explores both outcomes.
+- **Visual HTML timeline**: Run with `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/tmp/out`) to save a single self-contained HTML swimlane report for the final shrunk counterexample.
 - **Virtual-time TTLs with `UseSyncTest: true`**: a `time.Sleep(2 * time.Hour)` inside an action finishes in microseconds inside a Go 1.27 `synctest` bubble! (Remember `CloseSUT` must stop/join any background goroutines before returning.)
 
 ---
@@ -314,6 +317,18 @@ type Order struct {
 ```
 
 Run `go generate ./...` to emit `order_homun_test.go` and `cache_homun_test.go`, validated via `go/types` before writing to disk.
+
+### Generics, `-skip-methods`, and `-custom-args`
+
+`homun gen` also supports generic structs (`type Page[T any] struct`), generic interfaces (`type Repo[K comparable, V any] interface`), skipping methods (`-skip-methods=Close`), and methods with arbitrary non-primitive parameters like `io.Reader` or callbacks (`-custom-args=Upload`):
+
+```bash
+homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
+homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
+```
+
+- For generic interfaces, `SuiteBuilder` guards mutable type parameters (like `[]byte`) via `WithClone<T>(slices.Clone)` or explicit `NoClone<T>()` opt-out; immutable types (`string`, `int`, value structs) require zero boilerplate.
+- For `-custom-args` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
 
 ### CI Drift Check
 

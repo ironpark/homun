@@ -191,12 +191,13 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 # testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay 에 저장 (CI=true에서는 자동 비활성)
 ```
 
-커밋된 `.replay` 파일은 매 테스트 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다. CLI로 코퍼스를 조회하거나 손상/중복 항목을 안전하게 정리할 수 있습니다.
+커밋된 `.replay` 파일은 매 테스트 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다. 한 테스트 함수에 `homun.Check`가 여러 개라면 `homun.WithPropID("my_prop")`로 안정적인 ID를 부여하세요. CLI로 코퍼스를 조회하거나 손상·중복·스키마 만료(stale) 항목을 안전하게 정리할 수 있습니다.
 
 ```bash
 homun corpus list
 homun corpus prune -dry-run
-homun corpus prune
+homun corpus prune -stale -dry-run
+homun corpus prune -stale
 ```
 
 ---
@@ -287,6 +288,8 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 `RunParallel` 실전 팁:
 - **`EqualModel`(과 `HashModel`)을 꼭 지정하세요**: 충돌 안전 메모이제이션 캐시가 활성화되어 백트래킹 노드 수가 대폭 줄어듭니다.
 - **병렬 최종 상태 검증은 `FinalSnapshot`을 우선 사용하세요**: SUT를 정지 시점에 1회만 읽고 DFS는 순수 메모리 클로저로 수행합니다.
+- **불확정/타임아웃 연산 (`stateful.ObserveIndeterminate`)**: 병렬 RPC가 타임아웃되어 서버 반영 여부가 불확실할 때 `stateful.ObserveIndeterminate("timeout", step)`을 반환하면 검사기가 반영/미반영 경로를 모두 탐색합니다.
+- **HTML 타임라인 시각화**: `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/tmp/out`)으로 실행하면 최종 축소 실패에 대해 독립 HTML 스윔레인 리포트를 1회 저장합니다.
 - **가상 시간 TTL 테스트 (`UseSyncTest: true`)**: 액션 안의 `time.Sleep(2 * time.Hour)`도 `synctest` 버블 안에서 마이크로초 만에 완료됩니다. (`CloseSUT`가 백그라운드 고루틴을 종료·join하고 반환해야 합니다.)
 
 ---
@@ -314,6 +317,18 @@ type Order struct {
 ```
 
 `go generate ./...`를 실행하면 `go/types` 검증을 통과한 `order_homun_test.go`와 `cache_homun_test.go`가 생성됩니다.
+
+### 제네릭, `-skip-methods`, `-custom-args` 지원
+
+`homun gen`은 제네릭 구조체(`type Page[T any] struct`), 제네릭 인터페이스(`type Repo[K comparable, V any] interface`), 메서드 제외(`-skip-methods=Close`), `io.Reader`·콜백 등 임의 파라미터 메서드(`-custom-args=Put`)를 모두 지원합니다.
+
+```bash
+homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
+homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
+```
+
+- 제네릭 인터페이스의 가변 타입 파라미터(`[]byte` 등)는 `WithClone<T>(slices.Clone)` 또는 `NoClone<T>()`로 안전 가드가 동작하며, 불변 타입(`string`, `int`, 값 구조체)은 별도 설정 없이 바로 동작합니다.
+- `io.Reader`처럼 한 번 읽으면 소진되는 인자는 `.Prepare<Method>(func(args Args) Args { ... })`로 매 재시도 직전 새 reader를 공급할 수 있으며, 다른 필드의 deep-clone 보호는 그대로 유지됩니다.
 
 ### CI 드리프트 검사
 

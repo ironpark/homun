@@ -58,6 +58,15 @@ func (s *Source) DrawWeighted(weights []int) int {
 	return s.inner.DrawWeighted(weights)
 }
 
+// Node executes fn inside a SpanNode structural frame tagged with tag.
+// During shrinking, an outer SpanNode may be replaced directly by a strictly nested
+// descendant SpanNode sharing the same tag (e.g., unwrapping recursive trees or JSON).
+func (s *Source) Node(tag string, fn func()) {
+	id := s.inner.BeginSpan(tape.SpanNode, tag)
+	fn()
+	s.inner.EndSpan(id)
+}
+
 // Repeat executes body between minLen and maxLen times using homun's unified shrinkable
 // sequence frame, returning early if body returns false.
 //

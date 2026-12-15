@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -219,8 +220,11 @@ func runCorpusList(args []string, stdout io.Writer) error {
 
 func runCorpusPrune(args []string, stdout io.Writer) error {
 	fsFlag := flag.NewFlagSet("homun corpus prune", flag.ContinueOnError)
-	dirFlag := fsFlag.String("dir", filepath.Join("testdata", "homun"), "corpus root directory")
+	defaultDir := filepath.Join("testdata", "homun")
+	dirFlag := fsFlag.String("dir", defaultDir, "corpus root directory (static mode only)")
 	dryRun := fsFlag.Bool("dry-run", false, "print files that would be removed without deleting them")
+	staleFlag := fsFlag.Bool("stale", false, "also run `go test -count=1 <pkg>` with HOMUN_CORPUS_PRUNE to prune schema-stale entries")
+	pkgFlag := fsFlag.String("pkg", "./...", "Go package pattern for -stale mode (default \"./...\")")
 	if err := fsFlag.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -230,6 +234,23 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 	if fsFlag.NArg() > 0 {
 		return fmt.Errorf("homun corpus prune: unexpected positional argument(s): %s", strings.Join(fsFlag.Args(), " "))
 	}
+	dirExplicit := false
+	fsFlag.Visit(func(f *flag.Flag) {
+		if f.Name == "dir" {
+			dirExplicit = true
+		}
+	})
+	if *staleFlag {
+		if dirExplicit && filepath.Clean(*dirFlag) != filepath.Clean(defaultDir) {
+			return fmt.Errorf("homun corpus prune: -stale cannot be combined with custom -dir=%q (runtime tests resolve each package's testdata/homun)", *dirFlag)
+		}
+		if strings.TrimSpace(*pkgFlag) == "" || strings.HasPrefix(strings.TrimSpace(*pkgFlag), "-") {
+			return fmt.Errorf("homun corpus prune: invalid -pkg pattern %q (must not start with '-')", *pkgFlag)
+		}
+		if !*dryRun && isCIEnv() {
+			return errors.New("homun corpus prune: refusing to delete stale corpus entries in CI (pass -dry-run to preview)")
+		}
+	}
 
 	absRoot, err := filepath.Abs(*dirFlag)
 	if err != nil {
@@ -238,10 +259,14 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 	files, err := collectReplayFiles(absRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stdout, "no corpus directory at %s\n", *dirFlag)
-			return nil
+			if !*staleFlag {
+				fmt.Fprintf(stdout, "no corpus directory at %s\n", *dirFlag)
+				return nil
+			}
+			files = nil
+		} else {
+			return err
 		}
-		return err
 	}
 
 	type pruneItem struct {
@@ -354,8 +379,64 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 		}
 	}
 
-	if len(toPrune) == 0 && warnings == 0 {
+	if len(toPrune) == 0 && warnings == 0 && !*staleFlag {
 		fmt.Fprintf(stdout, "corpus clean (%d valid .replay files)\n", len(files))
+	}
+	if *staleFlag {
+		if err := runStalePruneViaGoTest(strings.TrimSpace(*pkgFlag), *dryRun, stdout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isCIEnv() bool {
+	v := strings.TrimSpace(os.Getenv("CI"))
+	return v != "" && !strings.EqualFold(v, "false") && v != "0"
+}
+
+func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) error {
+	repFile, err := os.CreateTemp("", "homun-prune-report-*")
+	if err != nil {
+		return fmt.Errorf("homun corpus prune -stale: create report file: %w", err)
+	}
+	repPath := repFile.Name()
+	_ = repFile.Close()
+	defer os.Remove(repPath)
+
+	modeVal := "1"
+	if dryRun {
+		modeVal = "dry-run"
+	}
+
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOMUN_REPLAY=") ||
+			strings.HasPrefix(kv, "HOMUN_SAVE_CORPUS=") ||
+			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE=") ||
+			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_REPORT=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOMUN_CORPUS_PRUNE="+modeVal,
+		"HOMUN_CORPUS_PRUNE_REPORT="+repPath,
+		"HOMUN_NO_CACHE=1",
+	)
+
+	cmd := exec.Command("go", "test", "-count=1", pkgPattern)
+	cmd.Env = env
+	out, runErr := cmd.CombinedOutput()
+
+	if repBytes, rErr := os.ReadFile(repPath); rErr == nil && len(bytes.TrimSpace(repBytes)) > 0 {
+		_, _ = stdout.Write(repBytes)
+	} else if runErr == nil {
+		fmt.Fprintf(stdout, "no stale corpus entries found in %s\n", pkgPattern)
+	}
+
+	if runErr != nil {
+		return fmt.Errorf("homun corpus prune -stale: go test %s failed: %w\n%s", pkgPattern, runErr, string(out))
 	}
 	return nil
 }
