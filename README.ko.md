@@ -186,7 +186,16 @@ homun.Check(t, func(t *homun.T) {
 | `-` | 모든 필드 | 생성 제외 (제로값 유지) |
 | `min=<v>`, `max=<v>` | 정수/부호없는 정수/실수, `time.Duration` | 닫힌 범위 지정 (예: `min=1,max=99`, `min=1s,max=30s`) |
 | `min_len=<n>`, `max_len=<n>` | `string`, 슬라이스, 맵 | 길이 범위 지정 (예: `min_len=1,max_len=16`) |
+| `regex=<pat>` | `string` (및 이름 있는 문자열) | `gen.StringRegex` 기반 정규식 생성 (백틱 태그 내에서는 `\\d` 사용) |
+| `oneof=A\|B\|C` | `string`, 정수 (및 이름 있는 타입) | `gen.OneOf` 기반 이산 후보 집합 |
 | `custom=<fn>` | 모든 필드 | 로컬 무인자 함수 `fn() homun.Gen[FieldType]` 호출 |
+
+#### 코퍼스 CLI (`homun corpus`)
+
+```bash
+homun corpus list [-dir=testdata/homun]             # 커밋된 .replay 파일 상태 조회
+homun corpus prune [-dir=testdata/homun] [-dry-run] # 손상된 v1 파일·중복 항목 안전 정리
+```
 
 ---
 
@@ -196,8 +205,8 @@ homun.Check(t, func(t *homun.T) {
 - **정수**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
 - **실수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
 - **문자열·바이트**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringRegex`, `Bytes`
-- **컬렉션·조합자**: `SliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`)
-- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`
+- **컬렉션·조합자**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
+- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
 
@@ -221,6 +230,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
+| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표 출력 (`go test -v` 또는 실패 시 확인) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 

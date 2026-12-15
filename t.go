@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -408,15 +409,11 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 	defer t.mu.Unlock()
 	if len(t.labels) > 0 {
 		labels = make(map[string]int, len(t.labels))
-		for k, v := range t.labels {
-			labels[k] = v
-		}
+		maps.Copy(labels, t.labels)
 	}
 	if len(t.covers) > 0 {
 		covers = make(map[string]coverEntry, len(t.covers))
-		for k, v := range t.covers {
-			covers[k] = v
-		}
+		maps.Copy(covers, t.covers)
 	}
 	return labels, covers
 }
@@ -456,8 +453,8 @@ func (t *T) isIgnoredFrame(fn string) bool {
 		"github.com/ironpark/homun/gen.",
 		"github.com/ironpark/homun/stateful.",
 	} {
-		if strings.HasPrefix(fn, pkg) {
-			rest := strings.TrimPrefix(fn, pkg)
+		if after, ok := strings.CutPrefix(fn, pkg); ok {
+			rest := after
 			if !strings.HasPrefix(rest, "Test") && !strings.HasPrefix(rest, "Fuzz") && !strings.HasPrefix(rest, "Example") {
 				return true
 			}

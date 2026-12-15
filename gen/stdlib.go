@@ -2,7 +2,11 @@ package gen
 
 import (
 	"encoding/binary"
+	"encoding/json/v2"
 	"fmt"
+	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 	"uuid"
 
@@ -103,5 +107,155 @@ func Time(minTime, maxTime time.Time) homun.Gen[time.Time] {
 			ns = nsMin + int(s.DrawBiasedUint64(uint64(nsMax-nsMin), 0.1))
 		}
 		return time.Unix(sec, int64(ns)).UTC()
+	})
+}
+
+var ipOctetEdges = []uint64{0, 1, 127, 255}
+
+// IPAddr generates valid IPv4 (choice 0) and IPv6 (choice 1) netip.Addr values,
+// edge-biasing octets toward {0, 1, 127, 255} in Check mode.
+// An all-zero tape produces IPv4 0.0.0.0; shrinking prefers IPv4 over IPv6 and smaller octets.
+func IPAddr() homun.Gen[netip.Addr] {
+	return homun.Custom(func(s *homun.Source) netip.Addr {
+		if s.DrawBool(0.35) {
+			var b [16]byte
+			for i := range b {
+				b[i] = byte(s.DrawBiasedEdges(255, 0.2, ipOctetEdges))
+			}
+			return netip.AddrFrom16(b)
+		}
+		var b [4]byte
+		for i := range b {
+			b[i] = byte(s.DrawBiasedEdges(255, 0.2, ipOctetEdges))
+		}
+		return netip.AddrFrom4(b)
+	})
+}
+
+var (
+	urlSchemes = []string{"http", "https"}
+	urlTLDs    = []string{"com", "org", "net", "io", "dev", "example"}
+)
+
+const (
+	lowerAlpha   = "abcdefghijklmnopqrstuvwxyz"
+	urlLabelBody = "abcdefghijklmnopqrstuvwxyz0123456789"
+)
+
+func drawLowerAlphaNum(s *homun.Source, minLen, maxLen int) string {
+	var sb strings.Builder
+	sb.Grow(minLen)
+	s.Repeat(minLen, maxLen, func(i int) bool {
+		if i == 0 {
+			sb.WriteByte(lowerAlpha[s.DrawUint64(uint64(len(lowerAlpha)-1))])
+		} else {
+			sb.WriteByte(urlLabelBody[s.DrawUint64(uint64(len(urlLabelBody)-1))])
+		}
+		return true
+	})
+	return sb.String()
+}
+
+// URL generates a simple RFC 3986 http/https URL subset (scheme, lowercase DNS host,
+// optional port, path segments, and query parameters) that parses cleanly via net/url.Parse.
+// An all-zero tape produces the minimal valid URL "http://a.com".
+func URL() homun.Gen[string] {
+	return homun.Custom(func(s *homun.Source) string {
+		var sb strings.Builder
+		sb.WriteString(urlSchemes[s.DrawUint64(uint64(len(urlSchemes)-1))])
+		sb.WriteString("://")
+
+		// Host: 1..3 DNS labels + TLD.
+		firstLabel := true
+		s.Repeat(1, 3, func(_ int) bool {
+			if !firstLabel {
+				sb.WriteByte('.')
+			}
+			firstLabel = false
+			sb.WriteString(drawLowerAlphaNum(s, 1, 8))
+			return true
+		})
+		sb.WriteByte('.')
+		sb.WriteString(urlTLDs[s.DrawUint64(uint64(len(urlTLDs)-1))])
+
+		// Optional port (:1..65535).
+		if s.DrawBool(0.25) {
+			port := 1 + s.DrawBiasedUint64(65534, 0.1)
+			sb.WriteByte(':')
+			sb.WriteString(strconv.FormatUint(port, 10))
+		}
+
+		// Optional path segments (/seg1/seg2...).
+		s.Repeat(0, 3, func(_ int) bool {
+			sb.WriteByte('/')
+			sb.WriteString(drawLowerAlphaNum(s, 1, 8))
+			return true
+		})
+
+		// Optional query parameters (?k=v&...).
+		firstQuery := true
+		s.Repeat(0, 2, func(_ int) bool {
+			if firstQuery {
+				sb.WriteByte('?')
+				firstQuery = false
+			} else {
+				sb.WriteByte('&')
+			}
+			sb.WriteString(drawLowerAlphaNum(s, 1, 6))
+			sb.WriteByte('=')
+			sb.WriteString(drawLowerAlphaNum(s, 1, 6))
+			return true
+		})
+
+		return sb.String()
+	})
+}
+
+const maxJSONDepth = 64
+
+// JSONValue generates deterministic, RFC 8259-valid UTF-8 JSON documents up to maxDepth
+// nesting levels using Go 1.27's encoding/json/v2 with Deterministic(true) key ordering.
+// Leaf values include null, booleans, 53-bit safe integers, finite floats, and UTF-8 strings
+// (including quotes, escapes, and multi-byte runes).
+//
+// maxDepth must be in [0, 64] (values <= 8 are recommended for fast generation because
+// compound containers branch up to 4 children per level). An all-zero tape produces []byte("null").
+func JSONValue(maxDepth int) homun.Gen[[]byte] {
+	if maxDepth < 0 || maxDepth > maxJSONDepth {
+		panic(fmt.Sprintf("gen.JSONValue: maxDepth (%d) must be in [0, %d]", maxDepth, maxJSONDepth))
+	}
+	const maxSafeInt = int64(1)<<53 - 1
+	leafGen := homun.Custom(func(s *homun.Source) any {
+		switch s.DrawUint64(4) {
+		case 0:
+			return nil
+		case 1:
+			return s.DrawBool(0.5)
+		case 2:
+			return s.Draw(IntRange(-maxSafeInt, maxSafeInt))
+		case 3:
+			return s.Draw(FloatRange(-1000.0, 1000.0))
+		default:
+			return s.Draw(StringUTF8(0, 12))
+		}
+	})
+
+	valGen := Recursive(maxDepth, leafGen, func(sub homun.Gen[any]) homun.Gen[any] {
+		return homun.Custom(func(s *homun.Source) any {
+			if s.DrawBool(0.5) {
+				// JSON object with unique string keys.
+				return s.Draw(MapOf(StringAlphaNum(1, 8), sub, 0, 4))
+			}
+			// JSON array.
+			return s.Draw(SliceOf(sub, 0, 4))
+		})
+	})
+
+	return valGen.Map(func(v any) []byte {
+		b, err := json.Marshal(v, json.Deterministic(true))
+		if err != nil {
+			panic(fmt.Sprintf("gen.JSONValue: unexpected marshal error: %v", err))
+		}
+		return b
 	})
 }

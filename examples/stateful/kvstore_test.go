@@ -163,11 +163,9 @@ func TestKVStoreSyncTestVirtualTTL(t *testing.T) {
 	))
 
 	stateful.RunParallel(t, stateful.ParallelConfig[*kvexample.KVStore, kvModel]{
-		Config: stateful.Config[*kvexample.KVStore, kvModel]{
-			NewSUT:   kvexample.NewKVStore,
-			NewModel: newKVModel,
-			Actions:  actions,
-		},
+		NewSUT:           kvexample.NewKVStore,
+		NewModel:         newKVModel,
+		Actions:          actions,
 		Workers:          2,
 		MaxPrefixSteps:   1,
 		MaxParallelSteps: 3,
@@ -238,12 +236,10 @@ func (incAction) Invoke(c *buggyCounter) stateful.Observation[int] {
 // lost-update race on a buggy counter and shrinking it to minimal concurrent calls.
 func TestParallelCatchesLostUpdate(t *testing.T) {
 	res := homun.Run("buggy_counter_linearizability", stateful.ParallelProperty(stateful.ParallelConfig[*buggyCounter, int]{
-		Config: stateful.Config[*buggyCounter, int]{
-			NewSUT:   func() *buggyCounter { return &buggyCounter{} },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*buggyCounter, int]{
-				stateful.StaticSpec[*buggyCounter, int]("Inc", 1, gen.Const(incAction{})),
-			},
+		NewSUT:   func() *buggyCounter { return &buggyCounter{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*buggyCounter, int]{
+			stateful.StaticSpec[*buggyCounter, int]("Inc", 1, gen.Const(incAction{})),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,

@@ -237,9 +237,7 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.Addr")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			netipAlias := g.imports.add("net/netip", "netip")
-			return fmt.Sprintf("%s.Custom(func(s *%s.Source) %s.Addr { if s.DrawBool(0.75) { b := s.Draw(%s.Bytes(4, 4)); return %s.AddrFrom4([4]byte(b)) }; b := s.Draw(%s.Bytes(16, 16)); return %s.AddrFrom16([16]byte(b)) })",
-				g.homunAlias, g.homunAlias, netipAlias, genAlias, netipAlias, genAlias, netipAlias), nil
+			return genAlias + ".IPAddr()", nil
 		case pkgPath == "time" && objName == "Time":
 			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on time.Time")

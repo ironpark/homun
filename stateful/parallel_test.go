@@ -82,19 +82,17 @@ func (cntGet) Invoke(c *lostUpdateCounter) stateful.Observation[int] {
 func TestRunParallelDetectsLostUpdateAndLinearizablePasses(t *testing.T) {
 	makeCfg := func(buggy, gosched bool) stateful.ParallelConfig[*lostUpdateCounter, int] {
 		return stateful.ParallelConfig[*lostUpdateCounter, int]{
-			Config: stateful.Config[*lostUpdateCounter, int]{
-				NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: buggy, gosched: gosched} },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
-					stateful.StaticSpec("Inc", 3, gen.Const(cntInc{})),
-					stateful.StaticSpec("Get", 1, gen.Const(cntGet{})),
-				},
-				CheckInvariant: func(c *lostUpdateCounter, m int) error {
-					if got := c.Get(); got != m {
-						return fmt.Errorf("final counter=%d != model=%d", got, m)
-					}
-					return nil
-				},
+			NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: buggy, gosched: gosched} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
+				stateful.StaticSpec("Inc", 3, gen.Const(cntInc{})),
+				stateful.StaticSpec("Get", 1, gen.Const(cntGet{})),
+			},
+			CheckInvariant: func(c *lostUpdateCounter, m int) error {
+				if got := c.Get(); got != m {
+					return fmt.Errorf("final counter=%d != model=%d", got, m)
+				}
+				return nil
 			},
 			Workers:          3,
 			MaxPrefixSteps:   2,
@@ -164,19 +162,17 @@ func TestRunParallelRespectsPreAndAdvancesPrefixModel(t *testing.T) {
 	var mu sync.Mutex
 
 	cfg := stateful.ParallelConfig[*lostUpdateCounter, int]{
-		Config: stateful.Config[*lostUpdateCounter, int]{
-			NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: false} },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
-				stateful.Spec("Inc", 4, func(m int) homun.Gen[cntInc] {
-					mu.Lock()
-					seenModels[m] = true
-					mu.Unlock()
-					return gen.Const(cntInc{})
-				}),
-				// Always Pre==false: must NEVER panic!
-				stateful.StaticSpec("Forbidden", 4, gen.Const(neverPreAct{})),
-			},
+		NewSUT:   func() *lostUpdateCounter { return &lostUpdateCounter{buggy: false} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*lostUpdateCounter, int]{
+			stateful.Spec("Inc", 4, func(m int) homun.Gen[cntInc] {
+				mu.Lock()
+				seenModels[m] = true
+				mu.Unlock()
+				return gen.Const(cntInc{})
+			}),
+			// Always Pre==false: must NEVER panic!
+			stateful.StaticSpec("Forbidden", 4, gen.Const(neverPreAct{})),
 		},
 		Workers:          3,
 		MaxPrefixSteps:   5,
@@ -249,15 +245,13 @@ func TestRunParallelMutexKVPasses(t *testing.T) {
 	keyGen := gen.OneOf("a", "b")
 	valGen := gen.IntRange[int64](0, 5)
 	cfg := stateful.ParallelConfig[*syncKV, kvModel]{
-		Config: stateful.Config[*syncKV, kvModel]{
-			NewSUT:   func() *syncKV { return &syncKV{m: make(map[string]int64)} },
-			NewModel: func() kvModel { return make(kvModel) },
-			Actions: []stateful.ActionSpec[*syncKV, kvModel]{
-				stateful.StaticSpec("Put", 2, homun.Custom(func(s *homun.Source) syncPut {
-					return syncPut{k: s.Draw(keyGen), v: s.Draw(valGen)}
-				})),
-				stateful.StaticSpec("Get", 2, keyGen.Map(func(k string) syncGet { return syncGet{k: k} })),
-			},
+		NewSUT:   func() *syncKV { return &syncKV{m: make(map[string]int64)} },
+		NewModel: func() kvModel { return make(kvModel) },
+		Actions: []stateful.ActionSpec[*syncKV, kvModel]{
+			stateful.StaticSpec("Put", 2, homun.Custom(func(s *homun.Source) syncPut {
+				return syncPut{k: s.Draw(keyGen), v: s.Draw(valGen)}
+			})),
+			stateful.StaticSpec("Get", 2, keyGen.Map(func(k string) syncGet { return syncGet{k: k} })),
 		},
 		Workers:          4,
 		MaxPrefixSteps:   3,
@@ -334,18 +328,16 @@ func TestRunParallelSyncTestBubbleTTLExpirationAndNewSUTPanic(t *testing.T) {
 	var opened, closed atomic.Int64
 	start := time.Now()
 	cfg := stateful.ParallelConfig[*ttlCache, int]{
-		Config: stateful.Config[*ttlCache, int]{
-			NewSUT: func() *ttlCache {
-				opened.Add(1)
-				return newTTLCache(5 * time.Second)
-			},
-			CloseSUT: func(_ *ttlCache) { closed.Add(1) },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*ttlCache, int]{
-				stateful.StaticSpec("PutExpire", 1, gen.IntRange(1, 5).Map(func(v int) ttlExpireCheck {
-					return ttlExpireCheck{v: v}
-				})),
-			},
+		NewSUT: func() *ttlCache {
+			opened.Add(1)
+			return newTTLCache(5 * time.Second)
+		},
+		CloseSUT: func(_ *ttlCache) { closed.Add(1) },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*ttlCache, int]{
+			stateful.StaticSpec("PutExpire", 1, gen.IntRange(1, 5).Map(func(v int) ttlExpireCheck {
+				return ttlExpireCheck{v: v}
+			})),
 		},
 		Workers:          3,
 		MaxPrefixSteps:   1,
@@ -368,17 +360,15 @@ func TestRunParallelSyncTestBubbleTTLExpirationAndNewSUTPanic(t *testing.T) {
 	//    must NOT crash the test binary; it must be caught cleanly as stateful:parallel:sut_panic!
 	var calls atomic.Int64
 	panicCfg := stateful.ParallelConfig[struct{}, int]{
-		Config: stateful.Config[struct{}, int]{
-			NewSUT: func() struct{} {
-				if calls.Add(1) >= 2 {
-					panic("NewSUT boom inside synctest")
-				}
-				return struct{}{}
-			},
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[struct{}, int]{
-				stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
-			},
+		NewSUT: func() struct{} {
+			if calls.Add(1) >= 2 {
+				panic("NewSUT boom inside synctest")
+			}
+			return struct{}{}
+		},
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[struct{}, int]{
+			stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,
@@ -410,16 +400,14 @@ func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
 	t.Run("sut_panic_joins_workers_and_closes_sut", func(t *testing.T) {
 		var opened, closed atomic.Int64
 		cfg := stateful.ParallelConfig[*atomic.Int64, int]{
-			Config: stateful.Config[*atomic.Int64, int]{
-				NewSUT: func() *atomic.Int64 {
-					opened.Add(1)
-					return &atomic.Int64{}
-				},
-				CloseSUT: func(_ *atomic.Int64) { closed.Add(1) },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*atomic.Int64, int]{
-					stateful.StaticSpec("Boom", 1, gen.Const(parBoomAct{})),
-				},
+			NewSUT: func() *atomic.Int64 {
+				opened.Add(1)
+				return &atomic.Int64{}
+			},
+			CloseSUT: func(_ *atomic.Int64) { closed.Add(1) },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*atomic.Int64, int]{
+				stateful.StaticSpec("Boom", 1, gen.Const(parBoomAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -445,12 +433,10 @@ func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
 
 	t.Run("worker_goexit_detected_not_linearizable", func(t *testing.T) {
 		cfg := stateful.ParallelConfig[struct{}, int]{
-			Config: stateful.Config[struct{}, int]{
-				NewSUT:   func() struct{} { return struct{}{} },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[struct{}, int]{
-					stateful.StaticSpec("Goexit", 1, gen.Const(parGoexitAct{})),
-				},
+			NewSUT:   func() struct{} { return struct{}{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("Goexit", 1, gen.Const(parGoexitAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -472,12 +458,10 @@ func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
 
 	t.Run("model_panic_separated_from_non_linearizable", func(t *testing.T) {
 		cfg := stateful.ParallelConfig[struct{}, int]{
-			Config: stateful.Config[struct{}, int]{
-				NewSUT:   func() struct{} { return struct{}{} },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[struct{}, int]{
-					stateful.StaticSpec("BadModel", 1, gen.Const(badModelAct{})),
-				},
+			NewSUT:   func() struct{} { return struct{}{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("BadModel", 1, gen.Const(badModelAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -498,12 +482,10 @@ func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
 	t.Run("all_unknown_discards_not_pass", func(t *testing.T) {
 		// MaxLinearizeNodes=1 forces Unknown whenever >=2 ops execute; must NOT pass silently!
 		cfg := stateful.ParallelConfig[struct{}, int]{
-			Config: stateful.Config[struct{}, int]{
-				NewSUT:   func() struct{} { return struct{}{} },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[struct{}, int]{
-					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
-				},
+			NewSUT:   func() struct{} { return struct{}{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
 			},
 			Workers:           2,
 			MaxPrefixSteps:    0,
@@ -633,17 +615,15 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 		var afterCloseTotal atomic.Int64
 		start := time.Now()
 		cfg := stateful.ParallelConfig[*blockSUT, int]{
-			Config: stateful.Config[*blockSUT, int]{
-				NewSUT: newBlockSUT,
-				CloseSUT: func(s *blockSUT) {
-					s.Close()
-					time.Sleep(5 * time.Millisecond)
-					afterCloseTotal.Add(s.afterCloseOp.Load())
-				},
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*blockSUT, int]{
-					stateful.StaticSpec[*blockSUT, int]("Deadlock", 1, gen.Const(blockAct{})),
-				},
+			NewSUT: newBlockSUT,
+			CloseSUT: func(s *blockSUT) {
+				s.Close()
+				time.Sleep(5 * time.Millisecond)
+				afterCloseTotal.Add(s.afterCloseOp.Load())
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*blockSUT, int]{
+				stateful.StaticSpec[*blockSUT, int]("Deadlock", 1, gen.Const(blockAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -676,13 +656,11 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 	t.Run("close_sut_blocks_on_leaked_mutex", func(t *testing.T) {
 		start := time.Now()
 		cfg := stateful.ParallelConfig[*mutexLeakSUT, int]{
-			Config: stateful.Config[*mutexLeakSUT, int]{
-				NewSUT:   func() *mutexLeakSUT { return &mutexLeakSUT{} },
-				CloseSUT: func(s *mutexLeakSUT) { s.Close() }, // blocks on leaked mutex!
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*mutexLeakSUT, int]{
-					stateful.StaticSpec[*mutexLeakSUT, int]("LeakLock", 1, gen.Const(mutexLeakAct{})),
-				},
+			NewSUT:   func() *mutexLeakSUT { return &mutexLeakSUT{} },
+			CloseSUT: func(s *mutexLeakSUT) { s.Close() }, // blocks on leaked mutex!
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*mutexLeakSUT, int]{
+				stateful.StaticSpec[*mutexLeakSUT, int]("LeakLock", 1, gen.Const(mutexLeakAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -709,12 +687,10 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 
 	t.Run("synctest_channel_deadlock_classified_with_timeline", func(t *testing.T) {
 		cfg := stateful.ParallelConfig[chan struct{}, int]{
-			Config: stateful.Config[chan struct{}, int]{
-				NewSUT:   func() chan struct{} { return make(chan struct{}) },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[chan struct{}, int]{
-					stateful.StaticSpec[chan struct{}, int]("ChanWait", 1, gen.Const(chanBlockAct{})),
-				},
+			NewSUT:   func() chan struct{} { return make(chan struct{}) },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[chan struct{}, int]{
+				stateful.StaticSpec[chan struct{}, int]("ChanWait", 1, gen.Const(chanBlockAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -739,17 +715,15 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 		var snapshotCalls atomic.Int64
 		var attempts atomic.Int64
 		cfg := stateful.ParallelConfig[*regSUT, int]{
-			Config: stateful.Config[*regSUT, int]{
-				NewSUT: func() *regSUT {
-					attempts.Add(1)
-					return &regSUT{}
-				},
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*regSUT, int]{
-					stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 3).Map(func(v int) regWriteAct {
-						return regWriteAct{v: v}
-					})),
-				},
+			NewSUT: func() *regSUT {
+				attempts.Add(1)
+				return &regSUT{}
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*regSUT, int]{
+				stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 3).Map(func(v int) regWriteAct {
+					return regWriteAct{v: v}
+				})),
 			},
 			Workers:          3,
 			MaxPrefixSteps:   1,
@@ -781,12 +755,10 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 	t.Run("final_snapshot_failure_preserves_reason_and_catches_panic", func(t *testing.T) {
 		// 1. Failing FinalSnapshot preserves its error reason in NonLinearizable report.
 		failCfg := stateful.ParallelConfig[*regSUT, int]{
-			Config: stateful.Config[*regSUT, int]{
-				NewSUT:   func() *regSUT { return &regSUT{} },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*regSUT, int]{
-					stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
-				},
+			NewSUT:   func() *regSUT { return &regSUT{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*regSUT, int]{
+				stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -867,12 +839,10 @@ func TestRunParallelAttemptTimeoutFinalSnapshotAndDiagnostics(t *testing.T) {
 				}
 			}()
 			stateful.ParallelProperty(stateful.ParallelConfig[*regSUT, int]{
-				Config: stateful.Config[*regSUT, int]{
-					NewSUT:   func() *regSUT { return &regSUT{} },
-					NewModel: func() int { return 0 },
-					Actions: []stateful.ActionSpec[*regSUT, int]{
-						stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
-					},
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.StaticSpec[*regSUT, int]("Write", 1, gen.Const(regWriteAct{v: 1})),
 				},
 				CloneModel:      func(m int) int { return m },
 				MaxUnknownRatio: math.NaN(),
@@ -897,14 +867,12 @@ func TestMaxUnknownRatioSubprocessHelper(t *testing.T) {
 		t.Skip("subprocess helper")
 	}
 	cfg := stateful.ParallelConfig[*regSUT, int]{
-		Config: stateful.Config[*regSUT, int]{
-			NewSUT:   func() *regSUT { return &regSUT{} },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*regSUT, int]{
-				stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 2).Map(func(v int) regWriteAct {
-					return regWriteAct{v: v}
-				})),
-			},
+		NewSUT:   func() *regSUT { return &regSUT{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*regSUT, int]{
+			stateful.StaticSpec[*regSUT, int]("Write", 1, gen.IntRange(1, 2).Map(func(v int) regWriteAct {
+				return regWriteAct{v: v}
+			})),
 		},
 		Workers:           3,
 		MaxPrefixSteps:    0,

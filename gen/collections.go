@@ -1,7 +1,9 @@
 package gen
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/ironpark/homun"
 )
@@ -23,6 +25,18 @@ func SliceOf[E any](elem homun.Gen[E], minLen, maxLen int) homun.Gen[[]E] {
 			return true
 		})
 		return out
+	})
+}
+
+// SortedSliceOf generates slices of length in [minLen, maxLen] sorted in ascending order
+// according to cmp.Ordered. Shrinking preserves slice element deletion and value reduction.
+func SortedSliceOf[E cmp.Ordered](elem homun.Gen[E], minLen, maxLen int) homun.Gen[[]E] {
+	if minLen < 0 || maxLen < minLen {
+		panic(fmt.Sprintf("gen.SortedSliceOf: invalid length range [%d, %d]", minLen, maxLen))
+	}
+	return SliceOf(elem, minLen, maxLen).Map(func(xs []E) []E {
+		slices.Sort(xs)
+		return xs
 	})
 }
 

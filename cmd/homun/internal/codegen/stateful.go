@@ -75,8 +75,8 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 
 	methods := make([]methodIR, 0, iface.NumMethods())
 	needsFmt := false
-	for i := range iface.NumMethods() {
-		fn := iface.Method(i)
+	for fn := range iface.Methods() {
+		fn := fn
 		if !fn.Exported() && !g.samePkg {
 			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be invoked from package %s", ifaceName, fn.Name(), g.outPkg)
 		}
@@ -456,8 +456,8 @@ func isNoCopyType(t types.Type) bool {
 	// Detect standard Go `noCopy` convention (type with Lock() and Unlock() methods).
 	hasLock, hasUnlock := false, false
 	mset := types.NewMethodSet(types.NewPointer(u))
-	for i := range mset.Len() {
-		name := mset.At(i).Obj().Name()
+	for method := range mset.Methods() {
+		name := method.Obj().Name()
 		if name == "Lock" {
 			hasLock = true
 		} else if name == "Unlock" {
@@ -498,8 +498,8 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[types.Type]
 		}
 		return g.validateCloneableType(x.Elem(), visiting)
 	case *types.Struct:
-		for i := range x.NumFields() {
-			f := x.Field(i)
+		for f := range x.Fields() {
+			f := f
 			if f.Name() == "_" {
 				continue
 			}
@@ -543,8 +543,8 @@ func (g *generator) hasAnyMutableField(t types.Type, seen map[types.Type]bool) b
 	case *types.Array:
 		return g.hasAnyMutableField(x.Elem(), seen)
 	case *types.Struct:
-		for i := range x.NumFields() {
-			if g.hasAnyMutableField(x.Field(i).Type(), seen) {
+		for field := range x.Fields() {
+			if g.hasAnyMutableField(field.Type(), seen) {
 				return true
 			}
 		}
@@ -569,8 +569,8 @@ func (g *generator) isMutableType(t types.Type, seen map[types.Type]bool) bool {
 	case *types.Array:
 		return g.isMutableType(x.Elem(), seen)
 	case *types.Struct:
-		for i := range x.NumFields() {
-			f := x.Field(i)
+		for f := range x.Fields() {
+			f := f
 			if f.Name() == "_" {
 				continue
 			}
@@ -641,8 +641,8 @@ func (g *generator) deepCloneExpr(expr string, t types.Type, depth int) string {
 	case *types.Struct:
 		src := fmt.Sprintf("src%d", depth)
 		var stmts []string
-		for i := range x.NumFields() {
-			f := x.Field(i)
+		for f := range x.Fields() {
+			f := f
 			if f.Name() == "_" {
 				continue
 			}

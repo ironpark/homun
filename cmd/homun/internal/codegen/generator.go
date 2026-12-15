@@ -372,8 +372,8 @@ func (g *generator) checkVisibleFromOutPkg(t types.Type, seen map[types.Type]boo
 			}
 		}
 		if targs := x.TypeArgs(); targs != nil {
-			for i := range targs.Len() {
-				if err := g.checkVisibleFromOutPkg(targs.At(i), seen); err != nil {
+			for t := range targs.Types() {
+				if err := g.checkVisibleFromOutPkg(t, seen); err != nil {
 					return err
 				}
 			}
@@ -386,8 +386,8 @@ func (g *generator) checkVisibleFromOutPkg(t types.Type, seen map[types.Type]boo
 			}
 		}
 		if targs := x.TypeArgs(); targs != nil {
-			for i := range targs.Len() {
-				if err := g.checkVisibleFromOutPkg(targs.At(i), seen); err != nil {
+			for t := range targs.Types() {
+				if err := g.checkVisibleFromOutPkg(t, seen); err != nil {
 					return err
 				}
 			}

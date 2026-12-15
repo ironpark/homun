@@ -186,7 +186,16 @@ homun.Check(t, func(t *homun.T) {
 | `-` | Any field | Skip field (leaves zero value) |
 | `min=<v>`, `max=<v>` | Int/Uint/Float, `time.Duration` | Closed range bounds (e.g. `min=1,max=99`, `min=1s,max=30s`) |
 | `min_len=<n>`, `max_len=<n>` | `string`, slices, maps | Length bounds (e.g. `min_len=1,max_len=16`) |
+| `regex=<pat>` | `string` (and named strings) | Regex-driven string generation via `gen.StringRegex` (use `\\d` inside backtick tags) |
+| `oneof=A\|B\|C` | `string`, Int/Uint (and named types) | Discrete value set via `gen.OneOf` |
 | `custom=<fn>` | Any field | Call local zero-arg function `fn() homun.Gen[FieldType]` |
+
+#### Corpus CLI (`homun corpus`)
+
+```bash
+homun corpus list [-dir=testdata/homun]            # Inspect committed .replay files
+homun corpus prune [-dir=testdata/homun] [-dry-run] # Safely remove corrupt v1 or duplicate entries
+```
 
 ---
 
@@ -196,8 +205,8 @@ homun.Check(t, func(t *homun.T) {
 - **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
 - **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
 - **Strings & Bytes**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringRegex`, `Bytes`
-- **Collections & Combinators**: `SliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`)
-- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`
+- **Collections & Combinators**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
+- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
 
@@ -221,6 +230,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
+| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table (view with `go test -v` or on failure) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 

@@ -42,7 +42,7 @@ func TestExhaustiveSmallTapeOracle(t *testing.T) {
 		{
 			name: "two_equal_nonzero",
 			fails: func(xs []uint64) bool {
-				for i := 0; i < len(xs); i++ {
+				for i := range xs {
 					for j := i + 1; j < len(xs); j++ {
 						if xs[i] > 0 && xs[i] == xs[j] {
 							return true

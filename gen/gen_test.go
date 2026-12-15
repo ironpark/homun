@@ -1,9 +1,13 @@
 package gen_test
 
 import (
+	"bytes"
+	"encoding/json/v2"
 	"math"
 	"math/rand/v2"
+	"net/url"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -248,5 +252,227 @@ func TestPhase4ExtendedGenerators(t *testing.T) {
 	// Regression for Fable S5: uniform seconds must spread across the decade (not clumped at tMin).
 	if after2025 < 25 {
 		t.Fatalf("gen.Time clumped too tightly near tMin: only %d/100 samples >= 2025", after2025)
+	}
+}
+
+func TestItem5ExtendedStdlibGenerators(t *testing.T) {
+	// 1. SortedSliceOf: always sorted, length in bounds, minLen>0 shrinks to minimal sorted slice.
+	rSort := homun.Run("sorted_slice", func(ht *homun.T) {
+		xs := ht.Draw("xs", gen.SortedSliceOf(gen.IntRange(-50, 50), 0, 20))
+		if len(xs) > 20 || !slices.IsSorted(xs) {
+			ht.Fatalf("SortedSliceOf invalid: %v", xs)
+		}
+		fixed := ht.Draw("fixed", gen.SortedSliceOf(gen.IntRange(5, 50), 3, 3))
+		if len(fixed) != 3 || !slices.IsSorted(fixed) {
+			ht.Fatalf("fixed SortedSliceOf invalid: %v", fixed)
+		}
+	}, homun.WithChecks(80), homun.WithSeed(1))
+	if !rSort.Passed {
+		t.Fatalf("SortedSliceOf failed:\n%s", rSort.FailureReport)
+	}
+	resSortShrink := homun.Run("sorted_shrink", func(ht *homun.T) {
+		_ = ht.Draw("xs", gen.SortedSliceOf(gen.IntRange(5, 50), 3, 10))
+		ht.Fatalf("force shrink")
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	var replayedSorted []int
+	homun.Replay(t, resSortShrink.Replay, func(ht *homun.T) {
+		replayedSorted = ht.Draw("xs", gen.SortedSliceOf(gen.IntRange(5, 50), 3, 10))
+	}, homun.WithIgnorePropHash())
+	if !slices.Equal(replayedSorted, []int{5, 5, 5}) {
+		t.Fatalf("expected SortedSliceOf(5..50, 3..10) to shrink to [5 5 5], got %v", replayedSorted)
+	}
+
+	// 2. Recursive: lazy construction, depth bounds (including depth 0 & overflow panic),
+	//    and shrinking to minimal leaf.
+	type tree struct {
+		val         int
+		left, right *tree
+	}
+	var treeDepth func(*tree) int
+	treeDepth = func(n *tree) int {
+		if n == nil {
+			return 0
+		}
+		return 1 + max(treeDepth(n.left), treeDepth(n.right))
+	}
+	treeLeaf := gen.IntRange(0, 10).Map(func(v int) *tree { return &tree{val: v} })
+	treeExtend := func(sub homun.Gen[*tree]) homun.Gen[*tree] {
+		return homun.Custom(func(s *homun.Source) *tree {
+			return &tree{
+				val:   s.Draw(gen.IntRange(0, 10)),
+				left:  s.Draw(sub),
+				right: s.Draw(sub),
+			}
+		})
+	}
+	treeGen := gen.Recursive(3, treeLeaf, treeExtend)
+	tree0 := gen.Recursive(0, treeLeaf, treeExtend)
+
+	rTree := homun.Run("recursive_tree", func(ht *homun.T) {
+		tr := ht.Draw("tree", treeGen)
+		d := treeDepth(tr)
+		if d < 1 || d > 4 {
+			ht.Fatalf("tree depth %d out of bounds [1, 4]", d)
+		}
+		ht.Cover("branched_tree", 20, d > 1)
+		if d0 := treeDepth(ht.Draw("leaf_only", tree0)); d0 != 1 {
+			ht.Fatalf("Recursive(0) must always produce depth 1 leaf, got %d", d0)
+		}
+	}, homun.WithChecks(80), homun.WithSeed(2))
+	if !rTree.Passed {
+		t.Fatalf("gen.Recursive failed:\n%s", rTree.FailureReport)
+	}
+	resTreeShrink := homun.Run("tree_shrink", func(ht *homun.T) {
+		_ = ht.Draw("tree", treeGen)
+		ht.Fatalf("force shrink")
+	}, homun.WithChecks(5), homun.WithSeed(2))
+	var replayedTree *tree
+	homun.Replay(t, resTreeShrink.Replay, func(ht *homun.T) {
+		replayedTree = ht.Draw("tree", treeGen)
+	}, homun.WithIgnorePropHash())
+	if treeDepth(replayedTree) != 1 || replayedTree.val != 0 {
+		t.Fatalf("expected gen.Recursive to shrink to leaf(0), got depth=%d val=%d", treeDepth(replayedTree), replayedTree.val)
+	}
+
+	// Out-of-bounds depth panics cleanly on construction.
+	for _, badDepth := range []int{-1, 1025} {
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Errorf("Recursive(%d): expected panic", badDepth)
+				}
+			}()
+			_ = gen.Recursive(badDepth, treeLeaf, treeExtend)
+		}()
+	}
+
+	// 3. IPAddr: produces both IPv4 & IPv6, shrinks to 0.0.0.0, and formats readably in FailureReport.
+	rIP := homun.Run("ip_dist", func(ht *homun.T) {
+		ip := ht.Draw("ip", gen.IPAddr())
+		if !ip.IsValid() {
+			ht.Fatalf("invalid netip.Addr")
+		}
+		ht.Cover("ipv4", 30, ip.Is4())
+		ht.Cover("ipv6", 15, ip.Is6())
+	}, homun.WithChecks(100), homun.WithSeed(3))
+	if !rIP.Passed {
+		t.Fatalf("gen.IPAddr distribution check failed:\n%s", rIP.FailureReport)
+	}
+	resIP := homun.Run("ip_shrink", func(ht *homun.T) {
+		_ = ht.Draw("ip", gen.IPAddr())
+		ht.Fatalf("force shrink")
+	}, homun.WithChecks(5), homun.WithSeed(9))
+	if resIP.Passed || !bytes.Contains([]byte(resIP.FailureReport), []byte("0.0.0.0 (netip.Addr)")) {
+		t.Fatalf("expected readable IPAddr in FailureReport (no raw struct/ptr), got:\n%s", resIP.FailureReport)
+	}
+	var replayedIP string
+	homun.Replay(t, resIP.Replay, func(ht *homun.T) {
+		replayedIP = ht.Draw("ip", gen.IPAddr()).String()
+	}, homun.WithIgnorePropHash())
+	if replayedIP != "0.0.0.0" {
+		t.Fatalf("expected gen.IPAddr to shrink to 0.0.0.0, got %q", replayedIP)
+	}
+
+	// 4. URL: always parses cleanly with net/url.Parse, shrinks to "http://a.com".
+	rURL := homun.Run("url_valid", func(ht *homun.T) {
+		raw := ht.Draw("url", gen.URL())
+		u, err := url.Parse(raw)
+		if err != nil {
+			ht.Fatalf("url.Parse(%q) failed: %v", raw, err)
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			ht.Fatalf("unexpected parsed URL %q -> scheme=%q host=%q", raw, u.Scheme, u.Host)
+		}
+	}, homun.WithChecks(100), homun.WithSeed(4))
+	if !rURL.Passed {
+		t.Fatalf("gen.URL failed:\n%s", rURL.FailureReport)
+	}
+	resURL := homun.Run("url_shrink", func(ht *homun.T) {
+		_ = ht.Draw("url", gen.URL())
+		ht.Fatalf("force shrink")
+	}, homun.WithChecks(5), homun.WithSeed(4))
+	var replayedURL string
+	homun.Replay(t, resURL.Replay, func(ht *homun.T) {
+		replayedURL = ht.Draw("url", gen.URL())
+	}, homun.WithIgnorePropHash())
+	if replayedURL != "http://a.com" {
+		t.Fatalf("expected gen.URL to shrink to http://a.com, got %q", replayedURL)
+	}
+
+	// 5. JSONValue: valid UTF-8 RFC 8259 JSON, depth cap, deterministic Replay on multi-key
+	//    root objects, shrinks to "null", and prints readably in FailureReport.
+	for _, badDepth := range []int{-1, 65} {
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Errorf("JSONValue(%d): expected panic", badDepth)
+				}
+			}()
+			_ = gen.JSONValue(badDepth)
+		}()
+	}
+
+	rJSON := homun.Run("json_valid", func(ht *homun.T) {
+		raw := ht.Draw("json", gen.JSONValue(3))
+		if !utf8.Valid(raw) {
+			ht.Fatalf("non-UTF8 JSON: %x", raw)
+		}
+		var parsed any
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			ht.Fatalf("json/v2 Unmarshal(%q) failed: %v", string(raw), err)
+		}
+		ht.Cover("compound_json", 25, len(raw) > 0 && (raw[0] == '[' || raw[0] == '{'))
+
+		leafRaw := ht.Draw("json0", gen.JSONValue(0))
+		var parsedLeaf any
+		if err := json.Unmarshal(leafRaw, &parsedLeaf); err != nil {
+			ht.Fatalf("JSONValue(0) invalid: %q (%v)", string(leafRaw), err)
+		}
+	}, homun.WithChecks(120), homun.WithSeed(5))
+	if !rJSON.Passed {
+		t.Fatalf("gen.JSONValue failed:\n%s", rJSON.FailureReport)
+	}
+
+	// Determinism on Replay: capture a genuine multi-key root JSON object (len(obj) >= 2)
+	// and verify repeated replays emit byte-identical output.
+	var captured []byte
+	jRes := homun.Run("json_replay_det", func(ht *homun.T) {
+		raw := ht.Draw("json", gen.JSONValue(3))
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err == nil && len(obj) >= 2 {
+			if captured == nil {
+				captured = slices.Clone(raw)
+			}
+			ht.Fatalf("capture multi-key root object")
+		}
+	}, homun.WithChecks(400), homun.WithMaxShrinks(1), homun.WithSeed(17))
+	if jRes.Passed || len(captured) == 0 {
+		t.Fatalf("expected to capture a multi-key root JSON object")
+	}
+	var replay1, replay2 []byte
+	homun.Replay(t, jRes.Replay, func(ht *homun.T) {
+		replay1 = slices.Clone(ht.Draw("json", gen.JSONValue(3)))
+	}, homun.WithIgnorePropHash())
+	homun.Replay(t, jRes.Replay, func(ht *homun.T) {
+		replay2 = slices.Clone(ht.Draw("json", gen.JSONValue(3)))
+	}, homun.WithIgnorePropHash())
+	if !bytes.Equal(captured, replay1) || !bytes.Equal(replay1, replay2) {
+		t.Fatalf("JSONValue replay not deterministic: orig=%q r1=%q r2=%q", string(captured), string(replay1), string(replay2))
+	}
+
+	// Shrinks to "null" and prints as readable []byte("null") in FailureReport (Fable M1).
+	resJSON := homun.Run("json_shrink", func(ht *homun.T) {
+		_ = ht.Draw("doc", gen.JSONValue(2))
+		ht.Fatalf("force shrink")
+	}, homun.WithChecks(5), homun.WithSeed(5))
+	if resJSON.Passed || !bytes.Contains([]byte(resJSON.FailureReport), []byte(`[]byte("null")`)) {
+		t.Fatalf("expected readable []byte(\"null\") in FailureReport, got:\n%s", resJSON.FailureReport)
+	}
+	var replayedJSON string
+	homun.Replay(t, resJSON.Replay, func(ht *homun.T) {
+		replayedJSON = string(ht.Draw("doc", gen.JSONValue(2)))
+	}, homun.WithIgnorePropHash())
+	if replayedJSON != "null" {
+		t.Fatalf("expected gen.JSONValue to shrink to \"null\", got %q", replayedJSON)
 	}
 }

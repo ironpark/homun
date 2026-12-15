@@ -68,3 +68,40 @@ func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
 		return s.Draw(entries[idx].gen)
 	})
 }
+
+const maxRecursiveDepth = 1024
+
+// Recursive builds a lazy, depth-bounded recursive generator (such as trees, ASTs, or JSON).
+// At depth 0, values are drawn directly from base. At depth > 0, choice 0 draws from base
+// (ensuring all-zero tapes terminate immediately and shrinking collapses deep trees to leaves)
+// and choice 1 lazily constructs and draws from extend(sub), where sub recurses with depth-1.
+//
+// Contracts:
+//   - maxDepth must be in [0, 1024].
+//   - extend must be pure and deterministic (it may be invoked lazily during each recursive step).
+//   - The Check-mode expansion probability is shallow (~0.6) so trees stay bounded even at large maxDepth.
+func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen[T]) homun.Gen[T]) homun.Gen[T] {
+	if maxDepth < 0 || maxDepth > maxRecursiveDepth {
+		panic(fmt.Sprintf("gen.Recursive: maxDepth (%d) must be in [0, %d]", maxDepth, maxRecursiveDepth))
+	}
+	if extend == nil {
+		panic("gen.Recursive: extend function must not be nil")
+	}
+	var atDepth func(depth int) homun.Gen[T]
+	atDepth = func(depth int) homun.Gen[T] {
+		if depth == 0 {
+			return base
+		}
+		extendProb := 0.6
+		if depth == 1 {
+			extendProb = 0.5
+		}
+		return homun.Custom(func(s *homun.Source) T {
+			if !s.DrawBool(extendProb) {
+				return s.Draw(base)
+			}
+			return s.Draw(extend(atDepth(depth - 1)))
+		})
+	}
+	return atDepth(maxDepth)
+}

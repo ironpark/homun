@@ -7,6 +7,7 @@
 package homun
 
 import (
+	"encoding"
 	"flag"
 	"fmt"
 	"math"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ironpark/homun/internal/tape"
 	"github.com/ironpark/homun/internal/testhook"
@@ -1128,12 +1130,28 @@ func formatDrawnValue(v any) string {
 		}
 		return fmt.Sprintf("&%s", formatDrawnValue(rv.Elem().Interface()))
 	}
-	// Format readable fmt.Stringer types (time.Duration, time.Time, uuid.UUID, etc.) cleanly.
-	if s, ok := v.(fmt.Stringer); ok && rv.Kind() != reflect.Struct {
-		return fmt.Sprintf("%s (%T)", s.String(), v)
-	}
 	if tm, ok := v.(time.Time); ok {
 		return tm.Format(time.RFC3339Nano)
+	}
+	if b, ok := v.([]byte); ok {
+		if b == nil {
+			return "[]byte(nil)"
+		}
+		if utf8.Valid(b) {
+			return fmt.Sprintf("[]byte(%q)", string(b))
+		}
+		return fmt.Sprintf("%#v", b)
+	}
+	// Format readable encoding.TextMarshaler values (netip.Addr, netip.Prefix, uuid.UUID, etc.)
+	// even when represented as opaque structs so internal pointer addresses never leak into reports.
+	if _, isText := v.(encoding.TextMarshaler); isText {
+		if s, ok := v.(fmt.Stringer); ok {
+			return fmt.Sprintf("%s (%T)", s.String(), v)
+		}
+	}
+	// Format non-struct fmt.Stringer types (time.Duration, named enums, etc.) cleanly.
+	if s, ok := v.(fmt.Stringer); ok && rv.Kind() != reflect.Struct {
+		return fmt.Sprintf("%s (%T)", s.String(), v)
 	}
 	return fmt.Sprintf("%#v", v)
 }

@@ -252,10 +252,7 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 	}
 	if edgeProb > 0 && s.rng.Float64() < edgeProb {
 		if len(edges) > 0 {
-			e := edges[s.rng.N(len(edges))]
-			if e > max {
-				e = max
-			}
+			e := min(edges[s.rng.N(len(edges))], max)
 			return e
 		}
 		switch s.rng.N(4) {
@@ -281,10 +278,7 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 			// Scale max bit width smoothly during early ramp, full width once ramp == 1.
 			effBits := maxBits
 			if ramp < 1.0 {
-				effBits = maxInt(8, int(math.Ceil(float64(maxBits)*(0.25+0.75*ramp))))
-				if effBits > maxBits {
-					effBits = maxBits
-				}
+				effBits = min(maxInt(8, int(math.Ceil(float64(maxBits)*(0.25+0.75*ramp)))), maxBits)
 			}
 			bw := s.rng.N(effBits + 1) // 0..effBits
 			if bw == 0 {
@@ -293,10 +287,7 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 			if bw == 64 {
 				return s.rng.Uint64()
 			}
-			capVal := (uint64(1) << uint(bw)) - 1
-			if capVal > max {
-				capVal = max
-			}
+			capVal := min((uint64(1)<<uint(bw))-1, max)
 			if capVal == math.MaxUint64 {
 				return s.rng.Uint64()
 			}
