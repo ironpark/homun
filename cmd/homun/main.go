@@ -1,8 +1,13 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"strings"
+
+	"github.com/ironpark/homun/cmd/homun/internal/codegen"
 )
 
 func main() {
@@ -12,6 +17,77 @@ func main() {
 	}
 }
 
-func run(_ []string) error {
-	return nil
+func run(args []string) error {
+	if len(args) == 0 {
+		printUsage()
+		return nil
+	}
+	switch args[0] {
+	case "gen":
+		return runGen(args[1:])
+	case "-h", "--help", "help":
+		printUsage()
+		return nil
+	default:
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\")", args[0])
+	}
+}
+
+func runGen(args []string) error {
+	fs := flag.NewFlagSet("homun gen", flag.ContinueOnError)
+	typeFlag := fs.String("type", "", "comma-separated struct type names to generate Gens for")
+	statefulFlag := fs.String("stateful", "", "comma-separated interface names to generate stateful suites for")
+	outFlag := fs.String("out", "", "output file path (default: <first>_homun_test.go)")
+	pkgFlag := fs.String("pkg", "", "output package name (default: source package name)")
+	dirFlag := fs.String("dir", ".", "target package directory")
+	checkFlag := fs.Bool("check", false, "exit non-zero if existing output file differs from generated code")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("homun gen: unexpected positional argument(s): %s", strings.Join(fs.Args(), " "))
+	}
+
+	opts := codegen.Options{
+		Dir:      *dirFlag,
+		Out:      *outFlag,
+		Pkg:      *pkgFlag,
+		Types:    splitCSV(*typeFlag),
+		Stateful: splitCSV(*statefulFlag),
+		Check:    *checkFlag,
+	}
+	_, _, err := codegen.Run(opts)
+	return err
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, `homun — Go 1.27+ property-based and stateful testing code generator
+
+Usage:
+  homun gen [flags]
+
+Flags:
+  -type=TypeA,TypeB          Generate struct Gens & Default<Type>Gens()
+  -stateful=IfaceA,IfaceB    Generate interface stateful Model, Actions & SuiteBuilder
+  -out=<filename>            Output file path (default: <first>_homun_test.go)
+  -pkg=<pkgname>             Output package name (default: source package name)
+  -dir=<dir>                 Target package directory (default: ".")
+  -check                     CI drift check (exit 1 if existing file differs)`)
 }

@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/regexgen"
 )
 
 const (
@@ -85,4 +86,10 @@ func stringOfRune(rGen homun.Gen[rune], minLen, maxLen int) homun.Gen[string] {
 // Bytes generates byte slices of length [minLen, maxLen].
 func Bytes(minLen, maxLen int) homun.Gen[[]byte] {
 	return SliceOf(Byte(), minLen, maxLen)
+}
+
+// StringRegex generates strings matching the given Go regular expression pattern.
+// Panics if pattern is not a valid regular expression.
+func StringRegex(pattern string) homun.Gen[string] {
+	return regexgen.Compile(pattern)
 }

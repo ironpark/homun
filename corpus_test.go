@@ -194,3 +194,135 @@ func TestMultipleChecksInOneTestCacheAndReplay(t *testing.T) {
 		t.Fatalf("expected Check #2 cached replay without stale eviction by Check #1:\n%s", out3)
 	}
 }
+
+// TestPermanentCorpusSaveAndReplay verifies HOMUN_SAVE_CORPUS=1 opt-in behavior:
+//   - Default run NEVER writes to corpusDir.
+//   - HOMUN_SAVE_CORPUS=1 writes a .replay file under corpusDir.
+//   - Subsequent runs replay the committed corpus entry BEFORE random exploration
+//     (and never delete committed files even after the bug is fixed).
+//   - CI=true disables writing even if HOMUN_SAVE_CORPUS=1 is set.
+func TestPermanentCorpusSaveAndReplay(t *testing.T) {
+	if mode := os.Getenv("HOMUN_CORPUS_SUBPROC"); mode != "" {
+		corpusDir := os.Getenv("HOMUN_CORPUS_DIR")
+		switch mode {
+		case "fail":
+			homun.Check(t, func(ht *homun.T) {
+				x := ht.Draw("x", gen.IntRange(0, 100))
+				if x >= 30 {
+					ht.Fatalf("corpus bug at %d", x)
+				}
+			}, homun.WithChecks(200), homun.WithSeed(9), homun.WithNoCache(), homun.WithCorpusDir(corpusDir))
+		case "fixed":
+			homun.Check(t, func(ht *homun.T) {
+				_ = ht.Draw("x", gen.IntRange(0, 100))
+			}, homun.WithChecks(10), homun.WithSeed(9), homun.WithNoCache(), homun.WithCorpusDir(corpusDir))
+		case "widened_still_fails":
+			// Regression for Fable M2: widened range (0..2000) changes SchemaHash, yet x==30
+			// still reproduces a genuine failure and MUST NOT be skipped as stale!
+			homun.Check(t, func(ht *homun.T) {
+				x := ht.Draw("x", gen.IntRange(0, 2000))
+				if x == 30 {
+					ht.Fatalf("widened corpus bug at %d", x)
+				}
+			}, homun.WithChecks(10), homun.WithSeed(9), homun.WithNoCache(), homun.WithCorpusDir(corpusDir))
+		case "fail_with_cache":
+			// Regression for Astra #8: local cache enabled + corpusDir enabled.
+			cacheDir := os.Getenv("HOMUN_CACHE_DIR")
+			homun.Check(t, func(ht *homun.T) {
+				x := ht.Draw("x", gen.IntRange(0, 100))
+				if x >= 30 {
+					ht.Fatalf("cached corpus bug at %d", x)
+				}
+			}, homun.WithChecks(200), homun.WithSeed(9), homun.WithCacheDir(cacheDir), homun.WithCorpusDir(corpusDir))
+		}
+		return
+	}
+
+	runSub := func(mode, corpusDir string, extraEnv ...string) (string, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPermanentCorpusSaveAndReplay$", "-test.v")
+		cmd.Env = sanitizedSubprocessEnv(append([]string{
+			"HOMUN_CORPUS_SUBPROC=" + mode,
+			"HOMUN_CORPUS_DIR=" + corpusDir,
+		}, extraEnv...)...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	countReplayFiles := func(dir string) int {
+		n := 0
+		_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".replay") {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+
+	corpusDir := t.TempDir()
+
+	// 1. Default run (no HOMUN_SAVE_CORPUS) leaves corpusDir empty.
+	_, err1 := runSub("fail", corpusDir)
+	if err1 == nil {
+		t.Fatalf("expected failure")
+	}
+	if got := countReplayFiles(corpusDir); got != 0 {
+		t.Fatalf("default run wrote %d corpus files (source tree must stay read-only)", got)
+	}
+
+	// 2. HOMUN_SAVE_CORPUS=1 in CI=true still leaves corpusDir empty.
+	_, errCI := runSub("fail", corpusDir, "HOMUN_SAVE_CORPUS=1", "CI=true")
+	if errCI == nil {
+		t.Fatalf("expected failure in CI")
+	}
+	if got := countReplayFiles(corpusDir); got != 0 {
+		t.Fatalf("CI=true wrote %d corpus files", got)
+	}
+
+	// 3. HOMUN_SAVE_CORPUS=1 locally saves 1 file under corpusDir.
+	out3, err3 := runSub("fail", corpusDir, "HOMUN_SAVE_CORPUS=1")
+	if err3 == nil {
+		t.Fatalf("expected failure")
+	}
+	if got := countReplayFiles(corpusDir); got != 1 {
+		t.Fatalf("expected 1 saved corpus file, got %d:\n%s", got, out3)
+	}
+
+	// 4. Re-running hits the permanent regression corpus entry immediately!
+	out4, err4 := runSub("fail", corpusDir)
+	if err4 == nil || !strings.Contains(out4, "regression corpus entry failed") {
+		t.Fatalf("expected regression corpus failure, err=%v out:\n%s", err4, out4)
+	}
+
+	// 5. Fixing the bug passes AND preserves the committed corpus file (never deletes it).
+	out5, err5 := runSub("fixed", corpusDir)
+	if err5 != nil {
+		t.Fatalf("expected fixed run to pass, err=%v:\n%s", err5, out5)
+	}
+	if got := countReplayFiles(corpusDir); got != 1 {
+		t.Fatalf("committed corpus file was unexpectedly deleted (got %d)", got)
+	}
+
+	// 6. Regression for Fable M2: widening generator range (schema mismatch) when the corpus
+	//    still reproduces a real bug at x==30 MUST FAIL (never silently skipped as stale!).
+	out6, err6 := runSub("widened_still_fails", corpusDir)
+	if err6 == nil || !strings.Contains(out6, "regression corpus entry failed") {
+		t.Fatalf("expected widened_still_fails to fail on corpus entry, err=%v out:\n%s", err6, out6)
+	}
+
+	// 7. Regression for Astra #8: HOMUN_SAVE_CORPUS=no must NOT write; and re-running a
+	//    previously local-cached failure with HOMUN_SAVE_CORPUS=1 MUST save to corpusDir!
+	cacheDir2 := t.TempDir()
+	corpusDir2 := t.TempDir()
+	_, _ = runSub("fail_with_cache", corpusDir2, "HOMUN_CACHE_DIR="+cacheDir2, "HOMUN_SAVE_CORPUS=no")
+	if got := countReplayFiles(corpusDir2); got != 0 {
+		t.Fatalf("HOMUN_SAVE_CORPUS=no unexpectedly wrote %d corpus files", got)
+	}
+	out7, err7 := runSub("fail_with_cache", corpusDir2, "HOMUN_CACHE_DIR="+cacheDir2, "HOMUN_SAVE_CORPUS=1")
+	if err7 == nil || !strings.Contains(out7, "cached failure still reproduces") {
+		t.Fatalf("expected cache hit failure, err=%v out:\n%s", err7, out7)
+	}
+	if got := countReplayFiles(corpusDir2); got != 1 {
+		t.Fatalf("HOMUN_SAVE_CORPUS=1 on cache hit failed to save corpus file (got %d):\n%s", got, out7)
+	}
+}

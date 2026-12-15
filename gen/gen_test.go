@@ -3,7 +3,9 @@ package gen_test
 import (
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ironpark/homun"
@@ -169,4 +171,82 @@ func TestCombinators(t *testing.T) {
 			t.Fatalf("Weighted returned %d", w)
 		}
 	}, homun.WithChecks(50), homun.WithSeed(7))
+}
+
+func TestPhase4ExtendedGenerators(t *testing.T) {
+	// 1. StringRegex: SKU, email-like, alternation, quantifiers, and shrinking!
+	patterns := []string{
+		`^[A-Z]{3}-[0-9]{4}$`,
+		`^(FREE|PRO|ENTERPRISE)$`,
+		`^[a-z]+(\.[a-z0-9]+)?@[a-z]{2,6}\.(com|dev|io)$`,
+		`^ab*c+$`,
+	}
+	for _, pat := range patterns {
+		re := regexp.MustCompile(pat)
+		g := gen.StringRegex(pat)
+		homun.Check(t, func(t *homun.T) {
+			s := t.Draw("s", g)
+			if !re.MatchString(s) {
+				t.Fatalf("StringRegex(%q) produced non-matching %q", pat, s)
+			}
+		}, homun.WithChecks(60), homun.WithSeed(42), homun.WithNoCache())
+	}
+
+	// Verify StringRegex shrinks cleanly (e.g. `^[a-z]+$` containing "b" shrinks to "b"!).
+	res := homun.Run("regex_shrink", func(t *homun.T) {
+		s := t.Draw("s", gen.StringRegex(`^[a-z]+$`))
+		for _, r := range s {
+			if r == 'b' {
+				t.Fatalf("found b in %q", s)
+			}
+		}
+	}, homun.WithChecks(300), homun.WithSeed(5))
+	if res.Passed || res.ShrinkStatus != "converged" {
+		t.Fatalf("expected regex shrink failure & convergence, got passed=%v status=%s", res.Passed, res.ShrinkStatus)
+	}
+
+	// 2. UUIDv7 RFC 9562 version 7 & variant bits.
+	homun.Check(t, func(t *homun.T) {
+		id := t.Draw("id7", gen.UUIDv7())
+		if id[6]>>4 != 7 {
+			t.Fatalf("invalid UUID v7 version nibble: %x (%s)", id[6]>>4, id)
+		}
+		if id[8]>>6 != 2 {
+			t.Fatalf("invalid UUID RFC 9562 variant bits: %x (%s)", id[8]>>6, id)
+		}
+	}, homun.WithChecks(50), homun.WithSeed(11), homun.WithNoCache())
+
+	// 3. Time & Duration closed intervals: sub-microsecond, zero time, far-future, and uniform spread!
+	tMin := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	tMax := time.Date(2030, 12, 31, 23, 59, 59, 0, time.UTC)
+	after2025 := 0
+	homun.Check(t, func(t *homun.T) {
+		tm := t.Draw("tm", gen.Time(tMin, tMax))
+		if tm.Before(tMin) || tm.After(tMax) || tm.Location() != time.UTC {
+			t.Fatalf("Time out of range: %s", tm)
+		}
+		if tm.Year() >= 2025 {
+			after2025++
+		}
+		// Sub-microsecond interval [1ns, 999ns] (Astra #2 regression!).
+		nsLo, nsHi := time.Unix(0, 1).UTC(), time.Unix(0, 999).UTC()
+		nsT := t.Draw("nsT", gen.Time(nsLo, nsHi))
+		if nsT.Before(nsLo) || nsT.After(nsHi) {
+			t.Fatalf("sub-microsecond Time out of range: %s", nsT)
+		}
+		// Zero time to far-future year 300,000 (no int64 overflow!).
+		farLo, farHi := time.Time{}, time.Date(300_000, 1, 1, 0, 0, 0, 0, time.UTC)
+		farT := t.Draw("farT", gen.Time(farLo, farHi))
+		if farT.Before(farLo) || farT.After(farHi) {
+			t.Fatalf("far-future Time out of range: %s", farT)
+		}
+		d := t.Draw("d", gen.Duration(-time.Minute, 5*time.Minute))
+		if d < -time.Minute || d > 5*time.Minute {
+			t.Fatalf("Duration out of range: %s", d)
+		}
+	}, homun.WithChecks(100), homun.WithSeed(13), homun.WithNoCache())
+	// Regression for Fable S5: uniform seconds must spread across the decade (not clumped at tMin).
+	if after2025 < 25 {
+		t.Fatalf("gen.Time clumped too tightly near tMin: only %d/100 samples >= 2025", after2025)
+	}
 }

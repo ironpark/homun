@@ -1,0 +1,535 @@
+package codegen
+
+import (
+	"bytes"
+	"fmt"
+	"go/types"
+	"math"
+	"reflect"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// checkSiblingCycles detects direct and mutual recursion cycles across requested sibling structs
+// (e.g., `type A struct{ B *B }; type B struct{ A *A }`), stopping at `homun:"-"` and `homun:"custom=..."`.
+func (g *generator) checkSiblingCycles(typeNames []string) error {
+	// Build adjacency list: sibling struct -> sibling structs referenced by non-ignored, non-custom fields.
+	adj := make(map[string][]string, len(typeNames))
+	for _, tname := range typeNames {
+		obj := g.srcPkg.Scope().Lookup(tname)
+		if obj == nil {
+			continue
+		}
+		tn, ok := obj.(*types.TypeName)
+		if !ok {
+			continue
+		}
+		st, ok := types.Unalias(tn.Type()).Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := range st.NumFields() {
+			f := st.Field(i)
+			if f.Name() == "_" {
+				continue
+			}
+			rawTag, _ := reflect.StructTag(st.Tag(i)).Lookup("homun")
+			ft, err := ParseFieldTag(rawTag)
+			if err != nil || ft.Ignore || ft.Custom != "" {
+				continue
+			}
+			g.collectSiblingRefs(f.Type(), map[types.Type]bool{}, func(ref string) {
+				adj[tname] = append(adj[tname], ref)
+			})
+		}
+	}
+
+	// Standard 3-color DFS (0=unvisited, 1=visiting, 2=done).
+	color := make(map[string]int, len(typeNames))
+	var path []string
+	var dfs func(u string) error
+	dfs = func(u string) error {
+		color[u] = 1
+		path = append(path, u)
+		for _, v := range adj[u] {
+			if color[v] == 1 {
+				return fmt.Errorf("homun gen: recursive struct cycle detected (%s -> %s); break the cycle with `homun:\"custom=<fn>\"` or `homun:\"-\"`",
+					strings.Join(path, " -> "), v)
+			}
+			if color[v] == 0 {
+				if err := dfs(v); err != nil {
+					return err
+				}
+			}
+		}
+		path = path[:len(path)-1]
+		color[u] = 2
+		return nil
+	}
+	for _, tname := range typeNames {
+		if color[tname] == 0 {
+			if err := dfs(tname); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, emit func(string)) {
+	u := types.Unalias(t)
+	if seen[u] {
+		return
+	}
+	seen[u] = true
+	if named, ok := u.(*types.Named); ok && named.Obj().Pkg() != nil {
+		if named.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[named.Obj().Name()] {
+			emit(named.Obj().Name())
+			return
+		}
+	}
+	switch x := u.Underlying().(type) {
+	case *types.Pointer:
+		g.collectSiblingRefs(x.Elem(), seen, emit)
+	case *types.Slice:
+		g.collectSiblingRefs(x.Elem(), seen, emit)
+	case *types.Map:
+		g.collectSiblingRefs(x.Key(), seen, emit)
+		g.collectSiblingRefs(x.Elem(), seen, emit)
+	}
+}
+
+func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
+	obj := g.srcPkg.Scope().Lookup(typeName)
+	if obj == nil {
+		return fmt.Errorf("homun gen: type %q not found in package %s (note: types defined in *_test.go are not loaded)", typeName, g.srcPkg.Name())
+	}
+	tn, ok := obj.(*types.TypeName)
+	if !ok {
+		return fmt.Errorf("homun gen: %q is not a type", typeName)
+	}
+	if alias, ok := tn.Type().(*types.Alias); ok && alias.TypeParams().Len() > 0 {
+		return fmt.Errorf("homun gen: generic type alias %q is not supported in v1", typeName)
+	}
+	unaliased := types.Unalias(tn.Type())
+	if named, ok := unaliased.(*types.Named); ok && named.TypeParams().Len() > 0 {
+		return fmt.Errorf("homun gen: generic struct %q is not supported in v1", typeName)
+	}
+	st, ok := unaliased.Underlying().(*types.Struct)
+	if !ok {
+		return fmt.Errorf("homun gen: %q is not a struct type", typeName)
+	}
+
+	typeExpr := g.typeString(tn.Type())
+	gensName := typeName + "Gens"
+
+	type fieldIR struct {
+		name     string
+		typeExpr string
+		genExpr  string
+	}
+
+	fields := make([]fieldIR, 0, st.NumFields())
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if f.Name() == "_" {
+			continue // Blank padding fields cannot be addressed or initialized by name.
+		}
+		rawTag, _ := reflect.StructTag(st.Tag(i)).Lookup("homun")
+		ft, err := ParseFieldTag(rawTag)
+		if err != nil {
+			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+		}
+		if ft.Ignore {
+			continue
+		}
+		if f.Name() == "Gen" {
+			return fmt.Errorf("homun gen: %s.Gen collides with generated method (%s).Gen(); mark `homun:\"-\"` or rename field", typeName, gensName)
+		}
+		if !f.Exported() && !g.samePkg {
+			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (mark `homun:\"-\"` or generate in package %s)",
+				typeName, f.Name(), g.outPkg, g.srcPkg.Name())
+		}
+
+		genExpr, err := g.genExprForType(f.Type(), ft, map[types.Type]bool{unaliased: true}, true)
+		if err != nil {
+			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+		}
+		fields = append(fields, fieldIR{
+			name:     f.Name(),
+			typeExpr: g.typeString(f.Type()),
+			genExpr:  genExpr,
+		})
+	}
+
+	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, typeName)
+	fmt.Fprintf(b, "type %s struct {\n", gensName)
+	for _, f := range fields {
+		fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
+	}
+	fmt.Fprintf(b, "}\n\n")
+
+	fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun tags.\n", gensName, typeName)
+	fmt.Fprintf(b, "func Default%s() %s {\n", gensName, gensName)
+	fmt.Fprintf(b, "\treturn %s{\n", gensName)
+	for _, f := range fields {
+		fmt.Fprintf(b, "\t\t%s: %s,\n", f.name, f.genExpr)
+	}
+	fmt.Fprintf(b, "\t}\n}\n\n")
+
+	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "func (g %s) Gen() %s.Gen[%s] {\n", gensName, g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "\treturn %s.Custom(func(s *%s.Source) %s {\n", g.homunAlias, g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
+	for _, f := range fields {
+		fmt.Fprintf(b, "\t\t\t%s: s.Draw(g.%s),\n", f.name, f.name)
+	}
+	fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
+
+	return nil
+}
+
+func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types.Type]bool, isStructField bool) (string, error) {
+	if ft.Custom != "" {
+		return ft.Custom + "()", nil
+	}
+
+	unaliased := types.Unalias(t)
+	if visiting[unaliased] {
+		return "", fmt.Errorf("recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
+	}
+	visiting[unaliased] = true
+	defer delete(visiting, unaliased)
+
+	// Recognize well-known Go 1.27 standard library types after unwrapping type aliases.
+	if named, ok := unaliased.(*types.Named); ok && named.Obj().Pkg() != nil {
+		pkgPath := named.Obj().Pkg().Path()
+		objName := named.Obj().Name()
+		switch {
+		case pkgPath == "uuid" && objName == "UUID":
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
+				return "", fmt.Errorf("min/max/len tags are not valid on uuid.UUID")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".UUIDv4()", nil
+		case pkgPath == "time" && objName == "Time":
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
+				return "", fmt.Errorf("min/max/len tags are not valid on time.Time")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			timeAlias := g.imports.add("time", "time")
+			return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
+				genAlias, timeAlias, timeAlias, timeAlias), nil
+		case pkgPath == "time" && objName == "Duration":
+			if ft.HasMinLen || ft.HasMaxLen {
+				return "", fmt.Errorf("min_len/max_len tags are not valid on time.Duration")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			timeAlias := g.imports.add("time", "time")
+			lo := -24 * time.Hour
+			hi := 24 * time.Hour
+			if ft.HasMin {
+				d, err := time.ParseDuration(ft.MinRaw)
+				if err != nil {
+					return "", fmt.Errorf("invalid duration min %q: %w", ft.MinRaw, err)
+				}
+				lo = d
+				if !ft.HasMax && lo > hi {
+					hi = lo
+				}
+			}
+			if ft.HasMax {
+				d, err := time.ParseDuration(ft.MaxRaw)
+				if err != nil {
+					return "", fmt.Errorf("invalid duration max %q: %w", ft.MaxRaw, err)
+				}
+				hi = d
+				if !ft.HasMin && hi < lo {
+					lo = hi
+				}
+			}
+			if lo > hi {
+				return "", fmt.Errorf("duration min (%s) > max (%s)", lo, hi)
+			}
+			return fmt.Sprintf("%s.Duration(%s.Duration(%d), %s.Duration(%d))", genAlias, timeAlias, int64(lo), timeAlias, int64(hi)), nil
+		}
+
+		if pkgPath == g.srcPkg.Path() && g.siblings[objName] {
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
+				return "", fmt.Errorf("min/max/len tags are not valid on struct field %s", objName)
+			}
+			return fmt.Sprintf("Default%sGens().Gen()", objName), nil
+		}
+	}
+
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	typeExpr := g.typeString(t)
+	_, isDefined := unaliased.(*types.Named)
+
+	switch u := unaliased.Underlying().(type) {
+	case *types.Basic:
+		return g.genExprForBasic(unaliased, u, typeExpr, genAlias, ft)
+
+	case *types.Pointer:
+		if ft.HasMinLen || ft.HasMaxLen {
+			// Allow len tags to pass down ONLY if element is string/slice/map.
+			switch types.Unalias(u.Elem()).Underlying().(type) {
+			case *types.Slice, *types.Map:
+			case *types.Basic:
+				if types.Unalias(u.Elem()).Underlying().(*types.Basic).Kind() != types.String {
+					return "", fmt.Errorf("min_len/max_len tags are not valid on %s", typeExpr)
+				}
+			default:
+				return "", fmt.Errorf("min_len/max_len tags are not valid on %s", typeExpr)
+			}
+		}
+		elemExpr, err := g.genExprForType(u.Elem(), ft, visiting, isStructField)
+		if err != nil {
+			return "", err
+		}
+		base := fmt.Sprintf("%s.PtrOrNil(0.3, %s)", genAlias, elemExpr)
+		if isDefined {
+			underExpr := g.typeString(u)
+			return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
+		}
+		return base, nil
+
+	case *types.Slice:
+		if ft.HasMin || ft.HasMax {
+			return "", fmt.Errorf("min/max tags are not valid on slice type %s (use min_len/max_len)", typeExpr)
+		}
+		minLen, maxLen := 0, 8
+		if ft.HasMinLen {
+			minLen = ft.MinLen
+		}
+		if ft.HasMaxLen {
+			maxLen = ft.MaxLen
+		}
+		if !ft.HasMaxLen && minLen > maxLen {
+			maxLen = minLen
+		}
+
+		var base string
+		if basic, ok := types.Unalias(u.Elem()).(*types.Basic); ok && basic.Kind() == types.Byte {
+			base = fmt.Sprintf("%s.Bytes(%d, %d)", genAlias, minLen, maxLen)
+		} else {
+			elemExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+			if err != nil {
+				return "", err
+			}
+			base = fmt.Sprintf("%s.SliceOf(%s, %d, %d)", genAlias, elemExpr, minLen, maxLen)
+		}
+		if isDefined {
+			underExpr := g.typeString(u)
+			return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
+		}
+		return base, nil
+
+	case *types.Map:
+		if ft.HasMin || ft.HasMax {
+			return "", fmt.Errorf("min/max tags are not valid on map type %s (use min_len/max_len)", typeExpr)
+		}
+		minLen, maxLen := 0, 8
+		if ft.HasMinLen {
+			minLen = ft.MinLen
+		}
+		if ft.HasMaxLen {
+			maxLen = ft.MaxLen
+		}
+		if !ft.HasMaxLen && minLen > maxLen {
+			maxLen = minLen
+		}
+		kExpr, err := g.genExprForType(u.Key(), FieldTag{}, visiting, isStructField)
+		if err != nil {
+			return "", err
+		}
+		vExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+		if err != nil {
+			return "", err
+		}
+		base := fmt.Sprintf("%s.MapOf(%s, %s, %d, %d)", genAlias, kExpr, vExpr, minLen, maxLen)
+		if isDefined {
+			underExpr := g.typeString(u)
+			return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
+		}
+		return base, nil
+
+	default:
+		if isStructField {
+			return "", fmt.Errorf("unsupported type %s (use `homun:\"custom=<fn>\"`, add to -type=..., or mark `homun:\"-\"`)", typeExpr)
+		}
+		return "", fmt.Errorf("unsupported parameter type %s (add struct type to -type=... or use a supported basic/collection type)", typeExpr)
+	}
+}
+
+func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeExpr, genAlias string, ft FieldTag) (string, error) {
+	isNamed := unaliased != b
+
+	switch b.Kind() {
+	case types.Bool:
+		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen {
+			return "", fmt.Errorf("min/max/len tags are not valid on bool type %s", typeExpr)
+		}
+		if isNamed {
+			return fmt.Sprintf("%s.Bool().Map(func(v bool) %s { return %s(v) })", genAlias, typeExpr, typeExpr), nil
+		}
+		return genAlias + ".Bool()", nil
+
+	case types.Int, types.Int8, types.Int16, types.Int32, types.Int64:
+		if ft.HasMinLen || ft.HasMaxLen {
+			return "", fmt.Errorf("min_len/max_len tags are not valid on signed integer type %s", typeExpr)
+		}
+		bitSize, typeLo, typeHi := signedBitBounds(b.Kind())
+		lo, hi := defaultSignedBounds(b.Kind())
+		if ft.HasMin {
+			v, err := strconv.ParseInt(strings.ReplaceAll(ft.MinRaw, "_", ""), 0, bitSize)
+			if err != nil || v < typeLo || v > typeHi {
+				return "", fmt.Errorf("invalid %s min %q (out of range [%d, %d])", typeExpr, ft.MinRaw, typeLo, typeHi)
+			}
+			lo = v
+			if !ft.HasMax && lo > hi {
+				hi = typeHi
+			}
+		}
+		if ft.HasMax {
+			v, err := strconv.ParseInt(strings.ReplaceAll(ft.MaxRaw, "_", ""), 0, bitSize)
+			if err != nil || v < typeLo || v > typeHi {
+				return "", fmt.Errorf("invalid %s max %q (out of range [%d, %d])", typeExpr, ft.MaxRaw, typeLo, typeHi)
+			}
+			hi = v
+			if !ft.HasMin && hi < lo {
+				lo = typeLo
+			}
+		}
+		if lo > hi {
+			return "", fmt.Errorf("min (%d) > max (%d)", lo, hi)
+		}
+		return fmt.Sprintf("%s.IntRange[%s](%d, %d)", genAlias, typeExpr, lo, hi), nil
+
+	case types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr:
+		if ft.HasMinLen || ft.HasMaxLen {
+			return "", fmt.Errorf("min_len/max_len tags are not valid on unsigned integer type %s", typeExpr)
+		}
+		bitSize, typeHi := unsignedBitBounds(b.Kind())
+		lo, hi := uint64(0), defaultUnsignedMax(b.Kind())
+		if ft.HasMin {
+			v, err := strconv.ParseUint(strings.ReplaceAll(ft.MinRaw, "_", ""), 0, bitSize)
+			if err != nil || v > typeHi {
+				return "", fmt.Errorf("invalid %s min %q (out of range [0, %d])", typeExpr, ft.MinRaw, typeHi)
+			}
+			lo = v
+			if !ft.HasMax && lo > hi {
+				hi = typeHi
+			}
+		}
+		if ft.HasMax {
+			v, err := strconv.ParseUint(strings.ReplaceAll(ft.MaxRaw, "_", ""), 0, bitSize)
+			if err != nil || v > typeHi {
+				return "", fmt.Errorf("invalid %s max %q (out of range [0, %d])", typeExpr, ft.MaxRaw, typeHi)
+			}
+			hi = v
+		}
+		if lo > hi {
+			return "", fmt.Errorf("min (%d) > max (%d)", lo, hi)
+		}
+		return fmt.Sprintf("%s.UintRange[%s](%d, %d)", genAlias, typeExpr, lo, hi), nil
+
+	case types.Float32, types.Float64:
+		if ft.HasMinLen || ft.HasMaxLen {
+			return "", fmt.Errorf("min_len/max_len tags are not valid on float type %s", typeExpr)
+		}
+		bitSize := 64
+		if b.Kind() == types.Float32 {
+			bitSize = 32
+		}
+		lo, hi := -1000.0, 1000.0
+		if ft.HasMin {
+			v, err := strconv.ParseFloat(strings.ReplaceAll(ft.MinRaw, "_", ""), bitSize)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return "", fmt.Errorf("invalid %s min %q (must be finite)", typeExpr, ft.MinRaw)
+			}
+			lo = v
+			if !ft.HasMax && lo > hi {
+				hi = lo
+			}
+		}
+		if ft.HasMax {
+			v, err := strconv.ParseFloat(strings.ReplaceAll(ft.MaxRaw, "_", ""), bitSize)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return "", fmt.Errorf("invalid %s max %q (must be finite)", typeExpr, ft.MaxRaw)
+			}
+			hi = v
+			if !ft.HasMin && hi < lo {
+				lo = hi
+			}
+		}
+		if lo > hi {
+			return "", fmt.Errorf("min (%g) > max (%g)", lo, hi)
+		}
+		return fmt.Sprintf("%s.FloatRange[%s](%s, %s)", genAlias, typeExpr,
+			strconv.FormatFloat(lo, 'g', -1, bitSize),
+			strconv.FormatFloat(hi, 'g', -1, bitSize)), nil
+
+	case types.String:
+		if ft.HasMin || ft.HasMax {
+			return "", fmt.Errorf("min/max tags are not valid on string type %s (use min_len/max_len)", typeExpr)
+		}
+		base := genAlias + ".StringAlphaNum(0, 16)"
+		if ft.HasMinLen || ft.HasMaxLen {
+			minLen := ft.MinLen
+			maxLen := ft.MaxLen
+			if !ft.HasMaxLen {
+				maxLen = max(minLen, 16)
+			}
+			base = fmt.Sprintf("%s.StringAlphaNum(%d, %d)", genAlias, minLen, maxLen)
+		}
+		if isNamed {
+			return fmt.Sprintf("%s.Map(func(v string) %s { return %s(v) })", base, typeExpr, typeExpr), nil
+		}
+		return base, nil
+
+	default:
+		return "", fmt.Errorf("unsupported basic type %s", typeExpr)
+	}
+}
+
+func signedBitBounds(k types.BasicKind) (bits int, lo, hi int64) {
+	switch k {
+	case types.Int8:
+		return 8, math.MinInt8, math.MaxInt8
+	case types.Int16:
+		return 16, math.MinInt16, math.MaxInt16
+	case types.Int32:
+		return 32, math.MinInt32, math.MaxInt32
+	default:
+		return 64, math.MinInt64, math.MaxInt64
+	}
+}
+
+func defaultSignedBounds(k types.BasicKind) (int64, int64) {
+	if k == types.Int8 {
+		return -128, 127
+	}
+	return -1000, 1000
+}
+
+func unsignedBitBounds(k types.BasicKind) (bits int, hi uint64) {
+	switch k {
+	case types.Uint8:
+		return 8, math.MaxUint8
+	case types.Uint16:
+		return 16, math.MaxUint16
+	case types.Uint32:
+		return 32, math.MaxUint32
+	default:
+		return 64, math.MaxUint64
+	}
+}
+
+func defaultUnsignedMax(k types.BasicKind) uint64 {
+	if k == types.Uint8 {
+		return 255
+	}
+	return 1000
+}

@@ -79,6 +79,8 @@ type config struct {
 	ignorePropHash bool
 	noCache        bool
 	cacheDir       string
+	corpusDir      string
+	saveCorpus     bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -120,10 +122,18 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	if v := os.Getenv("HOMUN_REPLAY"); v != "" {
 		cfg.replayOverride = v
 	}
-	if v := strings.TrimSpace(os.Getenv("HOMUN_NO_CACHE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+	if isEnvTrue(os.Getenv("HOMUN_NO_CACHE")) {
 		cfg.noCache = true
 	}
+	if isEnvTrue(os.Getenv("HOMUN_SAVE_CORPUS")) {
+		cfg.saveCorpus = true
+	}
 	return cfg
+}
+
+func isEnvTrue(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "1" || strings.EqualFold(s, "true")
 }
 
 // Option customizes Check, Run, Fuzz, or Replay behavior.
@@ -216,6 +226,21 @@ func WithNoCache() Option {
 func WithCacheDir(dir string) Option {
 	return func(c *config) {
 		c.cacheDir = dir
+	}
+}
+
+// WithCorpusDir overrides the permanent regression corpus directory (default: testdata/homun).
+func WithCorpusDir(dir string) Option {
+	return func(c *config) {
+		c.corpusDir = dir
+	}
+}
+
+// WithSaveCorpus opts in to saving shrunk failing counterexamples atomically under testdata/homun
+// (disabled automatically when CI is set; default false so the source tree remains read-only).
+func WithSaveCorpus(save bool) Option {
+	return func(c *config) {
+		c.saveCorpus = save
 	}
 }
 
@@ -618,8 +643,46 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 	}
 
-	// Local Failure Cache: replay the last cached failing counterexample first (outside Checks budget).
+	// Phase 0a (Permanent Regression Corpus): replay any committed testdata/homun entries first
+	// (outside the WithChecks budget). Never deletes committed source-tree corpus files.
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
+	corpusEntries, corpusWarnings := loadCorpusEntries(resolveCorpusDir(cfg, propID))
+	for _, w := range corpusWarnings {
+		t.Logf("homun: corpus warning: %s", w)
+	}
+	for _, entry := range corpusEntries {
+		rd, err := tape.DecodeReplay(entry.replay, cfg.maxDraws)
+		if err != nil {
+			t.Logf("homun: skipping invalid corpus file %s: %v", entry.path, err)
+			continue
+		}
+		if rd.PropHash != tape.PropHash(propID) {
+			t.Logf("homun: skipping corpus file %s (prop hash mismatch)", entry.path)
+			continue
+		}
+		cSrc := tape.NewReplaySource(rd.Values, limits)
+		cOut := runSingle(t, propID, cSrc, prop, nil)
+		schemaOK := cSrc.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomePass
+		switch {
+		case cOut.outcome == tape.OutcomeFail:
+			// Regression for Fable M2: a reproduced failure MUST ALWAYS fail, even if the
+			// generator schema changed (e.g. widened range) since the corpus was saved!
+			note := ""
+			if !schemaOK {
+				note = " (note: generator schema changed since corpus was saved; re-encoded replay below)"
+			}
+			freshReplay := tape.EncodeReplay(propID, cOut.choices, cOut.spans)
+			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
+				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), freshReplay, t.Name())
+			return
+		case cOut.outcome == tape.OutcomePass && schemaOK:
+			// Regression passed!
+		default:
+			t.Logf("homun: skipping stale corpus file %s (%s, schemaOK=%v)", entry.path, cOut.outcome, schemaOK)
+		}
+	}
+
+	// Phase 0b (Local Failure Cache): replay the last cached failing counterexample first (outside Checks budget).
 	cachePath := resolveCachePath(cfg, propID)
 	if cached, ok := loadCachedReplay(cachePath); ok {
 		if rd, err := tape.DecodeReplay(cached, cfg.maxDraws); err != nil || rd.PropHash != tape.PropHash(propID) {
@@ -629,9 +692,21 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			cOut := runSingle(t, propID, cSrc, prop, nil)
 			schemaOK := cSrc.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomePass
 			switch {
-			case cOut.outcome == tape.OutcomeFail && schemaOK:
-				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, cached, t.Name())
+			case cOut.outcome == tape.OutcomeFail:
+				// Never silently skip a real reproduced failure! Also honor HOMUN_SAVE_CORPUS=1 on cache hit.
+				freshReplay := cached
+				if !schemaOK {
+					freshReplay = tape.EncodeReplay(propID, cOut.choices, cOut.spans)
+					saveCachedReplay(cachePath, freshReplay)
+				}
+				saveNote := ""
+				if savedPath, saveErr := saveCorpusEntry(cfg, propID, freshReplay); saveErr != nil {
+					saveNote = fmt.Sprintf("\ncorpus save error: %v", saveErr)
+				} else if savedPath != "" {
+					saveNote = fmt.Sprintf("\nsaved corpus: %s", savedPath)
+				}
+				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
+					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, freshReplay, t.Name())
 				return
 			case cOut.outcome == tape.OutcomePass && schemaOK:
 				removeCachedReplay(cachePath)
@@ -652,7 +727,13 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		return
 	}
 	if execRes.shrinkRes.Status != tape.ShrinkFlaky {
-		saveCachedReplay(cachePath, tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans))
+		replayStr := tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans)
+		saveCachedReplay(cachePath, replayStr)
+		if savedPath, err := saveCorpusEntry(cfg, propID, replayStr); err != nil {
+			t.Logf("homun: failed to save regression corpus entry: %v", err)
+		} else if savedPath != "" {
+			t.Logf("homun: saved regression corpus entry to %s", savedPath)
+		}
 	}
 	t.Fatalf("%s", formatFailureReport(propID, t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
 }
@@ -855,7 +936,14 @@ func formatDrawnValue(v any) string {
 		if rv.IsNil() {
 			return fmt.Sprintf("(%T)(nil)", v)
 		}
-		return fmt.Sprintf("&%#v", rv.Elem().Interface())
+		return fmt.Sprintf("&%s", formatDrawnValue(rv.Elem().Interface()))
+	}
+	// Format readable fmt.Stringer types (time.Duration, time.Time, uuid.UUID, etc.) cleanly.
+	if s, ok := v.(fmt.Stringer); ok && rv.Kind() != reflect.Struct {
+		return fmt.Sprintf("%s (%T)", s.String(), v)
+	}
+	if tm, ok := v.(time.Time); ok {
+		return tm.Format(time.RFC3339Nano)
 	}
 	return fmt.Sprintf("%#v", v)
 }
