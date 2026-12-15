@@ -342,7 +342,8 @@ func TestCodegenTagAndUnsupportedErrors(t *testing.T) {
 import "time"
 
 type GenericBox[T any] struct{ V T }
-type GenericAlias[T any] = GenericBox[T]
+type HugeArrayStruct struct{ Raw [2048]byte }
+type BadTimeRange struct{ At time.Time ` + "`homun:\"min=2026-01-01,max=2025-01-01\"`" + ` }
 type ChanStruct struct{ Ch chan int }
 type VariadicIface interface{ Log(args ...string) }
 type HandleIface interface{ Begin() VariadicIface }
@@ -361,7 +362,8 @@ type BadDur struct{ D time.Duration ` + "`homun:\"min=notadur\"`" + ` }
 		name string
 		opts codegen.Options
 	}{
-		{"generic_alias", codegen.Options{Dir: dir, Types: []string{"GenericAlias"}}},
+		{"oversized_array", codegen.Options{Dir: dir, Types: []string{"HugeArrayStruct"}}},
+		{"bad_time_range", codegen.Options{Dir: dir, Types: []string{"BadTimeRange"}}},
 		{"chan_field", codegen.Options{Dir: dir, Types: []string{"ChanStruct"}}},
 		{"variadic_method", codegen.Options{Dir: dir, Stateful: []string{"VariadicIface"}}},
 		{"handle_return", codegen.Options{Dir: dir, Stateful: []string{"HandleIface"}}},
@@ -1370,4 +1372,119 @@ type I2 interface{ C() }
 			t.Errorf("%s: expected error, got nil", tc.name)
 		}
 	}
+}
+
+// TestItem3ArraysTimeTagsAndGenericAliases verifies fixed-length array fields/params ([N]T, [0]T, named arrays),
+// time.Time min/max RFC3339/date tags, and Go 1.24+ generic struct & interface type aliases.
+func TestItem3ArraysTimeTagsAndGenericAliases(t *testing.T) {
+	dir := setupTempFixtureModule(t, map[string]string{
+		"item3.go": `package item3
+
+import "time"
+
+type Digest [16]byte
+
+type Tag struct {
+	ID int ` + "`homun:\"min=1,max=10\"`" + `
+}
+
+type Event struct {
+	Coords    [3]int
+	Empty     [0]int
+	Hash      Digest
+	Tags      [2]Tag
+	CreatedAt time.Time ` + "`homun:\"min=2025-01-01,max=2025-12-31\"`" + `
+	ExactAt   time.Time ` + "`homun:\"min=2025-06-01T12:00:00Z,max=2025-06-02T12:00:00Z\"`" + `
+}
+
+type Box[T any] struct {
+	Val T
+}
+
+type BoxAlias[T any] = Box[T]
+
+type Store[K comparable, V any] interface {
+	Put(k K, v V, sig Digest)
+	Get(k K) (V, bool)
+}
+
+type StoreAlias[K comparable, V any] = Store[K, V]
+
+type memStore[K comparable, V any] struct {
+	m map[K]V
+}
+
+func (s *memStore[K, V]) Put(k K, v V, _ Digest) { s.m[k] = v }
+func (s *memStore[K, V]) Get(k K) (V, bool)      { v, ok := s.m[k]; return v, ok }
+`,
+		"item3_test.go": `package item3
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+func TestArraysTimeBoundsAndGenericAliases(t *testing.T) {
+	loDate := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	hiDate := time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
+	loExact := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	hiExact := time.Date(2025, 6, 2, 12, 0, 0, 0, time.UTC)
+
+	homun.Check(t, func(t *homun.T) {
+		ev := t.Draw("ev", DefaultEventGens().Gen())
+		if ev.CreatedAt.Before(loDate) || ev.CreatedAt.After(hiDate) {
+			t.Fatalf("CreatedAt %v out of [%v, %v]", ev.CreatedAt, loDate, hiDate)
+		}
+		if ev.ExactAt.Before(loExact) || ev.ExactAt.After(hiExact) {
+			t.Fatalf("ExactAt %v out of [%v, %v]", ev.ExactAt, loExact, hiExact)
+		}
+		for _, tg := range ev.Tags {
+			if tg.ID < 1 || tg.ID > 10 {
+				t.Fatalf("tag ID %d out of [1, 10]", tg.ID)
+			}
+		}
+		ba := t.Draw("ba", DefaultBoxAliasGens(gen.IntRange(5, 15)).Gen())
+		if ba.Val < 5 || ba.Val > 15 {
+			t.Fatalf("BoxAlias.Val %d out of [5, 15]", ba.Val)
+		}
+	}, homun.WithChecks(40), homun.WithSeed(1), homun.WithNoCache())
+}
+
+type stSpec struct{}
+func (stSpec) InitSUT() StoreAlias[string, int] { return &memStore[string, int]{m: map[string]int{}} }
+func (stSpec) InitModel() map[string]int        { return map[string]int{} }
+func (stSpec) ModelPut(m *map[string]int, args StoreAliasPutArgs[string, int]) error {
+	(*m)[args.K] = args.V
+	return nil
+}
+func (stSpec) ModelGet(m *map[string]int, args StoreAliasGetArgs[string, int], got int, ok bool) error {
+	w, wok := (*m)[args.K]
+	if ok != wok || got != w {
+		return &mismatchErr{}
+	}
+	return nil
+}
+type mismatchErr struct{}
+func (*mismatchErr) Error() string { return "mismatch" }
+
+func TestGenericInterfaceAliasWithArrayParam(t *testing.T) {
+	suite := NewStoreAliasSuite[string, int, map[string]int](stSpec{}, gen.OneOf("a", "b"), gen.IntRange(0, 10)).MaxSteps(15)
+	stateful.Run(t, suite.Config(), homun.WithChecks(20), homun.WithSeed(2), homun.WithNoCache())
+}
+`,
+	})
+
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"Tag", "Event", "BoxAlias"},
+		Stateful: []string{"StoreAlias"},
+	}); err != nil {
+		t.Fatalf("codegen Item 3 failed: %v", err)
+	}
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
 }

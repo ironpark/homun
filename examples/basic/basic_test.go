@@ -216,3 +216,52 @@ func TestExtendedStdlibGenerators(t *testing.T) {
 		}
 	}, homun.WithChecks(60))
 }
+
+// TestCleanFloatAndRecursiveUnwrapDemo demonstrates v0.2.0 clean decimal float shrinking
+// (0.5 < x < 0.6 -> 0.51) and SpanNode recursive subtree unwrapping (nested JSON -> bare scalar).
+func TestCleanFloatAndRecursiveUnwrapDemo(t *testing.T) {
+	var minFloat float64
+	fltRes := homun.Run("clean_float", func(t *homun.T) {
+		x := t.Draw("x", gen.FloatRange(0.0, 1.0))
+		if x > 0.5 && x < 0.6 {
+			minFloat = x
+			t.Fatalf("in band: %g", x)
+		}
+	}, homun.WithPropID("examples_basic_clean_float"), homun.WithSeed(7), homun.WithChecks(400))
+	if fltRes.Passed || minFloat != 0.51 {
+		t.Fatalf("expected clean decimal 0.51, got passed=%v val=%g", fltRes.Passed, minFloat)
+	}
+
+	var hasLargeNum func(any) bool
+	hasLargeNum = func(v any) bool {
+		switch x := v.(type) {
+		case float64:
+			return x >= 500
+		case []any:
+			return slices.ContainsFunc(x, hasLargeNum)
+		case map[string]any:
+			for _, elem := range x {
+				if hasLargeNum(elem) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var unwrapped string
+	jsonRes := homun.Run("unwrap_json", func(t *homun.T) {
+		raw := t.Draw("doc", gen.JSONValue(4))
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if hasLargeNum(v) {
+			unwrapped = string(raw)
+			t.Fatalf("found number >= 500 in %s", raw)
+		}
+	}, homun.WithPropID("examples_basic_unwrap_json"), homun.WithSeed(1), homun.WithChecks(400))
+	if jsonRes.Passed || unwrapped != "500" {
+		t.Fatalf("expected JSON tree to unwrap to bare scalar 500, got passed=%v doc=%q", jsonRes.Passed, unwrapped)
+	}
+}

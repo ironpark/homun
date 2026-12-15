@@ -17,8 +17,9 @@
 | **[단계별 튜토리얼](docs/TUTORIAL.ko.md)** ([EN](docs/TUTORIAL.md)) | 7장 구성 실전 가이드: PBT → 생성기 조합 → `Cover`/통계 → 퍼징·코퍼스 → Stateful → 병렬 선형화 & `synctest` → `homun gen` |
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, lost-update 경합 탐지 |
-| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `custom=`) 및 `Cache` 인터페이스 + 생성된 `*_homun_test.go` |
+| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `-skip-methods`/`-custom-args`/`Prepare` 적용 `BlobStore`) |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | Choice-Tape 불변식, shortlex 축소기, 선형화 검사기 및 `synctest` 규약 |
+| **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 주요 변경 사항 및 스키마 변경 안내 |
 
 ---
 
@@ -200,7 +201,7 @@ homun.Check(t, func(t *homun.T) {
 | 태그 | 적용 대상 | 설명 |
 | --- | --- | --- |
 | `-` | 모든 필드 | 생성 제외 (제로값 유지) |
-| `min=<v>`, `max=<v>` | 정수/부호없는 정수/실수, `time.Duration` | 닫힌 범위 지정 (예: `min=1,max=99`, `min=1s,max=30s`) |
+| `min=<v>`, `max=<v>` | 정수/부호없는 정수/실수, `time.Duration`, `time.Time` | 닫힌 범위 지정 (예: `min=1,max=99`, `min=1s,max=30s`, `min=2025-01-01,max=2025-12-31` 또는 RFC3339) |
 | `min_len=<n>`, `max_len=<n>` | `string`, 슬라이스, 맵 | 길이 범위 지정 (예: `min_len=1,max_len=16`) |
 | `regex=<pat>` | `string` (및 이름 있는 문자열) | `gen.StringRegex` 기반 정규식 생성 (백틱 태그 내에서는 `\\d` 사용) |
 | `oneof=A\|B\|C` | `string`, 정수 (및 이름 있는 타입) | `gen.OneOf` 기반 이산 후보 집합 |
@@ -247,6 +248,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | 테스트 실행 중 확인된 스키마 만료(stale) 코퍼스 정리 또는 미리보기 (`CI=true`에서는 무시; 다중 `Check` 테스트는 `homun.WithPropID` 권장) |
+| `HOMUN_CORPUS_STRICT=1` | 커밋된 `testdata/homun/` 항목 중 손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |

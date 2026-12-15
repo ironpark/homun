@@ -10,44 +10,56 @@ import (
 
 func ExampleRun() {
 	var minimal []int
-	res := homun.Run("sum_below_50", func(t *homun.T) {
-		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 100), 0, 20))
+	res := homun.Run("sum_below_100", func(t *homun.T) {
+		xs := t.Draw("xs", gen.SliceOf(gen.IntRange(0, 200), 0, 20))
 		sum := 0
 		for _, v := range xs {
 			sum += v
 		}
-		if sum >= 50 {
+		if sum >= 100 {
 			minimal = slices.Clone(xs)
-			t.Fatalf("sum %d >= 50", sum)
+			t.Fatalf("sum %d >= 100", sum)
 		}
 	}, homun.WithSeed(42), homun.WithChecks(200))
 
-	fmt.Printf("passed=%v minimal=%v\n", res.Passed, minimal)
+	fmt.Printf("passed=%v status=%s minimal=%v\n", res.Passed, res.ShrinkStatus, minimal)
 	// Output:
-	// passed=false minimal=[50]
+	// passed=false status=converged minimal=[100]
 }
 
 func ExampleCustom() {
-	type Point struct {
-		X, Y int
+	type User struct {
+		Name string
+		Age  int
 	}
-	pointGen := homun.Custom(func(s *homun.Source) Point {
-		return Point{
-			X: s.Draw(gen.IntRange(0, 10)),
-			Y: s.Draw(gen.IntRange(0, 10)),
+	userGen := homun.Custom(func(s *homun.Source) User {
+		return User{
+			Name: s.Draw(gen.StringAlphaNum(3, 10)),
+			Age:  s.Draw(gen.IntRange(18, 99)),
 		}
 	})
 
-	p := pointGen.Example(1)
-	fmt.Printf("inRange=%v\n", p.X >= 0 && p.X <= 10 && p.Y >= 0 && p.Y <= 10)
+	res := homun.Run("valid_user", func(t *homun.T) {
+		u := t.Draw("user", userGen)
+		if len(u.Name) < 3 || u.Age < 18 || u.Age > 99 {
+			t.Fatalf("invalid user: %+v", u)
+		}
+	}, homun.WithSeed(1), homun.WithChecks(50))
+
+	fmt.Printf("passed=%v checks=%d\n", res.Passed, res.Checks)
 	// Output:
-	// inRange=true
+	// passed=true checks=50
 }
 
-func ExampleGen_Map() {
-	evenGen := gen.IntRange(1, 50).Map(func(n int) int { return n * 2 })
-	v := evenGen.Example(7)
-	fmt.Printf("even=%v inRange=%v\n", v%2 == 0, v >= 2 && v <= 100)
+func ExampleWithPropID() {
+	res := homun.Run("display_name", func(t *homun.T) {
+		x := t.Draw("x", gen.IntRange(0, 100))
+		if x >= 10 {
+			t.Fatalf("exceeded 10: %d", x)
+		}
+	}, homun.WithPropID("stable_prop_id"), homun.WithSeed(7), homun.WithChecks(100))
+
+	fmt.Printf("passed=%v has_replay=%v\n", res.Passed, res.Replay != "")
 	// Output:
-	// even=true inRange=true
+	// passed=false has_replay=true
 }

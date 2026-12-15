@@ -35,11 +35,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	if !ok {
 		return fmt.Errorf("homun gen: %q is not a type", ifaceName)
 	}
-	if alias, ok := tn.Type().(*types.Alias); ok && alias.TypeParams().Len() > 0 {
-		return fmt.Errorf("homun gen: generic interface alias %q is not supported", ifaceName)
-	}
 	unaliased := types.Unalias(tn.Type())
-	named, _ := unaliased.(*types.Named)
 	iface, ok := unaliased.Underlying().(*types.Interface)
 	if !ok {
 		return fmt.Errorf("homun gen: %q is not an interface type", ifaceName)
@@ -54,7 +50,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		return fmt.Errorf("homun gen: interface %q is unexported and cannot be generated into package %s", ifaceName, g.outPkg)
 	}
 
-	tps, err := g.extractTypeParams(named, ifaceName)
+	tps, err := g.extractTypeParamsFromType(tn.Type(), ifaceName)
 	if err != nil {
 		return err
 	}
@@ -618,6 +614,8 @@ func validateStatefulParamType(t types.Type, visiting map[types.Type]bool) error
 	case *types.Pointer:
 		return validateStatefulParamType(u.Elem(), visiting)
 	case *types.Slice:
+		return validateStatefulParamType(u.Elem(), visiting)
+	case *types.Array:
 		return validateStatefulParamType(u.Elem(), visiting)
 	case *types.Map:
 		if err := validateStatefulParamType(u.Key(), visiting); err != nil {

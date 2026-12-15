@@ -1,0 +1,121 @@
+name: Release CLI Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and attach CLI binaries to (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+      CGO_ENABLED: "0"
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: cmd/homun/go.sum
+
+      - name: Run full verification before release build
+        run: make fmt-check zero-dep-check vet codegen-check test-codegen
+
+      - name: Cross-compile cmd/homun binaries on Linux
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          OUT_DIR="${PWD}/dist"
+          mkdir -p "${OUT_DIR}"
+
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+            "windows/arm64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="${OUT_DIR}/stage_${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE}"
+
+            BIN="homun"
+            if [ "${GOOS}" = "windows" ]; then
+              BIN="homun.exe"
+            fi
+
+            echo "Building ${GOOS}/${GOARCH} (${TAG})..."
+            (
+              cd cmd/homun
+              GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+                -o "${STAGE}/${BIN}" .
+            )
+            cp LICENSE README.md "${STAGE}/"
+
+            ARCHIVE_BASE="homun_${VER}_${GOOS}_${GOARCH}"
+            if [ "${GOOS}" = "windows" ]; then
+              (cd "${STAGE}" && zip -q -r "${OUT_DIR}/${ARCHIVE_BASE}.zip" .)
+            else
+              tar -C "${STAGE}" -czf "${OUT_DIR}/${ARCHIVE_BASE}.tar.gz" .
+            fi
+            rm -rf "${STAGE}"
+          done
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum homun_* > checksums.txt
+            ls -lh
+            cat checksums.txt
+          )
+
+      - name: Verify native Linux amd64 binary
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          TMP=$(mktemp -d)
+          tar -C "${TMP}" -xzf "dist/homun_${VER}_linux_amd64.tar.gz"
+          "${TMP}/homun" version
+          rm -rf "${TMP}"
+
+      - name: Upload release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" dist/homun_* dist/checksums.txt --clobber

@@ -517,4 +517,22 @@ func TestRuntimeStaleCorpusPruneAndWithPropID(t *testing.T) {
 	if _, err := os.Stat(ordSaved[0]); err != nil {
 		t.Fatalf("Fable M1 regression: ordinal shift deleted valid corpus file %s!", ordSaved[0])
 	}
+
+	// 10. HOMUN_CORPUS_STRICT=1 fails loudly on stale/invalid corpus entries (preserving valid passing ones).
+	strictDir := t.TempDir()
+	if _, err := runSub("save_initial", strictDir, "HOMUN_SAVE_CORPUS=1"); err == nil {
+		t.Fatalf("expected save_initial failure")
+	}
+	// Valid passing corpus entry passes under HOMUN_CORPUS_STRICT=1.
+	if out, err := runSub("fixed_same_schema", strictDir, "HOMUN_CORPUS_STRICT=1"); err != nil {
+		t.Fatalf("expected valid corpus to pass under HOMUN_CORPUS_STRICT=1: %v\n%s", err, out)
+	}
+	// Stale schema-changed corpus entry MUST FAIL under HOMUN_CORPUS_STRICT=1 (and not delete the file!).
+	outStrict, errStrict := runSub("fixed_changed_schema", strictDir, "HOMUN_CORPUS_STRICT=1")
+	if errStrict == nil || !strings.Contains(outStrict, "HOMUN_CORPUS_STRICT=1") {
+		t.Fatalf("expected HOMUN_CORPUS_STRICT=1 failure on stale entry, err=%v out:\n%s", errStrict, outStrict)
+	}
+	if len(listReplays(strictDir)) != 1 {
+		t.Fatalf("HOMUN_CORPUS_STRICT=1 must never delete corpus files")
+	}
 }

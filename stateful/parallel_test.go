@@ -1102,6 +1102,109 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 	if strings.Contains(prefRes.FailureSig, "prefix_spec") {
 		t.Fatalf("RunParallel prefix must NOT falsely fail with prefix_spec on ObserveIndeterminate: %+v", prefRes)
 	}
+
+	// 7. ParallelConfig.AbortSUT unblocks stuck workers cleanly before CloseSUT runs (zero race!),
+	//    and skips CloseSUT if AbortSUT fails to unblock workers within grace timeout.
+	t.Run("abort_sut_unblocks_before_close", func(t *testing.T) {
+		var closeCount, abortCount atomic.Int32
+		var raced atomic.Bool
+		cfg := stateful.ParallelConfig[*abortableSUT, int]{
+			Config: stateful.Config[*abortableSUT, int]{
+				NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: make(chan struct{})} },
+				CloseSUT: func(s *abortableSUT) {
+					closeCount.Add(1)
+					if s.inWorker.Load() != 0 {
+						raced.Store(true)
+					}
+					s.closed.Store(true)
+				},
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*abortableSUT, int]{
+					stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   40 * time.Millisecond,
+			AbortSUT: func(s *abortableSUT) {
+				abortCount.Add(1)
+				s.abortOnce.Do(func() { close(s.abortCh) })
+			},
+			CloneModel: func(m int) int { return m },
+		}
+		res := homun.Run("abort_sut_ok", stateful.ParallelProperty(cfg), homun.WithChecks(10), homun.WithMaxShrinks(2), homun.WithSeed(1))
+		if res.Passed || !strings.Contains(res.FailureSig, "stateful:parallel:deadlock") {
+			t.Fatalf("expected deadlock failure with AbortSUT, got passed=%v sig=%q", res.Passed, res.FailureSig)
+		}
+		if abortCount.Load() == 0 || closeCount.Load() == 0 {
+			t.Fatalf("expected both AbortSUT (%d) and CloseSUT (%d) to run", abortCount.Load(), closeCount.Load())
+		}
+		if raced.Load() {
+			t.Fatalf("CloseSUT ran while worker was still inside Invoke!")
+		}
+	})
+
+	t.Run("abort_sut_incomplete_skips_close", func(t *testing.T) {
+		var closeCount atomic.Int32
+		var abortCount atomic.Int32
+		releaseAll := make(chan struct{})
+		defer close(releaseAll)
+
+		cfg := stateful.ParallelConfig[*abortableSUT, int]{
+			Config: stateful.Config[*abortableSUT, int]{
+				NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: releaseAll, refuseEnd: true} },
+				CloseSUT: func(s *abortableSUT) {
+					closeCount.Add(1)
+				},
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*abortableSUT, int]{
+					stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			AttemptTimeout:   30 * time.Millisecond,
+			AbortSUT: func(s *abortableSUT) {
+				abortCount.Add(1) // intentionally does NOT close s.abortCh
+			},
+			CloneModel: func(m int) int { return m },
+		}
+		res := homun.Run("abort_sut_incomplete", stateful.ParallelProperty(cfg), homun.WithChecks(5), homun.WithMaxShrinks(1), homun.WithSeed(1))
+		if res.Passed || !strings.Contains(res.FailureReport, "CloseSUT skipped") {
+			t.Fatalf("expected 'CloseSUT skipped' when AbortSUT did not unblock workers, got:\n%s", res.FailureReport)
+		}
+		if abortCount.Load() == 0 {
+			t.Fatalf("expected AbortSUT to be called")
+		}
+		if closeCount.Load() != 0 {
+			t.Fatalf("expected CloseSUT to be skipped when workers did not join, got %d calls", closeCount.Load())
+		}
+	})
+}
+
+type abortableSUT struct {
+	abortCh   chan struct{}
+	abortOnce sync.Once
+	inWorker  atomic.Int32
+	raced     atomic.Bool
+	closed    atomic.Bool
+	refuseEnd bool
+}
+
+type abortBlockAct struct{ stateful.AlwaysPre[int] }
+
+func (abortBlockAct) String() string { return "Block()" }
+func (abortBlockAct) Invoke(s *abortableSUT) stateful.Observation[int] {
+	s.inWorker.Add(1)
+	defer s.inWorker.Add(-1)
+	<-s.abortCh
+	return stateful.Observe("unblocked", func(*int) error { return nil })
 }
 
 func TestHTMLTimelineSubprocessHelper(t *testing.T) {

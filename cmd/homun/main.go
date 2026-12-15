@@ -10,6 +10,9 @@ import (
 	"github.com/ironpark/homun/cmd/homun/internal/codegen"
 )
 
+// version is overridden at release build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -27,6 +30,9 @@ func run(args []string) error {
 		return runGen(args[1:])
 	case "corpus":
 		return runCorpus(args[1:], os.Stdout)
+	case "version", "-v", "--version":
+		fmt.Printf("homun %s\n", version)
+		return nil
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
@@ -89,6 +95,7 @@ func printUsage() {
 Usage:
   homun gen [flags]
   homun corpus <list|prune> [flags]
+  homun version
 
 gen Flags:
   -type=TypeA,TypeB          Generate struct Gens & Default<Type>Gens()

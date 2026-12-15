@@ -98,6 +98,7 @@ type config struct {
 	cacheDir        string
 	corpusDir       string
 	saveCorpus      bool
+	strictCorpus    bool
 	pruneMode       pruneMode
 	pruneReportPath string
 	stats           bool
@@ -147,6 +148,9 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	}
 	if isEnvTrue(os.Getenv("HOMUN_SAVE_CORPUS")) {
 		cfg.saveCorpus = true
+	}
+	if isEnvTrue(os.Getenv("HOMUN_CORPUS_STRICT")) {
+		cfg.strictCorpus = true
 	}
 	if isEnvTrue(os.Getenv("HOMUN_STATS")) {
 		cfg.stats = true
@@ -946,6 +950,7 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			}
 		})
 	}
+	var strictStaleMsgs []string
 	for _, entry := range corpusEntries {
 		rd, err := tape.DecodeReplay(entry.replay, cfg.maxDraws)
 		if err != nil {
@@ -953,6 +958,8 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			isCorruptV1 := strings.HasPrefix(entry.replay, "v1:") && !errors.Is(err, tape.ErrTooManyChoices)
 			if isCorruptV1 && cfg.pruneMode != pruneOff {
 				schedulePrune(entry, fmt.Sprintf("corrupt v1: %v", err))
+			} else if cfg.strictCorpus && cfg.pruneMode == pruneOff {
+				strictStaleMsgs = append(strictStaleMsgs, fmt.Sprintf("%s: invalid corpus (%v)", entry.path, err))
 			} else {
 				t.Logf("homun: skipping invalid corpus file %s: %v", entry.path, err)
 			}
@@ -960,7 +967,11 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 		if rd.PropHash != tape.PropHash(propID) {
 			// Never auto-prune PropHash mismatch: the file may belong to another property/Check.
-			t.Logf("homun: skipping corpus file %s (prop hash mismatch; preserved)", entry.path)
+			if cfg.strictCorpus && cfg.pruneMode == pruneOff {
+				strictStaleMsgs = append(strictStaleMsgs, fmt.Sprintf("%s: prop hash mismatch (expected %08x for %q, got %08x)", entry.path, tape.PropHash(propID), propID, rd.PropHash))
+			} else {
+				t.Logf("homun: skipping corpus file %s (prop hash mismatch; preserved)", entry.path)
+			}
 			continue
 		}
 		cSrc := tape.NewReplaySource(rd.Values, limits)
@@ -991,10 +1002,17 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			reason := fmt.Sprintf("%s, schemaOK=%v", cOut.outcome, schemaOK)
 			if cfg.pruneMode != pruneOff {
 				schedulePrune(entry, reason)
+			} else if cfg.strictCorpus {
+				strictStaleMsgs = append(strictStaleMsgs, fmt.Sprintf("%s: stale (%s)", entry.path, reason))
 			} else {
 				t.Logf("homun: skipping stale corpus file %s (%s)", entry.path, reason)
 			}
 		}
+	}
+	if len(strictStaleMsgs) > 0 {
+		t.Fatalf("homun: HOMUN_CORPUS_STRICT=1 failed on %d stale/invalid corpus entry(ies) (re-capture or run `homun corpus prune -stale`):\n  %s",
+			len(strictStaleMsgs), strings.Join(strictStaleMsgs, "\n  "))
+		return
 	}
 
 	// Phase 0b (Local Failure Cache): replay the last cached failing counterexample first (outside Checks budget).

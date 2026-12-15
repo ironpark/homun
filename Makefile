@@ -32,6 +32,7 @@ test-difftest:
 codegen-check:
 	cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Order,LineItem -out=order_homun_test.go -check
 	cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=Cache -out=cache_homun_test.go -check
+	cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Page,Event -stateful=Repository,BlobStore -skip-methods=BlobStore.Close -custom-args=BlobStore.Put -out=repo_homun_test.go -check
 
 zero-dep-check:
 	@mods=$$(go list -m all); \

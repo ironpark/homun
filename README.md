@@ -17,8 +17,9 @@ English | [한국어](README.ko.md)
 | **[Tutorial](docs/TUTORIAL.md)** ([KO](docs/TUTORIAL.ko.md)) | 7-part hands-on guide: PBT → Generators → `Cover`/Stats → Fuzzing & Corpus → Stateful → Parallel & `synctest` → `homun gen` |
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, lost-update race detection |
-| **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `custom=`) & `Cache` interface with generated `*_homun_test.go` |
+| **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore` with `-skip-methods`/`-custom-args`/`Prepare`) |
 | **[Architecture & Design](docs/DESIGN.md)** | Choice-Tape invariants, shortlex shrinker design, linearizability checker & `synctest` contracts |
+| **[Changelog](CHANGELOG.md)** | Release notes and schema evolution notes across versions |
 
 ---
 
@@ -200,7 +201,7 @@ homun.Check(t, func(t *homun.T) {
 | Tag | Applies To | Description |
 | --- | --- | --- |
 | `-` | Any field | Skip field (leaves zero value) |
-| `min=<v>`, `max=<v>` | Int/Uint/Float, `time.Duration` | Closed range bounds (e.g. `min=1,max=99`, `min=1s,max=30s`) |
+| `min=<v>`, `max=<v>` | Int/Uint/Float, `time.Duration`, `time.Time` | Closed range bounds (e.g. `min=1,max=99`, `min=1s,max=30s`, `min=2025-01-01,max=2025-12-31` or RFC3339) |
 | `min_len=<n>`, `max_len=<n>` | `string`, slices, maps | Length bounds (e.g. `min_len=1,max_len=16`) |
 | `regex=<pat>` | `string` (and named strings) | Regex-driven string generation via `gen.StringRegex` (use `\\d` inside backtick tags) |
 | `oneof=A\|B\|C` | `string`, Int/Uint (and named types) | Discrete value set via `gen.OneOf` |
@@ -247,6 +248,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune (or preview) confirmed schema-stale corpus entries during `go test` (ignored when `CI=true`; use `homun.WithPropID` in multi-`Check` tests) |
+| `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any committed `testdata/homun/` entry is corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
 | `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |

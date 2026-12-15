@@ -135,9 +135,6 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	if !ok {
 		return fmt.Errorf("homun gen: %q is not a type", typeName)
 	}
-	if alias, ok := tn.Type().(*types.Alias); ok && alias.TypeParams().Len() > 0 {
-		return fmt.Errorf("homun gen: generic type alias %q is not supported", typeName)
-	}
 	unaliased := types.Unalias(tn.Type())
 	named, _ := unaliased.(*types.Named)
 	st, ok := unaliased.Underlying().(*types.Struct)
@@ -149,7 +146,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", typeName, g.outPkg)
 	}
 
-	tps, err := g.extractTypeParams(named, typeName)
+	tps, err := g.extractTypeParamsFromType(tn.Type(), typeName)
 	if err != nil {
 		return err
 	}
@@ -307,13 +304,42 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".IPAddr()", nil
 		case pkgPath == "time" && objName == "Time":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
-				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on time.Time")
+			if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min_len/max_len/regex/oneof tags are not valid on time.Time")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			timeAlias := g.imports.add("time", "time")
-			return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
-				genAlias, timeAlias, timeAlias, timeAlias), nil
+			lo := time.Unix(0, 0).UTC()
+			hi := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+			if !ft.HasMin && !ft.HasMax {
+				return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
+					genAlias, timeAlias, timeAlias, timeAlias), nil
+			}
+			if ft.HasMin {
+				parsed, err := parseTimeBound(ft.MinRaw)
+				if err != nil {
+					return "", fmt.Errorf("invalid time min %q (expected RFC3339 or YYYY-MM-DD): %w", ft.MinRaw, err)
+				}
+				lo = parsed
+				if !ft.HasMax && lo.After(hi) {
+					return "", fmt.Errorf("time min (%s) exceeds default max (%s); specify an explicit max tag", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
+				}
+			}
+			if ft.HasMax {
+				parsed, err := parseTimeBound(ft.MaxRaw)
+				if err != nil {
+					return "", fmt.Errorf("invalid time max %q (expected RFC3339 or YYYY-MM-DD): %w", ft.MaxRaw, err)
+				}
+				hi = parsed
+				if !ft.HasMin && hi.Before(lo) {
+					return "", fmt.Errorf("time max (%s) is below default min (%s); specify an explicit min tag", hi.Format(time.RFC3339), lo.Format(time.RFC3339))
+				}
+			}
+			if lo.After(hi) {
+				return "", fmt.Errorf("time min (%s) > max (%s)", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
+			}
+			return fmt.Sprintf("%s.Time(%s.Unix(%d, %d).UTC(), %s.Unix(%d, %d).UTC())",
+				genAlias, timeAlias, lo.Unix(), lo.Nanosecond(), timeAlias, hi.Unix(), hi.Nanosecond()), nil
 		case pkgPath == "time" && objName == "Duration":
 			if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min_len/max_len/regex/oneof tags are not valid on time.Duration")
@@ -402,6 +428,25 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
 		}
 		return base, nil
+
+	case *types.Array:
+		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on fixed-length array type %s", typeExpr)
+		}
+		const maxAutoArrayLen = 1024
+		if u.Len() > maxAutoArrayLen {
+			return "", fmt.Errorf("array type %s has length %d exceeding automatic codegen limit (%d); use `homun:\"custom=<fn>\"` or `homun:\"-\"`",
+				typeExpr, u.Len(), maxAutoArrayLen)
+		}
+		if u.Len() == 0 {
+			return fmt.Sprintf("%s.Const(%s{})", genAlias, typeExpr), nil
+		}
+		elemExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s.Custom(func(_s *%s.Source) %s { var _out %s; for _i := range _out { _out[_i] = _s.Draw(%s) }; return _out })",
+			g.homunAlias, g.homunAlias, typeExpr, typeExpr, elemExpr), nil
 
 	case *types.Slice:
 		if ft.HasMin || ft.HasMax || ft.HasRegex || ft.HasOneOf {
@@ -677,6 +722,16 @@ func (g *generator) unsignedBitBounds(k types.BasicKind) (bits int, hi uint64) {
 	default:
 		return 64, math.MaxUint64
 	}
+}
+
+func parseTimeBound(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.DateOnly} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("cannot parse %q as RFC3339 or YYYY-MM-DD", raw)
 }
 
 func defaultUnsignedMax(k types.BasicKind) uint64 {

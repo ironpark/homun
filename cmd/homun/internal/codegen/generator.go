@@ -116,12 +116,12 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		}
 	}
 	// Reserve generic type parameter names declared on requested targets so import aliases
-	// never collide with type parameters (e.g. `type Box[gen any] struct`).
+	// never collide with type parameters (e.g. `type Box[gen any] struct` or generic aliases).
 	for _, targetName := range append(slices.Clone(opts.Types), opts.Stateful...) {
 		if obj := pkg.Types.Scope().Lookup(targetName); obj != nil {
 			if tn, ok := obj.(*types.TypeName); ok {
-				if named, ok := types.Unalias(tn.Type()).(*types.Named); ok && named.TypeParams() != nil {
-					for tp := range named.TypeParams().TypeParams() {
+				if tps := typeParamsOf(tn.Type()); tps != nil {
+					for tp := range tps.TypeParams() {
 						reserved[tp.Obj().Name()] = true
 					}
 				}
@@ -472,12 +472,23 @@ func (g *generator) auditFlagHeader() string {
 	return "// Options: " + strings.Join(parts, " ")
 }
 
-func (g *generator) extractTypeParams(named *types.Named, targetName string) ([]typeParamIR, error) {
-	if named == nil || named.TypeParams() == nil || named.TypeParams().Len() == 0 {
+func typeParamsOf(t types.Type) *types.TypeParamList {
+	if alias, ok := t.(*types.Alias); ok && alias.TypeParams() != nil && alias.TypeParams().Len() > 0 {
+		return alias.TypeParams()
+	}
+	if named, ok := types.Unalias(t).(*types.Named); ok && named.TypeParams() != nil && named.TypeParams().Len() > 0 {
+		return named.TypeParams()
+	}
+	return nil
+}
+
+func (g *generator) extractTypeParamsFromType(t types.Type, targetName string) ([]typeParamIR, error) {
+	tps := typeParamsOf(t)
+	if tps == nil || tps.Len() == 0 {
 		return nil, nil
 	}
-	out := make([]typeParamIR, 0, named.TypeParams().Len())
-	for tp := range named.TypeParams().TypeParams() {
+	out := make([]typeParamIR, 0, tps.Len())
+	for tp := range tps.TypeParams() {
 		constraint := tp.Constraint()
 		if err := g.checkVisibleFromOutPkg(constraint, map[types.Type]bool{}); err != nil {
 			return nil, fmt.Errorf("homun gen: %s type parameter %s constraint: %w", targetName, tp.Obj().Name(), err)

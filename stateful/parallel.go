@@ -64,6 +64,7 @@ type ParallelConfig[S any, M any] struct {
 	MaxLinearizeNodes int                         // Optional: linearizability node cap (default 200_000).
 	LinearizeTimeout  time.Duration               // Optional: wall-clock search timeout (default 5s).
 	AttemptTimeout    time.Duration               // Optional: non-synctest worker deadlock watchdog timeout (default 5s; <0 disables).
+	AbortSUT          func(sut S)                 // Optional: concurrency-safe hook invoked on AttemptTimeout to unblock stuck workers before joining & CloseSUT.
 	MaxUnknownRatio   float64                     // Optional: RunParallel fails if unknown/total attempts exceeds this ratio in (0, 1].
 	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble.
 }
@@ -148,6 +149,9 @@ type parallelAttempt[M any] struct {
 	workerGoexit        bool
 	bubbleDeadlock      string
 	workerTimeout       string
+	abortPanic          any
+	abortIncomplete     bool
+	skipClose           bool
 	closePanic          any
 	closeBlocked        bool
 	modelPanic          any
@@ -245,7 +249,7 @@ func runInSyncTestBubble[M any](
 // bounded on a separate goroutine so a lock-contending CloseSUT (whether workers timed out or
 // leaked a mutex before returning) cannot hang `go test`.
 func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut bool, attemptTimeout time.Duration, res *parallelAttempt[M]) {
-	if closeFn == nil {
+	if closeFn == nil || res.skipClose {
 		return
 	}
 	if inSyncTest || attemptTimeout <= 0 {
@@ -444,6 +448,12 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 
 			closeSuffix := ""
+			if res.abortPanic != nil {
+				closeSuffix += fmt.Sprintf("\nAbortSUT panic: %v", res.abortPanic)
+			}
+			if res.abortIncomplete {
+				closeSuffix += "\nAbortSUT did not unblock stuck workers within grace timeout; CloseSUT skipped to avoid race"
+			}
 			if res.closePanic != nil {
 				closeSuffix += fmt.Sprintf("\nCloseSUT panic: %v", res.closePanic)
 			}
@@ -982,8 +992,9 @@ func runWorkersAndCheck[S any, M any](
 	}
 
 	timedOut := false
+	var doneCh chan struct{}
 	if !inSyncTest && attemptTimeout > 0 {
-		doneCh := make(chan struct{})
+		doneCh = make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(doneCh)
@@ -1012,6 +1023,26 @@ func runWorkersAndCheck[S any, M any](
 			res.workerTimeout = fmt.Sprintf("exceeded AttemptTimeout (%s); stuck in-flight: %s", attemptTimeout, strings.Join(stuckWorkers, ", "))
 		} else {
 			res.workerTimeout = fmt.Sprintf("exceeded AttemptTimeout (%s)", attemptTimeout)
+		}
+		// If the caller supplied a concurrency-safe AbortSUT hook, invoke it to unblock stuck
+		// workers and wait briefly for them to join before CloseSUT runs (skipping CloseSUT if
+		// workers still refuse to exit so CloseSUT never races with active workers).
+		if cfg.AbortSUT != nil && doneCh != nil {
+			if pval, _, ok := guardRecover(func() { cfg.AbortSUT(sut) }); ok {
+				res.abortPanic = pval
+			}
+			grace := attemptTimeout
+			if grace > maxCloseGraceTimeout {
+				grace = maxCloseGraceTimeout
+			}
+			joinTimer := time.NewTimer(grace)
+			select {
+			case <-doneCh:
+				joinTimer.Stop()
+			case <-joinTimer.C:
+				res.abortIncomplete = true
+				res.skipClose = true
+			}
 		}
 		return
 	}
