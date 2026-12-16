@@ -12,9 +12,9 @@ Every generator in `homun/gen` satisfies two invariants:
 
 ### 1.1 Signed & Unsigned Integers (`gen/numbers.go`)
 
-- **Unsigned (`UintRange`, `Uint*`, `Byte`)**: Single choice `rank` in `[0, hi - lo]` decoded as `lo + rank`. In `ModeCheck`, `DrawBiasedUint64` mixes edge values (`0`, `1`, `max-1`, `max`) with log-uniform bit-width sampling.
-- **Signed (`IntRange`, `Int*`)**:
-  - Single-sign intervals (`lo >= 0` or `hi <= 0`) map `rank = 0` to the endpoint closest to `0`.
+- **Unsigned (`UintRange`, `UintMin`, `UintMax`, `Uint*`, `Uintptr`, `Byte`)**: Single choice `rank` in `[0, hi - lo]` decoded as `lo + rank`. In `ModeCheck`, `DrawBiasedUint64` mixes edge values (`0`, `1`, `max-1`, `max`) with log-uniform bit-width sampling. `UintMin[N](lo)` and `UintMax[N](hi)` provide half-bounded ranges (`[lo, MaxN]` and `[0, hi]`).
+- **Signed (`IntRange`, `IntMin`, `IntMax`, `Int*`)**:
+  - Single-sign intervals (`lo >= 0` or `hi <= 0`) map `rank = 0` to the endpoint closest to `0`. `IntMin[N](lo)` and `IntMax[N](hi)` provide half-bounded ranges (`[lo, MaxN]` and `[MinN, hi]`).
   - Zero-crossing intervals (`lo < 0 < hi`) use **zigzag ordering**: `0 -> 0`, `1 -> +1`, `2 -> -1`, `3 -> +2`, `4 -> -2`, ..., followed by the longer tail monotonically.
   - Because same-sign neighbors have stride 2 in zigzag space, `tape.Shrink` pairs parity-matched exponential probes, stride-2 binary search, and zigzag zero-crossing pair probes so signed thresholds converge reliably.
 
@@ -60,9 +60,11 @@ Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `
 
 | Generator | Output & Guarantees | All-Zero Minimal Value |
 | --- | --- | --- |
+| `RuneFrom(runes, tables...)` | Valid Unicode scalar values from explicit rune slices and/or `*unicode.RangeTable`s (single choice; `runes[0]` sits at rank `0` when provided, remaining intervals deduplicated and surrogate-filtered) | `runes[0]` or smallest scalar in `tables` |
 | `String`, `StringN`, `StringAlphaNum`, `StringUTF8` | Valid ASCII / UTF-8 strings over `[minLen, maxLen]` | `""` or `'a'` × `minLen` |
+| `StringOf(runeGen, minRunes, maxRunes)` | Valid UTF-8 string built from `runeGen` over `[minRunes, maxRunes]` | `""` or minimal `runeGen` × `minRunes` |
 | `StringUTF8Edge(minRunes, maxRunes)` | Valid UTF-8 biased toward parser/codec breakers: NUL, `\r`, `\n`, `\t`, quotes, `\`, `<>&/`, NBSP, combining accent (`\u0301`), ZWSP/ZWJ, `U+2028`/`U+2029`, RTL override (`\u202E`), BOM (`\uFEFF`), `\uFFFD`, CJK, 4-byte emoji (`🚀`), `utf8.MaxRune` | `""` or `'a'` × `minRunes` |
-| `StringRegex(pattern)` | `internal/regexgen` compiles `regexp/syntax` AST into valid Unicode scalar intervals and verifies every emission with `\A(?:...)\z` | Lexicographically smallest match |
+| `StringRegex(pattern)`, `BytesRegex(pattern)` | `internal/regexgen` compiles `regexp/syntax` AST into valid Unicode scalar intervals and verifies every emission with `\A(?:...)\z` (`BytesRegex` returns `[]byte`) | Lexicographically smallest match |
 | `Time(min, max)` | Second + bounded nanosecond encoding strictly inside `[min, max]` (handles sub-second, pre-epoch, zero, and far-future bounds) | `min` (or epoch when spanning epoch) |
 | `Duration(min, max)` | `int64` nanosecond range via `IntRange` | `0` (when `0` in range) or closest bound |
 | `UUIDv4()`, `UUIDv7()` | RFC 9562 valid `uuid.UUID` | Minimal valid v4/v7 UUID |
@@ -71,6 +73,13 @@ Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `
 | `AddrPort()` | Valid IPv4/IPv6 `netip.AddrPort` with edge-biased ports (`{0, 80, 443, 8080, 65535}`) | `0.0.0.0:0` |
 | `URL()` | Valid `http`/`https` URLs passing `net/url.Parse` round-trip | `http://a.com` |
 | `JSONValue(maxDepth)` | Valid deterministic RFC 8259 JSON bytes via `encoding/json/v2` (sorted object keys, capped at Go's nesting limit) | `null` |
+
+### 1.5 Collections & Permutations (`gen/collections.go`)
+
+- **`SliceOf`, `SortedSliceOf`**: Variable-length slices over `[minLen, maxLen]` framed with `SpanElement` for `ddmin` and structural shrinking.
+- **`UniqueSliceOf`, `UniqueSliceBy(elem, minLen, maxLen, keyFn)`**: Slices whose elements are unique by value or derived key `keyFn(e)` (with bounded retry per element and `Assume` discard if uniqueness cannot be satisfied).
+- **`Permutation(xs)`**: Uniform Fisher-Yates permutation of a copy of `xs` (never mutates the input slice; all-zero choices yield the identity order `xs`, so shrinking naturally collapses swaps back toward the original order).
+- **`MapOf`, `MapOfValues(valGen, minLen, maxLen, keyFn)`**: Maps drawn either from `(keyGen, valGen)` pairs or from values keyed by `keyFn(v)` via `UniqueSliceBy`.
 
 ---
 

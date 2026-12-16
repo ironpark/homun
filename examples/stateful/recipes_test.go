@@ -453,12 +453,12 @@ func (s *walKVStore) WriteDurable(key string, val int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mem[key] = val
-	rec := walRecord{key: key, val: val}
+	s.volatileWAL = append(s.volatileWAL, walRecord{key: key, val: val})
 	if s.syncOnDurableWrite {
-		s.durableWAL = append(s.durableWAL, rec)
-	} else {
-		// Bug: forgets to fsync a write that was advertised as durable.
-		s.volatileWAL = append(s.volatileWAL, rec)
+		// Real WAL durability flushes all pending records up to this commit LSN so
+		// earlier buffered records are never replayed out of order after a later Fsync.
+		s.durableWAL = append(s.durableWAL, s.volatileWAL...)
+		s.volatileWAL = nil
 	}
 }
 
@@ -469,11 +469,10 @@ func (s *walKVStore) WriteInFlight(key string, val int, persisted bool) {
 		return
 	}
 	s.mem[key] = val
-	rec := walRecord{key: key, val: val}
+	s.volatileWAL = append(s.volatileWAL, walRecord{key: key, val: val})
 	if s.syncOnDurableWrite {
-		s.durableWAL = append(s.durableWAL, rec)
-	} else {
-		s.volatileWAL = append(s.volatileWAL, rec)
+		s.durableWAL = append(s.durableWAL, s.volatileWAL...)
+		s.volatileWAL = nil
 	}
 }
 
@@ -573,7 +572,7 @@ func (a inFlightWriteAction) Invoke(sut *walKVStore) stateful.Observation[walMod
 	// Ambiguous RPC timeout: the write may have committed to durable WAL or been dropped.
 	return stateful.ObserveIndeterminate("in-flight timeout", func(m *walModel) error {
 		m.mem[a.key] = a.val
-		m.durable[a.key] = a.val
+		m.durable = maps.Clone(m.mem)
 		return nil
 	})
 }
@@ -626,7 +625,7 @@ func TestRecipeCrashRecoveryFsyncedPasses(t *testing.T) {
 					},
 					func(m *walModel, a walWriteArgs, _ struct{}) error {
 						m.mem[a.Key] = a.Val
-						m.durable[a.Key] = a.Val
+						m.durable = maps.Clone(m.mem)
 						return nil
 					},
 				),
@@ -666,7 +665,7 @@ func TestRecipeCrashRecoveryFsyncedPasses(t *testing.T) {
 		FinalSnapshot:    walCrashFinalSnapshot,
 	}
 
-	stateful.RunParallel(t, cfg, homun.WithChecks(25), homun.WithSeed(19))
+	stateful.RunParallel(t, cfg, homun.WithChecks(100), homun.WithSeed(19))
 }
 
 func TestRecipeCrashRecoveryCatchesUnfsyncedWrite(t *testing.T) {
@@ -688,7 +687,7 @@ func TestRecipeCrashRecoveryCatchesUnfsyncedWrite(t *testing.T) {
 					},
 					func(m *walModel, a walWriteArgs, _ struct{}) error {
 						m.mem[a.Key] = a.Val
-						m.durable[a.Key] = a.Val
+						m.durable = maps.Clone(m.mem)
 						return nil
 					},
 				),

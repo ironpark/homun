@@ -45,7 +45,7 @@ Because Go does not allow type-parameterized methods on interfaces and requires 
 
 ```text
 github.com/ironpark/homun (root module — Go stdlib only)
-├── homun.go, gen.go, t.go, corpus.go, diff.go # Check, Run, Fuzz, Replay, CheckDiff, Gen[T], *homun.T, corpus/cache
+├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # Check, Run, Fuzz, Replay, CheckDiff, SyncTest, Gen[T], *homun.T, corpus/cache
 ├── gen/                                 # Zero-reflection standard generators
 ├── stateful/                            # Sequential Run, Call/Step Rules, Bundle[T], concurrent RunParallel
 └── internal/
@@ -111,6 +111,8 @@ When `discards == 0`, check-mode RNG and `size` progression are bit-for-bit unaf
 
 Each property evaluation runs in a fresh `*homun.T` on the caller's goroutine with sentinel panic isolation (`FailNowSignal`, `SkipNowSignal`, `DiscardSignal`, `OverrunSignal`):
 
+- **Iteration-scoped `t.Context()` and `t.Output()`**: `t.Context()` returns a `context.Context` cancelled right before per-iteration cleanups run (derived from the parent `*testing.T.Context()` when available); `t.Output()` returns an `io.Writer` forwarding writes to `t.Log` (usable with `slog.NewTextHandler(t.Output(), nil)`).
+- **Virtual-time bubbles (`homun.SyncTest(t, fn)`)**: Wraps Go 1.27 `testing/synctest.Test` inside a property iteration (requires a real `*testing.T` via `Check`/`Fuzz`/`Replay`). Cancels a bubble-scoped `t.Context()` and drains bubble-registered `t.Cleanup` hooks before bubble exit, propagates `Assume` discards and assertion failures cleanly for full Choice-Tape shrinking, and captures bubble deadlocks with `FailureID("homun:synctest:deadlock")`.
 - Registered `t.Cleanup` hooks run in LIFO order after every iteration.
 - Cleanup panics always promote to `OutcomeFail`; non-panic cleanup assertions are ignored after `OutcomeDiscard`/`OutcomeOverrun` so mock expectations in `Cleanup` do not create false failures on discarded inputs.
 - Previously recorded `t.Error` assertions take precedence over subsequent `OverrunSignal` (tape EOF), preventing schema extensions after an existing regression from masking or pruning the failure.
@@ -181,7 +183,7 @@ During **non-fuzzing** `go test` seed execution (outside active `-fuzz` workers 
 1. After shrinking a failing seed (`sRes.Status != tape.ShrinkFlaky`), `homun.Fuzz` runs a **strict `ModeReplay` pre-save verification** against `sRes.Best` checking `OutcomeFail`, exact choice count + `SchemaHash` (`ValidateReplay`), and matching `FailureSig` (unless `WithShrinkAny`).
 2. Only verified tapes are encoded as `v1:` and written to `testdata/homun/` via `saveCorpusEntry`; if strict replay diverges (for example, a property that branches on `t.Replaying()`), saving is skipped cleanly with a log note without masking the failure.
 3. Active `-fuzz` workers never shrink or write corpus files.
-4. **Cross-mode sharing via `WithPropID`**: Passing the same `homun.WithPropID("...")` to both `homun.Fuzz` and `homun.Check` lets `homun.Check` automatically load and replay `.replay` regressions saved from `homun.Fuzz`.
+4. **Cross-mode sharing via `WithPropID`**: Committed `testdata/homun/` `.replay` entries are automatically replayed by `homun.Check` (while `homun.Fuzz` natively replays `testdata/fuzz/<FuzzName>/`). Passing the same `homun.WithPropID("...")` to both `homun.Fuzz` and `homun.Check` lets `homun.Check` automatically load and replay `.replay` regressions saved from `homun.Fuzz`.
 
 ### Environment Variable Reference
 

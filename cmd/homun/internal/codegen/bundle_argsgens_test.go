@@ -1158,3 +1158,277 @@ type UncompGeneric[K any] interface {
 		t.Fatalf("expected BundleIDs in generated code:\n%s", code)
 	}
 }
+
+func TestStatefulReviewRegressions(t *testing.T) {
+	t.Run("pointer_bundle_handle_preserves_identity", func(t *testing.T) {
+		dir := setupTempFixtureModule(t, map[string]string{
+			"ptrstore.go": `package ptrstore
+
+import "sync"
+
+type PtrStore interface {
+	Create(v int) (*int, error)
+	Live(id *int) (bool, error)
+}
+
+type MemPtrStore struct {
+	mu   sync.Mutex
+	live map[*int]int
+}
+
+func NewMemPtrStore() *MemPtrStore {
+	return &MemPtrStore{live: make(map[*int]int)}
+}
+
+func (s *MemPtrStore) Create(v int) (*int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := new(int)
+	*p = v
+	s.live[p] = v
+	return p, nil
+}
+
+func (s *MemPtrStore) Live(id *int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.live[id]
+	return ok, nil
+}
+`,
+			"ptrstore_test.go": `package ptrstore
+
+import (
+	"fmt"
+	"maps"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/stateful"
+)
+
+type ptrModel struct {
+	ids  stateful.Bundle[*int]
+	live map[*int]bool
+}
+
+type ptrSpec struct{}
+
+func (ptrSpec) InitSUT() PtrStore { return NewMemPtrStore() }
+func (ptrSpec) InitModel() ptrModel {
+	return ptrModel{live: make(map[*int]bool)}
+}
+func (ptrSpec) BundleIDs(m ptrModel) stateful.Bundle[*int] { return m.ids }
+
+func (ptrSpec) ModelCreate(m *ptrModel, args PtrStoreCreateArgs, gotRes0 *int, gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	m.ids.Add(gotRes0)
+	m.live[gotRes0] = true
+	return nil
+}
+
+func (ptrSpec) ModelLive(m *ptrModel, args PtrStoreLiveArgs, gotRes0 bool, gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	want := m.live[args.Id]
+	if gotRes0 != want {
+		return fmt.Errorf("Live(%p) = %v, want %v (live handle was rejected)", args.Id, gotRes0, want)
+	}
+	return nil
+}
+
+func TestPtrBundleIdentitySequentialAndParallel(t *testing.T) {
+	suite := NewPtrStoreSuite(ptrSpec{}).MaxSteps(20).WeightCreate(2).WeightLive(3)
+	stateful.Run(t, suite.Config(), homun.WithChecks(30), homun.WithSeed(1), homun.WithNoCache())
+
+	pCfg := suite.ParallelConfig(func(m ptrModel) ptrModel {
+		return ptrModel{ids: m.ids.Clone(), live: maps.Clone(m.live)}
+	})
+	pCfg.Workers = 2
+	pCfg.MaxPrefixSteps = 2
+	pCfg.MaxParallelSteps = 3
+	pCfg.ParallelRetries = 4
+	pCfg.EqualModel = func(a, b ptrModel) bool {
+		return a.ids.Equal(b.ids) && maps.Equal(a.live, b.live)
+	}
+	stateful.RunParallel(t, pCfg, homun.WithChecks(15), homun.WithSeed(2), homun.WithNoCache())
+}
+`,
+		})
+
+		_, src, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Stateful: []string{"PtrStore"},
+			Bundles:  []string{"IDs:Live.id"},
+			Out:      "ptrstore_homun_test.go",
+		})
+		if err != nil {
+			t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
+		}
+		runGo(t, dir, "test", "-count=1", "-race", "./...")
+	})
+
+	t.Run("nested_generic_instantiation_rejects_float_and_any", func(t *testing.T) {
+		dir := setupTempFixtureModule(t, map[string]string{
+			"nested.go": `package nested
+
+type Box[T comparable] struct {
+	V T
+}
+
+type FloatNested interface {
+	Use(id Box[Box[float64]]) error
+}
+
+type AnyNested interface {
+	Use(id Box[Box[any]]) error
+}
+`,
+		})
+		_, _, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Types:    []string{"Box"},
+			Stateful: []string{"FloatNested"},
+			Bundles:  []string{"IDs:Use.id"},
+			Out:      "out_homun_test.go",
+		})
+		if err == nil || !strings.Contains(err.Error(), "float type") {
+			t.Fatalf("expected Box[Box[float64]] rejection mentioning float type, got %v", err)
+		}
+
+		_, _, err = codegen.Run(codegen.Options{
+			Dir:      dir,
+			Types:    []string{"Box"},
+			Stateful: []string{"AnyNested"},
+			Bundles:  []string{"IDs:Use.id"},
+			Out:      "out_homun_test.go",
+		})
+		if err == nil || !strings.Contains(err.Error(), "interface type") {
+			t.Fatalf("expected Box[Box[any]] rejection mentioning interface type, got %v", err)
+		}
+	})
+
+	t.Run("generic_bundle_runtime_rejects_chan", func(t *testing.T) {
+		dir := setupTempFixtureModule(t, map[string]string{
+			"chanrepo.go": `package chanrepo
+
+type Repo[K comparable] interface {
+	Put(k K) error
+	Get(k K) bool
+}
+`,
+			"chanrepo_test.go": `package chanrepo
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/stateful"
+)
+
+type chanSpec[K comparable] struct{}
+
+func (chanSpec[K]) InitSUT() Repo[K] { return nil }
+func (chanSpec[K]) InitModel() stateful.Bundle[K] { return stateful.Bundle[K]{} }
+func (chanSpec[K]) BundleKeys(m stateful.Bundle[K]) stateful.Bundle[K] { return m }
+func (chanSpec[K]) ModelPut(*stateful.Bundle[K], RepoPutArgs[K], error) error { return nil }
+func (chanSpec[K]) ModelGet(*stateful.Bundle[K], RepoGetArgs[K], bool) error  { return nil }
+
+func TestGenericBundleRejectsChan(t *testing.T) {
+	chGen := homun.Custom(func(*homun.Source) chan int { return make(chan int) })
+	s := NewRepoSuite[chan int](chanSpec[chan int]{}, chGen).NoCloneK()
+	err := s.Validate()
+	if err == nil || !strings.Contains(err.Error(), "not safe for value equality") {
+		t.Fatalf("expected chan int bundle rejection in Validate(), got %v", err)
+	}
+}
+`,
+		})
+		_, src, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Stateful: []string{"Repo"},
+			Bundles:  []string{"Keys:Get.k"},
+			Out:      "chanrepo_homun_test.go",
+		})
+		if err != nil {
+			t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
+		}
+		runGo(t, dir, "test", "-count=1", "./...")
+	})
+
+	t.Run("ambiguous_unnamed_and_explicit_arg0_rejected", func(t *testing.T) {
+		dir := setupTempFixtureModule(t, map[string]string{
+			"ambig.go": `package ambig
+
+type Svc interface {
+	Set(_ string, arg0 int) error
+}
+`,
+		})
+		_, _, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Stateful: []string{"Svc"},
+			Bundles:  []string{"IDs:Set.arg0"},
+			Out:      "out_homun_test.go",
+		})
+		if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguity error for Set(_ string, arg0 int) -bundle=IDs:Set.arg0, got %v", err)
+		}
+	})
+
+	t.Run("param_named_gen_preserves_args_compat_and_escapes_argsgens", func(t *testing.T) {
+		dir := setupTempFixtureModule(t, map[string]string{
+			"genparam.go": `package genparam
+
+type GenStore interface {
+	Set(gen int) error
+}
+
+type memGenStore struct{ last int }
+
+func (s *memGenStore) Set(g int) error { s.last = g; return nil }
+`,
+			"genparam_test.go": `package genparam
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+type genSpec struct{}
+
+func (genSpec) InitSUT() GenStore { return &memGenStore{} }
+func (genSpec) InitModel() int    { return 0 }
+func (genSpec) ModelSet(m *int, args GenStoreSetArgs, gotErr error) error {
+	*m = args.Gen
+	return gotErr
+}
+
+func TestParamNamedGenCompilesAndRuns(t *testing.T) {
+	suite := NewGenStoreSuite(genSpec{}).WithSetArgs(func(int) homun.Gen[GenStoreSetArgs] {
+		g := DefaultGenStoreSetArgsGens()
+		g.Gen2 = gen.IntRange(1, 5)
+		return g.Gen()
+	})
+	stateful.Run(t, suite.Config(), homun.WithChecks(10), homun.WithNoCache())
+}
+`,
+		})
+		_, src, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Stateful: []string{"GenStore"},
+			Out:      "genparam_homun_test.go",
+		})
+		if err != nil {
+			t.Fatalf("expected Set(gen int) to generate cleanly, got: %v\n%s", err, string(src))
+		}
+		runGo(t, dir, "test", "-count=1", "./...")
+	})
+}

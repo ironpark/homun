@@ -9,20 +9,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Call/Step Stateful Rule API (`stateful`)**:
   - `stateful.Rule`, `stateful.StaticRule`, and `stateful.BundleRule` with optional `RuleOpts[M, A]` / `BundleRuleOpts[M, T, A]` (`Pre`, `Format`, `CloneArgs`), enabling zero-explicit-type-parameter rule definitions on the common path, double-clone `CloneArgs` isolation (at draw/rebind and immediately pre-call), immediate observation description capture, `gen.Const(struct{}{})` 0-arg formatting, and `BundleRule` empty-bundle sentinel handling.
-  - Shared depth-bounded value formatter (`internal/valfmt`) for clean action/observation formatting across `Rule`, `StaticRule`, and `BundleRule`.
+  - Shared cycle- and depth-bounded (`maxDepth = 8`, `maxCollectionElems = 64`), address-free, panic-recovering value formatter (`internal/valfmt`) shared by root `homun` (`formatDrawnValue`) and `stateful` Call/Step rules (`Rule`, `StaticRule`, `BundleRule`).
+- **Iteration Context, Output & `testing/synctest` Helper (`homun`)**:
+  - `(*homun.T).Context() context.Context` (iteration-scoped cancellation before cleanups, derived from parent `testing.T.Context()` when available) and `(*homun.T).Output() io.Writer` (forwards writes to `t.Log`, compatible with `slog`).
+  - `homun.SyncTest(t *homun.T, fn func(t *homun.T))` wrapping Go 1.27 `testing/synctest.Test` with bubble-scoped `t.Context()` / `t.Cleanup` draining, full Choice-Tape shrinking on assertion failures and bubble deadlocks (`homun:synctest:deadlock`), and `Assume` discard support.
+- **Additional Standard Generators (`homun/gen`)**:
+  - `gen.Permutation`, `gen.UniqueSliceBy`, `gen.MapOfValues` (`gen/collections.go`).
+  - `gen.StringOf`, `gen.RuneFrom` (explicit runes + `*unicode.RangeTable`s), `gen.BytesRegex` (`gen/strings.go`).
+  - `gen.IntMin`, `gen.IntMax`, `gen.UintMin`, `gen.UintMax`, `gen.Uintptr` (`gen/numbers.go`).
 - **Stateful Concurrency, Fault Injection & Crash-Recovery Recipes**:
   - Added runnable `-race`-clean recipes in `examples/stateful/recipes_test.go` covering cooperative `runtime.Gosched()` yield gaps, per-action fault enums (`0 = FaultNone`) with shortlex fault shrinking and partial-write modeling, and quiescent crash-recovery via `FinalSnapshot` (cloning `finalM` before `onModelCrash(&m)` to preserve linearizer DFS branches).
 - **`homun gen` Per-Method `ArgsGens` & Strict `-bundle` Flag (`cmd/homun`)**:
-  - Unconditional `<Iface><Method>ArgsGens`, `Default<Iface><Method>ArgsGens(...)`, and `.Gen()` generation for stateful methods with non-context parameters (zero schema drift), enabling single-field overrides and mixed `Bundle.GenOr` customization inside `With<Method>Args`.
-  - Explicit strict `-bundle=Pool:Method.param` flag (repeatable or `;`-separated for multiple pools) emitting compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` methods on `<Iface>Model`, all-or-nothing empty-pool sentinels for multi-parameter methods, safe value-comparable ID validation (rejecting interfaces, floats, complex numbers, slices, maps, and funcs statically and at `Validate()` runtime for generics), and `With<Method>Args` conflict checks in `Validate()`.
+  - Unconditional `<Iface><Method>ArgsGens`, `Default<Iface><Method>ArgsGens(...)`, and `.Gen()` generation for stateful methods with non-context parameters (zero schema drift; parameters named `gen` escape only the `ArgsGens` field to `Gen2` while preserving `Args.Gen`), enabling single-field overrides and mixed `Bundle.GenOr` customization inside `With<Method>Args`.
+  - Explicit strict `-bundle=Pool:Method.param` flag (repeatable or `;`-separated for multiple pools) emitting compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` methods on `<Iface>Model`, all-or-nothing empty-pool sentinels for multi-parameter methods, pointer handle `==` identity preservation, safe value-comparable ID validation (rejecting interfaces, floats, complex numbers, channels, slices, maps, funcs, and nested generic instantiations such as `Box[Box[float64]]` statically and at `Validate()` runtime for generics), positional `argN` ambiguity detection, and `With<Method>Args` conflict checks in `Validate()`.
   - Added `SessionStore` `-bundle` & `ArgsGens` example under `examples/codegen/` with `make codegen-check` coverage.
 - **Minimal Differential Testing (`homun`)**:
   - `homun.DiffSpec[In, Out]`, `homun.DiffProperty`, and `homun.CheckDiff` comparing `Reference` vs `Candidate` with double-clone `Clone` isolation, directional `FailureID` tagging (`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, `diff:err_mismatch`), and `diff:ok` / `diff:both_err` classification labels.
 - **`homun.Fuzz` Regression Corpus Saving (`HOMUN_SAVE_CORPUS=1`)**:
-  - Non-fuzzing `go test` runs of `homun.Fuzz` now support `HOMUN_SAVE_CORPUS=1` (outside `CI=true`, never during active `-fuzz` workers), validating shrunk tapes via strict `ModeReplay` pre-save verification before persisting `v1:` `.replay` files to `testdata/homun/` (and sharing corpora with `homun.Check` via matching `WithPropID`).
+  - Non-fuzzing `go test` runs of `homun.Fuzz` now support `HOMUN_SAVE_CORPUS=1` (outside `CI=true`, never during active `-fuzz` runs), validating shrunk tapes via strict `ModeReplay` pre-save verification before persisting `v1:` `.replay` files to `testdata/homun/` (and sharing corpora with `homun.Check` via matching `WithPropID`).
 
 ### Changed
 - **Automatic Stateful Execution Labels in `HOMUN_STATS=1`**: `stateful.Property` and `stateful.ParallelProperty` now emit `[INFO]` execution labels on every passing run — `action:<name>` for each executed action spec, `stateful:empty_plan` when 0 steps were planned, and `stateful:all_pre_skipped` when all planned steps were skipped by `Pre` — visible under `HOMUN_STATS=1` / `WithStats()` and `Result.LabelCounts`.
+
+### Fixed
+- **Active `-fuzz` regex detection**: `homun.Fuzz` now treats any non-empty `-test.fuzz` value (including `-fuzz=false`, which is a valid regex matching e.g. `FuzzCheckfalse`) as active fuzzing, ensuring shrinking and `HOMUN_SAVE_CORPUS=1` writes are never triggered during active fuzzing.
+- **Stateful `Rule` pre-call `CloneArgs` panic attribution**: panics thrown by `RuleOpts.CloneArgs` immediately before `Call` are now attributed to `stateful:model_panic:*` rather than SUT panics across both `stateful.Run` and `stateful.RunParallel`.
 
 ## [0.4.0] - 2026-12-16
 

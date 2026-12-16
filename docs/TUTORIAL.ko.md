@@ -227,7 +227,7 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 # testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay 에 저장 (CI=true에서는 자동 비활성)
 ```
 
-커밋된 `.replay` 파일은 매 테스트 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다. 한 테스트 함수에 `homun.Check`가 여러 개라면 `homun.WithPropID("my_prop")`로 안정적인 ID를 부여하세요. CLI로 코퍼스를 조회하거나 손상·중복·스키마 만료(stale) 항목을 안전하게 정리할 수 있습니다.
+커밋된 `.replay` 파일은 `homun.Check` 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다(`homun.Fuzz`는 `testdata/fuzz/<FuzzName>/`을 재실행하며, 동일한 `homun.WithPropID`를 지정하면 저장한 `.replay` 회귀 항목을 `homun.Check`와 공유합니다). 한 테스트 함수에 `homun.Check`가 여러 개라면 `homun.WithPropID("my_prop")`로 안정적인 ID를 부여하세요. CLI로 코퍼스를 조회하거나 손상·중복·스키마 만료(stale) 항목을 안전하게 정리할 수 있습니다.
 
 ```bash
 homun replay <token-or-file>                                  # 메타데이터 및 디코딩된 선택 값 조회
@@ -355,7 +355,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 - **병렬 최종 상태 검증은 `FinalSnapshot`을 우선 사용하세요**: SUT를 정지 시점에 1회만 읽고 DFS는 순수 메모리 클로저로 수행합니다.
 - **불확정/타임아웃 연산 (`stateful.ObserveIndeterminate`)**: 병렬 RPC가 타임아웃되어 서버 반영 여부가 불확실할 때 `stateful.ObserveIndeterminate("timeout", step)`을 반환하면 검사기가 반영/미반영 경로를 모두 탐색합니다.
 - **HTML 타임라인 시각화**: `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/tmp/out`)으로 실행하면 최종 축소 실패에 대해 독립 HTML 스윔레인 리포트를 1회 저장합니다.
-- **가상 시간 TTL 테스트 (`UseSyncTest: true`)**: 액션 안의 `time.Sleep(2 * time.Hour)`도 `synctest` 버블 안에서 마이크로초 만에 완료됩니다. (`CloseSUT`가 백그라운드 고루틴을 종료·join하고 반환해야 합니다.)
+- **가상 시간 TTL 테스트 (`UseSyncTest: true` 또는 `homun.SyncTest(t, fn)`)**: 액션 안의 `time.Sleep(2 * time.Hour)`도 `synctest` 버블 안에서 마이크로초 만에 완료됩니다. 상태 기반 테스트가 아닌 일반 속성에서 가상 시간이나 버블 범위의 `t.Context()`/`t.Cleanup`이 필요하면 `homun.SyncTest(t, func(t *homun.T) { ... })`로 감싸세요(실패와 버블 데드락 모두 정상 축소됩니다). (`CloseSUT`가 백그라운드 고루틴을 종료·join하고 반환해야 합니다.)
 - **동시성·장애 주입·크래시 복구 레시피**: 협력적 `runtime.Gosched()` yield gap, 액션별 장애 enum(`0 = FaultNone`으로 불필요한 장애 자동 축소), `FinalSnapshot` 기반 크래시 복구(`onModelCrash(&m)` 호출 전 반드시 `finalM` 복제) 예제는 [`examples/stateful/recipes_test.go`](../examples/stateful/recipes_test.go)와 [`docs/STATEFUL.md`](STATEFUL.md)를 참고하세요.
 
 ---

@@ -83,6 +83,21 @@ func FuzzCorpusSaveSubprocess(f *testing.F) {
 	}
 }
 
+// FuzzCheckfalse is a subprocess target used to verify that `-fuzz=false` (a valid Go fuzz
+// regex matching this target's name) is treated as active fuzzing, never shrinking or saving.
+func FuzzCheckfalse(f *testing.F) {
+	if os.Getenv("HOMUN_FUZZ_CORPUS_SUBPROC") != "fuzz_regex_false" {
+		homun.Fuzz(f, sharedDecodeFixedProp)
+		return
+	}
+	corpusDir := os.Getenv("HOMUN_FUZZ_CORPUS_DIR")
+	f.Add([]byte{80})
+	homun.Fuzz(f, sharedDecodeBuggyProp,
+		homun.WithPropID("shared_decode_false"),
+		homun.WithCorpusDir(corpusDir),
+	)
+}
+
 func TestFuzzCorpusSaveAndCheckReplay(t *testing.T) {
 	if os.Getenv("HOMUN_FUZZ_CORPUS_SUBPROC") != "" {
 		return
@@ -271,5 +286,35 @@ func TestFuzzCorpusSaveAndCheckReplay(t *testing.T) {
 	}
 	if got := listReplays(activeFuzzCorpusDir); len(got) != 0 {
 		t.Fatalf("active fuzzing must NEVER save homun corpus entries, got %v:\n%s", got, string(outActive))
+	}
+
+	// 8. Regression (Astra M5): `-test.fuzz=false` is a valid regex matching FuzzCheckfalse
+	//    and MUST still be treated as active fuzzing (no shrinking, no corpus saving).
+	falseFuzzCorpusDir := t.TempDir()
+	falseFuzzWorkDir := t.TempDir()
+	cmdFalseFuzz := exec.Command(os.Args[0],
+		"-test.run=^$",
+		"-test.fuzz=false",
+		"-test.parallel=1",
+		"-test.fuzztime=1x",
+		"-test.fuzzcachedir="+t.TempDir(),
+		"-test.v",
+	)
+	cmdFalseFuzz.Dir = falseFuzzWorkDir
+	cmdFalseFuzz.Env = sanitizedSubprocessEnv(
+		"HOMUN_FUZZ_CORPUS_SUBPROC=fuzz_regex_false",
+		"HOMUN_FUZZ_CORPUS_DIR="+falseFuzzCorpusDir,
+		"HOMUN_SAVE_CORPUS=1",
+		"CI=false",
+	)
+	outFalseFuzz, errFalseFuzz := cmdFalseFuzz.CombinedOutput()
+	if errFalseFuzz == nil {
+		t.Fatalf("expected active -fuzz=false run to fail on failing seed")
+	}
+	if !strings.Contains(string(outFalseFuzz), "fuzz decode bug at 80") {
+		t.Fatalf("expected -fuzz=false to report unshrunk seed failure (80), got:\n%s", string(outFalseFuzz))
+	}
+	if got := listReplays(falseFuzzCorpusDir); len(got) != 0 {
+		t.Fatalf("-fuzz=false active fuzzing must NEVER save corpus entries, got %v:\n%s", got, string(outFalseFuzz))
 	}
 }

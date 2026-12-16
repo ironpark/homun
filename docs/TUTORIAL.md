@@ -227,7 +227,7 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 # Saves to testdata/homun/<TestMyProp>_<hash>/<tapeHash>.replay (disabled automatically when CI=true)
 ```
 
-Committed `.replay` files are always replayed **before** random exploration. When a test has multiple `homun.Check` calls, give each a stable ID via `homun.WithPropID("my_prop")` so inserting a new `Check` never shifts corpus identities. Inspect or clean up corrupt, duplicate, or schema-stale entries with the CLI:
+Committed `.replay` files are always replayed **before** random exploration by `homun.Check` (while `homun.Fuzz` natively replays `testdata/fuzz/<FuzzName>/` and shares saved `.replay` regressions with `homun.Check` when both pass the same `homun.WithPropID`). When a test has multiple `homun.Check` calls, give each a stable ID via `homun.WithPropID("my_prop")` so inserting a new `Check` never shifts corpus identities. Inspect or clean up corrupt, duplicate, or schema-stale entries with the CLI:
 
 ```bash
 homun replay <token-or-file>                                  # Inspect metadata & decoded choices
@@ -355,7 +355,7 @@ Key tips for `RunParallel`:
 - **Prefer `FinalSnapshot` over `CheckInvariant`** for parallel final-state verification: it captures the quiescent SUT state once and runs the backtracking check purely in memory.
 - **Ambiguous timeouts (`stateful.ObserveIndeterminate`)**: If a concurrent RPC times out and may or may not have taken effect on the server, return `stateful.ObserveIndeterminate("timeout", step)` so the checker explores both outcomes.
 - **Visual HTML timeline**: Run with `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/tmp/out`) to save a single self-contained HTML swimlane report for the final shrunk counterexample.
-- **Virtual-time TTLs with `UseSyncTest: true`**: a `time.Sleep(2 * time.Hour)` inside an action finishes in microseconds inside a Go 1.27 `synctest` bubble! (Remember `CloseSUT` must stop/join any background goroutines before returning.)
+- **Virtual-time TTLs with `UseSyncTest: true` (or `homun.SyncTest(t, fn)`)**: a `time.Sleep(2 * time.Hour)` inside an action finishes in microseconds inside a Go 1.27 `synctest` bubble! For standalone non-stateful properties that need virtual time or bubble-scoped `t.Context()` / `t.Cleanup`, wrap the body in `homun.SyncTest(t, func(t *homun.T) { ... })` (failures and bubble deadlocks shrink normally). Remember `CloseSUT` must stop/join any background goroutines before returning.
 - **Concurrency, fault-injection & crash-recovery recipes**: See [`examples/stateful/recipes_test.go`](../examples/stateful/recipes_test.go) (and [`docs/STATEFUL.md`](STATEFUL.md)) for cooperative `runtime.Gosched()` yield gaps, per-action fault enums (`0 = FaultNone` for clean shortlex shrinking), and quiescent crash-recovery via `FinalSnapshot` (cloning `finalM` before `onModelCrash(&m)` so DFS branches are never mutated in place).
 
 ---

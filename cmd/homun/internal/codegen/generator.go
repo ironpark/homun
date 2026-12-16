@@ -890,8 +890,8 @@ func (g *generator) emitUnsafeBundleReflectHelper(b *bytes.Buffer) {
 	fmt.Fprintf(b, "func %s(rt %s.Type, seen map[%s.Type]bool) bool {\n", g.unsafeBundleReflectHelperName, refAlias, refAlias)
 	fmt.Fprintf(b, "\tif rt == nil || seen[rt] {\n\t\treturn false\n\t}\n")
 	fmt.Fprintf(b, "\tswitch rt.Kind() {\n")
-	fmt.Fprintf(b, "\tcase %s.Interface, %s.Float32, %s.Float64, %s.Complex64, %s.Complex128, %s.Slice, %s.Map, %s.Func:\n\t\treturn true\n",
-		refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias)
+	fmt.Fprintf(b, "\tcase %s.Interface, %s.Float32, %s.Float64, %s.Complex64, %s.Complex128, %s.Slice, %s.Map, %s.Func, %s.Chan:\n\t\treturn true\n",
+		refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias)
 	fmt.Fprintf(b, "\tcase %s.Array:\n\t\tseen[rt] = true\n\t\treturn %s(rt.Elem(), seen)\n", refAlias, g.unsafeBundleReflectHelperName)
 	fmt.Fprintf(b, "\tcase %s.Struct:\n\t\tseen[rt] = true\n\t\tfor i := range rt.NumField() {\n\t\t\tif %s(rt.Field(i).Type, seen) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n",
 		refAlias, g.unsafeBundleReflectHelperName)

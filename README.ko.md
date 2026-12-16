@@ -43,6 +43,20 @@
 | **jlink/shrinking-challenge** (13개 × 100시드) | **99.5%** (1293/1300) vs 63.7% | **11/13** vs 4/13 | **109** vs 4,529 | **0.34s** vs 10.91s | [`REPORT.md`](bench/shrinking/REPORT.md) |
 | **Hypothesis `test_shrink_quality`** (46개 × 100시드) | **100.0%** (4600/4600) vs 79.4% | **46/46** vs 34/46 | **90** vs 4,340 | **1.75s** vs 39.51s | [`REPORT-quality.md`](bench/shrinking/REPORT-quality.md) |
 
+### 기능 비교 (`homun` vs `rapid v1.3.0`)
+
+| 기능 영역 | `homun` | `rapid v1.3.0` |
+| --- | --- | --- |
+| **런타임 의존성 & Go 버전** | 루트 표준 라이브러리 전용 (`cmd/homun` 분리); Go 1.27+ | 표준 라이브러리 전용; Go 1.18+ |
+| **구조체·인터페이스 생성** | Zero-reflection `homun gen` (`*_homun_test.go`, 태그, 제네릭, 상태 스위트, `-bundle`) | 런타임 리플렉션 `rapid.Make[T]()` (구조체 전용, 인터페이스 코드젠 없음) |
+| **축소 엔진** | 2단계 Choice-Tape 축소기 (99.5% / 100.0%, 평균 90~109회) | 비트스트림 축소기 (63.7% / 79.4%, 평균 4,340~4,529회) |
+| **상태·동시성 선형화 테스트** | 순차 `stateful.Run`, Call/Step 규칙, `Bundle[T]` 동적 풀, 병렬 `RunParallel` 선형화 + HTML 타임라인 | 순차 `rapid.StateMachine` (`t.Repeat`); 내장 병렬 선형화 검사기 없음 |
+| **가상 시간 (`testing/synctest`)** | 내장 `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | 수동 작성 |
+| **반복 `Context()` / `Output()`** | 내장 `(*homun.T).Context()` & `(*homun.T).Output()` | `(*rapid.T).Context()` & `(*rapid.T).Output()` |
+| **Targeted PBT & 커버리지** | `t.Target` / `t.TargetNamed` 힐클라이밍; `t.Cover` (Wilson UCB) & `HOMUN_STATS=1` | 미내장 |
+| **차등 테스트 (Differential)** | `homun.CheckDiff` / `DiffProperty` (이중 복제 격리, 방향성 실패 ID) | 수동 작성 |
+| **퍼징·리플레이·코퍼스 CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` 공유), 엄격 `v1:` `Replay`, 로컬 캐시, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, `-rapid.seed` / `-rapid.checks` 플래그 |
+
 ---
 
 ## 요구 사항 및 설치
@@ -263,11 +277,11 @@ homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRU
 
 ## 표준 생성기 (`homun/gen`)
 
-- **기본형**: `Bool`, `Byte`, `Rune`, `ASCII`, `AlphaNumRune`
-- **정수**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
+- **기본형**: `Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
+- **정수**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
 - **실수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (십진 그리드 + 선형 + IEEE-754 지수 정렬 subnormal/광역 티어)
-- **문자열·바이트**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`
-- **컬렉션·조합자**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
+- **문자열·바이트**: `String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
+- **컬렉션·조합자**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
 - **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
@@ -281,7 +295,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 ```
 
 - **로컬 실패 캐시**: CI가 아닌 환경에서는 실패 테이프를 소스 트리 밖(`os.UserCacheDir()/homun/`)에 캐시해, 버그 수정 후 `go test`를 다시 돌리면 직전 반례부터 즉시 재검증합니다.
-- **영구 회귀 코퍼스 (opt-in)**: 로컬에서 `HOMUN_SAVE_CORPUS=1`로 실행하면 실패 테이프를 `testdata/homun/<테스트>/`에 저장합니다. git에 커밋된 `.replay` 파일은 모든 실행에서 무작위 탐색보다 먼저 자동 재실행됩니다.
+- **영구 회귀 코퍼스 (opt-in)**: 로컬에서 `HOMUN_SAVE_CORPUS=1`로 실행하면 실패 테이프를 `testdata/homun/<테스트>/`에 저장합니다. git에 커밋된 `.replay` 파일은 `homun.Check` 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다(`homun.Fuzz`는 `testdata/fuzz/<FuzzName>/`을 재실행하며, 동일한 `homun.WithPropID`를 지정하면 저장한 `.replay` 회귀 항목을 `homun.Check`와 공유합니다).
 
 ### 환경변수
 

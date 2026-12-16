@@ -18,24 +18,28 @@ type bundlePoolIR struct {
 }
 
 type paramIR struct {
-	name       string
-	fieldName  string
-	typeExpr   string
-	rawType    types.Type
-	genExpr    string
-	isError    bool
-	cloneable  bool
-	bundlePool *bundlePoolIR
+	name          string
+	rawName       string
+	isUnnamed     bool
+	fieldName     string
+	gensFieldName string
+	typeExpr      string
+	rawType       types.Type
+	genExpr       string
+	isError       bool
+	cloneable     bool
+	bundlePool    *bundlePoolIR
 }
 
 type methodIR struct {
-	name       string
-	hasCtx     bool
-	ctxParam   string
-	customArgs bool
-	params     []paramIR
-	results    []paramIR
-	boundPools []*bundlePoolIR
+	name                string
+	hasCtx              bool
+	ctxParam            string
+	customArgs          bool
+	params              []paramIR
+	results             []paramIR
+	boundPools          []*bundlePoolIR
+	ambiguousPositional map[string]int
 }
 
 func (m methodIR) hasBundles() bool {
@@ -206,26 +210,48 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			g.imports.add("context", "context")
 		}
 
+		explicitParamNames := make(map[string]bool, pTuple.Len())
+		usedParamNames := make(map[string]bool, pTuple.Len())
+		for p := startIdx; p < pTuple.Len(); p++ {
+			if rn := pTuple.At(p).Name(); rn != "" && rn != "_" {
+				explicitParamNames[rn] = true
+				usedParamNames[rn] = true
+			}
+		}
+
 		usedFieldNames := make(map[string]bool)
+		usedGensFieldNames := map[string]bool{"Gen": true} // reserve ArgsGens.Gen() method name
 		for p := startIdx; p < pTuple.Len(); p++ {
 			v := pTuple.At(p)
 			if err := g.checkVisibleFromOutPkg(v.Type(), map[types.Type]bool{}); err != nil {
 				return fmt.Errorf("homun gen: %s.%s param %d: %w", ifaceName, fn.Name(), p, err)
 			}
-			pname := v.Name()
-			if pname == "" || pname == "_" {
-				pname = fmt.Sprintf("arg%d", p-startIdx)
+			rawName := v.Name()
+			isUnnamed := rawName == "" || rawName == "_"
+			pname := rawName
+			if isUnnamed {
+				posName := fmt.Sprintf("arg%d", p-startIdx)
+				if explicitParamNames[posName] {
+					if mir.ambiguousPositional == nil {
+						mir.ambiguousPositional = make(map[string]int)
+					}
+					mir.ambiguousPositional[posName] = p - startIdx
+					pname = uniqueIdent(posName, usedParamNames)
+				} else {
+					pname = posName
+					usedParamNames[pname] = true
+				}
 			}
 			fname := uniqueIdent(exportIdent(pname), usedFieldNames)
-			if !isCustom && fname == "Gen" {
-				return fmt.Errorf("homun gen: %s.%s param %s: exported field name Gen collides with generated method (%s%sArgsGens).Gen(); rename parameter or use -custom-args=%s",
-					ifaceName, fn.Name(), pname, ifaceName, fn.Name(), fn.Name())
-			}
+			gfname := uniqueIdent(exportIdent(pname), usedGensFieldNames)
 			mir.params = append(mir.params, paramIR{
-				name:      pname,
-				fieldName: fname,
-				typeExpr:  g.typeString(v.Type()),
-				rawType:   v.Type(),
+				name:          pname,
+				rawName:       rawName,
+				isUnnamed:     isUnnamed,
+				fieldName:     fname,
+				gensFieldName: gfname,
+				typeExpr:      g.typeString(v.Type()),
+				rawType:       v.Type(),
 			})
 		}
 
@@ -245,7 +271,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 							ifaceName, fn.Name(), r, v.Type(), fn.Name())
 					}
 				}
-				if err := g.validateCloneableType(v.Type(), map[types.Type]bool{}, 0); err != nil {
+				if err := g.validateCloneableType(v.Type(), map[string]bool{}, 0); err != nil {
 					return fmt.Errorf("homun gen: %s.%s result %d: %w", ifaceName, fn.Name(), r, err)
 				}
 			}
@@ -309,6 +335,10 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			if m.hasCtx && m.ctxParam != "" && sel.param == m.ctxParam {
 				return fmt.Errorf("homun gen: -bundle pool %q: cannot bind leading context.Context parameter %s.%s.%s", poolSpec.rawName, ifaceName, m.name, sel.param)
 			}
+			if posIdx, amb := m.ambiguousPositional[sel.param]; amb {
+				return fmt.Errorf("homun gen: -bundle pool %q: parameter selector %q on %s.%s is ambiguous (parameter %d is unnamed while another parameter is explicitly named %q); give all parameters explicit names",
+					poolSpec.rawName, sel.param, ifaceName, m.name, posIdx, sel.param)
+			}
 			pi := -1
 			for idx, p := range m.params {
 				if p.name == sel.param {
@@ -342,7 +372,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			refs = append(refs, boundRef{mi: mi, pi: pi})
 		}
 
-		hasTP, err := g.validateBundleHandleType(firstType, map[types.Type]bool{})
+		hasTP, err := g.validateBundleHandleType(firstType, map[string]bool{}, 0)
 		if err != nil {
 			return fmt.Errorf("homun gen: -bundle pool %q (%s.%s.%s): %w", poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, err)
 		}
@@ -378,18 +408,20 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				// still snapshot cloneable mutable params (even when Prepare is set) so SUT mutations
 				// never corrupt Action.args or bypass WithClone<T>.
 				p.cloneable = g.isMutableType(p.rawType, map[types.Type]bool{}) &&
-					g.validateCloneableType(p.rawType, map[types.Type]bool{}, 0) == nil
+					g.validateCloneableType(p.rawType, map[string]bool{}, 0) == nil
 			} else {
 				paramPos := pi
 				if m.hasCtx {
 					paramPos++
 				}
-				if err := validateStatefulParamType(p.rawType, map[types.Type]bool{}); err != nil {
+				if err := validateStatefulParamType(p.rawType, map[string]bool{}, 0); err != nil {
 					return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
 						ifaceName, m.name, paramPos, err, m.name, m.name)
 				}
-				if g.isMutableType(p.rawType, map[types.Type]bool{}) {
-					if err := g.validateCloneableType(p.rawType, map[types.Type]bool{}, 0); err != nil {
+				// Preserve exact `==` identity (e.g. pointer handles like *int / *Session) for
+				// bundle-bound parameters instead of deep-cloning them into fresh addresses.
+				if p.bundlePool == nil && g.isMutableType(p.rawType, map[types.Type]bool{}) {
+					if err := g.validateCloneableType(p.rawType, map[string]bool{}, 0); err != nil {
 						return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
 							ifaceName, m.name, paramPos, err, m.name, m.name)
 					}
@@ -400,6 +432,22 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				if err != nil {
 					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use -custom-args=%s / -skip-methods=%s)",
 						ifaceName, m.name, p.name, err, m.name, m.name)
+				}
+			}
+		}
+		// Preserve exact `==` identity on producer results whose type matches a declared -bundle
+		// pool on this interface (so pointer handles returned by Create() stay identical in Bundle).
+		if len(bundlePools) > 0 {
+			for ri := range m.results {
+				r := &m.results[ri]
+				if r.isError || !r.cloneable {
+					continue
+				}
+				for _, pool := range bundlePools {
+					if types.Identical(types.Unalias(r.rawType), types.Unalias(pool.rawType)) {
+						r.cloneable = false
+						break
+					}
 				}
 			}
 		}
@@ -475,7 +523,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "// %s holds per-parameter generators for %s.%s.\n", argsGensType, ifaceName, m.name)
 			fmt.Fprintf(b, "type %s%s struct {\n", argsGensType, tpDecl)
 			for _, p := range m.params {
-				fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", p.fieldName, g.homunAlias, p.typeExpr)
+				fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", p.gensFieldName, g.homunAlias, p.typeExpr)
 			}
 			fmt.Fprintf(b, "}\n\n")
 
@@ -483,7 +531,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "func %s%s(%s) %s%s {\n", defaultArgsGensFn, tpDecl, strings.Join(tpGenParams, ", "), argsGensType, tpArgs)
 			fmt.Fprintf(b, "\treturn %s%s{\n", argsGensType, tpArgs)
 			for _, p := range m.params {
-				fmt.Fprintf(b, "\t\t%s: %s,\n", p.fieldName, p.genExpr)
+				fmt.Fprintf(b, "\t\t%s: %s,\n", p.gensFieldName, p.genExpr)
 			}
 			fmt.Fprintf(b, "\t}\n}\n\n")
 
@@ -492,7 +540,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, sVar, g.homunAlias, argsExpr)
 			fmt.Fprintf(b, "\t\treturn %s{\n", argsExpr)
 			for _, p := range m.params {
-				fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gRecv, p.fieldName)
+				fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gRecv, p.gensFieldName)
 			}
 			fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
 		}
@@ -870,7 +918,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 					pv := poolVars[p.bundlePool.exportedName]
 					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.Gen()),\n", p.fieldName, sVar, pv)
 				} else {
-					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gensVar, p.fieldName)
+					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gensVar, p.gensFieldName)
 				}
 			}
 			fmt.Fprintf(b, "\t\t\t\t\t}\n")
@@ -903,7 +951,12 @@ func isErrorType(t types.Type) bool {
 	return types.Identical(types.Unalias(t), types.Universe.Lookup("error").Type())
 }
 
-func (g *generator) validateBundleHandleType(t types.Type, visiting map[types.Type]bool) (bool, error) {
+const maxTypeInspectDepth = 32
+
+func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]bool, depth int) (bool, error) {
+	if depth > maxTypeInspectDepth {
+		return false, fmt.Errorf("type %s exceeds maximum nesting depth (%d)", g.typeString(t), maxTypeInspectDepth)
+	}
 	u := types.Unalias(t)
 	if tp, ok := u.(*types.TypeParam); ok {
 		if !types.Comparable(tp) {
@@ -911,10 +964,9 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[types.Ty
 		}
 		return true, nil
 	}
-	visitKey := u
-	if named, ok := u.(*types.Named); ok {
-		visitKey = named.Origin()
-	}
+	// Key cycle detection on the instantiated type string rather than named.Origin() so
+	// nested instantiations like Box[Box[float64]] still inspect their inner type arguments.
+	visitKey := types.TypeString(u, nil)
 	if visiting[visitKey] {
 		return false, nil
 	}
@@ -943,11 +995,11 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[types.Ty
 	case *types.Chan:
 		return false, fmt.Errorf("channel type %s is not supported as a -bundle handle", g.typeString(t))
 	case *types.Array:
-		return g.validateBundleHandleType(x.Elem(), visiting)
+		return g.validateBundleHandleType(x.Elem(), visiting, depth+1)
 	case *types.Struct:
 		hasTP := false
 		for f := range x.Fields() {
-			fieldHasTP, err := g.validateBundleHandleType(f.Type(), visiting)
+			fieldHasTP, err := g.validateBundleHandleType(f.Type(), visiting, depth+1)
 			if err != nil {
 				return false, fmt.Errorf("struct %s field %s: %w", g.typeString(t), f.Name(), err)
 			}
@@ -964,15 +1016,15 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[types.Ty
 	}
 }
 
-func validateStatefulParamType(t types.Type, visiting map[types.Type]bool) error {
+func validateStatefulParamType(t types.Type, visiting map[string]bool, depth int) error {
+	if depth > maxTypeInspectDepth {
+		return fmt.Errorf("type %s exceeds maximum nesting depth (%d)", t, maxTypeInspectDepth)
+	}
 	unaliased := types.Unalias(t)
 	if _, isTP := unaliased.(*types.TypeParam); isTP {
 		return nil
 	}
-	visitKey := unaliased
-	if named, ok := unaliased.(*types.Named); ok {
-		visitKey = named.Origin()
-	}
+	visitKey := types.TypeString(unaliased, nil)
 	if visiting[visitKey] {
 		return fmt.Errorf("recursive parameter type %s is not supported", t)
 	}
@@ -987,16 +1039,16 @@ func validateStatefulParamType(t types.Type, visiting map[types.Type]bool) error
 	case *types.Interface:
 		return fmt.Errorf("interface parameters (%s) are not supported", t)
 	case *types.Pointer:
-		return validateStatefulParamType(u.Elem(), visiting)
+		return validateStatefulParamType(u.Elem(), visiting, depth+1)
 	case *types.Slice:
-		return validateStatefulParamType(u.Elem(), visiting)
+		return validateStatefulParamType(u.Elem(), visiting, depth+1)
 	case *types.Array:
-		return validateStatefulParamType(u.Elem(), visiting)
+		return validateStatefulParamType(u.Elem(), visiting, depth+1)
 	case *types.Map:
-		if err := validateStatefulParamType(u.Key(), visiting); err != nil {
+		if err := validateStatefulParamType(u.Key(), visiting, depth+1); err != nil {
 			return err
 		}
-		return validateStatefulParamType(u.Elem(), visiting)
+		return validateStatefulParamType(u.Elem(), visiting, depth+1)
 	}
 	return nil
 }
@@ -1077,7 +1129,7 @@ const maxAutoCloneDepth = 8
 
 // validateCloneableType ensures a stateful param or result can be deeply snapshotted
 // without copying lock values, hitting recursive cycles, exceeding auto-clone depth, or leaving shared mutable references.
-func (g *generator) validateCloneableType(t types.Type, visiting map[types.Type]bool, depth int) error {
+func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool, depth int) error {
 	if t == nil || isWellKnownImmutable(t) {
 		return nil
 	}
@@ -1093,10 +1145,7 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[types.Type]
 	if isNoCopyType(u) {
 		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.typeString(t))
 	}
-	visitKey := u
-	if named, ok := u.(*types.Named); ok {
-		visitKey = named.Origin()
-	}
+	visitKey := types.TypeString(u, nil)
 	if visiting[visitKey] {
 		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.typeString(t))
 	}

@@ -936,6 +936,12 @@ func execPrefixStep[S any, M any](
 ) (stop bool) {
 	var obs Observation[M]
 	if pval, stack, ok := guardRecover(func() { obs = ds.act.Invoke(sut) }); ok {
+		if rmp, isRulePanic := pval.(ruleModelPanic); isRulePanic {
+			res.modelPanic = rmp.val
+			res.modelPanicWhere = rmp.where
+			res.modelPanicStack = rmp.stack
+			return true
+		}
 		res.sutPanic = pval
 		res.sutPanicDesc = ds.actDesc
 		res.sutPanicStack = stack
@@ -1171,6 +1177,16 @@ func runWorkersAndCheck[S any, M any](
 					cancelAll()
 					st.mu.Lock()
 					st.inFlight[workerID] = nil
+					if rmp, isRulePanic := pval.(ruleModelPanic); isRulePanic {
+						if st.modelPanic == nil {
+							st.modelPanic = rmp.val
+							st.modelPanicWhere = rmp.where
+							st.modelPanicStack = rmp.stack
+						}
+						st.mu.Unlock()
+						finished = true
+						return
+					}
 					st.completed[workerID] = append(st.completed[workerID], linearize.Op[M]{
 						Worker:     workerID,
 						CallSeq:    callSeq,

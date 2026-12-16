@@ -46,15 +46,30 @@ func UniqueSliceOf[E comparable](elem homun.Gen[E], minLen, maxLen int) homun.Ge
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen.UniqueSliceOf: invalid length range [%d, %d]", minLen, maxLen))
 	}
+	return UniqueSliceBy(elem, minLen, maxLen, func(v E) E { return v })
+}
+
+// UniqueSliceBy generates slices of length in [minLen, maxLen] whose elements have unique
+// keys extracted by keyFn. Unlike UniqueSliceOf, E does not need to be comparable (e.g.
+// domain structs containing slices or maps deduplicated by ID).
+func UniqueSliceBy[E any, K comparable](elem homun.Gen[E], minLen, maxLen int, keyFn func(E) K) homun.Gen[[]E] {
+	if minLen < 0 || maxLen < minLen {
+		panic(fmt.Sprintf("gen.UniqueSliceBy: invalid length range [%d, %d]", minLen, maxLen))
+	}
+	if keyFn == nil {
+		panic("gen.UniqueSliceBy: keyFn must not be nil")
+	}
+	_ = elem.Map(func(v E) E { return v }) // eagerly validate non-zero elem
 	return homun.Custom(func(s *homun.Source) []E {
 		preCap := min(minLen, maxPreallocCap)
 		out := make([]E, 0, preCap)
-		seen := make(map[E]struct{}, preCap)
+		seen := make(map[K]struct{}, preCap)
 		s.Repeat(minLen, maxLen, func(_ int) bool {
 			for range maxUniqueRetries {
 				v := s.Draw(elem)
-				if _, dup := seen[v]; !dup {
-					seen[v] = struct{}{}
+				k := keyFn(v)
+				if _, dup := seen[k]; !dup {
+					seen[k] = struct{}{}
 					out = append(out, v)
 					return true
 				}
@@ -85,6 +100,58 @@ func MapOf[K comparable, V any](keyGen homun.Gen[K], valGen homun.Gen[V], minLen
 			return false
 		})
 		return m
+	})
+}
+
+// MapOfValues generates maps with entry count in [minLen, maxLen] by drawing values from
+// valGen and keying each entry with keyFn(v).
+func MapOfValues[K comparable, V any](valGen homun.Gen[V], minLen, maxLen int, keyFn func(V) K) homun.Gen[map[K]V] {
+	if minLen < 0 || maxLen < minLen {
+		panic(fmt.Sprintf("gen.MapOfValues: invalid length range [%d, %d]", minLen, maxLen))
+	}
+	if keyFn == nil {
+		panic("gen.MapOfValues: keyFn must not be nil")
+	}
+	_ = valGen.Map(func(v V) V { return v }) // eagerly validate non-zero valGen
+	return homun.Custom(func(s *homun.Source) map[K]V {
+		m := make(map[K]V, min(minLen, maxPreallocCap))
+		s.Repeat(minLen, maxLen, func(_ int) bool {
+			for range maxUniqueRetries {
+				v := s.Draw(valGen)
+				k := keyFn(v)
+				if _, exists := m[k]; !exists {
+					m[k] = v
+					return true
+				}
+			}
+			s.Assume(false)
+			return false
+		})
+		return m
+	})
+}
+
+// Permutation generates uniform random permutations of xs using Fisher-Yates swaps on a
+// defensive copy. Choice 0 at every position performs no swap, so an all-zero tape yields
+// xs in its original order and shrinking converges toward the original slice order.
+func Permutation[S ~[]E, E any](xs S) homun.Gen[S] {
+	isNil := xs == nil
+	base := slices.Clone(xs)
+	return homun.Custom(func(s *homun.Source) S {
+		if len(base) == 0 {
+			if isNil {
+				return nil
+			}
+			return S{}
+		}
+		out := slices.Clone(base)
+		for i := 0; i < len(out)-1; i++ {
+			offset := int(s.DrawUint64(uint64(len(out) - 1 - i)))
+			if offset != 0 {
+				out[i], out[i+offset] = out[i+offset], out[i]
+			}
+		}
+		return out
 	})
 }
 

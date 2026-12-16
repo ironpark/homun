@@ -3,11 +3,37 @@ package stateful
 import (
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"strings"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/tape"
 	"github.com/ironpark/homun/internal/valfmt"
 )
+
+type ruleModelPanic struct {
+	suffix string
+	where  string
+	val    any
+	stack  string
+}
+
+func callRuleClone[A any](displayName string, cloneFn func(A) A, args A) (out A) {
+	defer func() {
+		if r := recover(); r != nil {
+			if tape.IsControlSignal(r) {
+				panic(r)
+			}
+			panic(ruleModelPanic{
+				suffix: "CloneArgs",
+				where:  fmt.Sprintf("Rule(%s).CloneArgs", displayName),
+				val:    r,
+				stack:  tape.TrimPanicStack(string(debug.Stack())),
+			})
+		}
+	}()
+	return cloneFn(args)
+}
 
 // RuleOpts configures optional precondition, string formatting, and argument isolation hooks
 // for Rule and StaticRule.
@@ -64,7 +90,7 @@ func (a ruleAction[S, M, A, R]) Pre(m M) bool {
 func (a ruleAction[S, M, A, R]) Invoke(sut S) Observation[M] {
 	callArgs := a.args
 	if a.cloneArgs != nil {
-		callArgs = a.cloneArgs(a.args)
+		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
 	}
 	res := a.call(sut, callArgs)
 	var obsDesc string
@@ -170,24 +196,35 @@ func StaticRule[S any, M any, A any, R any](
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
 
-	// Eagerly map genArgs so zero-value homun.Gen[A]{} panics immediately at construction.
-	wrapped := genArgs.Map(func(rawArgs A) Action[S, M] {
-		planArgs := rawArgs
-		if opt.CloneArgs != nil {
-			planArgs = opt.CloneArgs(rawArgs)
-		}
-		return ruleAction[S, M, A, R]{
-			displayName: displayName,
-			isEmptyArgs: isEmptyArgs,
-			isEmptyRes:  isEmptyRes,
-			args:        planArgs,
-			call:        call,
-			step:        step,
-			pre:         opt.Pre,
-			format:      opt.Format,
-			cloneArgs:   opt.CloneArgs,
-		}
-	})
+	// Eagerly map genArgs so zero-value homun.Gen[A]{} panics immediately with rule context.
+	var wrapped homun.Gen[Action[S, M]]
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if strings.Contains(fmt.Sprint(r), "zero-value Gen") {
+					panic(fmt.Sprintf("stateful.StaticRule(%q): genArgs must not be zero-value Gen", name))
+				}
+				panic(r)
+			}
+		}()
+		wrapped = genArgs.Map(func(rawArgs A) Action[S, M] {
+			planArgs := rawArgs
+			if opt.CloneArgs != nil {
+				planArgs = opt.CloneArgs(rawArgs)
+			}
+			return ruleAction[S, M, A, R]{
+				displayName: displayName,
+				isEmptyArgs: isEmptyArgs,
+				isEmptyRes:  isEmptyRes,
+				args:        planArgs,
+				call:        call,
+				step:        step,
+				pre:         opt.Pre,
+				format:      opt.Format,
+				cloneArgs:   opt.CloneArgs,
+			}
+		})
+	}()
 
 	return ActionSpec[S, M]{
 		Name:   name,
@@ -243,7 +280,7 @@ func (a bundleRuleAction[S, M, T, A, R]) Pre(m M) bool {
 func (a bundleRuleAction[S, M, T, A, R]) Invoke(sut S) Observation[M] {
 	callArgs := a.args
 	if a.cloneArgs != nil {
-		callArgs = a.cloneArgs(a.args)
+		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
 	}
 	res := a.call(sut, a.handle, callArgs)
 	var obsDesc string
@@ -267,6 +304,12 @@ func (a bundleRuleAction[S, M, T, A, R]) Invoke(sut S) Observation[M] {
 // When extract(m) is empty, a single zero-max choice is consumed without calling genArgs,
 // CloneArgs, Format, Pre, call, or step, and the returned sentinel action reports
 // String() == "<empty bundle>" and Pre(m) == false.
+//
+// Parallel note: under RunParallel, Pre gates step planning against the post-prefix model
+// (and is re-bound against each retry's fresh post-prefix model), whereas concurrent worker
+// steps are NOT re-gated by Pre inside the linearizer DFS. Actions driven by BundleRule in
+// RunParallel must therefore be total operations (handling concurrent deletion gracefully via
+// their returned result and step function rather than panicking).
 func BundleRule[S any, M any, T comparable, A any, R any](
 	name string,
 	weight int,

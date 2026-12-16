@@ -383,6 +383,18 @@ func (t *T) Cleanup(fn func()) {
 	t.mu.Unlock()
 }
 
+// Context returns a context that is canceled just before Cleanup-registered functions
+// run at the end of the current property iteration (or when homun.SyncTest finishes
+// if called inside a SyncTest bubble).
+func (t *T) Context() context.Context {
+	return t.iterContext()
+}
+
+// Output returns an io.Writer that forwards written lines into this iteration's isolated test log.
+func (t *T) Output() io.Writer {
+	return &tbLogWriter{h: t}
+}
+
 func (t *T) iterContext() context.Context {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -413,14 +425,17 @@ func (t *T) runCleanups() cleanupOutcome {
 	if cancel != nil {
 		cancel()
 	}
+	return t.runCleanupsSince(0)
+}
 
+func (t *T) runCleanupsSince(base int) cleanupOutcome {
 	var out cleanupOutcome
 	var drain func()
 	drain = func() {
 		for {
 			t.mu.Lock()
 			n := len(t.cleanups)
-			if n == 0 {
+			if n <= base {
 				t.mu.Unlock()
 				return
 			}

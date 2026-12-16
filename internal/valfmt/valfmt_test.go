@@ -1,7 +1,9 @@
 package valfmt_test
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strings"
 	"testing"
@@ -181,5 +183,80 @@ func TestFormatFuncAndChanNoAddressLeak(t *testing.T) {
 	pCh := &ch
 	if got := valfmt.Format(pCh); got != "&<chan>" {
 		t.Fatalf("Format(&chan) = %q, want &<chan>", got)
+	}
+}
+
+type panicStringer struct{}
+
+func (panicStringer) String() string { panic("stringer boom") }
+
+type panicError struct{}
+
+func (panicError) Error() string { panic("error boom") }
+
+func TestFormatCyclicContainersNoStackOverflow(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	gotMap := valfmt.Format(m)
+	if !strings.Contains(gotMap, "{...}") {
+		t.Fatalf("expected depth-capped cyclic map, got %q", gotMap)
+	}
+
+	s := make([]any, 1)
+	s[0] = s
+	gotSlice := valfmt.Format(s)
+	if !strings.Contains(gotSlice, "{...}") {
+		t.Fatalf("expected depth-capped cyclic slice, got %q", gotSlice)
+	}
+}
+
+func TestFormatNestedErrorsPointersAndPanics(t *testing.T) {
+	type res struct {
+		N   int
+		Err error
+		Ch  chan int
+		Fn  func()
+		Ptr *int
+	}
+	v := 42
+	wrapped := fmt.Errorf("write failed: %w", io.ErrShortWrite)
+	got := valfmt.Format(res{
+		N:   1,
+		Err: wrapped,
+		Ch:  make(chan int),
+		Fn:  func() {},
+		Ptr: &v,
+	})
+	if strings.Contains(got, "0x") {
+		t.Fatalf("nested struct leaked heap address: %q", got)
+	}
+	if !strings.Contains(got, `Err:error("write failed: short write")`) {
+		t.Fatalf("expected readable error text, got %q", got)
+	}
+	if !strings.Contains(got, "Ch:<chan>") || !strings.Contains(got, "Fn:<func>") || !strings.Contains(got, "Ptr:&42") {
+		t.Fatalf("expected clean nested chan/func/ptr formatting, got %q", got)
+	}
+
+	// Slice and map of pointers must not leak heap addresses.
+	a, b := 1, 2
+	gotSlice := valfmt.Format([]*int{&a, &b, nil})
+	if gotSlice != "[]*int{&1, &2, (*int)(nil)}" {
+		t.Fatalf("Format([]*int) = %q", gotSlice)
+	}
+	gotMap := valfmt.Format(map[string]*int{"b": &b, "a": &a})
+	if gotMap != `map[string]*int{"a":&1, "b":&2}` {
+		t.Fatalf("Format(map[string]*int) = %q", gotMap)
+	}
+
+	// Panicking Stringer/Error must recover cleanly without crashing.
+	var ps *panicStringer = &panicStringer{}
+	if gotPS := valfmt.Format(ps); !strings.Contains(gotPS, "<panic: stringer boom>") {
+		t.Fatalf("expected recovered stringer panic, got %q", gotPS)
+	}
+	if gotPE := valfmt.Format(panicError{}); !strings.Contains(gotPE, "<panic: error boom>") {
+		t.Fatalf("expected recovered error panic, got %q", gotPE)
+	}
+	if gotSimple := valfmt.Format(errors.New("plain err")); gotSimple != `error("plain err")` {
+		t.Fatalf("Format(errors.New) = %q", gotSimple)
 	}
 }

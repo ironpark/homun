@@ -693,3 +693,72 @@ func TestBundleRuleCloneArgsIsolationAndZeroExtraChoices(t *testing.T) {
 		t.Fatalf("BundleRule with nil genArgs consumed %d choices, want 1 (handle index only)", res.OrigChoices)
 	}
 }
+
+func TestRuleCloneArgsPanicAttributedToModelPanic(t *testing.T) {
+	// Sequential: pre-call CloneArgs panic (2nd call) must report stateful:model_panic, not SUT panic.
+	var calls atomic.Int32
+	seqCfg := stateful.Config[*int, int]{
+		MaxSteps: 3,
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.StaticRule("BadClone", 1, gen.Const(1),
+				func(sut *int, a int) struct{} { return struct{}{} },
+				func(m *int, a int, _ struct{}) error { return nil },
+				stateful.RuleOpts[int, int]{
+					CloneArgs: func(a int) int {
+						if calls.Add(1)%2 == 0 {
+							panic("clone boom")
+						}
+						return a
+					},
+				},
+			),
+		},
+	}
+	seqRes := homun.Run("rule_clone_panic_seq", stateful.Property(seqCfg),
+		homun.WithChecks(5), homun.WithSeed(1), homun.WithMaxShrinks(20))
+	if seqRes.Passed {
+		t.Fatal("expected panicking CloneArgs to fail")
+	}
+	if !strings.Contains(seqRes.FailureSig, "stateful:model_panic:BadClone:CloneArgs") {
+		t.Fatalf("expected stateful:model_panic:BadClone:CloneArgs signature, got %q\n%s", seqRes.FailureSig, seqRes.FailureReport)
+	}
+
+	// Parallel: pre-call CloneArgs panic in worker must report stateful:parallel:model_panic.
+	var parCalls atomic.Int32
+	parCfg := stateful.ParallelConfig[*int, int]{
+		Config: stateful.Config[*int, int]{
+			NewSUT:   func() *int { v := 0; return &v },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*int, int]{
+				stateful.StaticRule("BadClonePar", 1, gen.Const(1),
+					func(sut *int, a int) struct{} { return struct{}{} },
+					func(m *int, a int, _ struct{}) error { return nil },
+					stateful.RuleOpts[int, int]{
+						CloneArgs: func(a int) int {
+							if parCalls.Add(1) > 10 {
+								panic("worker clone boom")
+							}
+							return a
+						},
+					},
+				),
+			},
+		},
+		Workers:          2,
+		MaxPrefixSteps:   0,
+		MaxParallelSteps: 2,
+		ParallelRetries:  2,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+	}
+	parRes := homun.Run("rule_clone_panic_par", stateful.ParallelProperty(parCfg),
+		homun.WithChecks(10), homun.WithSeed(2), homun.WithMaxShrinks(10))
+	if parRes.Passed {
+		t.Fatal("expected panicking worker CloneArgs to fail")
+	}
+	if !strings.Contains(parRes.FailureSig, "stateful:parallel:model_panic") {
+		t.Fatalf("expected stateful:parallel:model_panic signature, got %q\n%s", parRes.FailureSig, parRes.FailureReport)
+	}
+}

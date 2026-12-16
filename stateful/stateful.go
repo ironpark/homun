@@ -316,18 +316,36 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			}
 
 			// Execute SUT outside model-panic guard so SUT panics remain genuine SUT bugs,
-			// while recording the pre-snapshotted action description if Invoke panics.
+			// while recording the pre-snapshotted action description if Invoke panics and
+			// attributing internal Rule CloneArgs panics to stateful:model_panic.
 			var obs Observation[M]
+			var rulePanic *ruleModelPanic
 			invoked := false
 			func() {
 				defer func() {
 					if !invoked {
+						if r := recover(); r != nil {
+							if rmp, ok := r.(ruleModelPanic); ok {
+								rulePanic = &rmp
+								return
+							}
+							t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+							panic(r)
+						}
 						t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
 					}
 				}()
 				obs = ds.act.Invoke(sut)
 				invoked = true
 			}()
+			if rulePanic != nil {
+				lines := strings.Split(rulePanic.stack, "\n")
+				if len(lines) > 8 {
+					lines = lines[:8]
+				}
+				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:%s", ds.specName, rulePanic.suffix))
+				t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, strings.Join(lines, "\n"))
+			}
 
 			if obs == nil {
 				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilObservation", ds.specName))

@@ -53,16 +53,17 @@ Each `<Iface>SuiteBuilder` provides:
 #### Per-Method `ArgsGens` Customization (Zero Schema Drift)
 
 For every generated stateful method with at least one non-`context.Context` parameter (excluding `-skip-methods` and `-custom-args`), `homun gen` unconditionally emits:
-- `type <Iface><Method>ArgsGens struct { ... }` with one `homun.Gen[<ParamType>]` field per parameter
+- `type <Iface><Method>ArgsGens struct { ... }` with one `homun.Gen[<ParamType>]` field per parameter (if a parameter is named `gen`, `<Iface><Method>Args.Gen` is preserved while the `ArgsGens` field escapes to `Gen2` so it never collides with the `.Gen()` method)
 - `Default<Iface><Method>ArgsGens(...) <Iface><Method>ArgsGens` (for generic interfaces, accepting the same `gen<TP> homun.Gen[<TP>]` parameters in declaration order as `New<Iface>Suite`)
 - `(<Iface><Method>ArgsGens).Gen() homun.Gen[<Iface><Method>Args]` drawing fields in exact parameter declaration order
 
-`New<Iface>Suite` uses `Default<Iface><Method>ArgsGens(...).Gen()` for default method argument generation, preserving identical choice order, bounds, and spans (zero schema drift). Inside `With<Method>Args`, you can override a single parameter — or mix live `Bundle.GenOr(...)` handles with synthetic IDs — while keeping defaults for every other parameter:
+`New<Iface>Suite` uses `Default<Iface><Method>ArgsGens(...).Gen()` for default method argument generation, preserving identical choice order, bounds, and spans (zero schema drift). Inside `With<Method>Args` (for methods not bound via `-bundle`), you can override a single parameter — or mix live `Bundle.GenOr(...)` handles with synthetic IDs — while keeping defaults for every other parameter:
 
 ```go
+// When Touch is NOT listed in -bundle (e.g. to mix live and synthetic IDs):
 suite.WithTouchArgs(func(m sessionModel) homun.Gen[SessionStoreTouchArgs] {
 	g := DefaultSessionStoreTouchArgsGens()
-	g.Id = m.sessions.GenOr(0.8, gen.StringAlphaNum(4, 12).Map(func(s string) SessionID { return SessionID(s) }))
+	g.Id = m.Sessions.GenOr(0.8, gen.StringAlphaNum(4, 12).Map(func(s string) SessionID { return SessionID(s) }))
 	return g.Gen()
 })
 ```
@@ -78,10 +79,11 @@ homun gen -stateful=SessionStore \
 ```
 
 - **Multiple pools**: Repeat `-bundle` (`-bundle=A:M1.x -bundle=B:M2.y`) or separate pools with `;` (`-bundle='A:M1.x;B:M2.y'`). Commas `,` separate `Method.param` selectors inside a single pool.
-- **Selector syntax**: With one `-stateful` target, `<Method>.<param>` and `<Iface>.<Method>.<param>` are both accepted; with multiple `-stateful` targets, `<Iface>.<Method>.<param>` is required. All selectors in a pool must target the same interface. Unnamed parameters use `arg0`, `arg1`, ... (`_` is rejected explicitly).
+- **Selector syntax**: With one `-stateful` target, `<Method>.<param>` and `<Iface>.<Method>.<param>` are both accepted; with multiple `-stateful` targets, `<Iface>.<Method>.<param>` is required. All selectors in a pool must target the same interface. Unnamed parameters use `arg0`, `arg1`, ... (`_` is rejected explicitly; if an unnamed parameter's fallback `argN` collides with an explicit parameter named `argN` on the same method, `-bundle` rejects the ambiguous selector).
 - **Compile-time model wiring**: Emits `Bundle<ExportedPool>(m M) stateful.Bundle[T]` on `<Iface>Model`, turning missing pool wiring into a compile error.
 - **All-or-nothing empty-pool sentinel**: For methods with one or more bound parameters (including multi-parameter methods such as `Transfer(from, to, amount)`), if *any* bound pool is `.Empty()`, the generated generator consumes a single `DrawUint64(0)` sentinel, skips drawing all remaining parameters, formats as `"<empty bundle>"`, and returns `Pre(m) == false`. When non-empty, parameters are drawn in declaration order (with replacement when two parameters share a pool) and `Pre(m)` verifies `Bundle<Pool>(m).Contains(...)` for every bound parameter before running any custom `Pre<Method>`.
-- **Safe value-comparable ID constraint**: All parameters bound to a pool must have identical underlying types (`types.Unalias`). Because Go's `comparable` allows interfaces (`any`, `struct{ V any }`) and floats (`float64` / `NaN`) that can panic on runtime `==` in `Bundle.Add`/`Contains`, `homun gen` rejects interfaces, floats, complex numbers, slices, maps, funcs, and structs/arrays recursively containing them — statically at generation time for concrete types, and both statically (`types.Comparable`) and at `SuiteBuilder.Validate()` runtime (`reflect.TypeFor[P]()`) for generic type parameters.
+- **Handle identity preservation**: Bound pointer/opaque handles (and matching-type non-error producer return values on the same interface) are passed without deep-cloning so pointer `==` identity is preserved between `Bundle.Add`, `Pre`, and `Invoke`.
+- **Safe value-comparable ID constraint**: All parameters bound to a pool must have identical types after resolving type aliases (`types.Unalias`). Because Go's `comparable` allows interfaces (`any`, `struct{ V any }`), channels, and floats (`float64` / `NaN`) that are unsuitable or can panic on runtime `==` in `Bundle.Add`/`Contains`, `homun gen` rejects interfaces, floats, complex numbers, channels, slices, maps, funcs, and structs/arrays (including nested generic instantiations such as `Box[Box[float64]]`) recursively containing them — statically at generation time for concrete types, and both statically (`types.Comparable`) and at `SuiteBuilder.Validate()` runtime (`reflect.TypeFor[P]()`) for generic type parameters.
 - **Strict conflict checks**: Rejects `-bundle` without `-stateful`, invalid pool identifiers, duplicate pool names or `<Iface>Model` method collisions, variadic methods, leading `context.Context` params, duplicate `(Iface, Method, param)` bindings, and methods already listed in `-skip-methods` or `-custom-args`. Calling `With<Method>Args` on a `-bundle`-bound method fails `Validate()` with an actionable error advising you to remove that method from `-bundle` and customize it via `Default<Iface><Method>ArgsGens(...)` inside `With<Method>Args` instead.
 
 ### 1.4 Pre-Write Safety & Overwrite Guards

@@ -43,6 +43,20 @@ Measured on identical generators, seeds (`1..100`), and default shrink budgets (
 | **jlink/shrinking-challenge** (13 × 100 seeds) | **99.5%** (1293/1300) vs 63.7% | **11/13** vs 4/13 | **109** vs 4,529 | **0.34s** vs 10.91s | [`REPORT.md`](bench/shrinking/REPORT.md) |
 | **Hypothesis `test_shrink_quality`** (46 × 100 seeds) | **100.0%** (4600/4600) vs 79.4% | **46/46** vs 34/46 | **90** vs 4,340 | **1.75s** vs 39.51s | [`REPORT-quality.md`](bench/shrinking/REPORT-quality.md) |
 
+### Feature Comparison (`homun` vs `rapid v1.3.0`)
+
+| Capability | `homun` | `rapid v1.3.0` |
+| --- | --- | --- |
+| **Runtime Dependencies & Go Version** | Stdlib-only root (`cmd/homun` isolated); Go 1.27+ | Stdlib-only; Go 1.18+ |
+| **Struct & Interface Generation** | Zero-reflection `homun gen` (`*_homun_test.go`, struct tags, generics, stateful suites, `-bundle`) | Runtime reflection `rapid.Make[T]()` (structs only; no interface codegen) |
+| **Shrinking Engine** | Two-stage Choice-Tape shrinker (99.5% / 100.0%, ~90–109 evals) | Bitstream shrinker (63.7% / 79.4%, ~4,340–4,529 evals) |
+| **Stateful & Concurrent Testing** | Sequential `stateful.Run`, Call/Step Rules, `Bundle[T]` pools, concurrent `RunParallel` linearizability + HTML timelines | Sequential `rapid.StateMachine` (`t.Repeat`); no built-in linearizability checker |
+| **Virtual Time (`testing/synctest`)** | Built-in `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | Manual |
+| **Iteration `Context()` / `Output()`** | Built-in `(*homun.T).Context()` & `(*homun.T).Output()` | `(*rapid.T).Context()` & `(*rapid.T).Output()` |
+| **Targeted PBT & Coverage** | `t.Target` / `t.TargetNamed` hill-climbing; `t.Cover` (Wilson UCB) & `HOMUN_STATS=1` | Not built-in |
+| **Differential Testing** | `homun.CheckDiff` / `DiffProperty` (double-clone isolation, directional failure IDs) | Manual |
+| **Fuzzing, Replay & Corpus CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` sharing), strict `v1:` `Replay`, local cache, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, `-rapid.seed` / `-rapid.checks` flags |
+
 ---
 
 ## Requirements & Installation
@@ -263,11 +277,11 @@ homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with H
 
 ## Standard Generators (`homun/gen`)
 
-- **Primitives**: `Bool`, `Byte`, `Rune`, `ASCII`, `AlphaNumRune`
-- **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
+- **Primitives**: `Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
+- **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
 - **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (decimal grids + linear + IEEE-754 exponent-ordered subnormal/wide-range tier)
-- **Strings & Bytes**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`
-- **Collections & Combinators**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
+- **Strings & Bytes**: `String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
+- **Collections & Combinators**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
 - **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
@@ -281,7 +295,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 ```
 
 - **Local failure cache**: Outside CI, failures are cached under `os.UserCacheDir()/homun/` so re-running `go test` immediately re-checks the last failing counterexample first without polluting your git working tree.
-- **Permanent regression corpus (opt-in)**: Run with `HOMUN_SAVE_CORPUS=1` (outside CI) to persist a failing tape under `testdata/homun/<test>/`. Committed `.replay` files are automatically replayed before random exploration on every test run.
+- **Permanent regression corpus (opt-in)**: Run with `HOMUN_SAVE_CORPUS=1` (outside CI) to persist a failing tape under `testdata/homun/<test>/`. Committed `.replay` files are automatically replayed by `homun.Check` before random exploration on every test run (while `homun.Fuzz` replays `testdata/fuzz/<FuzzName>/` and shares saved `.replay` regressions with `homun.Check` via matching `homun.WithPropID`).
 
 ### Environment Variables
 
