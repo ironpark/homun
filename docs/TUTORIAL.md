@@ -96,9 +96,9 @@ type Request struct {
 reqGen := homun.Custom(func(s *homun.Source) Request {
 	return Request{
 		ID:       s.Draw(gen.UUIDv7()).String(),
-		ClientIP: s.Draw(gen.IPAddr()),
-		Endpoint: s.Draw(gen.URL()),
-		Body:     s.Draw(gen.JSONValue(3)), // deterministic RFC 8259 JSON via encoding/json/v2
+		ClientIP: s.Draw(gen.IPAddr()),      // also: gen.IPPrefix(), gen.AddrPort()
+		Endpoint: s.Draw(gen.URL()),         // also: gen.StringUTF8Edge(0, 64) for Unicode edge cases
+		Body:     s.Draw(gen.JSONValue(3)),  // deterministic RFC 8259 JSON via encoding/json/v2
 	}
 })
 ```
@@ -214,6 +214,9 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 Committed `.replay` files are always replayed **before** random exploration. When a test has multiple `homun.Check` calls, give each a stable ID via `homun.WithPropID("my_prop")` so inserting a new `Check` never shifts corpus identities. Inspect or clean up corrupt, duplicate, or schema-stale entries with the CLI:
 
 ```bash
+homun replay <token-or-file>                                  # Inspect metadata & decoded choices
+homun replay -snippet=TestMyPropRegression <token-or-file>    # Emit copy-pasteable homun.Replay test
+homun replay -run='^TestMyProp$' <token-or-file>              # Execute strict replay via go test
 homun corpus list
 homun corpus prune -dry-run
 homun corpus prune -stale -dry-run
@@ -272,6 +275,32 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 ```
 
 Because `stateful.Run` executes on top of `homun`'s unified Choice-Tape engine, a 35-step failing sequence automatically shrinks to the minimal 2–4 step trigger and gets `HOMUN_REPLAY`, corpus saving, and `Fuzz` support for free.
+
+### Dynamic Resource Pools (`stateful.Bundle[T]`)
+
+When your SUT mints opaque handles at runtime (session tokens, row IDs, file descriptors), store them in a `stateful.Bundle[ID]` inside your model and wire dependent actions with `stateful.BundleSpec`:
+
+```go
+type sessionModel struct {
+	sessions stateful.Bundle[string]
+	active   map[string]bool
+}
+
+// Inside CreateAction.Invoke -> Observation.Step(m):
+//   m.sessions = m.sessions.Add(id)
+// Inside CloseAction.Invoke -> Observation.Step(m):
+//   m.sessions = m.sessions.Remove(a.id)
+
+readSpec := stateful.BundleSpec[*SessionMgr, sessionModel, string](
+	"Read", 3,
+	func(m sessionModel) stateful.Bundle[string] { return m.sessions },
+	func(id string) homun.Gen[stateful.Action[*SessionMgr, sessionModel]] {
+		return gen.Const[stateful.Action[*SessionMgr, sessionModel]](readAction{id: id})
+	},
+)
+```
+
+`Bundle[T]` is copy-on-write and draws an ordinal index in a single choice. In `stateful.RunParallel`, every retry replays the prefix on a fresh SUT and automatically re-binds worker actions to the newly minted handles.
 
 ---
 
@@ -349,6 +378,7 @@ homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_hom
 
 - For generic interfaces, `SuiteBuilder` guards mutable type parameters (like `[]byte`) via `WithClone<T>(slices.Clone)` or explicit `NoClone<T>()` opt-out; immutable types (`string`, `int`, value structs) require zero boilerplate.
 - For `-custom-args` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
+- Pass `-tags=integration` to load build-tagged packages and emit matching `//go:build` headers, and wire `.AfterStep(fn)` on generated suite builders to call `t.Target(...)` after every executed step.
 
 ### CI Drift Check
 
@@ -364,4 +394,5 @@ homun gen -stateful=Cache -out=cache_homun_test.go -check
 ## Next Steps
 
 - Explore the runnable examples in [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), and [`examples/codegen`](../examples/codegen/).
-- Read [`docs/DESIGN.md`](DESIGN.md) for the complete Choice-Tape, shrinking, and linearizability checker specification.
+- Dive into the modular architecture specs: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & Shrinker), [`docs/GENERATORS.md`](GENERATORS.md) (Distributions & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & Linearizability), and [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI).
+- Inspect shrinking quality benchmarks in [`bench/shrinking/REPORT.md`](../bench/shrinking/REPORT.md) and [`bench/shrinking/REPORT-quality.md`](../bench/shrinking/REPORT-quality.md).

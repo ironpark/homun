@@ -18,7 +18,8 @@ English | [한국어](README.ko.md)
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, lost-update race detection |
 | **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore` with `-skip-methods`/`-custom-args`/`Prepare`) |
-| **[Architecture & Design](docs/DESIGN.md)** | Choice-Tape invariants, shortlex shrinker design, linearizability checker & `synctest` contracts |
+| **[Architecture & Design](docs/DESIGN.md)** | Modular specs: [Core & Choice-Tape](docs/DESIGN.md), [Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md) |
+| **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | Head-to-head results vs `rapid v1.3.0` on [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (`99.5%`) and [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (`100.0%`) |
 | **[Changelog](CHANGELOG.md)** | Release notes and schema evolution notes across versions |
 
 ---
@@ -27,9 +28,20 @@ English | [한국어](README.ko.md)
 
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
 - **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
-- **Unified Choice-Tape Engine & Targeted PBT**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`) to reach deep/extreme inputs that pure random sampling misses. Shortlex shrinking (delta debugging `ddmin` + `SpanNode` recursive subtree unwrap + pairwise deletion + clean decimal float shrinking + binary value reduction + equal-value reduction) works identically across scalar, recursive tree/JSON, nested struct, targeted, and stateful tests.
+- **Unified Choice-Tape Engine & Targeted PBT**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`) to reach deep/extreme inputs that pure random sampling misses. A two-stage shortlex shrinker (`ddmin`, `SpanNode` subtree unwrap, clean decimal float shrinking, binary value reduction, span merge/reindex/reorder, coupled delta lowering, and value redistribution) works uniformly across scalar, recursive tree/JSON, nested struct, targeted, and stateful tests.
 - **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `stateful.Bundle[T]` dynamic resource pools & retry handle re-binding, `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
 - **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
+
+---
+
+## Shrinking Quality Benchmarks
+
+Measured on identical generators, seeds (`1..100`), and default shrink budgets (`go1.27.4 darwin/arm64`, `make bench-shrinking`):
+
+| Suite | Optimal (`homun` vs `rapid v1.3.0`) | Always Optimal Challenges | Mean Shrink Evals | Total Time | Report |
+| --- | --- | --- | --- | --- | --- |
+| **jlink/shrinking-challenge** (13 × 100 seeds) | **99.5%** (1293/1300) vs 63.7% | **11/13** vs 4/13 | **109** vs 4,529 | **0.34s** vs 10.91s | [`REPORT.md`](bench/shrinking/REPORT.md) |
+| **Hypothesis `test_shrink_quality`** (46 × 100 seeds) | **100.0%** (4600/4600) vs 79.4% | **46/46** vs 34/46 | **90** vs 4,340 | **1.75s** vs 39.51s | [`REPORT-quality.md`](bench/shrinking/REPORT-quality.md) |
 
 ---
 
@@ -170,7 +182,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` so the linearizability checker explores both "took effect" and "did not take effect".
+When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` so the linearizability checker explores both "took effect" and "did not take effect". For SUTs that allocate dynamic handles (session IDs, file descriptors, rows), embed `stateful.Bundle[ID]` in your model and wire dependent actions with `stateful.BundleSpec` — `RunParallel` automatically re-binds fresh handles across every retry attempt.
 
 ### 6. Static Code Generation (`homun gen`)
 
@@ -276,6 +288,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_NO_TARGET=1` | Disable targeted hill-climbing (`t.Target`/`t.TargetNamed`) while keeping score validation and passive `Result.TargetBest` recording |
 | `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
+| `HOMUN_MAX_DRAWS=<n>` | Override maximum choice draws per property iteration (default `10000`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 
 ---
@@ -298,13 +311,14 @@ All examples live under `examples/` and are verified continuously with `go test 
 ├── gen/                                # Zero-reflection standard generators
 ├── stateful/                           # Sequential & parallel linearizability runner
 ├── internal/
-│   ├── tape/                           # 3-mode Choice-Tape codec & shortlex shrinker
-│   ├── linearize/                      # Backtracking linearizability checker + ASCII timeline
+│   ├── tape/                           # Choice-Tape codec, two-stage shortlex shrinker & Targeted PBT mutator
+│   ├── linearize/                      # Backtracking linearizability checker + ASCII/HTML timelines
 │   ├── regexgen/                       # Sound regexp/syntax-driven string generator
 │   └── difftest/                       # Isolated nested module: differential tests vs porcupine
-├── cmd/homun/                          # Isolated nested module: `homun gen` CLI (x/tools)
+├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, version)
+├── bench/shrinking/                    # Isolated nested module: shrinking quality benchmarks vs rapid
 ├── examples/                           # Runnable examples (basic, stateful, codegen)
-└── docs/DESIGN.md                      # Detailed architecture & design specification
+└── docs/                               # Tutorials & modular design specs (DESIGN, GENERATORS, STATEFUL, CODEGEN)
 ```
 
-See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step hands-on tutorial and [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale, Choice-Tape invariants, and linearizability checker architecture.
+See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step hands-on tutorial and [`docs/DESIGN.md`](docs/DESIGN.md) for the modular architecture documentation ([Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md)).

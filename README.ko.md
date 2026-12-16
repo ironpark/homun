@@ -18,7 +18,8 @@
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, lost-update 경합 탐지 |
 | **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `-skip-methods`/`-custom-args`/`Prepare` 적용 `BlobStore`) |
-| **[아키텍처 설계 문서](docs/DESIGN.md)** | Choice-Tape 불변식, shortlex 축소기, 선형화 검사기 및 `synctest` 규약 |
+| **[아키텍처 설계 문서](docs/DESIGN.md)** | 주제별 설계 명세: [코어 & Choice-Tape](docs/DESIGN.md), [생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md) |
+| **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비 [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(`99.5%`) 및 [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(`100.0%`) 실측 비교 |
 | **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 주요 변경 사항 및 스키마 변경 안내 |
 
 ---
@@ -27,9 +28,20 @@
 
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`은 Go 표준 라이브러리만 사용합니다. 코드 생성 CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`가 애플리케이션 `go.mod`에 유입되지 않습니다.
 - **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
-- **통합 Choice-Tape 엔진 & Targeted PBT**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, 그리고 순수 무작위 탐색으로 도달하기 어려운 극단 입력을 찾아내는 Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)까지 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + `SpanNode` 재귀 서브트리 unwrap + 인접 쌍 삭제 + 깔끔한 십진 실수 축소 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 상태 기반 테스트 전체에 일관되게 동작합니다.
+- **통합 Choice-Tape 엔진 & Targeted PBT**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, 그리고 순수 무작위 탐색으로 도달하기 어려운 극단 입력을 찾아내는 Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)까지 모두 구동합니다. 2단계 shortlex 축소기(`ddmin`, `SpanNode` 재귀 서브트리 unwrap, 십진 실수 축소, 이진 값 축소, 스팬 병합/재인덱싱/정렬, 결합 델타 동시 감소, 값 재분배)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 상태 기반 테스트 전체에 일관되게 동작합니다.
 - **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `stateful.Bundle[T]` 동적 리소스 풀 및 재시도 핸들 재바인딩, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
 - **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
+
+---
+
+## 축소 품질 벤치마크
+
+동일한 생성기·시드(`1..100`)·기본 축소 예산 기준 실측 비교 (`go1.27.4 darwin/arm64`, `make bench-shrinking`):
+
+| 스위트 | 최적 도달률 (`homun` vs `rapid v1.3.0`) | 전 시드 최적 과제 | 평균 축소 평가 수 | 총 소요 시간 | 리포트 |
+| --- | --- | --- | --- | --- | --- |
+| **jlink/shrinking-challenge** (13개 × 100시드) | **99.5%** (1293/1300) vs 63.7% | **11/13** vs 4/13 | **109** vs 4,529 | **0.34s** vs 10.91s | [`REPORT.md`](bench/shrinking/REPORT.md) |
+| **Hypothesis `test_shrink_quality`** (46개 × 100시드) | **100.0%** (4600/4600) vs 79.4% | **46/46** vs 34/46 | **90** vs 4,340 | **1.75s** vs 39.51s | [`REPORT-quality.md`](bench/shrinking/REPORT-quality.md) |
 
 ---
 
@@ -170,7 +182,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 `stateful.ObserveIndeterminate(desc, step)`으로 반환하면 선형화 검사기가 "반영됨"과 "미반영" 경로를 모두 탐색합니다.
+동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 `stateful.ObserveIndeterminate(desc, step)`으로 반환하면 선형화 검사기가 "반영됨"과 "미반영" 경로를 모두 탐색합니다. 세션 ID·파일 디스크립터·행 ID처럼 동적으로 발급되는 핸들을 다루는 SUT는 모델에 `stateful.Bundle[ID]`를 넣고 `stateful.BundleSpec`으로 후속 액션을 연결하면 `RunParallel`이 매 재시도마다 새 SUT 핸들을 자동으로 재바인딩합니다.
 
 ### 6. 정적 코드 생성 (`homun gen`)
 
@@ -276,6 +288,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |
 | `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
+| `HOMUN_MAX_DRAWS=<n>` | 단일 반복당 최대 choice draw 수 재정의 (기본값 `10000`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 
 ---
@@ -298,13 +311,14 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 ├── gen/                                # 무리플렉션 표준 생성기
 ├── stateful/                           # 순차 & 병렬 선형화 러너
 ├── internal/
-│   ├── tape/                           # 3모드 Choice-Tape 코덱 & shortlex 축소기
-│   ├── linearize/                      # 백트래킹 선형화 검사기 + ASCII 타임라인
+│   ├── tape/                           # Choice-Tape 코덱, 2단계 shortlex 축소기 & Targeted PBT 변이기
+│   ├── linearize/                      # 백트래킹 선형화 검사기 + ASCII/HTML 타임라인
 │   ├── regexgen/                       # regexp/syntax 기반 건전 정규식 생성기
 │   └── difftest/                       # 격리 서브모듈: porcupine 차등 검증 테스트
-├── cmd/homun/                          # 격리 서브모듈: `homun gen` CLI (x/tools)
+├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, version)
+├── bench/shrinking/                    # 격리 서브모듈: rapid 대비 축소 품질 벤치마크
 ├── examples/                           # 실행 가능한 예제 (basic, stateful, codegen)
-└── docs/DESIGN.md                      # 상세 아키텍처 및 설계 문서
+└── docs/                               # 튜토리얼 및 주제별 설계 문서 (DESIGN, GENERATORS, STATEFUL, CODEGEN)
 ```
 
-단계별 실전 가이드는 [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md)를, Choice-Tape 불변식·축소 전략·선형화 검사기 설계 등 자세한 내용은 [`docs/DESIGN.md`](docs/DESIGN.md)를 참고하세요.
+단계별 실전 가이드는 [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md)를, 주제별 아키텍처 명세는 [`docs/DESIGN.md`](docs/DESIGN.md)([생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md))를 참고하세요.

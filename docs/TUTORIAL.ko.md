@@ -96,9 +96,9 @@ type Request struct {
 reqGen := homun.Custom(func(s *homun.Source) Request {
 	return Request{
 		ID:       s.Draw(gen.UUIDv7()).String(),
-		ClientIP: s.Draw(gen.IPAddr()),
-		Endpoint: s.Draw(gen.URL()),
-		Body:     s.Draw(gen.JSONValue(3)), // Go 1.27 encoding/json/v2 기반 결정적 RFC 8259 JSON
+		ClientIP: s.Draw(gen.IPAddr()),      // 또한 gen.IPPrefix(), gen.AddrPort() 지원
+		Endpoint: s.Draw(gen.URL()),         // 유니코드 엣지 케이스는 gen.StringUTF8Edge(0, 64)
+		Body:     s.Draw(gen.JSONValue(3)),  // Go 1.27 encoding/json/v2 기반 결정적 RFC 8259 JSON
 	}
 })
 ```
@@ -214,6 +214,9 @@ HOMUN_SAVE_CORPUS=1 go test -run '^TestMyProp$'
 커밋된 `.replay` 파일은 매 테스트 실행마다 무작위 탐색보다 먼저 자동 재실행됩니다. 한 테스트 함수에 `homun.Check`가 여러 개라면 `homun.WithPropID("my_prop")`로 안정적인 ID를 부여하세요. CLI로 코퍼스를 조회하거나 손상·중복·스키마 만료(stale) 항목을 안전하게 정리할 수 있습니다.
 
 ```bash
+homun replay <token-or-file>                                  # 메타데이터 및 디코딩된 선택 값 조회
+homun replay -snippet=TestMyPropRegression <token-or-file>    # 복사해 바로 쓸 수 있는 homun.Replay 테스트 생성
+homun replay -run='^TestMyProp$' <token-or-file>              # go test 기반 엄격 리플레이 실행
 homun corpus list
 homun corpus prune -dry-run
 homun corpus prune -stale -dry-run
@@ -272,6 +275,32 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 ```
 
 `stateful.Run`은 `homun`의 단일 Choice-Tape 위에서 실행되므로, 35단계 실패 시퀀스도 2~4단계 최소 반례로 자동 축소되며 `HOMUN_REPLAY`, 회귀 코퍼스, `Fuzz`가 모두 동일하게 동작합니다.
+
+### 동적 리소스 풀 (`stateful.Bundle[T]`)
+
+세션 토큰·행 ID·파일 디스크립터처럼 SUT가 실행 시점에 동적으로 핸들을 발급할 때는 모델 안에 `stateful.Bundle[ID]`를 두고 `stateful.BundleSpec`으로 후속 액션을 연결합니다.
+
+```go
+type sessionModel struct {
+	sessions stateful.Bundle[string]
+	active   map[string]bool
+}
+
+// CreateAction.Invoke -> Observation.Step(m):
+//   m.sessions = m.sessions.Add(id)
+// CloseAction.Invoke -> Observation.Step(m):
+//   m.sessions = m.sessions.Remove(a.id)
+
+readSpec := stateful.BundleSpec[*SessionMgr, sessionModel, string](
+	"Read", 3,
+	func(m sessionModel) stateful.Bundle[string] { return m.sessions },
+	func(id string) homun.Gen[stateful.Action[*SessionMgr, sessionModel]] {
+		return gen.Const[stateful.Action[*SessionMgr, sessionModel]](readAction{id: id})
+	},
+)
+```
+
+`Bundle[T]`는 copy-on-write 구조이며 단일 choice로 순번 인덱스를 선택합니다. `stateful.RunParallel`에서는 매 재시도마다 새 SUT에서 prefix를 다시 실행한 뒤 워커 액션을 새로 발급된 핸들에 자동으로 재바인딩합니다.
 
 ---
 
@@ -349,6 +378,7 @@ homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_hom
 
 - 제네릭 인터페이스의 가변 타입 파라미터(`[]byte` 등)는 `WithClone<T>(slices.Clone)` 또는 `NoClone<T>()`로 안전 가드가 동작하며, 불변 타입(`string`, `int`, 값 구조체)은 별도 설정 없이 바로 동작합니다.
 - `io.Reader`처럼 한 번 읽으면 소진되는 인자는 `.Prepare<Method>(func(args Args) Args { ... })`로 매 재시도 직전 새 reader를 공급할 수 있으며, 다른 필드의 deep-clone 보호는 그대로 유지됩니다.
+- `-tags=integration`으로 빌드 태그가 붙은 패키지를 로드하고 동일한 `//go:build` 헤더를 생성할 수 있으며, 생성된 suite 빌더의 `.AfterStep(fn)`으로 매 스텝마다 `t.Target(...)`를 연결할 수 있습니다.
 
 ### CI 드리프트 검사
 
@@ -364,4 +394,5 @@ homun gen -stateful=Cache -out=cache_homun_test.go -check
 ## 다음 단계
 
 - 바로 실행 가능한 예제: [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), [`examples/codegen`](../examples/codegen/)
-- 아키텍처 상세 설계: [`docs/DESIGN.md`](DESIGN.md)
+- 주제별 아키텍처 설계 문서: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & 축소기), [`docs/GENERATORS.md`](GENERATORS.md) (생성기 분포 & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & 선형화), [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI)
+- 축소 품질 벤치마크 리포트: [`bench/shrinking/REPORT.md`](../bench/shrinking/REPORT.md), [`bench/shrinking/REPORT-quality.md`](../bench/shrinking/REPORT-quality.md)
