@@ -1,4 +1,4 @@
-.PHONY: ci fmt fmt-check vet test test-root test-codegen test-difftest codegen-check zero-dep-check bench
+.PHONY: ci fmt fmt-check vet test test-root test-codegen test-difftest codegen-check zero-dep-check bench bench-shrinking
 
 ci: fmt-check vet zero-dep-check codegen-check test
 
@@ -51,3 +51,6 @@ zero-dep-check:
 
 bench:
 	go test -run='^$$' -bench=. -benchmem ./...
+
+bench-shrinking:
+	cd bench/shrinking && go run . -out REPORT.md && go run . -suite quality -out REPORT-quality.md
