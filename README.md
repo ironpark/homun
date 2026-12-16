@@ -47,15 +47,15 @@ Measured on identical generators, seeds (`1..100`), and default shrink budgets (
 
 | Capability | `homun` | `rapid v1.3.0` |
 | --- | --- | --- |
-| **Runtime Dependencies & Go Version** | Stdlib-only root (`cmd/homun` isolated); Go 1.27+ | Stdlib-only; Go 1.18+ |
-| **Struct & Interface Generation** | Zero-reflection `homun gen` (`*_homun_test.go`, struct tags, generics, stateful suites, `-bundle`) | Runtime reflection `rapid.Make[T]()` (structs only; no interface codegen) |
+| **Runtime Dependencies & Go Version** | Stdlib-only root (`cmd/homun` isolated); Go 1.27+ | Stdlib-only; Go 1.23+ |
+| **Struct & Interface Generation** | Zero-reflection `homun gen` (`*_homun_test.go`, struct tags, generics, stateful suites, `-bundle`) | Runtime reflection `rapid.Make[T]()` (primitives/collections/pointers/structs; no interface or stateful codegen) |
 | **Shrinking Engine** | Two-stage Choice-Tape shrinker (99.5% / 100.0%, ~90–109 evals) | Bitstream shrinker (63.7% / 79.4%, ~4,340–4,529 evals) |
 | **Stateful & Concurrent Testing** | Sequential `stateful.Run`, Call/Step Rules, `Bundle[T]` pools, concurrent `RunParallel` linearizability + HTML timelines | Sequential `rapid.StateMachine` (`t.Repeat`); no built-in linearizability checker |
-| **Virtual Time (`testing/synctest`)** | Built-in `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | Manual |
+| **Virtual Time (`testing/synctest`)** | Built-in `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | `rapid.SyncTest(t, fn)` (Go 1.25+); no concurrent linearizability runner |
 | **Iteration `Context()` / `Output()`** | Built-in `(*homun.T).Context()` & `(*homun.T).Output()` | `(*rapid.T).Context()` & `(*rapid.T).Output()` |
 | **Targeted PBT & Coverage** | `t.Target` / `t.TargetNamed` hill-climbing; `t.Cover` (Wilson UCB) & `HOMUN_STATS=1` | Not built-in |
 | **Differential Testing** | `homun.CheckDiff` / `DiffProperty` (double-clone isolation, directional failure IDs) | Manual |
-| **Fuzzing, Replay & Corpus CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` sharing), strict `v1:` `Replay`, local cache, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, `-rapid.seed` / `-rapid.checks` flags |
+| **Fuzzing, Replay & Corpus CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` sharing), strict `v1:` `Replay`, local cache, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, automatic failfile save/replay (`-rapid.failfile`, `-rapid.nofailfile`), `-rapid.seed` / `-rapid.checks` flags |
 
 ---
 

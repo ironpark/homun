@@ -41,11 +41,27 @@ func SortedSliceOf[E cmp.Ordered](elem homun.Gen[E], minLen, maxLen int) homun.G
 	})
 }
 
+func requireNonZeroGen[T any](caller string, g homun.Gen[T]) {
+	var zero bool
+	func() {
+		defer func() {
+			if recover() != nil {
+				zero = true
+			}
+		}()
+		_ = g.Map(func(v T) T { return v })
+	}()
+	if zero {
+		panic(fmt.Sprintf("%s: generator must not be zero-value Gen", caller))
+	}
+}
+
 // UniqueSliceOf generates slices of unique comparable elements with length in [minLen, maxLen].
 func UniqueSliceOf[E comparable](elem homun.Gen[E], minLen, maxLen int) homun.Gen[[]E] {
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen.UniqueSliceOf: invalid length range [%d, %d]", minLen, maxLen))
 	}
+	requireNonZeroGen("gen.UniqueSliceOf", elem)
 	return UniqueSliceBy(elem, minLen, maxLen, func(v E) E { return v })
 }
 
@@ -59,7 +75,7 @@ func UniqueSliceBy[E any, K comparable](elem homun.Gen[E], minLen, maxLen int, k
 	if keyFn == nil {
 		panic("gen.UniqueSliceBy: keyFn must not be nil")
 	}
-	_ = elem.Map(func(v E) E { return v }) // eagerly validate non-zero elem
+	requireNonZeroGen("gen.UniqueSliceBy", elem)
 	return homun.Custom(func(s *homun.Source) []E {
 		preCap := min(minLen, maxPreallocCap)
 		out := make([]E, 0, preCap)
@@ -112,7 +128,7 @@ func MapOfValues[K comparable, V any](valGen homun.Gen[V], minLen, maxLen int, k
 	if keyFn == nil {
 		panic("gen.MapOfValues: keyFn must not be nil")
 	}
-	_ = valGen.Map(func(v V) V { return v }) // eagerly validate non-zero valGen
+	requireNonZeroGen("gen.MapOfValues", valGen)
 	return homun.Custom(func(s *homun.Source) map[K]V {
 		m := make(map[K]V, min(minLen, maxPreallocCap))
 		s.Repeat(minLen, maxLen, func(_ int) bool {

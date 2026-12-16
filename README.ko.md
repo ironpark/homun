@@ -47,15 +47,15 @@
 
 | 기능 영역 | `homun` | `rapid v1.3.0` |
 | --- | --- | --- |
-| **런타임 의존성 & Go 버전** | 루트 표준 라이브러리 전용 (`cmd/homun` 분리); Go 1.27+ | 표준 라이브러리 전용; Go 1.18+ |
-| **구조체·인터페이스 생성** | Zero-reflection `homun gen` (`*_homun_test.go`, 태그, 제네릭, 상태 스위트, `-bundle`) | 런타임 리플렉션 `rapid.Make[T]()` (구조체 전용, 인터페이스 코드젠 없음) |
+| **런타임 의존성 & Go 버전** | 루트 표준 라이브러리 전용 (`cmd/homun` 분리); Go 1.27+ | 표준 라이브러리 전용; Go 1.23+ |
+| **구조체·인터페이스 생성** | Zero-reflection `homun gen` (`*_homun_test.go`, 태그, 제네릭, 상태 스위트, `-bundle`) | 런타임 리플렉션 `rapid.Make[T]()` (기본형·컬렉션·포인터·구조체 지원; 인터페이스/상태 코드젠 없음) |
 | **축소 엔진** | 2단계 Choice-Tape 축소기 (99.5% / 100.0%, 평균 90~109회) | 비트스트림 축소기 (63.7% / 79.4%, 평균 4,340~4,529회) |
 | **상태·동시성 선형화 테스트** | 순차 `stateful.Run`, Call/Step 규칙, `Bundle[T]` 동적 풀, 병렬 `RunParallel` 선형화 + HTML 타임라인 | 순차 `rapid.StateMachine` (`t.Repeat`); 내장 병렬 선형화 검사기 없음 |
-| **가상 시간 (`testing/synctest`)** | 내장 `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | 수동 작성 |
+| **가상 시간 (`testing/synctest`)** | 내장 `homun.SyncTest(t, fn)` + `RunParallel` `UseSyncTest: true` | `rapid.SyncTest(t, fn)` (Go 1.25+); 병렬 선형화 러너 없음 |
 | **반복 `Context()` / `Output()`** | 내장 `(*homun.T).Context()` & `(*homun.T).Output()` | `(*rapid.T).Context()` & `(*rapid.T).Output()` |
 | **Targeted PBT & 커버리지** | `t.Target` / `t.TargetNamed` 힐클라이밍; `t.Cover` (Wilson UCB) & `HOMUN_STATS=1` | 미내장 |
 | **차등 테스트 (Differential)** | `homun.CheckDiff` / `DiffProperty` (이중 복제 격리, 방향성 실패 ID) | 수동 작성 |
-| **퍼징·리플레이·코퍼스 CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` 공유), 엄격 `v1:` `Replay`, 로컬 캐시, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, `-rapid.seed` / `-rapid.checks` 플래그 |
+| **퍼징·리플레이·코퍼스 CLI** | `homun.Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` 공유), 엄격 `v1:` `Replay`, 로컬 캐시, `homun replay` / `homun corpus` CLI | `rapid.MakeFuzz`, failfile 자동 저장·재현(`-rapid.failfile`, `-rapid.nofailfile`), `-rapid.seed` / `-rapid.checks` 플래그 |
 
 ---
 

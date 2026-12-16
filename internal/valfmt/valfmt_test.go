@@ -94,12 +94,25 @@ func TestFormatPointersAndDepthBound(t *testing.T) {
 		t.Fatalf("Format(&&9) = %q, want &&9", got)
 	}
 
-	// Self-referential pointer must stop cleanly at depth >= 8 without infinite recursion.
+	// Self-referential pointer must break immediately via active-path cycle detection.
 	var c cyclicPtr
 	c = &c
 	got := valfmt.Format(c)
-	if !strings.HasPrefix(got, "&&&&&&&&") || !strings.HasSuffix(got, "(...)") {
-		t.Fatalf("Format(cyclicPtr) = %q, want 8 derefs then (...)", got)
+	if !strings.Contains(got, "<cycle>") {
+		t.Fatalf("Format(cyclicPtr) = %q, want <cycle>", got)
+	}
+
+	// Non-cyclic deep pointer chain must still stop cleanly at maxDepth (8).
+	type node struct{ next *node }
+	head := &node{}
+	cur := head
+	for range 12 {
+		cur.next = &node{}
+		cur = cur.next
+	}
+	gotDeep := valfmt.Format(head)
+	if !strings.Contains(gotDeep, "(...)") && !strings.Contains(gotDeep, "{...}") {
+		t.Fatalf("Format(deep linked list) = %q, want depth truncation", gotDeep)
 	}
 }
 
@@ -194,19 +207,55 @@ type panicError struct{}
 
 func (panicError) Error() string { panic("error boom") }
 
+type panicPtrStringer struct{}
+
+func (panicPtrStringer) String() string { panic(new(int)) }
+
+type panicCyclicMapStringer struct{}
+
+func (panicCyclicMapStringer) String() string {
+	m := map[string]any{}
+	m["self"] = m
+	panic(m)
+}
+
 func TestFormatCyclicContainersNoStackOverflow(t *testing.T) {
 	m := map[string]any{}
 	m["self"] = m
 	gotMap := valfmt.Format(m)
-	if !strings.Contains(gotMap, "{...}") {
-		t.Fatalf("expected depth-capped cyclic map, got %q", gotMap)
+	if !strings.Contains(gotMap, "<cycle>") {
+		t.Fatalf("expected cycle-broken map, got %q", gotMap)
 	}
 
 	s := make([]any, 1)
 	s[0] = s
 	gotSlice := valfmt.Format(s)
-	if !strings.Contains(gotSlice, "{...}") {
-		t.Fatalf("expected depth-capped cyclic slice, got %q", gotSlice)
+	if !strings.Contains(gotSlice, "<cycle>") {
+		t.Fatalf("expected cycle-broken slice, got %q", gotSlice)
+	}
+
+	// Wide self-referential slice must break immediately in O(width), never 64^8 blowup.
+	wide := make([]any, 16)
+	for i := range wide {
+		wide[i] = wide
+	}
+	gotWide := valfmt.Format(wide)
+	if len(gotWide) > 2048 || !strings.Contains(gotWide, "<cycle>") {
+		t.Fatalf("wide self-referential slice blew up: len=%d sample=%q", len(gotWide), gotWide[:min(len(gotWide), 120)])
+	}
+
+	// Non-cyclic exponential DAG must stay bounded by total node/byte budgets.
+	dag := []any{1, 2, 3, 4}
+	for range 8 {
+		next := make([]any, 8)
+		for i := range next {
+			next[i] = dag
+		}
+		dag = next
+	}
+	gotDAG := valfmt.Format(dag)
+	if len(gotDAG) > 16384 || !strings.Contains(gotDAG, "...") {
+		t.Fatalf("exponential DAG was not budget-capped: len=%d", len(gotDAG))
 	}
 }
 
@@ -248,13 +297,19 @@ func TestFormatNestedErrorsPointersAndPanics(t *testing.T) {
 		t.Fatalf("Format(map[string]*int) = %q", gotMap)
 	}
 
-	// Panicking Stringer/Error must recover cleanly without crashing.
+	// Panicking Stringer/Error must recover cleanly without crashing or leaking pointer addresses.
 	var ps *panicStringer = &panicStringer{}
-	if gotPS := valfmt.Format(ps); !strings.Contains(gotPS, "<panic: stringer boom>") {
+	if gotPS := valfmt.Format(ps); !strings.Contains(gotPS, "<panic: string>") {
 		t.Fatalf("expected recovered stringer panic, got %q", gotPS)
 	}
-	if gotPE := valfmt.Format(panicError{}); !strings.Contains(gotPE, "<panic: error boom>") {
+	if gotPE := valfmt.Format(panicError{}); !strings.Contains(gotPE, "<panic: string>") {
 		t.Fatalf("expected recovered error panic, got %q", gotPE)
+	}
+	if gotPtrPanic := valfmt.Format(&panicPtrStringer{}); !strings.Contains(gotPtrPanic, "<panic: *int>") || strings.Contains(gotPtrPanic, "0x") {
+		t.Fatalf("expected address-free pointer panic format, got %q", gotPtrPanic)
+	}
+	if gotCyclicPanic := valfmt.Format(&panicCyclicMapStringer{}); !strings.Contains(gotCyclicPanic, "<panic: map[string]interface {}>") || strings.Contains(gotCyclicPanic, "0x") {
+		t.Fatalf("expected safe cyclic-map panic format, got %q", gotCyclicPanic)
 	}
 	if gotSimple := valfmt.Format(errors.New("plain err")); gotSimple != `error("plain err")` {
 		t.Fatalf("Format(errors.New) = %q", gotSimple)

@@ -460,6 +460,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 					PanicType: cOut.panicType,
 				}
 				res.payload.panicVal = cOut.panicVal
+				res.payload.panicStack = cOut.panicStack
 			} else if res.outcome == tape.OutcomeOverrun || res.outcome == tape.OutcomeDiscard {
 				// Keep OutcomeOverrun / OutcomeDiscard; do not promote non-panic cleanup assertions.
 			} else if failed {
@@ -531,6 +532,16 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 				} else {
 					res.outcome = tape.OutcomeOverrun
 				}
+			case syncTestBubbledPanic:
+				res.outcome = tape.OutcomeFail
+				res.sig = tape.FailureSig{
+					ID:        failID,
+					Kind:      tape.FailurePanic,
+					Location:  sig.location,
+					PanicType: sig.panicType,
+				}
+				res.payload.panicVal = sig.val
+				res.payload.panicStack = sig.stack
 			default:
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -594,8 +605,12 @@ func shrinkFailure(
 		Sig:       initialOut.sig,
 		Payload:   initialOut.payload,
 	}
+	maxRuns := cfg.maxShrinks
+	if initialOut.sig.ID == syncTestDeadlockFailureID && maxRuns > maxSyncTestDeadlockShrinks {
+		maxRuns = maxSyncTestDeadlockShrinks
+	}
 	sCfg := tape.ShrinkConfig{
-		MaxRuns:       cfg.maxShrinks,
+		MaxRuns:       maxRuns,
 		MaxCandidates: cfg.maxCandidates,
 		Timeout:       cfg.shrinkTimeout,
 		AnyFailure:    cfg.shrinkAny,

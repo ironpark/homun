@@ -135,7 +135,7 @@ func StringOf(runeGen homun.Gen[rune], minRunes, maxRunes int) homun.Gen[string]
 	if minRunes < 0 || maxRunes < minRunes {
 		panic(fmt.Sprintf("gen.StringOf: invalid string length range [%d, %d]", minRunes, maxRunes))
 	}
-	_ = runeGen.Map(func(r rune) rune { return r }) // eagerly validate non-zero runeGen
+	requireNonZeroGen("gen.StringOf", runeGen)
 	return stringOfRune(runeGen, minRunes, maxRunes)
 }
 
@@ -200,6 +200,9 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			continue
 		}
 		for _, r16 := range tbl.R16 {
+			if r16.Stride == 0 || r16.Lo > r16.Hi {
+				panic(fmt.Sprintf("gen.RuneFrom: invalid unicode.Range16 {Lo:%#x, Hi:%#x, Stride:%d}", r16.Lo, r16.Hi, r16.Stride))
+			}
 			if r16.Stride == 1 {
 				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r16.Lo), rune(r16.Hi))
 				continue
@@ -213,6 +216,9 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			}
 		}
 		for _, r32 := range tbl.R32 {
+			if r32.Stride == 0 || r32.Lo > r32.Hi {
+				panic(fmt.Sprintf("gen.RuneFrom: invalid unicode.Range32 {Lo:%#x, Hi:%#x, Stride:%d}", r32.Lo, r32.Hi, r32.Stride))
+			}
 			if r32.Stride == 1 {
 				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r32.Lo), rune(r32.Hi))
 				continue
@@ -294,8 +300,9 @@ func StringRegex(pattern string) homun.Gen[string] {
 	return regexgen.Compile(pattern)
 }
 
-// BytesRegex generates byte slices matching the given Go regular expression pattern.
-// Panics if pattern is not a valid regular expression.
+// BytesRegex generates UTF-8 encoded byte slices matching the given Go regular expression
+// pattern (following Go regexp Unicode scalar semantics; use Bytes for arbitrary non-UTF-8
+// raw byte slices). Panics if pattern is not a valid regular expression.
 func BytesRegex(pattern string) homun.Gen[[]byte] {
 	return StringRegex(pattern).Map(func(s string) []byte { return []byte(s) })
 }

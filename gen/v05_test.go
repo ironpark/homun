@@ -1,6 +1,7 @@
 package gen_test
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -206,11 +207,58 @@ func TestHalfOpenIntAndUintHelpers(t *testing.T) {
 	}
 }
 
+func TestRuneFromInvalidRangeTableAndZeroGenPanics(t *testing.T) {
+	mustPanicWithPrefix(t, "RuneFrom R16 Stride=0", "gen.RuneFrom:", func() {
+		_ = gen.RuneFrom(nil, &unicode.RangeTable{
+			R16: []unicode.Range16{{Lo: 0xd800, Hi: 0xd801, Stride: 0}},
+		})
+	})
+	mustPanicWithPrefix(t, "RuneFrom R32 Stride=0", "gen.RuneFrom:", func() {
+		_ = gen.RuneFrom(nil, &unicode.RangeTable{
+			R32: []unicode.Range32{{Lo: 'a', Hi: 'z', Stride: 0}},
+		})
+	})
+	mustPanicWithPrefix(t, "RuneFrom R16 Lo>Hi", "gen.RuneFrom:", func() {
+		_ = gen.RuneFrom(nil, &unicode.RangeTable{
+			R16: []unicode.Range16{{Lo: 'z', Hi: 'a', Stride: 1}},
+		})
+	})
+
+	var zeroRune homun.Gen[rune]
+	mustPanicWithPrefix(t, "StringOf zero gen", "gen.StringOf:", func() {
+		_ = gen.StringOf(zeroRune, 0, 4)
+	})
+	var zeroInt homun.Gen[int]
+	mustPanicWithPrefix(t, "UniqueSliceOf zero gen", "gen.UniqueSliceOf:", func() {
+		_ = gen.UniqueSliceOf(zeroInt, 0, 4)
+	})
+	mustPanicWithPrefix(t, "UniqueSliceBy zero gen", "gen.UniqueSliceBy:", func() {
+		_ = gen.UniqueSliceBy(zeroInt, 0, 4, func(v int) int { return v })
+	})
+	mustPanicWithPrefix(t, "MapOfValues zero gen", "gen.MapOfValues:", func() {
+		_ = gen.MapOfValues(zeroInt, 0, 4, func(v int) int { return v })
+	})
+}
+
 func mustPanicGen(t *testing.T, name string, fn func()) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatalf("%s: expected panic, got none", name)
+		}
+	}()
+	fn()
+}
+
+func mustPanicWithPrefix(t *testing.T, name, prefix string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("%s: expected panic with prefix %q, got none", name, prefix)
+		}
+		if got := fmt.Sprint(r); !strings.HasPrefix(got, prefix) {
+			t.Fatalf("%s: panic = %q, want prefix %q", name, got, prefix)
 		}
 	}()
 	fn()

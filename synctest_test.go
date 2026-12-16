@@ -1,6 +1,7 @@
 package homun
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -147,5 +148,105 @@ func TestSyncTestPanicsWithoutTestingT(t *testing.T) {
 	}
 	if !strings.Contains(res.FailureReport, "requires *homun.T backed by *testing.T") {
 		t.Fatalf("unexpected failure report:\n%s", res.FailureReport)
+	}
+}
+
+func TestSyncTestFnBlockedDeadlockDoesNotLeakBubbleCleanup(t *testing.T) {
+	// Regression: when fn itself blocks ("all goroutines in bubble are blocked"),
+	// the inner defer cannot run. Bubble-registered Cleanup functions that touch
+	// bubble channels must be skipped rather than executed outside the bubble
+	// (which would trigger an unrecoverable runtime fatal error).
+	cfg := resolveConfig([]Option{WithChecks(20), WithSeed(5), WithMaxShrinks(200), WithNoCache()}, false)
+	res := executeCheck(t, "synctest_fn_blocked_deadlock", t.Name(), cfg, func(ht *T) {
+		n := ht.Draw("n", Custom(func(s *Source) int {
+			return int(s.DrawUint64(50))
+		}))
+		SyncTest(ht, func(ht *T) {
+			done := make(chan struct{})
+			ctx := ht.Context()
+			go func() {
+				<-ctx.Done()
+				close(done)
+			}()
+			ht.Cleanup(func() {
+				<-done
+			})
+			if n >= 5 {
+				ch := make(chan struct{})
+				<-ch // blocks fn itself -> "all goroutines in bubble are blocked"
+			}
+		})
+	})
+	if res.passed {
+		t.Fatal("expected SyncTest fn-blocked deadlock to fail")
+	}
+	if !strings.Contains(res.shrinkRes.BestSig.String(), syncTestDeadlockFailureID) {
+		t.Fatalf("expected %s signature, got %q", syncTestDeadlockFailureID, res.shrinkRes.BestSig.String())
+	}
+	if len(res.shrinkRes.Best) != 1 || res.shrinkRes.Best[0] != 5 {
+		t.Fatalf("expected fn-blocked deadlock to shrink to [5], got %v", res.shrinkRes.Best)
+	}
+	if res.shrinkRes.Runs > maxSyncTestDeadlockShrinks {
+		t.Fatalf("expected deadlock shrink runs <= %d, got %d", maxSyncTestDeadlockShrinks, res.shrinkRes.Runs)
+	}
+}
+
+func TestSyncTestPreservesInnerPanicLocationAndStack(t *testing.T) {
+	// Regression: distinct panics inside SyncTest must retain their inner file:line
+	// location and stack so shrinking never collapses panic("A") into panic("B").
+	cfg := resolveConfig([]Option{WithChecks(20), WithSeed(5), WithMaxShrinks(200), WithNoCache()}, false)
+	res := executeCheck(t, "synctest_panic_location", t.Name(), cfg, func(ht *T) {
+		x := ht.Draw("x", Custom(func(s *Source) int {
+			return int(s.DrawUint64(50))
+		}))
+		SyncTest(ht, func(ht *T) {
+			if x >= 5 {
+				panic("A")
+			}
+			panic("B")
+		})
+	})
+	if res.passed {
+		t.Fatal("expected SyncTest panic to fail")
+	}
+	if len(res.shrinkRes.Best) != 1 || res.shrinkRes.Best[0] != 5 {
+		t.Fatalf("expected panic(\"A\") to shrink to [5] without drifting to [0]/panic(\"B\"), got %v (sig=%s)",
+			res.shrinkRes.Best, res.shrinkRes.BestSig)
+	}
+	report := formatFailureReport("synctest_panic_location", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
+	if !strings.Contains(report, "panic: A") {
+		t.Fatalf("expected panic: A in report, got:\n%s", report)
+	}
+	if !strings.Contains(report, "synctest_test.go:") {
+		t.Fatalf("expected inner synctest_test.go frame in stack trace, got:\n%s", report)
+	}
+}
+
+type ctxOverrideTB struct {
+	testing.TB
+	ctx context.Context
+}
+
+func (c *ctxOverrideTB) Context() context.Context { return c.ctx }
+
+func TestTContextDerivesFromParentTB(t *testing.T) {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	tb := &ctxOverrideTB{TB: t, ctx: parentCtx}
+
+	cfg := resolveConfig([]Option{WithChecks(1), WithSeed(1), WithNoCache()}, false)
+	res := executeCheck(tb, "t_context_parent", t.Name(), cfg, func(ht *T) {
+		ctx := ht.Context()
+		if ctx.Err() != nil {
+			ht.Fatalf("expected live context before parent cancel, got %v", ctx.Err())
+		}
+		parentCancel()
+		if ctx.Err() == nil {
+			ht.Fatal("expected ht.Context() to cancel when parent TB context cancels")
+		}
+	})
+	if !res.passed {
+		t.Fatalf("expected pass, got failure:\n%s",
+			formatFailureReport("t_context_parent", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes))
 	}
 }

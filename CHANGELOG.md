@@ -9,10 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Call/Step Stateful Rule API (`stateful`)**:
   - `stateful.Rule`, `stateful.StaticRule`, and `stateful.BundleRule` with optional `RuleOpts[M, A]` / `BundleRuleOpts[M, T, A]` (`Pre`, `Format`, `CloneArgs`), enabling zero-explicit-type-parameter rule definitions on the common path, double-clone `CloneArgs` isolation (at draw/rebind and immediately pre-call), immediate observation description capture, `gen.Const(struct{}{})` 0-arg formatting, and `BundleRule` empty-bundle sentinel handling.
-  - Shared cycle- and depth-bounded (`maxDepth = 8`, `maxCollectionElems = 64`), address-free, panic-recovering value formatter (`internal/valfmt`) shared by root `homun` (`formatDrawnValue`) and `stateful` Call/Step rules (`Rule`, `StaticRule`, `BundleRule`).
+  - Shared active-cycle-detecting (`<cycle>`), depth/node/output-budget-bounded (`maxDepth = 8`, `maxCollectionElems = 64`, `maxTotalNodes = 256`, `maxOutputBytes = 8192`), address-free, panic-recovering value formatter (`internal/valfmt`) shared by root `homun` (`formatDrawnValue`) and `stateful` Call/Step rules (`Rule`, `StaticRule`, `BundleRule`).
 - **Iteration Context, Output & `testing/synctest` Helper (`homun`)**:
-  - `(*homun.T).Context() context.Context` (iteration-scoped cancellation before cleanups, derived from parent `testing.T.Context()` when available) and `(*homun.T).Output() io.Writer` (forwards writes to `t.Log`, compatible with `slog`).
-  - `homun.SyncTest(t *homun.T, fn func(t *homun.T))` wrapping Go 1.27 `testing/synctest.Test` with bubble-scoped `t.Context()` / `t.Cleanup` draining, full Choice-Tape shrinking on assertion failures and bubble deadlocks (`homun:synctest:deadlock`), and `Assume` discard support.
+  - `(*homun.T).Context() context.Context` (iteration-scoped cancellation before cleanups, derived from parent `testing.TB.Context()` when available) and `(*homun.T).Output() io.Writer` (forwards writes to `t.Log`, compatible with `slog`).
+  - `homun.SyncTest(t *homun.T, fn func(t *homun.T))` wrapping Go 1.27 `testing/synctest.Test` with bubble-associated `t.Context()` / `t.Cleanup` draining, preserved inner panic stacks & locations, full Choice-Tape shrinking on assertion/panic failures, bounded (`<= 32` evals) deadlock shrinking (`homun:synctest:deadlock`) with safe bubble-cleanup truncation when `fn` itself blocks, and `Assume` discard support.
 - **Additional Standard Generators (`homun/gen`)**:
   - `gen.Permutation`, `gen.UniqueSliceBy`, `gen.MapOfValues` (`gen/collections.go`).
   - `gen.StringOf`, `gen.RuneFrom` (explicit runes + `*unicode.RangeTable`s), `gen.BytesRegex` (`gen/strings.go`).

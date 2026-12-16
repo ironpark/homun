@@ -60,11 +60,11 @@ Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `
 
 | Generator | Output & Guarantees | All-Zero Minimal Value |
 | --- | --- | --- |
-| `RuneFrom(runes, tables...)` | Valid Unicode scalar values from explicit rune slices and/or `*unicode.RangeTable`s (single choice; `runes[0]` sits at rank `0` when provided, remaining intervals deduplicated and surrogate-filtered) | `runes[0]` or smallest scalar in `tables` |
+| `RuneFrom(runes, tables...)` | Valid Unicode scalar values from explicit rune slices and/or `*unicode.RangeTable`s (single choice; first valid non-surrogate rune in `runes` sits at rank `0` when provided, remaining intervals deduplicated and surrogate-filtered; invalid `RangeTable` entries with `Stride == 0` or `Lo > Hi` panic) | First valid rune in `runes` or smallest scalar in `tables` |
 | `String`, `StringN`, `StringAlphaNum`, `StringUTF8` | Valid ASCII / UTF-8 strings over `[minLen, maxLen]` | `""` or `'a'` × `minLen` |
 | `StringOf(runeGen, minRunes, maxRunes)` | Valid UTF-8 string built from `runeGen` over `[minRunes, maxRunes]` | `""` or minimal `runeGen` × `minRunes` |
 | `StringUTF8Edge(minRunes, maxRunes)` | Valid UTF-8 biased toward parser/codec breakers: NUL, `\r`, `\n`, `\t`, quotes, `\`, `<>&/`, NBSP, combining accent (`\u0301`), ZWSP/ZWJ, `U+2028`/`U+2029`, RTL override (`\u202E`), BOM (`\uFEFF`), `\uFFFD`, CJK, 4-byte emoji (`🚀`), `utf8.MaxRune` | `""` or `'a'` × `minRunes` |
-| `StringRegex(pattern)`, `BytesRegex(pattern)` | `internal/regexgen` compiles `regexp/syntax` AST into valid Unicode scalar intervals and verifies every emission with `\A(?:...)\z` (`BytesRegex` returns `[]byte`) | Lexicographically smallest match |
+| `StringRegex(pattern)`, `BytesRegex(pattern)` | `internal/regexgen` compiles `regexp/syntax` AST into valid Unicode scalar intervals and verifies every emission with `\A(?:...)\z` (`BytesRegex` returns UTF-8 encoded `[]byte` following Go `regexp` rune semantics) | Lexicographically smallest match |
 | `Time(min, max)` | Second + bounded nanosecond encoding strictly inside `[min, max]` (handles sub-second, pre-epoch, zero, and far-future bounds) | `min` (or epoch when spanning epoch) |
 | `Duration(min, max)` | `int64` nanosecond range via `IntRange` | `0` (when `0` in range) or closest bound |
 | `UUIDv4()`, `UUIDv7()` | RFC 9562 valid `uuid.UUID` | Minimal valid v4/v7 UUID |
@@ -79,7 +79,7 @@ Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `
 - **`SliceOf`, `SortedSliceOf`**: Variable-length slices over `[minLen, maxLen]` framed with `SpanElement` for `ddmin` and structural shrinking.
 - **`UniqueSliceOf`, `UniqueSliceBy(elem, minLen, maxLen, keyFn)`**: Slices whose elements are unique by value or derived key `keyFn(e)` (with bounded retry per element and `Assume` discard if uniqueness cannot be satisfied).
 - **`Permutation(xs)`**: Uniform Fisher-Yates permutation of a copy of `xs` (never mutates the input slice; all-zero choices yield the identity order `xs`, so shrinking naturally collapses swaps back toward the original order).
-- **`MapOf`, `MapOfValues(valGen, minLen, maxLen, keyFn)`**: Maps drawn either from `(keyGen, valGen)` pairs or from values keyed by `keyFn(v)` via `UniqueSliceBy`.
+- **`MapOf`, `MapOfValues(valGen, minLen, maxLen, keyFn)`**: Maps drawn either from `(keyGen, valGen)` pairs or from values deduplicated by `keyFn(v)`.
 
 ---
 

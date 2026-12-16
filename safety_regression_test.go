@@ -176,8 +176,8 @@ func TestIndependentReviewRegressions(t *testing.T) {
 		var p cycPtr
 		p = &p
 		got := formatDrawnValue(p)
-		if !strings.Contains(got, "(...)") {
-			t.Fatalf("expected depth-capped cyclic pointer format, got %q", got)
+		if !strings.Contains(got, "<cycle>") {
+			t.Fatalf("expected cycle-broken cyclic pointer format, got %q", got)
 		}
 	})
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,7 @@ type T struct {
 	failLoc         string
 	failMsgs        []string
 	helpers         map[string]struct{}
+	baseCtx         context.Context
 	ctx             context.Context
 	cancelCtx       context.CancelFunc
 	htmlTimeline    func(title string) string
@@ -395,11 +397,41 @@ func (t *T) Output() io.Writer {
 	return &tbLogWriter{h: t}
 }
 
+func outerBaseContext(tb testing.TB) (ctx context.Context) {
+	if tb == nil {
+		return context.Background()
+	}
+	defer func() {
+		if recover() != nil || ctx == nil {
+			ctx = context.Background()
+		}
+	}()
+	return tb.Context()
+}
+
 func (t *T) iterContext() context.Context {
+	t.mu.Lock()
+	if t.ctx != nil {
+		ctx := t.ctx
+		t.mu.Unlock()
+		return ctx
+	}
+	base := t.baseCtx
+	outer := t.outer
+	t.mu.Unlock()
+
+	if base == nil {
+		base = outerBaseContext(outer)
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ctx == nil {
-		t.ctx, t.cancelCtx = context.WithCancel(context.Background())
+		parent := t.baseCtx
+		if parent == nil {
+			parent = base
+		}
+		t.ctx, t.cancelCtx = context.WithCancel(parent)
 		if t.cleanupsStarted {
 			t.cancelCtx()
 		}
@@ -408,11 +440,12 @@ func (t *T) iterContext() context.Context {
 }
 
 type cleanupOutcome struct {
-	panicked  bool
-	panicVal  any
-	panicType string
-	panicLoc  string
-	errors    []any
+	panicked   bool
+	panicVal   any
+	panicType  string
+	panicLoc   string
+	panicStack string
+	errors     []any
 }
 
 // runCleanups cancels the iteration context and executes all registered cleanups in LIFO order,
@@ -460,6 +493,7 @@ func (t *T) runCleanupsSince(base int) cleanupOutcome {
 								out.panicVal = r
 								out.panicType = fmt.Sprintf("%T", r)
 								out.panicLoc = t.captureUserLocation()
+								out.panicStack = tape.TrimPanicStack(string(debug.Stack()))
 							}
 						}
 						return

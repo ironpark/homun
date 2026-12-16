@@ -2,10 +2,27 @@ package homun
 
 import (
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	"github.com/ironpark/homun/internal/tape"
 )
+
+const (
+	syncTestDeadlockFailureID  = "homun:synctest:deadlock"
+	maxSyncTestDeadlockShrinks = 32
+)
+
+// syncTestBubbledPanic preserves the original panic value, logical user location,
+// and trimmed stack captured inside a SyncTest bubble before re-panicking outside.
+type syncTestBubbledPanic struct {
+	val       any
+	panicType string
+	location  string
+	stack     string
+}
 
 func unwrapTestingT(tb testing.TB) *testing.T {
 	for tb != nil {
@@ -26,17 +43,36 @@ func isSyncTestBubbleDeadlock(r any) bool {
 	return strings.Contains(s, "deadlock:") && strings.Contains(s, "bubble")
 }
 
+func wrapBubblePanic(t *T, r any) any {
+	switch r.(type) {
+	case tape.FailNowSignal, tape.SkipNowSignal, tape.DiscardSignal, tape.OverrunSignal, syncTestBubbledPanic:
+		return r
+	default:
+		return syncTestBubbledPanic{
+			val:       r,
+			panicType: fmt.Sprintf("%T", r),
+			location:  t.captureUserLocation(),
+			stack:     tape.TrimPanicStack(string(debug.Stack())),
+		}
+	}
+}
+
 // SyncTest runs fn inside a Go 1.27 testing/synctest virtual-time bubble while preserving
 // homun shrinking, Assume discards, and panic reporting.
 //
 // Inside fn:
 //   - time.Sleep, timers, and tickers advance on the bubble's virtual clock as soon as all
 //     bubble goroutines are durably blocked.
-//   - t.Context() and t.Cleanup(...) are scoped to the bubble: the bubble context is canceled
-//     and bubble-registered cleanups run in LIFO order before synctest.Test verifies bubble
-//     quiescence, allowing background goroutines to stop cleanly.
-//   - Bubble deadlocks (blocked goroutines remaining after fn exits) are captured as shrinkable
-//     failures with FailureID "homun:synctest:deadlock" instead of aborting shrinking.
+//   - t.Context() derives from the bubble's *testing.T.Context() (so its Done channel is
+//     associated with the bubble) and t.Cleanup(...) hooks are scoped to the bubble: the
+//     bubble context is canceled and bubble-registered cleanups run in LIFO order before
+//     synctest.Test verifies bubble quiescence, allowing background goroutines to stop cleanly.
+//   - Bubble deadlocks (blocked goroutines remaining after fn exits, or fn itself blocking)
+//     are captured with FailureID "homun:synctest:deadlock". Because Go's testing/synctest
+//     retains blocked goroutines from deadlocked bubbles for the remainder of the test process,
+//     shrinking of deadlock failures is bounded to at most 32 evaluations; if fn itself
+//     deadlocks before returning, bubble-registered Cleanup hooks cannot run inside the dead
+//     bubble and are skipped safely (logged via t.Logf).
 //
 // SyncTest requires t to be backed by a *testing.T (Check, Fuzz, or Replay); calling it inside
 // homun.Run (which has no *testing.T) panics.
@@ -53,21 +89,24 @@ func SyncTest(t *T, fn func(t *T)) {
 	}
 
 	t.mu.Lock()
+	prevBaseCtx := t.baseCtx
 	prevCtx := t.ctx
 	prevCancel := t.cancelCtx
 	prevCleanupsStarted := t.cleanupsStarted
 	cleanupBase := len(t.cleanups)
+	t.baseCtx = nil
 	t.ctx = nil
 	t.cancelCtx = nil
 	t.cleanupsStarted = false
 	t.mu.Unlock()
 
 	var (
-		hasPanic       bool
-		capturedPanic  any
-		cleanupOut     cleanupOutcome
-		bubbleDeadlock string
-		restored       bool
+		hasPanic         bool
+		capturedPanic    any
+		cleanupOut       cleanupOutcome
+		bubbleDeadlock   string
+		innerTeardownRan bool
+		restored         bool
 	)
 
 	restoreScope := func() {
@@ -75,11 +114,25 @@ func SyncTest(t *T, fn func(t *T)) {
 			return
 		}
 		restored = true
+		dropped := 0
 		t.mu.Lock()
+		if !innerTeardownRan {
+			// fn itself deadlocked inside the bubble, so the inner defer never ran.
+			// Never cancel the bubbled ctx or run bubble-scoped cleanups outside the bubble
+			// (touching a bubbled channel from outside triggers an unrecoverable runtime fatal).
+			if len(t.cleanups) > cleanupBase {
+				dropped = len(t.cleanups) - cleanupBase
+				t.cleanups = t.cleanups[:cleanupBase]
+			}
+		}
+		t.baseCtx = prevBaseCtx
 		t.ctx = prevCtx
 		t.cancelCtx = prevCancel
 		t.cleanupsStarted = prevCleanupsStarted
 		t.mu.Unlock()
+		if dropped > 0 {
+			t.Logf("homun: skipped %d bubble-scoped Cleanup function(s) after synctest bubble deadlock", dropped)
+		}
 	}
 	defer restoreScope()
 
@@ -94,7 +147,11 @@ func SyncTest(t *T, fn func(t *T)) {
 			}
 		}()
 
-		synctest.Test(realT, func(_ *testing.T) {
+		synctest.Test(realT, func(st *testing.T) {
+			t.mu.Lock()
+			t.baseCtx = st.Context()
+			t.mu.Unlock()
+
 			defer func() {
 				// Cancel bubble-scoped context and run bubble-scoped cleanups BEFORE
 				// synctest.Test checks bubble quiescence so background goroutines can exit.
@@ -106,6 +163,7 @@ func SyncTest(t *T, fn func(t *T)) {
 					cancel()
 				}
 				cleanupOut = t.runCleanupsSince(cleanupBase)
+				innerTeardownRan = true
 				restoreScope()
 			}()
 
@@ -113,7 +171,7 @@ func SyncTest(t *T, fn func(t *T)) {
 				defer func() {
 					if r := recover(); r != nil {
 						hasPanic = true
-						capturedPanic = r
+						capturedPanic = wrapBubblePanic(t, r)
 					}
 				}()
 				fn(t)
@@ -122,18 +180,24 @@ func SyncTest(t *T, fn func(t *T)) {
 	}()
 
 	if bubbleDeadlock != "" {
+		restoreScope()
 		if hasPanic {
 			// Preserve an already-captured failure/discard signal while logging the deadlock.
 			t.Logf("homun: synctest bubble deadlock during teardown: %s", bubbleDeadlock)
 			panic(capturedPanic)
 		}
-		t.FailureID("homun:synctest:deadlock")
+		t.FailureID(syncTestDeadlockFailureID)
 		t.Fatalf("homun: synctest deadlock: %s", bubbleDeadlock)
 	}
 	if hasPanic {
 		panic(capturedPanic)
 	}
 	if cleanupOut.panicked {
-		panic(cleanupOut.panicVal)
+		panic(syncTestBubbledPanic{
+			val:       cleanupOut.panicVal,
+			panicType: cleanupOut.panicType,
+			location:  cleanupOut.panicLoc,
+			stack:     cleanupOut.panicStack,
+		})
 	}
 }
