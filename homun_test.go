@@ -1,10 +1,13 @@
 package homun_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -936,4 +939,47 @@ func TestAssumeSizeRampDoesNotStallAtZero(t *testing.T) {
 	if !resCov.Passed {
 		t.Fatalf("expected Cover(empty_slice, 5%%) under size-independent Assume to pass:\n%s", resCov.FailureReport)
 	}
+}
+
+func TestGenIsZeroAndWithStrictCorpus(t *testing.T) {
+	var zero homun.Gen[int]
+	if !zero.IsZero() {
+		t.Fatal("zero-value Gen[int].IsZero() = false, want true")
+	}
+	if gen.Int().IsZero() {
+		t.Fatal("gen.Int().IsZero() = true, want false")
+	}
+
+	// Verify WithStrictCorpus fails loudly on a corrupt .replay file without HOMUN_CORPUS_STRICT env var.
+	corpusDir := t.TempDir()
+	const propID = "strict_opt_prop"
+	sum := sha256.Sum256([]byte(propID))
+	propDir := filepath.Join(corpusDir, propID+"_"+hex.EncodeToString(sum[:4]))
+	if err := os.MkdirAll(propDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(propDir, "bad.replay"), []byte("v1:notvalid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run Check in a subprocess so t.Fatalf from strict corpus failure can be asserted cleanly.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStrictCorpusOptionHelper$")
+	cmd.Env = append(os.Environ(), "HOMUN_STRICT_OPT_DIR="+corpusDir)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected WithStrictCorpus() to fail on corrupt corpus file, got PASS:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "strict") && !strings.Contains(string(out), "corrupt") && !strings.Contains(string(out), "invalid") {
+		t.Fatalf("unexpected strict corpus failure output:\n%s", string(out))
+	}
+}
+
+func TestStrictCorpusOptionHelper(t *testing.T) {
+	dir := os.Getenv("HOMUN_STRICT_OPT_DIR")
+	if dir == "" {
+		return
+	}
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+	}, homun.WithPropID("strict_opt_prop"), homun.WithCorpusDir(dir), homun.WithStrictCorpus(), homun.WithNoCache(), homun.WithChecks(5))
 }

@@ -1,9 +1,12 @@
-// Package homun provides a zero-reflection, Go 1.27+ property-based and stateful testing framework.
+// Package homun provides a zero-reflection, Go 1.27+ property-based, differential,
+// stateful, and concurrent linearizability testing framework.
 //
 // Core design:
-//   - Unified 3-mode Choice-Tape engine (Check, Fuzz, strict Replay) with shortlex shrinking.
+//   - Unified Choice-Tape engine driving random exploration (Check), differential testing
+//     (CheckDiff), targeted hill-climbing (t.Target), native Go fuzzing (Fuzz), virtual-time
+//     bubbles (SyncTest), strict Replay, and two-stage shortlex shrinking.
 //   - Go 1.27 generic methods on concrete Gen[T] (Map, FlatMap, Filter) and *homun.T (Draw).
-//   - Zero external runtime dependencies.
+//   - Zero external runtime dependencies (100% Go standard library).
 package homun
 
 import (
@@ -291,6 +294,15 @@ func WithCorpusDir(dir string) Option {
 func WithSaveCorpus(save bool) Option {
 	return func(c *config) {
 		c.saveCorpus = save
+	}
+}
+
+// WithStrictCorpus causes Check to fail loudly if any entry in the executed property's
+// regression corpus directory is unverifiable, corrupt, has a mismatched PropHash, or is
+// schema-stale (programmatic equivalent of HOMUN_CORPUS_STRICT=1).
+func WithStrictCorpus() Option {
+	return func(c *config) {
+		c.strictCorpus = true
 	}
 }
 

@@ -119,6 +119,9 @@ func (b Bundle[T]) GenOr(pickProb float64, fallback homun.Gen[T]) homun.Gen[T] {
 	if math.IsNaN(pickProb) || pickProb < 0 || pickProb > 1 {
 		panic(fmt.Sprintf("stateful.Bundle.GenOr: pickProb (%g) must be in [0, 1]", pickProb))
 	}
+	if fallback.IsZero() {
+		panic("stateful.Bundle.GenOr: fallback must not be zero-value Gen")
+	}
 	items := slices.Clone(b.items)
 	return homun.Custom(func(s *homun.Source) T {
 		if len(items) == 0 {

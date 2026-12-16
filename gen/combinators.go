@@ -29,6 +29,11 @@ func OneOfGen[T any](gens ...homun.Gen[T]) homun.Gen[T] {
 	if len(gens) == 0 {
 		panic("gen.OneOfGen: requires at least one generator")
 	}
+	for i, g := range gens {
+		if g.IsZero() {
+			panic(fmt.Sprintf("gen.OneOfGen: generator %d must not be zero-value Gen", i))
+		}
+	}
 	max := uint64(len(gens) - 1)
 	return homun.Custom(func(s *homun.Source) T {
 		idx := s.DrawUint64(max)
@@ -47,6 +52,7 @@ func Weight[T any](w int, g homun.Gen[T]) WeightedGen[T] {
 	if w <= 0 {
 		panic(fmt.Sprintf("gen.Weight: weight (%d) must be positive", w))
 	}
+	requireNonZeroGen("gen.Weight", g)
 	return WeightedGen[T]{weight: w, gen: g}
 }
 
@@ -60,6 +66,9 @@ func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
 	for i, e := range entries {
 		if e.weight <= 0 {
 			panic(fmt.Sprintf("gen.Weighted: entry %d has non-positive weight %d", i, e.weight))
+		}
+		if e.gen.IsZero() {
+			panic(fmt.Sprintf("gen.Weighted: entry %d generator must not be zero-value Gen", i))
 		}
 		weights[i] = e.weight
 	}
@@ -88,6 +97,7 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 	if extend == nil {
 		panic("gen.Recursive: extend function must not be nil")
 	}
+	requireNonZeroGen("gen.Recursive", base)
 	var atDepth func(depth, level int) homun.Gen[T]
 	atDepth = func(depth, level int) homun.Gen[T] {
 		return homun.Custom(func(s *homun.Source) T {

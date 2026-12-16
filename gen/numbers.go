@@ -152,10 +152,19 @@ func IntMax[N Signed](maxVal N) homun.Gen[N] {
 	return IntRange(lo, maxVal)
 }
 
-func Int() homun.Gen[int]     { return IntRange[int](math.MinInt, math.MaxInt) }
-func Int8() homun.Gen[int8]   { return IntRange[int8](math.MinInt8, math.MaxInt8) }
+// Int generates signed integers across [math.MinInt, math.MaxInt], shrinking toward 0.
+func Int() homun.Gen[int] { return IntRange[int](math.MinInt, math.MaxInt) }
+
+// Int8 generates signed 8-bit integers across [math.MinInt8, math.MaxInt8], shrinking toward 0.
+func Int8() homun.Gen[int8] { return IntRange[int8](math.MinInt8, math.MaxInt8) }
+
+// Int16 generates signed 16-bit integers across [math.MinInt16, math.MaxInt16], shrinking toward 0.
 func Int16() homun.Gen[int16] { return IntRange[int16](math.MinInt16, math.MaxInt16) }
+
+// Int32 generates signed 32-bit integers across [math.MinInt32, math.MaxInt32], shrinking toward 0.
 func Int32() homun.Gen[int32] { return IntRange[int32](math.MinInt32, math.MaxInt32) }
+
+// Int64 generates signed 64-bit integers across [math.MinInt64, math.MaxInt64], shrinking toward 0.
 func Int64() homun.Gen[int64] { return IntRange[int64](math.MinInt64, math.MaxInt64) }
 
 // UintMin generates unsigned integers in [minVal, max(N)].
@@ -182,13 +191,26 @@ func UintRange[N Unsigned](minVal, maxVal N) homun.Gen[N] {
 	})
 }
 
-func Uint() homun.Gen[uint]       { return UintRange[uint](0, math.MaxUint) }
-func Uint8() homun.Gen[uint8]     { return UintRange[uint8](0, math.MaxUint8) }
-func Uint16() homun.Gen[uint16]   { return UintRange[uint16](0, math.MaxUint16) }
-func Uint32() homun.Gen[uint32]   { return UintRange[uint32](0, math.MaxUint32) }
-func Uint64() homun.Gen[uint64]   { return UintRange[uint64](0, math.MaxUint64) }
+// Uint generates unsigned integers across [0, math.MaxUint], shrinking toward 0.
+func Uint() homun.Gen[uint] { return UintRange[uint](0, math.MaxUint) }
+
+// Uint8 generates unsigned 8-bit integers across [0, math.MaxUint8], shrinking toward 0.
+func Uint8() homun.Gen[uint8] { return UintRange[uint8](0, math.MaxUint8) }
+
+// Uint16 generates unsigned 16-bit integers across [0, math.MaxUint16], shrinking toward 0.
+func Uint16() homun.Gen[uint16] { return UintRange[uint16](0, math.MaxUint16) }
+
+// Uint32 generates unsigned 32-bit integers across [0, math.MaxUint32], shrinking toward 0.
+func Uint32() homun.Gen[uint32] { return UintRange[uint32](0, math.MaxUint32) }
+
+// Uint64 generates unsigned 64-bit integers across [0, math.MaxUint64], shrinking toward 0.
+func Uint64() homun.Gen[uint64] { return UintRange[uint64](0, math.MaxUint64) }
+
+// Uintptr generates unsigned pointer-width integers across [0, ^uintptr(0)], shrinking toward 0.
 func Uintptr() homun.Gen[uintptr] { return UintRange[uintptr](0, ^uintptr(0)) }
-func Byte() homun.Gen[byte]       { return UintRange[byte](0, math.MaxUint8) }
+
+// Byte generates bytes across [0, 255], shrinking toward 0.
+func Byte() homun.Gen[byte] { return UintRange[byte](0, math.MaxUint8) }
 
 // FloatOption customizes Float64 / Float32 generators.
 type FloatOption func(*floatCfg)

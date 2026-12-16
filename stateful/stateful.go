@@ -1,9 +1,10 @@
-// Package stateful provides model-based stateful property testing integrated directly
-// on top of homun's unified Choice-Tape engine.
+// Package stateful provides sequential model-based testing (Run) and concurrent
+// linearizability verification (RunParallel) built on top of homun's unified Choice-Tape engine.
 //
-// Because stateful.Run executes as a standard homun property via (*homun.T).Repeat,
-// stateful tests automatically share unified shortlex shrinking (ddmin + pairwise + value +
-// equal-value passes), strict Replay, local failure caching, and native Go Fuzzing.
+// Write Call/Step rules once with Rule, StaticRule, or BundleRule (using Bundle[T] for dynamic
+// handle lifecycles and optional IndeterminateResult / ObserveIndeterminate for ambiguous RPC
+// timeouts), and run them both sequentially and concurrently with Go 1.27 testing/synctest
+// virtual time, unified shortlex shrinking, strict Replay, HTML timelines, and native Go Fuzzing.
 package stateful
 
 import (
@@ -83,7 +84,7 @@ func (AlwaysPre[M]) Pre(M) bool { return true }
 // Action represents a single command executed against a System Under Test (SUT).
 //
 // Separating Invoke(sut) from Observation.Step(&model) allows the same Action specification
-// to drive both sequential stateful.Run and (Phase 3) parallel linearizability verification.
+// to drive both sequential stateful.Run and concurrent stateful.RunParallel linearizability verification.
 type Action[S any, M any] interface {
 	fmt.Stringer
 	Pre(m M) bool
@@ -120,6 +121,9 @@ func Spec[S any, M any, A Action[S, M]](name string, weight int, fn func(m M) ho
 
 // StaticSpec constructs an ActionSpec whose argument generator does not depend on model state.
 func StaticSpec[S any, M any, A Action[S, M]](name string, weight int, g homun.Gen[A]) ActionSpec[S, M] {
+	if g.IsZero() {
+		panic(fmt.Sprintf("stateful.StaticSpec(%q): generator must not be zero-value Gen", name))
+	}
 	wrapped := g.Map(func(a A) Action[S, M] {
 		return a
 	})

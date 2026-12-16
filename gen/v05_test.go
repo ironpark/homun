@@ -238,6 +238,30 @@ func TestRuneFromInvalidRangeTableAndZeroGenPanics(t *testing.T) {
 	mustPanicWithPrefix(t, "MapOfValues zero gen", "gen.MapOfValues:", func() {
 		_ = gen.MapOfValues(zeroInt, 0, 4, func(v int) int { return v })
 	})
+	mustPanicWithPrefix(t, "SliceOf zero gen", "gen.SliceOf:", func() {
+		_ = gen.SliceOf(zeroInt, 0, 4)
+	})
+	mustPanicWithPrefix(t, "SortedSliceOf zero gen", "gen.SortedSliceOf:", func() {
+		_ = gen.SortedSliceOf(zeroInt, 0, 4)
+	})
+	mustPanicWithPrefix(t, "MapOf zero key gen", "gen.MapOf:", func() {
+		_ = gen.MapOf(zeroInt, gen.Int(), 0, 4)
+	})
+	mustPanicWithPrefix(t, "MapOf zero val gen", "gen.MapOf:", func() {
+		_ = gen.MapOf(gen.Int(), zeroInt, 0, 4)
+	})
+	mustPanicWithPrefix(t, "PtrOrNil zero gen", "gen.PtrOrNil:", func() {
+		_ = gen.PtrOrNil(0.5, zeroInt)
+	})
+	mustPanicWithPrefix(t, "OneOfGen zero gen", "gen.OneOfGen:", func() {
+		_ = gen.OneOfGen(gen.Int(), zeroInt)
+	})
+	mustPanicWithPrefix(t, "Weight zero gen", "gen.Weight:", func() {
+		_ = gen.Weight(1, zeroInt)
+	})
+	mustPanicWithPrefix(t, "Recursive zero base", "gen.Recursive:", func() {
+		_ = gen.Recursive(2, zeroInt, func(sub homun.Gen[int]) homun.Gen[int] { return sub })
+	})
 }
 
 func mustPanicGen(t *testing.T, name string, fn func()) {

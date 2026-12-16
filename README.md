@@ -12,11 +12,14 @@ English | [한국어](README.ko.md)
 
 > **New to `homun`?** Start with the **[Step-by-Step Tutorial](docs/TUTORIAL.md)** ([한국어 튜토리얼](docs/TUTORIAL.ko.md)) or run the live examples below with `go test -v -race ./examples/...`.
 
+![homun detects a stale read in a parallel test. In a property test, it shrinks [157, 178] to [100] and replays the failure from the Choice-Tape.](docs/assets/homun.svg)
+
 | Resource | What You'll Find |
 | --- | --- |
 | **[Tutorial](docs/TUTORIAL.md)** ([KO](docs/TUTORIAL.ko.md)) | 7-part hands-on guide: PBT → Generators → `Cover`/Stats → Fuzzing & Corpus → Stateful → Parallel & `synctest` → `homun gen` |
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, Call/Step `StaticRule`/`BundleRule`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, and concurrency/fault/crash-recovery [recipes](examples/stateful/recipes_test.go) |
+| **[End-to-End Showcases](examples/e2e/)** | Flagship full-stack tests: [CRC-framed WAL + Checkpointed KV](examples/e2e/wal_kv_e2e_test.go) (`CloneArgs`, fault injection, `t.TargetNamed`, crash recovery) and [HTTP Session & Wallet Gateway](examples/e2e/http_session_server_e2e_test.go) (`Bundle[T]` + `UseSyncTest` + `ObserveIndeterminate` + `t.Target`) |
 | **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` with `ArgsGens` & `-bundle`) |
 | **[Architecture & Design](docs/DESIGN.md)** | Modular specs: [Core & Choice-Tape](docs/DESIGN.md), [Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | Head-to-head results vs `rapid v1.3.0` on [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (`99.5%`) and [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (`100.0%`) |
@@ -323,6 +326,7 @@ All examples live under `examples/` and are verified continuously with `go test 
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — Core PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` dependent generation, shrinking demo, and `homun.Fuzz`.
 - [`examples/stateful/`](examples/stateful/) — Sequential `stateful.Run`, concurrent `stateful.RunParallel`, `UseSyncTest` virtual-time TTL testing, lost-update race detection, and [`recipes_test.go`](examples/stateful/recipes_test.go) (cooperative yield gaps, per-action fault injection, and `FinalSnapshot` crash recovery).
+- [`examples/e2e/`](examples/e2e/) — End-to-end showcases: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go) (CRC32-framed WAL + atomic batching + checkpoint compaction + fault injection + `t.TargetNamed` + crash recovery) and [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go) (HTTP session & wallet gateway combining `Bundle[T]`, `UseSyncTest` virtual-time 15m TTLs & ticker reaper, `IndeterminateResult`/`ObserveIndeterminate` 504 timeouts, and `t.Target`).
 - [`examples/codegen/`](examples/codegen/) — Production zero-leak structs & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` using `ArgsGens` & `-bundle`).
 
 ---
@@ -331,18 +335,18 @@ All examples live under `examples/` and are verified continuously with `go test 
 
 ```text
 .
-├── homun.go, gen.go, t.go, corpus.go, diff.go # Core PBT/Diff runner, Gen[T], *homun.T, corpus/cache
+├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # Core PBT/Diff/SyncTest runner, Gen[T], *homun.T, corpus/cache
 ├── gen/                                # Zero-reflection standard generators
 ├── stateful/                           # Sequential & parallel linearizability runner, Call/Step Rules, Bundle[T]
 ├── internal/
 │   ├── tape/                           # Choice-Tape codec, two-stage shortlex shrinker & Targeted PBT mutator
 │   ├── linearize/                      # Backtracking linearizability checker + ASCII/HTML timelines
 │   ├── regexgen/                       # Sound regexp/syntax-driven string generator
-│   ├── valfmt/                         # Safe depth-bounded value formatting
+│   ├── valfmt/                         # Safe cycle/budget-bounded value formatting
 │   └── difftest/                       # Isolated nested module: differential tests vs porcupine
 ├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # Isolated nested module: shrinking quality benchmarks vs rapid
-├── examples/                           # Runnable examples (basic, stateful, codegen)
+├── examples/                           # Runnable examples (basic, stateful, e2e, codegen)
 └── docs/                               # Tutorials & modular design specs (DESIGN, GENERATORS, STATEFUL, CODEGEN)
 ```
 

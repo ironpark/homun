@@ -762,3 +762,122 @@ func TestRuleCloneArgsPanicAttributedToModelPanic(t *testing.T) {
 		t.Fatalf("expected stateful:parallel:model_panic signature, got %q\n%s", parRes.FailureSig, parRes.FailureReport)
 	}
 }
+
+type indeterminateRPCRes struct {
+	val      int
+	timedOut bool
+}
+
+func (r indeterminateRPCRes) IsIndeterminate() bool { return r.timedOut }
+
+type typedNilIndetRes struct{ timedOut bool }
+
+func (r *typedNilIndetRes) IsIndeterminate() bool { return r.timedOut }
+
+func TestRuleIndeterminateResultAndTypedNilSafety(t *testing.T) {
+	// 1. Typed-nil pointer implementing IndeterminateResult must never panic inside Rule.Invoke.
+	nilRule := stateful.StaticRule("NilPtr", 1, gen.Const(struct{}{}),
+		func(sut *int, _ struct{}) *typedNilIndetRes { return nil },
+		func(m *int, _ struct{}, res *typedNilIndetRes) error {
+			if res != nil {
+				return fmt.Errorf("expected nil")
+			}
+			return nil
+		},
+	)
+	nilCfg := stateful.Config[*int, int]{
+		MaxSteps: 5,
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions:  []stateful.ActionSpec[*int, int]{nilRule},
+	}
+	if res := homun.Run("rule_typed_nil_indet", stateful.Property(nilCfg), homun.WithChecks(10), homun.WithSeed(1)); !res.Passed {
+		t.Fatalf("typed-nil IndeterminateResult failed:\n%s", res.FailureReport)
+	}
+
+	// 2. BundleRule returning IndeterminateResult works with ParallelProperty linearizer
+	// both when the server applies before timeout and when it drops before timeout.
+	type acctSUT struct {
+		mu             sync.Mutex
+		nextID         int
+		balances       map[string]int
+		applyOnTimeout bool
+	}
+	type acctModel struct {
+		ids      stateful.Bundle[string]
+		balances map[string]int
+	}
+	for _, applyOnTimeout := range []bool{true, false} {
+		cfg := stateful.ParallelConfig[*acctSUT, acctModel]{
+			Config: stateful.Config[*acctSUT, acctModel]{
+				NewSUT: func() *acctSUT {
+					return &acctSUT{balances: map[string]int{"a0": 0}, applyOnTimeout: applyOnTimeout}
+				},
+				NewModel: func() acctModel {
+					var b stateful.Bundle[string]
+					b.Add("a0")
+					return acctModel{ids: b, balances: map[string]int{"a0": 0}}
+				},
+				Actions: []stateful.ActionSpec[*acctSUT, acctModel]{
+					stateful.BundleRule("AddTimeout", 3,
+						func(m acctModel) stateful.Bundle[string] { return m.ids },
+						func(string, acctModel) homun.Gen[int] { return gen.IntRange(1, 3) },
+						func(s *acctSUT, id string, delta int) indeterminateRPCRes {
+							s.mu.Lock()
+							defer s.mu.Unlock()
+							if s.applyOnTimeout {
+								s.balances[id] += delta
+							}
+							return indeterminateRPCRes{timedOut: true}
+						},
+						func(m *acctModel, id string, delta int, res indeterminateRPCRes) error {
+							m.balances[id] += delta
+							return nil
+						},
+					),
+					stateful.BundleRule("Get", 2,
+						func(m acctModel) stateful.Bundle[string] { return m.ids },
+						nil,
+						func(s *acctSUT, id string, _ struct{}) indeterminateRPCRes {
+							s.mu.Lock()
+							defer s.mu.Unlock()
+							return indeterminateRPCRes{val: s.balances[id]}
+						},
+						func(m *acctModel, id string, _ struct{}, res indeterminateRPCRes) error {
+							if m.balances[id] != res.val {
+								return fmt.Errorf("balance %d != model %d", res.val, m.balances[id])
+							}
+							return nil
+						},
+					),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 3,
+			ParallelRetries:  3,
+			CloneModel: func(m acctModel) acctModel {
+				return acctModel{ids: m.ids.Clone(), balances: maps.Clone(m.balances)}
+			},
+			EqualModel: func(a, b acctModel) bool {
+				return a.ids.Equal(b.ids) && maps.Equal(a.balances, b.balances)
+			},
+			FinalSnapshot: func(s *acctSUT) func(acctModel) error {
+				s.mu.Lock()
+				snap := maps.Clone(s.balances)
+				s.mu.Unlock()
+				return func(m acctModel) error {
+					if !maps.Equal(snap, m.balances) {
+						return fmt.Errorf("final %v != model %v", snap, m.balances)
+					}
+					return nil
+				}
+			},
+		}
+		res := homun.Run(fmt.Sprintf("bundle_rule_indet_%v", applyOnTimeout),
+			stateful.ParallelProperty(cfg), homun.WithChecks(20), homun.WithSeed(7))
+		if !res.Passed {
+			t.Fatalf("applyOnTimeout=%v failed:\n%s", applyOnTimeout, res.FailureReport)
+		}
+	}
+}

@@ -222,4 +222,5 @@ FinalSnapshot: func(sut *WALStore) func(walModel) error {
 ```
 
 - Always run `m := cloneModel(finalM)` before calling `onModelCrash(&m)` inside the returned closure so `internal/linearize` backtracking branches are never corrupted in place.
-- Combine with `stateful.ObserveIndeterminate` for in-flight writes whose durability before a crash is ambiguous, while keeping fsynced writes strictly durable across `onModelCrash`.
+- Combine with `stateful.ObserveIndeterminate` (or implement `stateful.IndeterminateResult` on a `Rule`/`StaticRule`/`BundleRule` return type `R`) for in-flight writes or gateway RPC timeouts whose durability/effect is ambiguous, while keeping fsynced writes strictly durable across `onModelCrash`.
+- For full-stack end-to-end examples combining these patterns, see [`examples/e2e/wal_kv_e2e_test.go`](../examples/e2e/wal_kv_e2e_test.go) (CRC-framed WAL + checkpoint compaction + fault injection + `t.TargetNamed` + crash recovery) and [`examples/e2e/http_session_server_e2e_test.go`](../examples/e2e/http_session_server_e2e_test.go) (HTTP session & wallet gateway combining `Bundle[T]`, `UseSyncTest`, `IndeterminateResult`/`ObserveIndeterminate`, and `t.Target`).

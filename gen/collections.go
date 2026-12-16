@@ -19,6 +19,7 @@ func SliceOf[E any](elem homun.Gen[E], minLen, maxLen int) homun.Gen[[]E] {
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen.SliceOf: invalid length range [%d, %d]", minLen, maxLen))
 	}
+	requireNonZeroGen("gen.SliceOf", elem)
 	return homun.Custom(func(s *homun.Source) []E {
 		out := make([]E, 0, min(minLen, maxPreallocCap))
 		s.Repeat(minLen, maxLen, func(_ int) bool {
@@ -35,6 +36,7 @@ func SortedSliceOf[E cmp.Ordered](elem homun.Gen[E], minLen, maxLen int) homun.G
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen.SortedSliceOf: invalid length range [%d, %d]", minLen, maxLen))
 	}
+	requireNonZeroGen("gen.SortedSliceOf", elem)
 	return SliceOf(elem, minLen, maxLen).Map(func(xs []E) []E {
 		slices.Sort(xs)
 		return xs
@@ -42,16 +44,7 @@ func SortedSliceOf[E cmp.Ordered](elem homun.Gen[E], minLen, maxLen int) homun.G
 }
 
 func requireNonZeroGen[T any](caller string, g homun.Gen[T]) {
-	var zero bool
-	func() {
-		defer func() {
-			if recover() != nil {
-				zero = true
-			}
-		}()
-		_ = g.Map(func(v T) T { return v })
-	}()
-	if zero {
+	if g.IsZero() {
 		panic(fmt.Sprintf("%s: generator must not be zero-value Gen", caller))
 	}
 }
@@ -102,6 +95,8 @@ func MapOf[K comparable, V any](keyGen homun.Gen[K], valGen homun.Gen[V], minLen
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen.MapOf: invalid length range [%d, %d]", minLen, maxLen))
 	}
+	requireNonZeroGen("gen.MapOf", keyGen)
+	requireNonZeroGen("gen.MapOf", valGen)
 	return homun.Custom(func(s *homun.Source) map[K]V {
 		m := make(map[K]V, min(minLen, maxPreallocCap))
 		s.Repeat(minLen, maxLen, func(_ int) bool {
@@ -177,6 +172,7 @@ func PtrOrNil[E any](nilProb float64, elem homun.Gen[E]) homun.Gen[*E] {
 	if math.IsNaN(nilProb) || nilProb < 0 || nilProb > 1 {
 		panic(fmt.Sprintf("gen.PtrOrNil: nilProb (%g) must be in [0, 1]", nilProb))
 	}
+	requireNonZeroGen("gen.PtrOrNil", elem)
 	nonNilProb := 1.0 - nilProb
 	return homun.Custom(func(s *homun.Source) *E {
 		if !s.DrawBool(nonNilProb) {

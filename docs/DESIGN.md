@@ -171,7 +171,7 @@ Skipped when `MaxRuns < 100`. Otherwise capped at **`MaxRuns / 4`** total runs (
 
 1. **`HOMUN_REPLAY` override**: Intercepts only the property matching `PropHash` (unless `WithIgnorePropHash()`). When triggered via `HOMUN_REPLAY`, writes a `REPLAY_RUN\t<sha256(token)>\t<propID>` event if `HOMUN_REPLAY_EVENTS` is set.
 2. **Committed regression corpus (`testdata/homun/<prop>/`)**: Always replayed before random exploration (outside the `WithChecks` budget). Entries are read inside Go 1.27 `os.Root` confinement rejecting symlinks and oversized files (`> 4 MiB`).
-   - `HOMUN_CORPUS_STRICT=1`: Fails tests loudly on any unverifiable, corrupt, mismatched-`PropHash`, or schema-stale corpus file (recommended in CI).
+   - `HOMUN_CORPUS_STRICT=1` / `homun.WithStrictCorpus()`: Fails tests loudly on any unverifiable, corrupt, mismatched-`PropHash`, or schema-stale corpus file (recommended in CI).
    - `HOMUN_CORPUS_PRUNE=1|dry-run`: Safely prunes confirmed stale entries (ignored in CI; deferred to `t.Cleanup` and protected against shared `WithPropID` or multi-`Check` ordinal shifts; cross-subtest pruning is orchestrated via `homun corpus prune -stale`).
 3. **Local out-of-tree failure cache (`os.UserCacheDir()/homun/`)**: Replayed outside CI when no corpus entry failed; never dirties the git working tree.
 4. **Random / Targeted exploration** up to `WithChecks(N)` (default `100`).

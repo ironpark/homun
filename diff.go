@@ -35,7 +35,7 @@ type DiffSpec[In any, Out any] struct {
 // spec.Equal is nil. Panics occurring inside Reference, Candidate, Clone, Equal, or EqualErr
 // during execution propagate normally without masking.
 func DiffProperty[In any, Out any](spec DiffSpec[In, Out]) func(t *T) {
-	if spec.Gen.draw == nil {
+	if spec.Gen.IsZero() {
 		panic("homun.DiffProperty: Gen must be non-zero")
 	}
 	if spec.Reference == nil {

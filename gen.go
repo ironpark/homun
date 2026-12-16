@@ -204,6 +204,11 @@ type Gen[T any] struct {
 	draw func(s *Source) T
 }
 
+// IsZero reports whether g is the zero-value Gen (uninitialized, with no draw function).
+func (g Gen[T]) IsZero() bool {
+	return g.draw == nil
+}
+
 // Custom defines a generator backed by imperative Source.Draw, Source.Repeat, and Source.Assume calls.
 func Custom[T any](fn func(s *Source) T) Gen[T] {
 	if fn == nil {
@@ -214,7 +219,7 @@ func Custom[T any](fn func(s *Source) T) Gen[T] {
 
 // Map transforms values produced by g into type U while preserving unified Choice-Tape shrinking.
 func (g Gen[T]) Map[U any](fn func(T) U) Gen[U] {
-	if g.draw == nil {
+	if g.IsZero() {
 		panic("homun: Map called on zero-value Gen")
 	}
 	if fn == nil {
@@ -229,7 +234,7 @@ func (g Gen[T]) Map[U any](fn func(T) U) Gen[U] {
 
 // FlatMap chains a dependent generator whose output depends on the value drawn from g.
 func (g Gen[T]) FlatMap[U any](fn func(T) Gen[U]) Gen[U] {
-	if g.draw == nil {
+	if g.IsZero() {
 		panic("homun: FlatMap called on zero-value Gen")
 	}
 	if fn == nil {
@@ -238,7 +243,7 @@ func (g Gen[T]) FlatMap[U any](fn func(T) Gen[U]) Gen[U] {
 	return Gen[U]{
 		draw: func(s *Source) U {
 			next := fn(g.draw(s))
-			if next.draw == nil {
+			if next.IsZero() {
 				panic("homun: FlatMap callback returned zero-value Gen")
 			}
 			return next.draw(s)
@@ -249,7 +254,7 @@ func (g Gen[T]) FlatMap[U any](fn func(T) Gen[U]) Gen[U] {
 // Filter resamples from g until pred(v) returns true, up to a bounded retry cap.
 // If the retry cap is exceeded (e.g., on an all-zero tape rejecting 0), the run is discarded.
 func (g Gen[T]) Filter(pred func(T) bool) Gen[T] {
-	if g.draw == nil {
+	if g.IsZero() {
 		panic("homun: Filter called on zero-value Gen")
 	}
 	if pred == nil {
@@ -271,7 +276,7 @@ func (g Gen[T]) Filter(pred func(T) bool) Gen[T] {
 // Example generates a single deterministic sample value for inspection or debugging,
 // retrying with derived seeds if an assumption/filter discards.
 func (g Gen[T]) Example(seed ...uint64) T {
-	if g.draw == nil {
+	if g.IsZero() {
 		panic("homun: Example called on zero-value Gen")
 	}
 	var base uint64 = 1

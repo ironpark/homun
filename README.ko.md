@@ -12,11 +12,14 @@
 
 > **`homun`이 처음이신가요?** **[단계별 실전 튜토리얼](docs/TUTORIAL.ko.md)**([English Tutorial](docs/TUTORIAL.md))부터 살펴보거나, 아래 예제를 `go test -v -race ./examples/...`로 바로 실행해 보세요.
 
+![homun이 병렬 테스트에서 오래된 값을 읽는 오류를 찾습니다. 속성 테스트에서는 [157, 178]을 최소 반례 [100]으로 줄이고 Choice-Tape로 실패를 재현합니다.](docs/assets/homun.svg)
+
 | 문서 / 예제 | 주요 내용 |
 | --- | --- |
 | **[단계별 튜토리얼](docs/TUTORIAL.ko.md)** ([EN](docs/TUTORIAL.md)) | 7장 구성 실전 가이드: PBT → 생성기 조합 → `Cover`/통계 → 퍼징·코퍼스 → Stateful → 병렬 선형화 & `synctest` → `homun gen` |
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step `StaticRule`/`BundleRule`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, 동시성·장애 주입·크래시 복구 [레시피](examples/stateful/recipes_test.go) |
+| **[실전 엔드-투-엔드 예제](examples/e2e/)** | 대표 풀스택 예제: [CRC WAL + 체크포인트 KV 엔진](examples/e2e/wal_kv_e2e_test.go)(`CloneArgs`, 장애 주입, `t.TargetNamed`, 크래시 복구) 및 [HTTP 세션·지갑 게이트웨이](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]` + `UseSyncTest` + `ObserveIndeterminate` + `t.Target`) |
 | **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`) |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | 주제별 설계 명세: [코어 & Choice-Tape](docs/DESIGN.md), [생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비 [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(`99.5%`) 및 [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(`100.0%`) 실측 비교 |
@@ -323,6 +326,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — 기본 PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` 의존 생성, 축소 시연, `homun.Fuzz` 연동
 - [`examples/stateful/`](examples/stateful/) — 순차 `stateful.Run`, 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL 테스트, lost-update 동시성 버그 탐지, [`recipes_test.go`](examples/stateful/recipes_test.go)(협력적 yield gap, 액션별 장애 주입, `FinalSnapshot` 크래시 복구)
+- [`examples/e2e/`](examples/e2e/) — 실전 엔드-투-엔드 대표 예제: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go)(CRC32 프레임 WAL + 원자적 배치 + 체크포인트 컴팩션 + 장애 주입 + `t.TargetNamed` + 크래시 복구) 및 [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]`, `UseSyncTest` 15분 가상 TTL·백그라운드 ticker 리퍼, `IndeterminateResult`/`ObserveIndeterminate` 504 타임아웃, `t.Target`을 결합한 HTTP 세션·지갑 게이트웨이)
 - [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 도메인 구조체 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`)
 
 ---
@@ -331,18 +335,18 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 
 ```text
 .
-├── homun.go, gen.go, t.go, corpus.go, diff.go # 코어 PBT/Diff 러너, Gen[T], *homun.T, 코퍼스/캐시
+├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # 코어 PBT/Diff/SyncTest 러너, Gen[T], *homun.T, 코퍼스/캐시
 ├── gen/                                # 무리플렉션 표준 생성기
 ├── stateful/                           # 순차 & 병렬 선형화 러너, Call/Step Rules, Bundle[T]
 ├── internal/
 │   ├── tape/                           # Choice-Tape 코덱, 2단계 shortlex 축소기 & Targeted PBT 변이기
 │   ├── linearize/                      # 백트래킹 선형화 검사기 + ASCII/HTML 타임라인
 │   ├── regexgen/                       # regexp/syntax 기반 건전 정규식 생성기
-│   ├── valfmt/                         # 안전 깊이 제한 값 포맷터
+│   ├── valfmt/                         # 안전 순환/예산 제한 값 포맷터
 │   └── difftest/                       # 격리 서브모듈: porcupine 차등 검증 테스트
 ├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # 격리 서브모듈: rapid 대비 축소 품질 벤치마크
-├── examples/                           # 실행 가능한 예제 (basic, stateful, codegen)
+├── examples/                           # 실행 가능한 예제 (basic, stateful, e2e, codegen)
 └── docs/                               # 튜토리얼 및 주제별 설계 문서 (DESIGN, GENERATORS, STATEFUL, CODEGEN)
 ```
 

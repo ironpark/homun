@@ -1,0 +1,292 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title desc">
+  <title id="title">homun &#x2014; From generated inputs to a reproducible failure</title>
+  <desc id="desc">A property fails for [157, 178]. A separate parallel example shows a stale read after two writes. Back in the property test, homun shrinks the failing slice to [100] and replays its three choices.</desc>
+  <style>
+    text { fill: #e9f2ff; font: 19px ui-monospace, Menlo, Consolas, monospace }
+    .title { font: 650 28px system-ui, sans-serif; letter-spacing: -.6px }
+    .nav { font: 600 18px system-ui, sans-serif }
+    .label { font: bold 14px system-ui, sans-serif; letter-spacing: 1.6px }
+    .small { font-size: 16px }
+    .dim { fill: #a1b6d0 }
+    .blue { fill: #90beff }
+    .mint { fill: #67ecd0 }
+    .hot { fill: #ffac86 }
+    .line { fill: none; stroke: #344960; stroke-width: 1.5 }
+    .center { text-anchor: middle }
+    .end { text-anchor: end }
+    .scene, .enter, .active, .frame { opacity: 0; animation: var(--time) 20s ease-in-out infinite }
+    .active { transform-origin: left; animation-timing-function: linear }
+    .enter { animation-name: reveal; animation-delay: var(--at) }
+    .frame { animation-name: step; animation-delay: var(--at) }
+    @keyframes scene0 { 0% { opacity: 1 } 1%, 24% { opacity: 1 } 25% { opacity: 0 } }
+    @keyframes bar0 { 0% { opacity: 1; transform: scaleX(0) } 24.9% { opacity: 1; transform: scaleX(1) } 25% { opacity: 0 } }
+    @keyframes scene1 { 25% { opacity: 0 } 26%, 49% { opacity: 1 } 50% { opacity: 0 } }
+    @keyframes bar1 { 0%, 24.9% { opacity: 0; transform: scaleX(0) } 25% { opacity: 1; transform: scaleX(0) } 49.9% { opacity: 1; transform: scaleX(1) } 50% { opacity: 0 } }
+    @keyframes scene2 { 50% { opacity: 0 } 51%, 79% { opacity: 1 } 80% { opacity: 0 } }
+    @keyframes bar2 { 0%, 49.9% { opacity: 0; transform: scaleX(0) } 50% { opacity: 1; transform: scaleX(0) } 79.9% { opacity: 1; transform: scaleX(1) } 80% { opacity: 0 } }
+    @keyframes scene3 { 80% { opacity: 0 } 81%, 99% { opacity: 1 } 100% { opacity: 0 } }
+    @keyframes bar3 { 0%, 79.9% { opacity: 0; transform: scaleX(0) } 80% { opacity: 1; transform: scaleX(0) } 99.9% { opacity: 1; transform: scaleX(1) } 100% { opacity: 0 } }
+    @keyframes second { 0%, 6.4% { opacity: 1 } 6.5%, 100% { opacity: 0 } }
+    @keyframes reveal {
+      0% { opacity: 0; transform: translateY(7px) }
+      1.6%, 31% { opacity: 1; transform: translateY(0) }
+      32%, 100% { opacity: 0 }
+    }
+    .first { animation-name: first }
+    @keyframes first { 0%, 4.9% { opacity: 1 } 5%, 100% { opacity: 0 } }
+    @keyframes step { 0%, 4.8% { opacity: 1 } 5%, 100% { opacity: 0 } }
+    @keyframes feed { to { stroke-dashoffset: -56 } }
+    .holes { animation: feed 2s linear infinite }
+    @media (prefers-reduced-motion: reduce) {
+      .scene, .enter, .active, .frame, .holes { animation: none }
+      .still, .still .enter, .still .last { opacity: 1 }
+    }
+  </style>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#203248"/>
+    </pattern>
+    <path id="arrow" d="M-19 0H19M12-7L19 0 12 7" fill="none" stroke="#7896b8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="tape">
+      <rect width="532" height="72" rx="9" fill="#102e34" stroke="#30605f"/>
+      <path class="holes" d="M8 8H524M8 64H524" stroke="#42867e" stroke-width="5" stroke-dasharray="7 7"/>
+    </g>
+  </defs>
+  <rect width="960" height="450" rx="18" fill="#0c1624"/>
+  <rect y="67" width="960" height="271" fill="url(#dots)"/>
+  <path d="M0 66H960M0 338H960" class="line"/>
+  <text x="36" y="389" class="title mint">Choice-Tape</text>
+  <text x="37" y="414" class="small dim">internal/tape</text>
+  <use href="#tape" x="220" y="358"/>
+  <g transform="translate(20 0)">
+    <text x="32" y="40" class="small mint">01</text>
+    <text x="71" y="40" class="nav">Generate</text>
+    <rect class="active mint" y="63" width="230" height="4" style="--time:bar0"/>
+  </g>
+  <g transform="translate(250 0)">
+    <text x="32" y="40" class="small mint">02</text>
+    <text x="71" y="40" class="nav">Parallel</text>
+    <rect class="active mint" y="63" width="230" height="4" style="--time:bar1"/>
+  </g>
+  <g transform="translate(480 0)">
+    <text x="32" y="40" class="small mint">03</text>
+    <text x="71" y="40" class="nav">Shrink</text>
+    <rect class="active mint" y="63" width="230" height="4" style="--time:bar2"/>
+  </g>
+  <g transform="translate(710 0)">
+    <text x="32" y="40" class="small mint">04</text>
+    <text x="71" y="40" class="nav">Replay</text>
+    <rect class="active mint" y="63" width="230" height="4" style="--time:bar3"/>
+  </g>
+  <!-- Generate -->
+  <g class="scene" style="--time:scene0">
+    <text x="36" y="117" class="title">Property  &#xB7;  sum(xs) &lt; 100</text>
+    <text x="924" y="115" class="end blue">homun.Run  /  seed 42</text>
+    <text x="58" y="158" class="label dim">DRAW</text>
+    <text x="248" y="158" class="dim">xs</text>
+    <text x="544" y="158" class="label dim">SUM</text>
+    <text x="802" y="158" class="label dim">RESULT</text>
+    <rect x="36" y="168" width="888" height="43" rx="8" fill="#14253a"/>
+    <text x="58" y="196" class="dim">#1</text>
+    <text x="248" y="196" class="">[]</text>
+    <text x="544" y="196" class="">0</text>
+    <text x="802" y="196" class="mint">&#x2713; PASS</text>
+    <g class="enter" style="--at:1s">
+      <rect x="36" y="219" width="888" height="43" rx="8" fill="#14253a"/>
+      <text x="58" y="247" class="dim">#2</text>
+      <text x="248" y="247" class="">[69]</text>
+      <text x="544" y="247" class="">69</text>
+      <text x="802" y="247" class="mint">&#x2713; PASS</text>
+    </g>
+    <g class="enter" style="--at:2.3s">
+      <rect x="36" y="270" width="888" height="43" rx="8" fill="#39282a"/>
+      <text x="58" y="298" class="dim">#7</text>
+      <text x="248" y="298" class="">[157, 178]</text>
+      <text x="544" y="298" class="">335</text>
+      <text x="802" y="298" class="hot">&#xD7; FAIL</text>
+    </g>
+    <g class="enter" style="--at:2.3s">
+      <rect x="245" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="290" y="401" class="center mint">1</text>
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="388" y="401" class="center mint">157</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="486" y="401" class="center mint">1</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="584" y="401" class="center mint">178</text>
+      <rect x="637" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="682" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">5 CHOICES</text>
+    </g>
+    <g class="frame first" style="--at:0s">
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="486" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">1 CHOICE</text>
+    </g>
+    <g class="frame" style="--at:1s;animation-name:second">
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="388" y="401" class="center mint">1</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="486" y="401" class="center mint">69</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="584" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">3 CHOICES</text>
+    </g>
+  </g>
+  <!-- Parallel -->
+  <g class="scene" style="--time:scene1">
+    <text x="36" y="117" class="title">Parallel example  &#xB7;  Key-value store</text>
+    <text x="924" y="115" class="end blue">stateful.RunParallel</text>
+    <text x="36" y="170" class="dim">Worker A</text>
+    <path class="line" d="M166 164H924"/>
+    <g class="enter" style="--at:5.25s">
+      <rect x="198" y="145" width="236" height="38" rx="8" fill="#193b61"/>
+      <text x="316" y="170" class="center blue">Put(x, 1)</text>
+    </g>
+    <text x="36" y="219" class="dim">Worker B</text>
+    <path class="line" d="M166 213H924"/>
+    <g class="enter" style="--at:6.2s">
+      <rect x="347" y="194" width="236" height="38" rx="8" fill="#193b61"/>
+      <text x="465" y="219" class="center blue">Put(x, 2)</text>
+    </g>
+    <text x="36" y="268" class="dim">Worker C</text>
+    <path class="line" d="M166 262H924"/>
+    <g class="enter" style="--at:7.15s">
+      <rect x="670" y="243" width="236" height="38" rx="8" fill="#492e2c"/>
+      <text x="788" y="268" class="center hot">Get(x) &#x2192; 0</text>
+    </g>
+    <g class="enter" style="--at:8s">
+      <text x="36" y="314" class="hot">&#xD7; No valid order</text>
+      <text x="924" y="314" class="end dim">Expected 1 or 2 after both writes</text>
+    </g>
+    <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+    <text x="388" y="401" class="center mint">Put</text>
+    <rect x="441" y="375" width="90" height="38" rx="6" fill="#194047"/>
+    <text x="486" y="401" class="center mint">Put</text>
+    <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+    <text x="584" y="401" class="center mint">Get</text>
+    <text x="925" y="400" class="label end dim">ACTIONS</text>
+  </g>
+  <!-- Shrink -->
+  <g class="scene still" style="--time:scene2">
+    <text x="36" y="117" class="title">Shrink  &#xB7;  Keep sum(xs) &#x2265; 100</text>
+    <text x="924" y="115" class="end blue">homun.Run  /  seed 42</text>
+    <g class="enter" style="--at:10s">
+      <rect x="65" y="163.5" width="86" height="100.5" rx="5" fill="#f59c77"/>
+      <text x="108" y="153.5" class="center small dim">335</text>
+      <text x="108" y="302" class="center hot">[157, 178]</text>
+    </g>
+    <g class="frame" style="--at:10s">
+      <rect x="245" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="290" y="401" class="center mint">1</text>
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="388" y="401" class="center mint">157</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="486" y="401" class="center mint">1</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="584" y="401" class="center mint">178</text>
+      <rect x="637" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="682" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">5 CHOICES</text>
+    </g>
+    <g class="enter" style="--at:10.75s">
+      <use href="#arrow" x="201" y="214"/>
+    </g>
+    <g class="enter" style="--at:11s">
+      <rect x="251" y="210.6" width="86" height="53.4" rx="5" fill="#f59c77"/>
+      <text x="294" y="200.6" class="center small dim">178</text>
+      <text x="294" y="302" class="center hot">[178]</text>
+    </g>
+    <g class="frame" style="--at:11s">
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="388" y="401" class="center mint">1</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="486" y="401" class="center mint">178</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="584" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">3 CHOICES</text>
+    </g>
+    <g class="enter" style="--at:11.75s">
+      <use href="#arrow" x="387" y="214"/>
+    </g>
+    <g class="enter" style="--at:12s">
+      <rect x="437" y="224.1" width="86" height="39.9" rx="5" fill="#f59c77"/>
+      <text x="480" y="214.1" class="center small dim">133</text>
+      <text x="480" y="302" class="center hot">[133]</text>
+    </g>
+    <g class="frame" style="--at:12s">
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="388" y="401" class="center mint">1</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="486" y="401" class="center mint">133</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="584" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">3 CHOICES</text>
+    </g>
+    <g class="enter" style="--at:12.75s">
+      <use href="#arrow" x="573" y="214"/>
+    </g>
+    <g class="enter" style="--at:13s">
+      <rect x="623" y="230.7" width="86" height="33.3" rx="5" fill="#f59c77"/>
+      <text x="666" y="220.7" class="center small dim">111</text>
+      <text x="666" y="302" class="center hot">[111]</text>
+    </g>
+    <g class="frame" style="--at:13s">
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="388" y="401" class="center mint">1</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="486" y="401" class="center mint">111</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="584" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">3 CHOICES</text>
+    </g>
+    <g class="enter" style="--at:13.75s">
+      <use href="#arrow" x="759" y="214"/>
+    </g>
+    <g class="enter" style="--at:14s">
+      <rect x="809" y="234" width="86" height="30" rx="5" fill="#67ecd0"/>
+      <text x="852" y="224" class="center small dim">100</text>
+      <text x="852" y="302" class="center mint">[100]</text>
+    </g>
+    <g class="enter last" style="--at:14s">
+      <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="388" y="401" class="center mint">1</text>
+      <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+      <text x="486" y="401" class="center mint">100</text>
+      <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+      <text x="584" y="401" class="center mint">0</text>
+      <text x="925" y="400" class="label end dim">MINIMAL CASE</text>
+    </g>
+    <path d="M151 234H809" stroke="#ffd7b8" stroke-dasharray="4 5" opacity=".75"/>
+  </g>
+  <!-- Replay -->
+  <g class="scene" style="--time:scene3">
+    <text x="36" y="117" class="title">Replay the smallest failure</text>
+    <text x="924" y="115" class="end blue">homun.Replay</text>
+    <rect x="36" y="145" width="888" height="60" rx="8" fill="#15283e"/>
+    <text x="60" y="182" class="label dim">TOKEN</text>
+    <text x="178" y="182" class="blue">v1:2ffed492:3:615356d0661c6f3d:016400</text>
+    <g class="enter" style="--at:16.5s">
+      <text x="36" y="267" class="mint">[1, 100, 0]</text>
+      <use href="#arrow" x="235" y="260"/>
+    </g>
+    <g class="enter" style="--at:17.1s">
+      <text x="302" y="267" class="">xs = [100]</text>
+      <use href="#arrow" x="487" y="260"/>
+    </g>
+    <g class="enter" style="--at:17.7s">
+      <text x="543" y="267" class="">100 &lt; 100</text>
+      <use href="#arrow" x="705" y="260"/>
+      <text x="924" y="267" class="end hot">&#xD7; FAIL</text>
+      <text x="924" y="310" class="end dim">Same input, same failure</text>
+    </g>
+    <rect x="343" y="375" width="90" height="38" rx="6" fill="#194047"/>
+    <text x="388" y="401" class="center mint">1</text>
+    <rect x="441" y="375" width="90" height="38" rx="6" fill="#216158"/>
+    <text x="486" y="401" class="center mint">100</text>
+    <rect x="539" y="375" width="90" height="38" rx="6" fill="#194047"/>
+    <text x="584" y="401" class="center mint">0</text>
+    <text x="925" y="400" class="label end dim">3 CHOICES</text>
+  </g>
+</svg>

@@ -6,10 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
 ### Added
 - **Call/Step Stateful Rule API (`stateful`)**:
-  - `stateful.Rule`, `stateful.StaticRule`, and `stateful.BundleRule` with optional `RuleOpts[M, A]` / `BundleRuleOpts[M, T, A]` (`Pre`, `Format`, `CloneArgs`), enabling zero-explicit-type-parameter rule definitions on the common path, double-clone `CloneArgs` isolation (at draw/rebind and immediately pre-call), immediate observation description capture, `gen.Const(struct{}{})` 0-arg formatting, and `BundleRule` empty-bundle sentinel handling.
+  - `stateful.Rule`, `stateful.StaticRule`, and `stateful.BundleRule` with optional `RuleOpts[M, A]` / `BundleRuleOpts[M, T, A]` (`Pre`, `Format`, `CloneArgs`), enabling zero-explicit-type-parameter rule definitions on the common path, double-clone `CloneArgs` isolation (at draw/rebind and immediately pre-call), immediate observation description capture, `gen.Const(struct{}{})` 0-arg formatting, `BundleRule` empty-bundle sentinel handling, and optional `stateful.IndeterminateResult` (`IsIndeterminate() bool`) for seamless `ObserveIndeterminate` support inside `Rule` / `StaticRule` / `BundleRule`.
   - Shared active-cycle-detecting (`<cycle>`), depth/node/output-budget-bounded (`maxDepth = 8`, `maxCollectionElems = 64`, `maxTotalNodes = 256`, `maxOutputBytes = 8192`), address-free, panic-recovering value formatter (`internal/valfmt`) shared by root `homun` (`formatDrawnValue`) and `stateful` Call/Step rules (`Rule`, `StaticRule`, `BundleRule`).
+- **API Consistency & `pkg.go.dev` Runnable Examples**:
+  - Added `(homun.Gen[T]).IsZero() bool` (unifying eager zero-value `Gen` validation across `homun`, `homun/gen`, and `homun/stateful`), `homun.WithStrictCorpus()` (`Option` parity with `HOMUN_CORPUS_STRICT=1`), complete GoDoc coverage across all primitive integer generators, and expanded runnable `Example*` tests across `homun`, `homun/gen`, and `homun/stateful` (28 verified `// Output:` examples).
+- **Flagship End-to-End Showcases (`examples/e2e/`)**:
+  - `examples/e2e/wal_kv_e2e_test.go`: CRC32-framed WAL + atomic batching + checkpoint compaction KV engine combining `CloneArgs`, fault injection, `t.TargetNamed`, `stateful.RunParallel`, and quiescent crash-recovery `FinalSnapshot` (plus unfsynced checkpoint bug detection).
+  - `examples/e2e/http_session_server_e2e_test.go`: HTTP session & wallet gateway combining `Bundle[T]` + `BundleRule`, `UseSyncTest: true` (15-minute virtual-time TTLs + background ticker reaper), `IndeterminateResult`/`ObserveIndeterminate` 504 timeouts, and `t.Target` (plus concurrent double-spend bug detection).
 - **Iteration Context, Output & `testing/synctest` Helper (`homun`)**:
   - `(*homun.T).Context() context.Context` (iteration-scoped cancellation before cleanups, derived from parent `testing.TB.Context()` when available) and `(*homun.T).Output() io.Writer` (forwards writes to `t.Log`, compatible with `slog`).
   - `homun.SyncTest(t *homun.T, fn func(t *homun.T))` wrapping Go 1.27 `testing/synctest.Test` with bubble-associated `t.Context()` / `t.Cleanup` draining, preserved inner panic stacks & locations, full Choice-Tape shrinking on assertion/panic failures, bounded (`<= 32` evals) deadlock shrinking (`homun:synctest:deadlock`) with safe bubble-cleanup truncation when `fn` itself blocks, and `Assume` discard support.
@@ -34,6 +41,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Active `-fuzz` regex detection**: `homun.Fuzz` now treats any non-empty `-test.fuzz` value (including `-fuzz=false`, which is a valid regex matching e.g. `FuzzCheckfalse`) as active fuzzing, ensuring shrinking and `HOMUN_SAVE_CORPUS=1` writes are never triggered during active fuzzing.
 - **Stateful `Rule` pre-call `CloneArgs` panic attribution**: panics thrown by `RuleOpts.CloneArgs` immediately before `Call` are now attributed to `stateful:model_panic:*` rather than SUT panics across both `stateful.Run` and `stateful.RunParallel`.
+
+### Schema Compatibility
+Existing `v0.4.0` Choice-Tape `v1:` replay tokens, generated suites (without `-bundle`), and committed `.replay` corpus entries remain 100% schema-compatible in `v0.5.0`.
 
 ## [0.4.0] - 2026-12-16
 

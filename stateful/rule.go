@@ -35,6 +35,40 @@ func callRuleClone[A any](displayName string, cloneFn func(A) A, args A) (out A)
 	return cloneFn(args)
 }
 
+// IndeterminateResult may be implemented by a Rule, StaticRule, or BundleRule call return
+// type R to dynamically mark ambiguous outcomes (such as RPC timeouts or dropped responses)
+// as ObserveIndeterminate during parallel linearizability verification.
+//
+// When res.IsIndeterminate() returns true, RunParallel's linearizer explores BOTH applying
+// step(&m, ..., res) after invocation and skipping the operation as if it never took effect
+// (in sequential Run and RunParallel's sequential prefix, indeterminate results discard the
+// iteration via Assume(false)).
+type IndeterminateResult interface {
+	IsIndeterminate() bool
+}
+
+var indeterminateResultType = reflect.TypeFor[IndeterminateResult]()
+
+func typeCanBeIndeterminate[R any]() bool {
+	rt := reflect.TypeFor[R]()
+	return rt != nil && (rt.Implements(indeterminateResultType) || rt.Kind() == reflect.Interface)
+}
+
+func isResultIndeterminate[R any](canCheck bool, res R) bool {
+	if !canCheck {
+		return false
+	}
+	ir, ok := any(res).(IndeterminateResult)
+	if !ok || ir == nil {
+		return false
+	}
+	rv := reflect.ValueOf(res)
+	if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+		return false
+	}
+	return ir.IsIndeterminate()
+}
+
 // RuleOpts configures optional precondition, string formatting, and argument isolation hooks
 // for Rule and StaticRule.
 type RuleOpts[M any, A any] struct {
@@ -59,15 +93,16 @@ func ruleDisplayName(name string) string {
 }
 
 type ruleAction[S any, M any, A any, R any] struct {
-	displayName string
-	isEmptyArgs bool
-	isEmptyRes  bool
-	args        A
-	call        func(sut S, args A) R
-	step        func(m *M, args A, res R) error
-	pre         func(m M, args A) bool
-	format      func(args A) string
-	cloneArgs   func(args A) A
+	displayName        string
+	isEmptyArgs        bool
+	isEmptyRes         bool
+	canBeIndeterminate bool
+	args               A
+	call               func(sut S, args A) R
+	step               func(m *M, args A, res R) error
+	pre                func(m M, args A) bool
+	format             func(args A) string
+	cloneArgs          func(args A) A
 }
 
 func (a ruleAction[S, M, A, R]) String() string {
@@ -101,9 +136,13 @@ func (a ruleAction[S, M, A, R]) Invoke(sut S) Observation[M] {
 	}
 	planArgs := a.args
 	stepFn := a.step
-	return Observe(obsDesc, func(m *M) error {
+	stepClosure := func(m *M) error {
 		return stepFn(m, planArgs, res)
-	})
+	}
+	if isResultIndeterminate(a.canBeIndeterminate, res) {
+		return ObserveIndeterminate(obsDesc, stepClosure)
+	}
+	return Observe(obsDesc, stepClosure)
 }
 
 // Rule constructs a closure-based ActionSpec whose argument generator depends on model state M.
@@ -140,6 +179,7 @@ func Rule[S any, M any, A any, R any](
 	displayName := ruleDisplayName(name)
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+	canBeIndeterminate := typeCanBeIndeterminate[R]()
 
 	buildAction := func(rawArgs A) Action[S, M] {
 		planArgs := rawArgs
@@ -147,15 +187,16 @@ func Rule[S any, M any, A any, R any](
 			planArgs = opt.CloneArgs(rawArgs)
 		}
 		return ruleAction[S, M, A, R]{
-			displayName: displayName,
-			isEmptyArgs: isEmptyArgs,
-			isEmptyRes:  isEmptyRes,
-			args:        planArgs,
-			call:        call,
-			step:        step,
-			pre:         opt.Pre,
-			format:      opt.Format,
-			cloneArgs:   opt.CloneArgs,
+			displayName:        displayName,
+			isEmptyArgs:        isEmptyArgs,
+			isEmptyRes:         isEmptyRes,
+			canBeIndeterminate: canBeIndeterminate,
+			args:               planArgs,
+			call:               call,
+			step:               step,
+			pre:                opt.Pre,
+			format:             opt.Format,
+			cloneArgs:          opt.CloneArgs,
 		}
 	}
 
@@ -195,36 +236,29 @@ func StaticRule[S any, M any, A any, R any](
 	displayName := ruleDisplayName(name)
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+	canBeIndeterminate := typeCanBeIndeterminate[R]()
 
-	// Eagerly map genArgs so zero-value homun.Gen[A]{} panics immediately with rule context.
-	var wrapped homun.Gen[Action[S, M]]
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				if strings.Contains(fmt.Sprint(r), "zero-value Gen") {
-					panic(fmt.Sprintf("stateful.StaticRule(%q): genArgs must not be zero-value Gen", name))
-				}
-				panic(r)
-			}
-		}()
-		wrapped = genArgs.Map(func(rawArgs A) Action[S, M] {
-			planArgs := rawArgs
-			if opt.CloneArgs != nil {
-				planArgs = opt.CloneArgs(rawArgs)
-			}
-			return ruleAction[S, M, A, R]{
-				displayName: displayName,
-				isEmptyArgs: isEmptyArgs,
-				isEmptyRes:  isEmptyRes,
-				args:        planArgs,
-				call:        call,
-				step:        step,
-				pre:         opt.Pre,
-				format:      opt.Format,
-				cloneArgs:   opt.CloneArgs,
-			}
-		})
-	}()
+	if genArgs.IsZero() {
+		panic(fmt.Sprintf("stateful.StaticRule(%q): genArgs must not be zero-value Gen", name))
+	}
+	wrapped := genArgs.Map(func(rawArgs A) Action[S, M] {
+		planArgs := rawArgs
+		if opt.CloneArgs != nil {
+			planArgs = opt.CloneArgs(rawArgs)
+		}
+		return ruleAction[S, M, A, R]{
+			displayName:        displayName,
+			isEmptyArgs:        isEmptyArgs,
+			isEmptyRes:         isEmptyRes,
+			canBeIndeterminate: canBeIndeterminate,
+			args:               planArgs,
+			call:               call,
+			step:               step,
+			pre:                opt.Pre,
+			format:             opt.Format,
+			cloneArgs:          opt.CloneArgs,
+		}
+	})
 
 	return ActionSpec[S, M]{
 		Name:   name,
@@ -236,19 +270,20 @@ func StaticRule[S any, M any, A any, R any](
 }
 
 type bundleRuleAction[S any, M any, T comparable, A any, R any] struct {
-	displayName string
-	isEmptyArgs bool
-	isEmptyRes  bool
-	noGenArgs   bool
-	hasItem     bool
-	extract     func(m M) Bundle[T]
-	handle      T
-	args        A
-	call        func(sut S, handle T, args A) R
-	step        func(m *M, handle T, args A, res R) error
-	pre         func(m M, handle T, args A) bool
-	format      func(handle T, args A) string
-	cloneArgs   func(args A) A
+	displayName        string
+	isEmptyArgs        bool
+	isEmptyRes         bool
+	canBeIndeterminate bool
+	noGenArgs          bool
+	hasItem            bool
+	extract            func(m M) Bundle[T]
+	handle             T
+	args               A
+	call               func(sut S, handle T, args A) R
+	step               func(m *M, handle T, args A, res R) error
+	pre                func(m M, handle T, args A) bool
+	format             func(handle T, args A) string
+	cloneArgs          func(args A) A
 }
 
 func (a bundleRuleAction[S, M, T, A, R]) String() string {
@@ -292,9 +327,13 @@ func (a bundleRuleAction[S, M, T, A, R]) Invoke(sut S) Observation[M] {
 	handle := a.handle
 	planArgs := a.args
 	stepFn := a.step
-	return Observe(obsDesc, func(m *M) error {
+	stepClosure := func(m *M) error {
 		return stepFn(m, handle, planArgs, res)
-	})
+	}
+	if isResultIndeterminate(a.canBeIndeterminate, res) {
+		return ObserveIndeterminate(obsDesc, stepClosure)
+	}
+	return Observe(obsDesc, stepClosure)
 }
 
 // BundleRule constructs a closure-based ActionSpec that draws a live handle from extract(m),
@@ -339,6 +378,7 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 	displayName := ruleDisplayName(name)
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+	canBeIndeterminate := typeCanBeIndeterminate[R]()
 	noGenArgs := genArgs == nil
 
 	return ActionSpec[S, M]{
@@ -365,19 +405,20 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 					planArgs = opt.CloneArgs(rawArgs)
 				}
 				return bundleRuleAction[S, M, T, A, R]{
-					displayName: displayName,
-					isEmptyArgs: isEmptyArgs,
-					isEmptyRes:  isEmptyRes,
-					noGenArgs:   noGenArgs,
-					hasItem:     true,
-					extract:     extract,
-					handle:      handle,
-					args:        planArgs,
-					call:        call,
-					step:        step,
-					pre:         opt.Pre,
-					format:      opt.Format,
-					cloneArgs:   opt.CloneArgs,
+					displayName:        displayName,
+					isEmptyArgs:        isEmptyArgs,
+					isEmptyRes:         isEmptyRes,
+					canBeIndeterminate: canBeIndeterminate,
+					noGenArgs:          noGenArgs,
+					hasItem:            true,
+					extract:            extract,
+					handle:             handle,
+					args:               planArgs,
+					call:               call,
+					step:               step,
+					pre:                opt.Pre,
+					format:             opt.Format,
+					cloneArgs:          opt.CloneArgs,
 				}
 			})
 		},
