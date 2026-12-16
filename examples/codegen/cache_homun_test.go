@@ -18,15 +18,81 @@ type CacheDeleteArgs struct {
 	Key string
 }
 
+// CacheDeleteArgsGens holds per-parameter generators for Cache.Delete.
+type CacheDeleteArgsGens struct {
+	Key homun.Gen[string]
+}
+
+// DefaultCacheDeleteArgsGens returns default parameter generators for Cache.Delete.
+func DefaultCacheDeleteArgsGens() CacheDeleteArgsGens {
+	return CacheDeleteArgsGens{
+		Key: gen.StringAlphaNum(0, 16),
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[CacheDeleteArgs].
+func (g CacheDeleteArgsGens) Gen() homun.Gen[CacheDeleteArgs] {
+	return homun.Custom(func(s *homun.Source) CacheDeleteArgs {
+		return CacheDeleteArgs{
+			Key: s.Draw(g.Key),
+		}
+	})
+}
+
 // CacheGetArgs holds generated arguments for Cache.Get.
 type CacheGetArgs struct {
 	Key string
+}
+
+// CacheGetArgsGens holds per-parameter generators for Cache.Get.
+type CacheGetArgsGens struct {
+	Key homun.Gen[string]
+}
+
+// DefaultCacheGetArgsGens returns default parameter generators for Cache.Get.
+func DefaultCacheGetArgsGens() CacheGetArgsGens {
+	return CacheGetArgsGens{
+		Key: gen.StringAlphaNum(0, 16),
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[CacheGetArgs].
+func (g CacheGetArgsGens) Gen() homun.Gen[CacheGetArgs] {
+	return homun.Custom(func(s *homun.Source) CacheGetArgs {
+		return CacheGetArgs{
+			Key: s.Draw(g.Key),
+		}
+	})
 }
 
 // CacheSetArgs holds generated arguments for Cache.Set.
 type CacheSetArgs struct {
 	Key string
 	Val int
+}
+
+// CacheSetArgsGens holds per-parameter generators for Cache.Set.
+type CacheSetArgsGens struct {
+	Key homun.Gen[string]
+	Val homun.Gen[int]
+}
+
+// DefaultCacheSetArgsGens returns default parameter generators for Cache.Set.
+func DefaultCacheSetArgsGens() CacheSetArgsGens {
+	return CacheSetArgsGens{
+		Key: gen.StringAlphaNum(0, 16),
+		Val: gen.IntRange[int](-1000, 1000),
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[CacheSetArgs].
+func (g CacheSetArgsGens) Gen() homun.Gen[CacheSetArgs] {
+	return homun.Custom(func(s *homun.Source) CacheSetArgs {
+		return CacheSetArgs{
+			Key: s.Draw(g.Key),
+			Val: s.Draw(g.Val),
+		}
+	})
 }
 
 // CacheModel defines the reference model specification for Cache.
@@ -138,28 +204,15 @@ func NewCacheSuite[M any](spec CacheModel[M]) *CacheSuiteBuilder[M] {
 		maxSteps:     50,
 		weightDelete: 1,
 		genDelete: func(M) homun.Gen[CacheDeleteArgs] {
-			return homun.Custom(func(s *homun.Source) CacheDeleteArgs {
-				return CacheDeleteArgs{
-					Key: s.Draw(gen.StringAlphaNum(0, 16)),
-				}
-			})
+			return DefaultCacheDeleteArgsGens().Gen()
 		},
 		weightGet: 1,
 		genGet: func(M) homun.Gen[CacheGetArgs] {
-			return homun.Custom(func(s *homun.Source) CacheGetArgs {
-				return CacheGetArgs{
-					Key: s.Draw(gen.StringAlphaNum(0, 16)),
-				}
-			})
+			return DefaultCacheGetArgsGens().Gen()
 		},
 		weightSet: 1,
 		genSet: func(M) homun.Gen[CacheSetArgs] {
-			return homun.Custom(func(s *homun.Source) CacheSetArgs {
-				return CacheSetArgs{
-					Key: s.Draw(gen.StringAlphaNum(0, 16)),
-					Val: s.Draw(gen.IntRange[int](-1000, 1000)),
-				}
-			})
+			return DefaultCacheSetArgsGens().Gen()
 		},
 	}
 }

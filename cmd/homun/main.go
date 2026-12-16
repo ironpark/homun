@@ -54,12 +54,34 @@ func run(args []string) error {
 	}
 }
 
+type bundleFlagValues []string
+
+func (b *bundleFlagValues) String() string {
+	return strings.Join(*b, ";")
+}
+
+func (b *bundleFlagValues) Set(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return errors.New("empty -bundle specification")
+	}
+	for part := range strings.SplitSeq(val, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return fmt.Errorf("empty -bundle entry in %q", val)
+		}
+		*b = append(*b, part)
+	}
+	return nil
+}
+
 func runGen(args []string) error {
 	fs := flag.NewFlagSet("homun gen", flag.ContinueOnError)
 	typeFlag := fs.String("type", "", "comma-separated struct type names to generate Gens for")
 	statefulFlag := fs.String("stateful", "", "comma-separated interface names to generate stateful suites for")
 	skipMethodsFlag := fs.String("skip-methods", "", "comma-separated stateful methods to skip (Method or Iface.Method)")
 	customArgsFlag := fs.String("custom-args", "", "comma-separated stateful methods requiring custom arg generators (Method or Iface.Method)")
+	var bundlesFlag bundleFlagValues
+	fs.Var(&bundlesFlag, "bundle", "repeatable or ';'-separated stateful handle pool bindings (Pool:Method.param,... or Pool:Iface.Method.param,...)")
 	outFlag := fs.String("out", "", "output file path (default: <first>_homun_test.go)")
 	pkgFlag := fs.String("pkg", "", "output package name (default: source package name)")
 	dirFlag := fs.String("dir", ".", "target package directory")
@@ -85,6 +107,7 @@ func runGen(args []string) error {
 		Stateful:    splitCSV(*statefulFlag),
 		SkipMethods: splitCSV(*skipMethodsFlag),
 		CustomArgs:  splitCSV(*customArgsFlag),
+		Bundles:     []string(bundlesFlag),
 		Check:       *checkFlag,
 	}
 	_, _, err := codegen.Run(opts)
@@ -118,6 +141,7 @@ gen Flags:
   -stateful=IfaceA,IfaceB    Generate interface stateful Model, Actions & SuiteBuilder
   -skip-methods=M1,I.M2      Skip stateful interface methods (unqualified only with one -stateful)
   -custom-args=M1,I.M2       Require custom arg generator (with optional Prepare<M> hook) for stateful methods
+  -bundle=Pool:M.p,M2.p      Bind stateful method params to stateful.Bundle pools (repeatable or ';'-separated)
   -out=<filename>            Output file path (default: <first>_homun_test.go)
   -pkg=<pkgname>             Output package name (default: source package name)
   -dir=<dir>                 Target package directory (default: ".")

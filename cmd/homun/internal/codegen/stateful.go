@@ -8,22 +8,47 @@ import (
 	"unicode"
 )
 
+type bundlePoolIR struct {
+	rawName      string
+	exportedName string
+	methodName   string
+	rawType      types.Type
+	typeExpr     string
+	hasTypeParam bool
+}
+
 type paramIR struct {
-	name      string
-	fieldName string
-	typeExpr  string
-	rawType   types.Type
-	genExpr   string
-	isError   bool
-	cloneable bool
+	name       string
+	fieldName  string
+	typeExpr   string
+	rawType    types.Type
+	genExpr    string
+	isError    bool
+	cloneable  bool
+	bundlePool *bundlePoolIR
 }
 
 type methodIR struct {
 	name       string
 	hasCtx     bool
+	ctxParam   string
 	customArgs bool
 	params     []paramIR
 	results    []paramIR
+	boundPools []*bundlePoolIR
+}
+
+func (m methodIR) hasBundles() bool {
+	return len(m.boundPools) > 0
+}
+
+func (m methodIR) hasUnboundParams() bool {
+	for _, p := range m.params {
+		if p.bundlePool == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
@@ -77,9 +102,10 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	g.typeParamGenVars = tpGenVars
 	defer func() { g.typeParamGenVars = nil }()
 
-	// Validate -skip-methods and -custom-args entries against the actual interface method set.
+	// Validate -skip-methods, -custom-args, and -bundle entries against the actual interface method set.
 	skipSet := g.skipMethods[ifaceName]
 	customSet := g.customArgs[ifaceName]
+	rawBundles := g.bundles[ifaceName]
 	ifaceMethodNames := make(map[string]bool, iface.NumMethods())
 	for fn := range iface.Methods() {
 		ifaceMethodNames[fn.Name()] = true
@@ -92,6 +118,13 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	for mname := range customSet {
 		if !ifaceMethodNames[mname] {
 			return fmt.Errorf("homun gen: -custom-args: method %s.%s does not exist", ifaceName, mname)
+		}
+	}
+	for _, pool := range rawBundles {
+		for _, sel := range pool.selectors {
+			if !ifaceMethodNames[sel.method] {
+				return fmt.Errorf("homun gen: -bundle pool %q: method %s.%s does not exist", pool.rawName, ifaceName, sel.method)
+			}
 		}
 	}
 
@@ -127,6 +160,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	}
 	actRecv := safeVar("a", "act")
 	bRecv := safeVar("b", "bld")
+	gRecv := safeVar("g", "gens")
 	mVar := safeVar("m", "mdl")
 	sVar := safeVar("s", "src")
 	sutVar := safeVar("sut", "target")
@@ -165,6 +199,9 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		startIdx := 0
 		if pTuple.Len() > 0 && isContextType(pTuple.At(0).Type()) {
 			mir.hasCtx = true
+			if cname := pTuple.At(0).Name(); cname != "" && cname != "_" {
+				mir.ctxParam = cname
+			}
 			startIdx = 1
 			g.imports.add("context", "context")
 		}
@@ -180,41 +217,15 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				pname = fmt.Sprintf("arg%d", p-startIdx)
 			}
 			fname := uniqueIdent(exportIdent(pname), usedFieldNames)
-
-			var genExpr string
-			var cloneable bool
-			if isCustom {
-				// Custom-arg methods allow arbitrary parameter types (e.g. io.Reader, func(...));
-				// still snapshot cloneable mutable params (even when Prepare is set) so SUT mutations
-				// never corrupt Action.args or bypass WithClone<T>.
-				cloneable = g.isMutableType(v.Type(), map[types.Type]bool{}) &&
-					g.validateCloneableType(v.Type(), map[types.Type]bool{}, 0) == nil
-			} else {
-				if err := validateStatefulParamType(v.Type(), map[types.Type]bool{}); err != nil {
-					return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
-						ifaceName, fn.Name(), p, err, fn.Name(), fn.Name())
-				}
-				if g.isMutableType(v.Type(), map[types.Type]bool{}) {
-					if err := g.validateCloneableType(v.Type(), map[types.Type]bool{}, 0); err != nil {
-						return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
-							ifaceName, fn.Name(), p, err, fn.Name(), fn.Name())
-					}
-					cloneable = true
-				}
-				var err error
-				genExpr, err = g.genExprForType(v.Type(), FieldTag{}, map[types.Type]bool{}, false)
-				if err != nil {
-					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use -custom-args=%s / -skip-methods=%s)",
-						ifaceName, fn.Name(), pname, err, fn.Name(), fn.Name())
-				}
+			if !isCustom && fname == "Gen" {
+				return fmt.Errorf("homun gen: %s.%s param %s: exported field name Gen collides with generated method (%s%sArgsGens).Gen(); rename parameter or use -custom-args=%s",
+					ifaceName, fn.Name(), pname, ifaceName, fn.Name(), fn.Name())
 			}
 			mir.params = append(mir.params, paramIR{
 				name:      pname,
 				fieldName: fname,
 				typeExpr:  g.typeString(v.Type()),
 				rawType:   v.Type(),
-				genExpr:   genExpr,
-				cloneable: cloneable,
 			})
 		}
 
@@ -256,23 +267,155 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				cloneable: !isErr && g.isMutableType(v.Type(), map[types.Type]bool{}),
 			})
 		}
-		if len(mir.results) > 0 {
-			needsFmt = true
-		} else {
-			for _, p := range mir.params {
-				if !isFuncType(p.rawType) {
-					needsFmt = true
-					break
-				}
-			}
-		}
 		methods = append(methods, mir)
 	}
 	if len(methods) == 0 {
 		return fmt.Errorf("homun gen: interface %q has no remaining methods after -skip-methods", ifaceName)
 	}
 
-	needsValidate := len(tps) > 0 || hasCustomArgs
+	// Resolve and validate -bundle pools before parameter generator synthesis so invalid
+	// bundle handle types (e.g. any, struct{ V any }, float64) report clear -bundle errors.
+	methodIdxByName := make(map[string]int, len(methods))
+	modelMethodNames := map[string]bool{"InitSUT": true, "InitModel": true}
+	for i, m := range methods {
+		methodIdxByName[m.name] = i
+		modelMethodNames["Model"+m.name] = true
+	}
+
+	var bundlePools []*bundlePoolIR
+	hasGenericBundlePool := false
+	for _, poolSpec := range rawBundles {
+		methodName := "Bundle" + poolSpec.exportedName
+		if modelMethodNames[methodName] {
+			return fmt.Errorf("homun gen: -bundle pool %q method %s collides with existing %sModel method", poolSpec.rawName, methodName, ifaceName)
+		}
+		modelMethodNames[methodName] = true
+
+		type boundRef struct {
+			mi int
+			pi int
+		}
+		refs := make([]boundRef, 0, len(poolSpec.selectors))
+		var firstType types.Type
+		var firstTypeExpr string
+		var firstSel bundleSelectorSpec
+
+		for _, sel := range poolSpec.selectors {
+			mi, ok := methodIdxByName[sel.method]
+			if !ok {
+				return fmt.Errorf("homun gen: -bundle pool %q: method %s.%s is not available", poolSpec.rawName, ifaceName, sel.method)
+			}
+			m := &methods[mi]
+			if m.hasCtx && m.ctxParam != "" && sel.param == m.ctxParam {
+				return fmt.Errorf("homun gen: -bundle pool %q: cannot bind leading context.Context parameter %s.%s.%s", poolSpec.rawName, ifaceName, m.name, sel.param)
+			}
+			pi := -1
+			for idx, p := range m.params {
+				if p.name == sel.param {
+					pi = idx
+					break
+				}
+			}
+			if pi < 0 {
+				if m.hasCtx && len(m.params) == 0 {
+					return fmt.Errorf("homun gen: -bundle pool %q: %s.%s has no bindable parameters (leading context.Context cannot be bound)", poolSpec.rawName, ifaceName, m.name)
+				}
+				if len(m.params) == 0 {
+					return fmt.Errorf("homun gen: -bundle pool %q: %s.%s has no parameters (cannot bind %q)", poolSpec.rawName, ifaceName, m.name, sel.param)
+				}
+				avail := make([]string, len(m.params))
+				for idx, p := range m.params {
+					avail[idx] = p.name
+				}
+				return fmt.Errorf("homun gen: -bundle pool %q: parameter %q not found on %s.%s (available: %s)", poolSpec.rawName, sel.param, ifaceName, m.name, strings.Join(avail, ", "))
+			}
+
+			pType := m.params[pi].rawType
+			if firstType == nil {
+				firstType = pType
+				firstTypeExpr = m.params[pi].typeExpr
+				firstSel = sel
+			} else if !types.Identical(types.Unalias(firstType), types.Unalias(pType)) {
+				return fmt.Errorf("homun gen: -bundle pool %q: mismatched parameter types: %s.%s.%s has type %s, %s.%s.%s has type %s",
+					poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, g.typeString(firstType), ifaceName, sel.method, sel.param, g.typeString(pType))
+			}
+			refs = append(refs, boundRef{mi: mi, pi: pi})
+		}
+
+		hasTP, err := g.validateBundleHandleType(firstType, map[types.Type]bool{})
+		if err != nil {
+			return fmt.Errorf("homun gen: -bundle pool %q (%s.%s.%s): %w", poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, err)
+		}
+		if hasTP {
+			hasGenericBundlePool = true
+		}
+
+		poolIR := &bundlePoolIR{
+			rawName:      poolSpec.rawName,
+			exportedName: poolSpec.exportedName,
+			methodName:   methodName,
+			rawType:      firstType,
+			typeExpr:     firstTypeExpr,
+			hasTypeParam: hasTP,
+		}
+		bundlePools = append(bundlePools, poolIR)
+		for _, ref := range refs {
+			methods[ref.mi].params[ref.pi].bundlePool = poolIR
+		}
+	}
+
+	for mi := range methods {
+		m := &methods[mi]
+		seenPool := make(map[*bundlePoolIR]bool)
+		for pi := range m.params {
+			p := &m.params[pi]
+			if p.bundlePool != nil && !seenPool[p.bundlePool] {
+				seenPool[p.bundlePool] = true
+				m.boundPools = append(m.boundPools, p.bundlePool)
+			}
+			if m.customArgs {
+				// Custom-arg methods allow arbitrary parameter types (e.g. io.Reader, func(...));
+				// still snapshot cloneable mutable params (even when Prepare is set) so SUT mutations
+				// never corrupt Action.args or bypass WithClone<T>.
+				p.cloneable = g.isMutableType(p.rawType, map[types.Type]bool{}) &&
+					g.validateCloneableType(p.rawType, map[types.Type]bool{}, 0) == nil
+			} else {
+				paramPos := pi
+				if m.hasCtx {
+					paramPos++
+				}
+				if err := validateStatefulParamType(p.rawType, map[types.Type]bool{}); err != nil {
+					return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
+						ifaceName, m.name, paramPos, err, m.name, m.name)
+				}
+				if g.isMutableType(p.rawType, map[types.Type]bool{}) {
+					if err := g.validateCloneableType(p.rawType, map[types.Type]bool{}, 0); err != nil {
+						return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
+							ifaceName, m.name, paramPos, err, m.name, m.name)
+					}
+					p.cloneable = true
+				}
+				var err error
+				p.genExpr, err = g.genExprForType(p.rawType, FieldTag{}, map[types.Type]bool{}, false)
+				if err != nil {
+					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use -custom-args=%s / -skip-methods=%s)",
+						ifaceName, m.name, p.name, err, m.name, m.name)
+				}
+			}
+		}
+		if len(m.results) > 0 {
+			needsFmt = true
+		} else {
+			for _, p := range m.params {
+				if !isFuncType(p.rawType) {
+					needsFmt = true
+					break
+				}
+			}
+		}
+	}
+
+	needsValidate := len(tps) > 0 || hasCustomArgs || len(bundlePools) > 0
 	if needsValidate {
 		needsFmt = true
 	}
@@ -283,13 +426,26 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	}
 
 	var mutableHelperName string
+	var unsafeBundleHelperName string
 	var reflectAlias string
 	if len(tps) > 0 {
 		mutableHelperName = g.ensureMutableReflectHelper(ifaceName)
 		reflectAlias = g.imports.add("reflect", "reflect")
 	}
+	if hasGenericBundlePool {
+		unsafeBundleHelperName = g.ensureUnsafeBundleReflectHelper(ifaceName)
+		reflectAlias = g.imports.add("reflect", "reflect")
+	}
 
-	// 1. Emit per-method Args structs (carrying interface type params uniformly when generic).
+	var tpGenParams []string
+	var tpGenCallArgs []string
+	for _, tp := range tps {
+		tpGenParams = append(tpGenParams, fmt.Sprintf("%s %s.Gen[%s]", tpGenVars[tp.name], g.homunAlias, tp.name))
+		tpGenCallArgs = append(tpGenCallArgs, tpGenVars[tp.name])
+	}
+
+	// 1. Emit per-method Args structs (carrying interface type params uniformly when generic)
+	// and unconditional ArgsGens / Default<Iface><Method>ArgsGens for non-custom methods with params.
 	for _, m := range methods {
 		argsType := ifaceName + m.name + "Args"
 		if err := g.declareTopLevel(argsType); err != nil {
@@ -304,6 +460,42 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "\t%s %s\n", p.fieldName, p.typeExpr)
 		}
 		fmt.Fprintf(b, "}\n\n")
+
+		if !m.customArgs && len(m.params) > 0 {
+			argsGensType := argsType + "Gens"
+			defaultArgsGensFn := "Default" + argsGensType
+			if err := g.declareTopLevel(argsGensType); err != nil {
+				return err
+			}
+			if err := g.declareTopLevel(defaultArgsGensFn); err != nil {
+				return err
+			}
+			argsExpr := argsType + tpArgs
+
+			fmt.Fprintf(b, "// %s holds per-parameter generators for %s.%s.\n", argsGensType, ifaceName, m.name)
+			fmt.Fprintf(b, "type %s%s struct {\n", argsGensType, tpDecl)
+			for _, p := range m.params {
+				fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", p.fieldName, g.homunAlias, p.typeExpr)
+			}
+			fmt.Fprintf(b, "}\n\n")
+
+			fmt.Fprintf(b, "// %s returns default parameter generators for %s.%s.\n", defaultArgsGensFn, ifaceName, m.name)
+			fmt.Fprintf(b, "func %s%s(%s) %s%s {\n", defaultArgsGensFn, tpDecl, strings.Join(tpGenParams, ", "), argsGensType, tpArgs)
+			fmt.Fprintf(b, "\treturn %s%s{\n", argsGensType, tpArgs)
+			for _, p := range m.params {
+				fmt.Fprintf(b, "\t\t%s: %s,\n", p.fieldName, p.genExpr)
+			}
+			fmt.Fprintf(b, "\t}\n}\n\n")
+
+			fmt.Fprintf(b, "// Gen combines the parameter generators into a %s.Gen[%s].\n", g.homunAlias, argsExpr)
+			fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", gRecv, argsGensType, tpArgs, g.homunAlias, argsExpr)
+			fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, sVar, g.homunAlias, argsExpr)
+			fmt.Fprintf(b, "\t\treturn %s{\n", argsExpr)
+			for _, p := range m.params {
+				fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gRecv, p.fieldName)
+			}
+			fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
+		}
 	}
 
 	// 2. Emit <Iface>Model[..., M any] specification interface.
@@ -312,12 +504,15 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	fmt.Fprintf(b, "type %s%s interface {\n", modelIface, allDecl)
 	fmt.Fprintf(b, "\tInitSUT() %s\n", ifaceExpr)
 	fmt.Fprintf(b, "\tInitModel() %s\n", modelTP)
+	for _, pool := range bundlePools {
+		fmt.Fprintf(b, "\t%s(%s %s) %s.Bundle[%s]\n", pool.methodName, mVar, modelTP, statefulAlias, pool.typeExpr)
+	}
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		var sigParams []string
-		sigParams = append(sigParams, "m *"+modelTP)
+		sigParams = append(sigParams, mVar+" *"+modelTP)
 		if len(m.params) > 0 {
-			sigParams = append(sigParams, "args "+argsExpr)
+			sigParams = append(sigParams, argsVar+" "+argsExpr)
 		}
 		for _, r := range m.results {
 			sigParams = append(sigParams, fmt.Sprintf("%s %s", r.name, r.typeExpr))
@@ -341,6 +536,9 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "\t%s func(%s) %s\n", tpCloneFields[tp.name], tp.name, tp.name)
 		}
 		fmt.Fprintf(b, "\targs %s\n", argsExpr)
+		if m.hasBundles() {
+			fmt.Fprintf(b, "\temptyBundle bool\n")
+		}
 		fmt.Fprintf(b, "}\n\n")
 
 		if len(m.params) == 0 {
@@ -356,7 +554,16 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				placeholders = append(placeholders, "%#v")
 				vals = append(vals, actRecv+".args."+p.fieldName)
 			}
-			if len(vals) == 0 {
+			if m.hasBundles() {
+				fmt.Fprintf(b, "func (%s %s%s) String() string {\n", actRecv, actType, allArgs)
+				fmt.Fprintf(b, "\tif %s.emptyBundle {\n\t\treturn \"<empty bundle>\"\n\t}\n", actRecv)
+				if len(vals) == 0 {
+					fmt.Fprintf(b, "\treturn %q\n}\n\n", m.name+"("+strings.Join(placeholders, ", ")+")")
+				} else {
+					fmt.Fprintf(b, "\treturn %s.Sprintf(%q, %s)\n}\n\n",
+						fmtAlias, m.name+"("+strings.Join(placeholders, ", ")+")", strings.Join(vals, ", "))
+				}
+			} else if len(vals) == 0 {
 				fmt.Fprintf(b, "func (%s %s%s) String() string { return %q }\n\n",
 					actRecv, actType, allArgs, m.name+"("+strings.Join(placeholders, ", ")+")")
 			} else {
@@ -366,6 +573,15 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 
 		fmt.Fprintf(b, "func (%s %s%s) Pre(%s %s) bool {\n", actRecv, actType, allArgs, mVar, modelTP)
+		if m.hasBundles() {
+			fmt.Fprintf(b, "\tif %s.emptyBundle {\n\t\treturn false\n\t}\n", actRecv)
+			for _, p := range m.params {
+				if p.bundlePool != nil {
+					fmt.Fprintf(b, "\tif !%s.spec.%s(%s).Contains(%s.args.%s) {\n\t\treturn false\n\t}\n",
+						actRecv, p.bundlePool.methodName, mVar, actRecv, p.fieldName)
+				}
+			}
+		}
 		fmt.Fprintf(b, "\tif %s.pre != nil {\n\t\treturn %s.pre(%s, %s.args)\n\t}\n\treturn true\n}\n\n", actRecv, actRecv, mVar, actRecv)
 
 		fmt.Fprintf(b, "func (%s %s%s) Invoke(%s %s) %s.Observation[%s] {\n", actRecv, actType, allArgs, sutVar, ifaceExpr, statefulAlias, modelTP)
@@ -425,6 +641,34 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	}
 
 	// 4. Emit <Iface>SuiteBuilder[..., M any] with compile-time typo-safe hooks.
+	hasBundledUnbound := false
+	for _, m := range methods {
+		if m.hasBundles() && m.hasUnboundParams() {
+			hasBundledUnbound = true
+			break
+		}
+	}
+	tpGenFields := make(map[string]string, len(tps))
+	if len(tps) > 0 && hasBundledUnbound {
+		usedBuilderFields := map[string]bool{
+			"spec": true, "maxSteps": true, "closeSUT": true, "checkInvariant": true, "afterStep": true,
+		}
+		for _, tp := range tps {
+			usedBuilderFields[tpCloneFields[tp.name]] = true
+			usedBuilderFields[tpNoCloneFields[tp.name]] = true
+		}
+		for _, m := range methods {
+			usedBuilderFields["gen"+m.name] = true
+			usedBuilderFields["pre"+m.name] = true
+			usedBuilderFields["prepare"+m.name] = true
+			usedBuilderFields["customGenSet"+m.name] = true
+			usedBuilderFields["weight"+m.name] = true
+		}
+		for _, tp := range tps {
+			tpGenFields[tp.name] = uniqueIdent("tpGen"+tp.name, usedBuilderFields)
+		}
+	}
+
 	builderType := ifaceName + "SuiteBuilder"
 	fmt.Fprintf(b, "// %s builds sequential and parallel stateful configs for %s.\n", builderType, ifaceName)
 	fmt.Fprintf(b, "type %s%s struct {\n", builderType, allDecl)
@@ -434,12 +678,18 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	fmt.Fprintf(b, "\tcheckInvariant func(%s, %s) error\n", ifaceExpr, modelTP)
 	fmt.Fprintf(b, "\tafterStep      func(*%s.T, %s, %s)\n", g.homunAlias, ifaceExpr, modelTP)
 	for _, tp := range tps {
+		if len(tpGenFields) > 0 {
+			fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", tpGenFields[tp.name], g.homunAlias, tp.name)
+		}
 		fmt.Fprintf(b, "\t%s func(%s) %s\n", tpCloneFields[tp.name], tp.name, tp.name)
 		fmt.Fprintf(b, "\t%s bool\n", tpNoCloneFields[tp.name])
 	}
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		fmt.Fprintf(b, "\tgen%s    func(%s) %s.Gen[%s]\n", m.name, modelTP, g.homunAlias, argsExpr)
+		if m.hasBundles() {
+			fmt.Fprintf(b, "\tcustomGenSet%s bool\n", m.name)
+		}
 		fmt.Fprintf(b, "\tpre%s    func(%s, %s) bool\n", m.name, modelTP, argsExpr)
 		if m.customArgs {
 			fmt.Fprintf(b, "\tprepare%s func(%s) %s\n", m.name, argsExpr, argsExpr)
@@ -473,6 +723,11 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	fmt.Fprintf(b, "\treturn &%s%s{\n", builderType, allArgs)
 	fmt.Fprintf(b, "\t\tspec:     %s,\n", specVar)
 	fmt.Fprintf(b, "\t\tmaxSteps: 50,\n")
+	if len(tpGenFields) > 0 {
+		for _, tp := range tps {
+			fmt.Fprintf(b, "\t\t%s: %s,\n", tpGenFields[tp.name], tpGenVars[tp.name])
+		}
+	}
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		fmt.Fprintf(b, "\t\tweight%s: 1,\n", m.name)
@@ -483,12 +738,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] { return %s.Const(%s{}) },\n", m.name, modelTP, g.homunAlias, argsExpr, genAlias, argsExpr)
 		} else {
 			fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] {\n", m.name, modelTP, g.homunAlias, argsExpr)
-			fmt.Fprintf(b, "\t\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, sVar, g.homunAlias, argsExpr)
-			fmt.Fprintf(b, "\t\t\t\treturn %s{\n", argsExpr)
-			for _, p := range m.params {
-				fmt.Fprintf(b, "\t\t\t\t\t%s: %s.Draw(%s),\n", p.fieldName, sVar, p.genExpr)
-			}
-			fmt.Fprintf(b, "\t\t\t\t}\n\t\t\t})\n\t\t},\n")
+			fmt.Fprintf(b, "\t\t\treturn Default%s%sArgsGens(%s).Gen()\n\t\t},\n", ifaceName, m.name, strings.Join(tpGenCallArgs, ", "))
 		}
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
@@ -509,8 +759,13 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
-		fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; return %s }\n",
-			bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv)
+		if m.hasBundles() {
+			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; %s.customGenSet%s = true; return %s }\n",
+				bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv, m.name, bRecv)
+		} else {
+			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; return %s }\n",
+				bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv)
+		}
 		fmt.Fprintf(b, "func (%s *%s%s) Pre%s(fn func(%s, %s) bool) *%s%s { %s.pre%s = fn; return %s }\n",
 			bRecv, builderType, allArgs, m.name, modelTP, argsExpr, builderType, allArgs, bRecv, m.name, bRecv)
 		if m.customArgs {
@@ -523,12 +778,26 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	}
 
 	if needsValidate {
-		fmt.Fprintf(b, "// Validate checks that all required custom argument generators and mutable generic type cloners are configured.\n")
+		fmt.Fprintf(b, "// Validate checks that all required custom argument generators, bundle bindings, and mutable generic type cloners are valid.\n")
 		fmt.Fprintf(b, "func (%s *%s%s) Validate() error {\n", bRecv, builderType, allArgs)
 		for _, m := range methods {
 			if m.customArgs {
 				fmt.Fprintf(b, "\tif %s.gen%s == nil {\n\t\treturn %s.Errorf(\"homun: %s: custom arg generator for %s is nil\")\n\t}\n",
 					bRecv, m.name, fmtAlias, builderType, m.name)
+			}
+		}
+		for _, m := range methods {
+			if m.hasBundles() {
+				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead\")\n\t}\n",
+					bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name)
+			}
+		}
+		for _, pool := range bundlePools {
+			if pool.hasTypeParam {
+				fmt.Fprintf(b, "\tif %s(%s.TypeFor[%s](), map[%s.Type]bool{}) {\n",
+					unsafeBundleHelperName, reflectAlias, pool.typeExpr, reflectAlias)
+				fmt.Fprintf(b, "\t\treturn %s.Errorf(\"homun: %s: -bundle pool %s handle type (%%v) is not safe for value equality (contains interface, float, complex, or uncomparable type)\", %s.TypeFor[%s]())\n\t}\n",
+					fmtAlias, builderType, pool.rawName, reflectAlias, pool.typeExpr)
 			}
 		}
 		for _, tp := range tps {
@@ -557,7 +826,6 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		actType := ifaceName + m.name + "Action"
 		fmt.Fprintf(b, "\t\t\t%s.Spec(%q, %s.weight%s, func(%s %s) %s.Gen[%s%s] {\n", statefulAlias, m.name, bRecv, m.name, mVar, modelTP, g.homunAlias, actType, allArgs)
-		fmt.Fprintf(b, "\t\t\t\treturn %s.gen%s(%s).Map(func(%s %s) %s%s {\n", bRecv, m.name, mVar, argsVar, argsExpr, actType, allArgs)
 		var fieldsInit []string
 		fieldsInit = append(fieldsInit, fmt.Sprintf("spec: %s.spec", bRecv), fmt.Sprintf("pre: %s.pre%s", bRecv, m.name))
 		if m.customArgs {
@@ -568,8 +836,51 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fieldsInit = append(fieldsInit, fmt.Sprintf("%s: %s.%s", cf, bRecv, cf))
 		}
 		fieldsInit = append(fieldsInit, fmt.Sprintf("args: %s", argsVar))
-		fmt.Fprintf(b, "\t\t\t\t\treturn %s%s{%s}\n", actType, allArgs, strings.Join(fieldsInit, ", "))
-		fmt.Fprintf(b, "\t\t\t\t})\n\t\t\t}),\n")
+
+		if m.hasBundles() {
+			gensVar := safeVar("gens", "argGens")
+			usedLocals := map[string]bool{bRecv: true, mVar: true, sVar: true, argsVar: true, gensVar: true}
+			for tp := range tpSet {
+				usedLocals[tp] = true
+			}
+			poolVars := make(map[string]string, len(m.boundPools))
+			var emptyChecks []string
+			for _, pool := range m.boundPools {
+				pv := uniqueIdent("pool"+pool.exportedName, usedLocals)
+				poolVars[pool.exportedName] = pv
+				fmt.Fprintf(b, "\t\t\t\t%s := %s.spec.%s(%s)\n", pv, bRecv, pool.methodName, mVar)
+				emptyChecks = append(emptyChecks, pv+".Empty()")
+			}
+			fmt.Fprintf(b, "\t\t\t\tif %s {\n", strings.Join(emptyChecks, " || "))
+			fmt.Fprintf(b, "\t\t\t\t\treturn %s.Custom(func(%s *%s.Source) %s%s {\n", g.homunAlias, sVar, g.homunAlias, actType, allArgs)
+			fmt.Fprintf(b, "\t\t\t\t\t\t_ = %s.DrawUint64(0)\n", sVar)
+			fmt.Fprintf(b, "\t\t\t\t\t\treturn %s%s{emptyBundle: true}\n", actType, allArgs)
+			fmt.Fprintf(b, "\t\t\t\t\t})\n\t\t\t\t}\n")
+			if m.hasUnboundParams() {
+				var bTPGenArgs []string
+				for _, tp := range tps {
+					bTPGenArgs = append(bTPGenArgs, bRecv+"."+tpGenFields[tp.name])
+				}
+				fmt.Fprintf(b, "\t\t\t\t%s := Default%s%sArgsGens(%s)\n", gensVar, ifaceName, m.name, strings.Join(bTPGenArgs, ", "))
+			}
+			fmt.Fprintf(b, "\t\t\t\treturn %s.Custom(func(%s *%s.Source) %s%s {\n", g.homunAlias, sVar, g.homunAlias, actType, allArgs)
+			fmt.Fprintf(b, "\t\t\t\t\t%s := %s{\n", argsVar, argsExpr)
+			for _, p := range m.params {
+				if p.bundlePool != nil {
+					pv := poolVars[p.bundlePool.exportedName]
+					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.Gen()),\n", p.fieldName, sVar, pv)
+				} else {
+					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gensVar, p.fieldName)
+				}
+			}
+			fmt.Fprintf(b, "\t\t\t\t\t}\n")
+			fmt.Fprintf(b, "\t\t\t\t\treturn %s%s{%s}\n", actType, allArgs, strings.Join(fieldsInit, ", "))
+			fmt.Fprintf(b, "\t\t\t\t})\n\t\t\t}),\n")
+		} else {
+			fmt.Fprintf(b, "\t\t\t\treturn %s.gen%s(%s).Map(func(%s %s) %s%s {\n", bRecv, m.name, mVar, argsVar, argsExpr, actType, allArgs)
+			fmt.Fprintf(b, "\t\t\t\t\treturn %s%s{%s}\n", actType, allArgs, strings.Join(fieldsInit, ", "))
+			fmt.Fprintf(b, "\t\t\t\t})\n\t\t\t}),\n")
+		}
 	}
 	fmt.Fprintf(b, "\t\t},\n\t}\n}\n\n")
 
@@ -590,6 +901,67 @@ func isContextType(t types.Type) bool {
 
 func isErrorType(t types.Type) bool {
 	return types.Identical(types.Unalias(t), types.Universe.Lookup("error").Type())
+}
+
+func (g *generator) validateBundleHandleType(t types.Type, visiting map[types.Type]bool) (bool, error) {
+	u := types.Unalias(t)
+	if tp, ok := u.(*types.TypeParam); ok {
+		if !types.Comparable(tp) {
+			return true, fmt.Errorf("type parameter %s is not comparable", tp.Obj().Name())
+		}
+		return true, nil
+	}
+	visitKey := u
+	if named, ok := u.(*types.Named); ok {
+		visitKey = named.Origin()
+	}
+	if visiting[visitKey] {
+		return false, nil
+	}
+	visiting[visitKey] = true
+	defer delete(visiting, visitKey)
+
+	switch x := u.Underlying().(type) {
+	case *types.Basic:
+		if x.Info()&types.IsFloat != 0 {
+			return false, fmt.Errorf("float type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.typeString(t))
+		}
+		if x.Info()&types.IsComplex != 0 {
+			return false, fmt.Errorf("complex type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.typeString(t))
+		}
+		return false, nil
+	case *types.Pointer:
+		return false, nil
+	case *types.Interface:
+		return false, fmt.Errorf("interface type %s is not safe as a -bundle handle (runtime == can panic on uncomparable dynamic values)", g.typeString(t))
+	case *types.Slice:
+		return false, fmt.Errorf("slice type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+	case *types.Map:
+		return false, fmt.Errorf("map type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+	case *types.Signature:
+		return false, fmt.Errorf("function type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+	case *types.Chan:
+		return false, fmt.Errorf("channel type %s is not supported as a -bundle handle", g.typeString(t))
+	case *types.Array:
+		return g.validateBundleHandleType(x.Elem(), visiting)
+	case *types.Struct:
+		hasTP := false
+		for f := range x.Fields() {
+			fieldHasTP, err := g.validateBundleHandleType(f.Type(), visiting)
+			if err != nil {
+				return false, fmt.Errorf("struct %s field %s: %w", g.typeString(t), f.Name(), err)
+			}
+			if fieldHasTP {
+				hasTP = true
+			}
+		}
+		return hasTP, nil
+	default:
+		if !types.Comparable(u) {
+			return false, fmt.Errorf("type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+		}
+		return false, nil
+	}
 }
 
 func validateStatefulParamType(t types.Type, visiting map[types.Type]bool) error {

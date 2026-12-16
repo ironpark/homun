@@ -35,6 +35,7 @@ type Options struct {
 	Stateful    []string
 	SkipMethods []string
 	CustomArgs  []string
+	Bundles     []string
 	Check       bool
 }
 
@@ -169,6 +170,7 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		customFns:   make(map[string]bool),
 		skipMethods: make(map[string]map[string]bool),
 		customArgs:  make(map[string]map[string]bool),
+		bundles:     make(map[string][]bundlePoolSpec),
 	}
 	for _, tname := range opts.Types {
 		if g.siblings[tname] {
@@ -185,6 +187,9 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	if err := g.parseMethodFlags(opts.Stateful, seenStateful, opts.SkipMethods, opts.CustomArgs); err != nil {
+		return "", nil, err
+	}
+	if err := g.parseBundleFlags(opts.Stateful, seenStateful, opts.Bundles); err != nil {
 		return "", nil, err
 	}
 
@@ -209,6 +214,9 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 	if g.needsMutableReflectHelper {
 		g.emitMutableReflectHelper(&body)
+	}
+	if g.needsUnsafeBundleReflectHelper {
+		g.emitUnsafeBundleReflectHelper(&body)
 	}
 
 	var full bytes.Buffer
@@ -491,20 +499,36 @@ func writeAtomic(path string, data []byte) error {
 }
 
 type generator struct {
-	srcPkg                    *types.Package
-	sizes                     types.Sizes
-	outPkg                    string
-	samePkg                   bool
-	homunAlias                string
-	imports                   *importSet
-	siblings                  map[string]bool
-	declared                  map[string]bool
-	customFns                 map[string]bool
-	skipMethods               map[string]map[string]bool
-	customArgs                map[string]map[string]bool
-	typeParamGenVars          map[string]string
-	needsMutableReflectHelper bool
-	mutableReflectHelperName  string
+	srcPkg                         *types.Package
+	sizes                          types.Sizes
+	outPkg                         string
+	samePkg                        bool
+	homunAlias                     string
+	imports                        *importSet
+	siblings                       map[string]bool
+	declared                       map[string]bool
+	customFns                      map[string]bool
+	skipMethods                    map[string]map[string]bool
+	customArgs                     map[string]map[string]bool
+	bundles                        map[string][]bundlePoolSpec
+	typeParamGenVars               map[string]string
+	needsMutableReflectHelper      bool
+	mutableReflectHelperName       string
+	needsUnsafeBundleReflectHelper bool
+	unsafeBundleReflectHelperName  string
+}
+
+type bundleSelectorSpec struct {
+	iface  string
+	method string
+	param  string
+}
+
+type bundlePoolSpec struct {
+	rawName      string
+	exportedName string
+	iface        string
+	selectors    []bundleSelectorSpec
 }
 
 type typeParamIR struct {
@@ -574,6 +598,115 @@ func (g *generator) parseMethodFlags(stateful []string, seenStateful map[string]
 	return nil
 }
 
+func (g *generator) parseBundleFlags(stateful []string, seenStateful map[string]bool, rawBundles []string) error {
+	if len(rawBundles) == 0 {
+		return nil
+	}
+	if len(stateful) == 0 {
+		return errors.New("homun gen: -bundle requires at least one -stateful target")
+	}
+
+	var entries []string
+	for _, raw := range rawBundles {
+		if strings.TrimSpace(raw) == "" {
+			return errors.New("homun gen: empty -bundle specification")
+		}
+		for part := range strings.SplitSeq(raw, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return fmt.Errorf("homun gen: empty -bundle entry in %q", raw)
+			}
+			entries = append(entries, part)
+		}
+	}
+
+	seenPoolByIface := make(map[string]map[string]string)
+	seenParam := make(map[bundleSelectorSpec]string)
+
+	for _, entry := range entries {
+		poolRaw, selListRaw, hasColon := strings.Cut(entry, ":")
+		if !hasColon {
+			return fmt.Errorf("homun gen: invalid -bundle %q (expected Pool:Method.param,...)", entry)
+		}
+		poolName := strings.TrimSpace(poolRaw)
+		if !token.IsIdentifier(poolName) || poolName == "_" {
+			return fmt.Errorf("homun gen: invalid -bundle pool name %q (must be a valid Go identifier)", poolName)
+		}
+		exportedPool := exportIdent(poolName)
+		selListRaw = strings.TrimSpace(selListRaw)
+		if selListRaw == "" {
+			return fmt.Errorf("homun gen: -bundle pool %q has empty selector list", poolName)
+		}
+
+		var poolIface string
+		var selectors []bundleSelectorSpec
+		for rawSel := range strings.SplitSeq(selListRaw, ",") {
+			selStr := strings.TrimSpace(rawSel)
+			if selStr == "" {
+				return fmt.Errorf("homun gen: -bundle pool %q contains an empty selector in %q", poolName, entry)
+			}
+			parts := strings.Split(selStr, ".")
+			var iface, method, param string
+			switch len(parts) {
+			case 2:
+				if len(stateful) != 1 {
+					return fmt.Errorf("homun gen: -bundle selector %q must be qualified as Iface.Method.param when multiple -stateful interfaces are specified", selStr)
+				}
+				iface = stateful[0]
+				method = strings.TrimSpace(parts[0])
+				param = strings.TrimSpace(parts[1])
+			case 3:
+				iface = strings.TrimSpace(parts[0])
+				method = strings.TrimSpace(parts[1])
+				param = strings.TrimSpace(parts[2])
+				if !seenStateful[iface] {
+					return fmt.Errorf("homun gen: -bundle references unknown -stateful interface %q in %q", iface, selStr)
+				}
+			default:
+				return fmt.Errorf("homun gen: invalid -bundle selector %q (expected Method.param or Iface.Method.param)", selStr)
+			}
+			if iface == "" || method == "" || param == "" {
+				return fmt.Errorf("homun gen: invalid -bundle selector %q (expected Method.param or Iface.Method.param)", selStr)
+			}
+			if param == "_" {
+				return fmt.Errorf("homun gen: -bundle selector %q cannot bind blank parameter \"_\"; use positional names arg0, arg1, ... for unnamed parameters", selStr)
+			}
+			if poolIface == "" {
+				poolIface = iface
+			} else if poolIface != iface {
+				return fmt.Errorf("homun gen: -bundle pool %q cannot mix selectors from multiple interfaces (%s and %s)", poolName, poolIface, iface)
+			}
+			if g.skipMethods[iface][method] {
+				return fmt.Errorf("homun gen: -bundle cannot bind skipped method %s.%s", iface, method)
+			}
+			if g.customArgs[iface][method] {
+				return fmt.Errorf("homun gen: -bundle cannot be combined with -custom-args on %s.%s", iface, method)
+			}
+			sel := bundleSelectorSpec{iface: iface, method: method, param: param}
+			if prevPool, dup := seenParam[sel]; dup {
+				return fmt.Errorf("homun gen: -bundle duplicate binding for %s.%s.%s (already bound to pool %q)", iface, method, param, prevPool)
+			}
+			seenParam[sel] = poolName
+			selectors = append(selectors, sel)
+		}
+
+		if seenPoolByIface[poolIface] == nil {
+			seenPoolByIface[poolIface] = make(map[string]string)
+		}
+		if prevRaw, dup := seenPoolByIface[poolIface][exportedPool]; dup {
+			return fmt.Errorf("homun gen: duplicate -bundle pool %q on interface %s (collides with %q as Bundle%s)", poolName, poolIface, prevRaw, exportedPool)
+		}
+		seenPoolByIface[poolIface][exportedPool] = poolName
+		g.bundles[poolIface] = append(g.bundles[poolIface], bundlePoolSpec{
+			rawName:      poolName,
+			exportedName: exportedPool,
+			iface:        poolIface,
+			selectors:    selectors,
+		})
+	}
+	return nil
+}
+
 func (g *generator) auditFlagHeader() string {
 	var parts []string
 	var skips []string
@@ -595,6 +728,20 @@ func (g *generator) auditFlagHeader() string {
 	slices.Sort(customs)
 	if len(customs) > 0 {
 		parts = append(parts, "-custom-args="+strings.Join(customs, ","))
+	}
+	var bundleIfaces []string
+	for iface := range g.bundles {
+		bundleIfaces = append(bundleIfaces, iface)
+	}
+	slices.Sort(bundleIfaces)
+	for _, iface := range bundleIfaces {
+		for _, pool := range g.bundles[iface] {
+			var sels []string
+			for _, sel := range pool.selectors {
+				sels = append(sels, sel.iface+"."+sel.method+"."+sel.param)
+			}
+			parts = append(parts, "-bundle="+pool.rawName+":"+strings.Join(sels, ","))
+		}
 	}
 	if len(parts) == 0 {
 		return ""
@@ -722,6 +869,32 @@ func (g *generator) emitMutableReflectHelper(b *bytes.Buffer) {
 	fmt.Fprintf(b, "\tcase %s.Array:\n\t\tseen[rt] = true\n\t\treturn %s(rt.Elem(), seen)\n", refAlias, g.mutableReflectHelperName)
 	fmt.Fprintf(b, "\tcase %s.Struct:\n\t\tseen[rt] = true\n\t\tfor i := range rt.NumField() {\n\t\t\tif %s(rt.Field(i).Type, seen) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n",
 		refAlias, g.mutableReflectHelperName)
+	fmt.Fprintf(b, "\tdefault:\n\t\treturn false\n\t}\n}\n\n")
+}
+
+func (g *generator) ensureUnsafeBundleReflectHelper(firstIface string) string {
+	if !g.needsUnsafeBundleReflectHelper {
+		g.needsUnsafeBundleReflectHelper = true
+		base := "homunIsUnsafeBundleReflectType"
+		if firstIface != "" {
+			base += "_" + firstIface
+		}
+		g.unsafeBundleReflectHelperName = g.uniqueTopLevelHelper(base)
+		g.imports.add("reflect", "reflect")
+	}
+	return g.unsafeBundleReflectHelperName
+}
+
+func (g *generator) emitUnsafeBundleReflectHelper(b *bytes.Buffer) {
+	refAlias := g.imports.add("reflect", "reflect")
+	fmt.Fprintf(b, "func %s(rt %s.Type, seen map[%s.Type]bool) bool {\n", g.unsafeBundleReflectHelperName, refAlias, refAlias)
+	fmt.Fprintf(b, "\tif rt == nil || seen[rt] {\n\t\treturn false\n\t}\n")
+	fmt.Fprintf(b, "\tswitch rt.Kind() {\n")
+	fmt.Fprintf(b, "\tcase %s.Interface, %s.Float32, %s.Float64, %s.Complex64, %s.Complex128, %s.Slice, %s.Map, %s.Func:\n\t\treturn true\n",
+		refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias)
+	fmt.Fprintf(b, "\tcase %s.Array:\n\t\tseen[rt] = true\n\t\treturn %s(rt.Elem(), seen)\n", refAlias, g.unsafeBundleReflectHelperName)
+	fmt.Fprintf(b, "\tcase %s.Struct:\n\t\tseen[rt] = true\n\t\tfor i := range rt.NumField() {\n\t\t\tif %s(rt.Field(i).Type, seen) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n",
+		refAlias, g.unsafeBundleReflectHelperName)
 	fmt.Fprintf(b, "\tdefault:\n\t\treturn false\n\t}\n}\n\n")
 }
 

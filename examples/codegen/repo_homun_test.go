@@ -76,15 +76,81 @@ type RepositoryDeleteArgs[K comparable, V any] struct {
 	K K
 }
 
+// RepositoryDeleteArgsGens holds per-parameter generators for Repository.Delete.
+type RepositoryDeleteArgsGens[K comparable, V any] struct {
+	K homun.Gen[K]
+}
+
+// DefaultRepositoryDeleteArgsGens returns default parameter generators for Repository.Delete.
+func DefaultRepositoryDeleteArgsGens[K comparable, V any](genK homun.Gen[K], genV homun.Gen[V]) RepositoryDeleteArgsGens[K, V] {
+	return RepositoryDeleteArgsGens[K, V]{
+		K: genK,
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[RepositoryDeleteArgs[K, V]].
+func (g RepositoryDeleteArgsGens[K, V]) Gen() homun.Gen[RepositoryDeleteArgs[K, V]] {
+	return homun.Custom(func(s *homun.Source) RepositoryDeleteArgs[K, V] {
+		return RepositoryDeleteArgs[K, V]{
+			K: s.Draw(g.K),
+		}
+	})
+}
+
 // RepositoryGetArgs holds generated arguments for Repository.Get.
 type RepositoryGetArgs[K comparable, V any] struct {
 	K K
+}
+
+// RepositoryGetArgsGens holds per-parameter generators for Repository.Get.
+type RepositoryGetArgsGens[K comparable, V any] struct {
+	K homun.Gen[K]
+}
+
+// DefaultRepositoryGetArgsGens returns default parameter generators for Repository.Get.
+func DefaultRepositoryGetArgsGens[K comparable, V any](genK homun.Gen[K], genV homun.Gen[V]) RepositoryGetArgsGens[K, V] {
+	return RepositoryGetArgsGens[K, V]{
+		K: genK,
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[RepositoryGetArgs[K, V]].
+func (g RepositoryGetArgsGens[K, V]) Gen() homun.Gen[RepositoryGetArgs[K, V]] {
+	return homun.Custom(func(s *homun.Source) RepositoryGetArgs[K, V] {
+		return RepositoryGetArgs[K, V]{
+			K: s.Draw(g.K),
+		}
+	})
 }
 
 // RepositoryPutArgs holds generated arguments for Repository.Put.
 type RepositoryPutArgs[K comparable, V any] struct {
 	K K
 	V V
+}
+
+// RepositoryPutArgsGens holds per-parameter generators for Repository.Put.
+type RepositoryPutArgsGens[K comparable, V any] struct {
+	K homun.Gen[K]
+	V homun.Gen[V]
+}
+
+// DefaultRepositoryPutArgsGens returns default parameter generators for Repository.Put.
+func DefaultRepositoryPutArgsGens[K comparable, V any](genK homun.Gen[K], genV homun.Gen[V]) RepositoryPutArgsGens[K, V] {
+	return RepositoryPutArgsGens[K, V]{
+		K: genK,
+		V: genV,
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[RepositoryPutArgs[K, V]].
+func (g RepositoryPutArgsGens[K, V]) Gen() homun.Gen[RepositoryPutArgs[K, V]] {
+	return homun.Custom(func(s *homun.Source) RepositoryPutArgs[K, V] {
+		return RepositoryPutArgs[K, V]{
+			K: s.Draw(g.K),
+			V: s.Draw(g.V),
+		}
+	})
 }
 
 // RepositoryModel defines the reference model specification for Repository.
@@ -232,28 +298,15 @@ func NewRepositorySuite[K comparable, V any, M any](spec RepositoryModel[K, V, M
 		maxSteps:     50,
 		weightDelete: 1,
 		genDelete: func(M) homun.Gen[RepositoryDeleteArgs[K, V]] {
-			return homun.Custom(func(s *homun.Source) RepositoryDeleteArgs[K, V] {
-				return RepositoryDeleteArgs[K, V]{
-					K: s.Draw(genK),
-				}
-			})
+			return DefaultRepositoryDeleteArgsGens(genK, genV).Gen()
 		},
 		weightGet: 1,
 		genGet: func(M) homun.Gen[RepositoryGetArgs[K, V]] {
-			return homun.Custom(func(s *homun.Source) RepositoryGetArgs[K, V] {
-				return RepositoryGetArgs[K, V]{
-					K: s.Draw(genK),
-				}
-			})
+			return DefaultRepositoryGetArgsGens(genK, genV).Gen()
 		},
 		weightPut: 1,
 		genPut: func(M) homun.Gen[RepositoryPutArgs[K, V]] {
-			return homun.Custom(func(s *homun.Source) RepositoryPutArgs[K, V] {
-				return RepositoryPutArgs[K, V]{
-					K: s.Draw(genK),
-					V: s.Draw(genV),
-				}
-			})
+			return DefaultRepositoryPutArgsGens(genK, genV).Gen()
 		},
 	}
 }
@@ -342,7 +395,7 @@ func (b *RepositorySuiteBuilder[K, V, M]) WeightPut(w int) *RepositorySuiteBuild
 	return b
 }
 
-// Validate checks that all required custom argument generators and mutable generic type cloners are configured.
+// Validate checks that all required custom argument generators, bundle bindings, and mutable generic type cloners are valid.
 func (b *RepositorySuiteBuilder[K, V, M]) Validate() error {
 	if b.cloneK == nil && !b.noCloneK && homunIsMutableReflectType_Repository(reflect.TypeFor[K](), map[reflect.Type]bool{}) {
 		return fmt.Errorf("homun: RepositorySuiteBuilder: type parameter K (%v) is mutable; configure WithCloneK(...) or opt out with NoCloneK()", reflect.TypeFor[K]())
@@ -396,6 +449,27 @@ func (b *RepositorySuiteBuilder[K, V, M]) ParallelConfig(clone func(M) M) statef
 // BlobStoreGetArgs holds generated arguments for BlobStore.Get.
 type BlobStoreGetArgs struct {
 	Key string
+}
+
+// BlobStoreGetArgsGens holds per-parameter generators for BlobStore.Get.
+type BlobStoreGetArgsGens struct {
+	Key homun.Gen[string]
+}
+
+// DefaultBlobStoreGetArgsGens returns default parameter generators for BlobStore.Get.
+func DefaultBlobStoreGetArgsGens() BlobStoreGetArgsGens {
+	return BlobStoreGetArgsGens{
+		Key: gen.StringAlphaNum(0, 16),
+	}
+}
+
+// Gen combines the parameter generators into a homun.Gen[BlobStoreGetArgs].
+func (g BlobStoreGetArgsGens) Gen() homun.Gen[BlobStoreGetArgs] {
+	return homun.Custom(func(s *homun.Source) BlobStoreGetArgs {
+		return BlobStoreGetArgs{
+			Key: s.Draw(g.Key),
+		}
+	})
 }
 
 // BlobStorePutArgs holds generated arguments for BlobStore.Put.
@@ -491,11 +565,7 @@ func NewBlobStoreSuite[M any](spec BlobStoreModel[M], genPut func(M) homun.Gen[B
 		maxSteps:  50,
 		weightGet: 1,
 		genGet: func(M) homun.Gen[BlobStoreGetArgs] {
-			return homun.Custom(func(s *homun.Source) BlobStoreGetArgs {
-				return BlobStoreGetArgs{
-					Key: s.Draw(gen.StringAlphaNum(0, 16)),
-				}
-			})
+			return DefaultBlobStoreGetArgsGens().Gen()
 		},
 		weightPut: 1,
 		genPut:    genPut,
@@ -551,7 +621,7 @@ func (b *BlobStoreSuiteBuilder[M]) WeightPut(w int) *BlobStoreSuiteBuilder[M] {
 	return b
 }
 
-// Validate checks that all required custom argument generators and mutable generic type cloners are configured.
+// Validate checks that all required custom argument generators, bundle bindings, and mutable generic type cloners are valid.
 func (b *BlobStoreSuiteBuilder[M]) Validate() error {
 	if b.genPut == nil {
 		return fmt.Errorf("homun: BlobStoreSuiteBuilder: custom arg generator for Put is nil")
