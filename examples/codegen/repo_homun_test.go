@@ -598,7 +598,7 @@ func homunIsMutableReflectType_Repository(rt reflect.Type, seen map[reflect.Type
 	if rt == nil || seen[rt] {
 		return false
 	}
-	if (rt.PkgPath() == "time" && rt.Name() == "Time") || (rt.PkgPath() == "net/netip" && rt.Name() == "Addr") {
+	if (rt.PkgPath() == "time" && rt.Name() == "Time") || (rt.PkgPath() == "net/netip" && (rt.Name() == "Addr" || rt.Name() == "Prefix" || rt.Name() == "AddrPort")) {
 		return false
 	}
 	if rt.PkgPath() == "sync" || rt.PkgPath() == "sync/atomic" {

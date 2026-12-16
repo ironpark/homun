@@ -656,7 +656,7 @@ func isWellKnownImmutable(t types.Type) bool {
 	name := named.Obj().Name()
 	return (pkg == "time" && (name == "Time" || name == "Duration")) ||
 		(pkg == "uuid" && name == "UUID") ||
-		(pkg == "net/netip" && name == "Addr")
+		(pkg == "net/netip" && (name == "Addr" || name == "Prefix" || name == "AddrPort"))
 }
 
 func isNoCopyType(t types.Type) bool {

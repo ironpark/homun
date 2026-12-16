@@ -659,7 +659,12 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				}
 				t.Label("parallel:unknown")
 			case linearize.Linearizable:
-				allUnknown = false
+				// Only clear allUnknown when this attempt executed the full plan without
+				// skipping steps via rebindPreFalse, so a truncated retry cannot falsely
+				// approve an Unknown full-plan attempt 0.
+				if res.rebindPreSkipped == 0 {
+					allUnknown = false
+				}
 			}
 		}
 
@@ -842,7 +847,7 @@ func rebindStep[S any, M any](
 	var act Action[S, M]
 	var replayOK bool
 	if pval, stack, ok := guardRecover(func() {
-		replayOK = tape.ReplayChoices(ds.genChoices, ds.limits, func(rawSrc any) {
+		replayOK = tape.ReplayChoices(ds.genChoices, ds.genSchema, ds.limits, func(rawSrc any) {
 			hs := rawSrc.(*homun.Source)
 			act = hs.Draw(actGen)
 		})
@@ -883,6 +888,7 @@ func rebindStep[S any, M any](
 		specIdx:    ds.specIdx,
 		specName:   specName,
 		genChoices: ds.genChoices,
+		genSchema:  ds.genSchema,
 		limits:     ds.limits,
 		act:        act,
 		actDesc:    actDesc,

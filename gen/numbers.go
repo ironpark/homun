@@ -196,6 +196,9 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 		panic(fmt.Sprintf("gen.FloatRange: min (%g) > max (%g)", lo, hi))
 	}
 	if lo == hi {
+		if minVal == 0 {
+			minVal = 0 // normalize -0.0 -> +0.0
+		}
 		return homun.Custom(func(_ *homun.Source) F {
 			return minVal
 		})
@@ -315,11 +318,16 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 		span := hiBits - loBits
 		var u uint64
 		if span > 0 {
-			edges := []uint64{0, 1, span}
+			var edgeBuf [4]uint64
+			edgeBuf[0] = 0
+			edgeBuf[1] = 1
+			edgeBuf[2] = span
+			edgeN := 3
 			if loBits == 0 && minNormalBits <= span {
-				edges = append(edges, minNormalBits)
+				edgeBuf[3] = minNormalBits
+				edgeN = 4
 			}
-			u = s.DrawUniformEdges(span, 0.20, edges)
+			u = s.DrawUniformEdges(span, 0.20, edgeBuf[:edgeN])
 		} else {
 			_ = s.DrawUint64(0)
 		}

@@ -21,8 +21,9 @@ type Source struct {
 	fuzzPos   int
 
 	// ModeReplay / ModeShrink backend
-	replayVals []uint64
-	replayPos  int
+	replayVals       []uint64
+	replayPos        int
+	noReplayBoundary bool
 
 	// Recorded canonical trace
 	choices   []Choice
@@ -174,6 +175,64 @@ func NewFuzzSource(data []byte, limits Limits) *Source {
 	}
 }
 
+// SpanLen returns the number of spans recorded so far.
+func (s *Source) SpanLen() int { return len(s.spans) }
+
+// SubSchemaHash computes the SchemaHash for the choice/span sub-trace recorded since
+// (startChoice, startSpan), normalized to relative offsets and root parent -1 so it matches
+// a standalone NewExactReplaySource run of that exact sub-trace.
+func (s *Source) SubSchemaHash(startChoice, startSpan int) uint64 {
+	if startChoice < 0 {
+		startChoice = 0
+	}
+	if startChoice > len(s.choices) {
+		startChoice = len(s.choices)
+	}
+	if startSpan < 0 {
+		startSpan = 0
+	}
+	if startSpan > len(s.spans) {
+		startSpan = len(s.spans)
+	}
+	subChoices := s.choices[startChoice:]
+	var subSpans []Span
+	if startSpan < len(s.spans) {
+		subSpans = make([]Span, 0, len(s.spans)-startSpan)
+		for _, sp := range s.spans[startSpan:] {
+			if sp.Start < startChoice {
+				continue
+			}
+			relParent := -1
+			if sp.Parent >= startSpan {
+				relParent = sp.Parent - startSpan
+			}
+			end := sp.End - startChoice
+			if end < 0 {
+				end = 0
+			}
+			subSpans = append(subSpans, Span{
+				Start:  sp.Start - startChoice,
+				End:    end,
+				Kind:   sp.Kind,
+				Label:  sp.Label,
+				Parent: relParent,
+			})
+		}
+	}
+	return SchemaHash(subChoices, subSpans)
+}
+
+// NewExactReplaySource creates a strict ModeReplay source that disables AtReplayBoundary
+// early-EOF exit inside Repeat, ensuring sub-tape rebinding rejects newly added optional Repeats.
+func NewExactReplaySource(values []uint64, limits Limits) *Source {
+	return &Source{
+		mode:             ModeReplay,
+		limits:           limits.normalized(),
+		replayVals:       values,
+		noReplayBoundary: true,
+	}
+}
+
 // NewReplaySource creates a strict ModeReplay source from decoded values.
 func NewReplaySource(values []uint64, limits Limits) *Source {
 	return &Source{
@@ -201,7 +260,7 @@ func (s *Source) Mode() Mode { return s.mode }
 // and is checked only between completed Repeat iterations, so mid-step truncation still
 // triggers OverrunSignal.
 func (s *Source) AtReplayBoundary() bool {
-	return s.mode == ModeReplay && s.replayPos == len(s.replayVals)
+	return !s.noReplayBoundary && s.mode == ModeReplay && s.replayPos == len(s.replayVals)
 }
 
 // ChargeStep accounts for an element/loop step even when a generator draws zero choices
@@ -339,8 +398,14 @@ func (s *Source) DrawWeighted(weights []int) int {
 	if len(weights) == 0 {
 		panic("tape: DrawWeighted requires non-empty weights")
 	}
-	posIdx := make([]int, 0, len(weights))
-	posWeights := make([]int, 0, len(weights))
+	var posIdxBuf [8]int
+	var posWeightsBuf [8]int
+	posIdx := posIdxBuf[:0]
+	posWeights := posWeightsBuf[:0]
+	if len(weights) > len(posIdxBuf) {
+		posIdx = make([]int, 0, len(weights))
+		posWeights = make([]int, 0, len(weights))
+	}
 	var total uint64
 	for i, w := range weights {
 		if w < 0 {

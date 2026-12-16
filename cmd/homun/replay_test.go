@@ -159,6 +159,13 @@ func TestNormalPass(t *testing.T) {
 		_ = ht.Draw("x", gen.IntRange(0, 10))
 	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithNoCache())
 }
+
+func TestHardcodedReplay(t *testing.T) {
+	// Explicit homun.Replay with a DIFFERENT payload sharing the same prop_hash as TestReplayTarget.
+	homun.Replay(t, os.Getenv("OTHER_TOKEN"), func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+	}, homun.WithIgnorePropHash())
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
@@ -240,6 +247,18 @@ func TestMakeToken(t *testing.T) {
 	wrongHashTok := "v1:deadbeef:0:0000000000000000:"
 	if err := runReplay([]string{"-run=^TestNormalPass$", "-pkg=.", wrongHashTok}, &runOut); err == nil || !strings.Contains(err.Error(), "no property consumed replay prop_hash") {
 		t.Fatalf("expected mismatched prop_hash error, got err=%v\n%s", err, runOut.String())
+	}
+
+	// Explicit hardcoded homun.Replay with the SAME PropHash but different token payload
+	// MUST NOT satisfy `homun replay -run` (Astra M1 + Fable S3).
+	t.Setenv("OTHER_TOKEN", realTok)
+	altTok := strings.TrimSuffix(realTok, "00") + "01"
+	if altTok == realTok {
+		altTok = realTok[:len(realTok)-2] + "02"
+	}
+	runOut.Reset()
+	if err := runReplay([]string{"-run=^TestHardcodedReplay$", "-pkg=.", altTok}, &runOut); err == nil || !strings.Contains(err.Error(), "no property consumed replay prop_hash") {
+		t.Fatalf("expected explicit homun.Replay with different token not to satisfy replay -run, got err=%v\n%s", err, runOut.String())
 	}
 
 	// Non-existent test name MUST return an explicit error (not exit 0).

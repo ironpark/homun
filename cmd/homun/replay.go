@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -115,10 +116,12 @@ func runReplay(args []string, stdout io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("homun replay: go test failed: %w", err)
 		}
+		wantDigest := sha256.Sum256([]byte(info.Raw))
+		wantPrefix := "REPLAY_RUN\t" + hex.EncodeToString(wantDigest[:]) + "\t"
 		evBytes, _ := os.ReadFile(evPath)
 		replayed := false
 		for _, line := range strings.Split(string(evBytes), "\n") {
-			if strings.HasPrefix(line, "REPLAY_RUN\t"+info.PropHash+"\t") {
+			if strings.HasPrefix(line, wantPrefix) {
 				replayed = true
 				break
 			}

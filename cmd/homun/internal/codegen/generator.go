@@ -710,7 +710,7 @@ func (g *generator) emitMutableReflectHelper(b *bytes.Buffer) {
 	refAlias := g.imports.add("reflect", "reflect")
 	fmt.Fprintf(b, "func %s(rt %s.Type, seen map[%s.Type]bool) bool {\n", g.mutableReflectHelperName, refAlias, refAlias)
 	fmt.Fprintf(b, "\tif rt == nil || seen[rt] {\n\t\treturn false\n\t}\n")
-	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && rt.Name() == \"Time\") || (rt.PkgPath() == \"net/netip\" && rt.Name() == \"Addr\") {\n\t\treturn false\n\t}\n")
+	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && rt.Name() == \"Time\") || (rt.PkgPath() == \"net/netip\" && (rt.Name() == \"Addr\" || rt.Name() == \"Prefix\" || rt.Name() == \"AddrPort\")) {\n\t\treturn false\n\t}\n")
 	// Reject sync/sync/atomic and noCopy (Lock+Unlock) types so they are never treated as safely copyable.
 	fmt.Fprintf(b, "\tif rt.PkgPath() == \"sync\" || rt.PkgPath() == \"sync/atomic\" {\n\t\treturn true\n\t}\n")
 	fmt.Fprintf(b, "\tif rt.Kind() == %s.Struct {\n", refAlias)

@@ -339,5 +339,16 @@ func TestV04IPPrefixAddrPortAndStringUTF8Edge(t *testing.T) {
 		if r2.Passed || r2.ShrinkStatus != "converged" || f32Ge500 != 500 {
 			t.Fatalf("Float32() x>=500 shrunk to %g (status=%s passed=%v), want 500", f32Ge500, r2.ShrinkStatus, r2.Passed)
 		}
+
+		// Regression (Carbon SF-5): singleton FloatRange(-0.0, +0.0) normalizes to +0.0.
+		rZero := homun.Run("float_singleton_neg_zero", func(ht *homun.T) {
+			v := ht.Draw("v", gen.FloatRange[float64](math.Copysign(0, -1), 0.0))
+			if math.Signbit(v) {
+				ht.Fatalf("got -0.0 from singleton FloatRange(-0.0, 0.0)")
+			}
+		}, homun.WithChecks(5), homun.WithSeed(1))
+		if !rZero.Passed {
+			t.Fatalf("singleton FloatRange(-0.0, 0.0) failed:\n%s", rZero.FailureReport)
+		}
 	})
 }

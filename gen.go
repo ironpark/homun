@@ -27,6 +27,12 @@ func init() {
 		}
 		return 0
 	}
+	tape.SourceSpanLen = func(src any) int {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.SpanLen()
+		}
+		return 0
+	}
 	tape.SourceLimits = func(src any) tape.Limits {
 		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
 			return s.inner.Limits()
@@ -39,8 +45,14 @@ func init() {
 		}
 		return nil
 	}
-	tape.ReplayChoices = func(choices []uint64, limits tape.Limits, fn func(src any)) (ok bool) {
-		rs := tape.NewReplaySource(choices, limits)
+	tape.SourceSubSchemaHash = func(src any, startChoice, startSpan int) uint64 {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.SubSchemaHash(startChoice, startSpan)
+		}
+		return 0
+	}
+	tape.ReplayChoices = func(choices []uint64, expectedSchema uint64, limits tape.Limits, fn func(src any)) (ok bool) {
+		rs := tape.NewExactReplaySource(choices, limits)
 		hs := &Source{inner: rs}
 		defer func() {
 			if r := recover(); r != nil {
@@ -54,7 +66,8 @@ func init() {
 			}
 		}()
 		fn(hs)
-		return rs.ConsumedAllReplay()
+		rs.CloseOpenSpans()
+		return rs.ConsumedAllReplay() && tape.SchemaHash(rs.Choices(), rs.Spans()) == expectedSchema
 	}
 }
 

@@ -122,6 +122,39 @@ func TestNewShrinkPasses(t *testing.T) {
 		if !slices.Equal(resMin1.Best, wantMin1) {
 			t.Fatalf("minLen=1 merge got %v, want %v", resMin1.Best, wantMin1)
 		}
+
+		// Nested minLen=2 merge (Astra S1): BOTH mandatory inner bits of B shrunk to 0
+		// must be normalized to 1 when splicing B into A.
+		evalMin2 := evalWithSource(func(s *Source) bool {
+			seen := map[uint64]bool{}
+			for i := range 20 {
+				spOuter := s.BeginSpan(SpanElement, "")
+				bOuter := s.DrawBool(0.5)
+				if i >= 1 && !bOuter {
+					s.CancelSpan(spOuter)
+					break
+				}
+				for j := range 20 {
+					spInner := s.BeginSpan(SpanElement, "")
+					bInner := s.DrawBool(0.5)
+					if j >= 2 && !bInner {
+						s.CancelSpan(spInner)
+						break
+					}
+					seen[s.Draw(100)] = true
+					s.EndSpan(spInner)
+				}
+				s.EndSpan(spOuter)
+			}
+			return len(seen) >= 4
+		})
+		// Outer 0: [0, 0,1, 0,2, 0]  Outer 1: [1, 0,3, 0,4, 0]  Outer stop: 0 (13 choices)
+		// Merged:  [0, 0,1, 0,2, 1,3, 1,4, 0, 0] (11 choices)
+		resMin2 := Shrink(evalMin2([]uint64{0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 4, 0, 0}), ShrinkConfig{MaxRuns: 200}, evalMin2)
+		if resMin2.Status != ShrinkConverged || len(resMin2.Best) != 11 {
+			t.Fatalf("minLen=2 merge got status=%s len=%d best=%v, want converged len=11",
+				resMin2.Status, len(resMin2.Best), resMin2.Best)
+		}
 	})
 
 	t.Run("LengthElemShrink_shrinks_FlatMap_fixed_slice", func(t *testing.T) {

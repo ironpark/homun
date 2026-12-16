@@ -22,14 +22,21 @@ var (
 	// SourceChoiceLen returns the current number of recorded choices on a *homun.Source.
 	SourceChoiceLen func(src any) int
 
+	// SourceSpanLen returns the current number of recorded spans on a *homun.Source.
+	SourceSpanLen func(src any) int
+
 	// SourceLimits returns the Limits configured on a *homun.Source.
 	SourceLimits func(src any) Limits
 
 	// SliceSourceChoices returns a fresh slice of raw choice values recorded since start on a *homun.Source.
 	SliceSourceChoices func(src any, start int) []uint64
 
-	// ReplayChoices invokes fn with a strict ModeReplay *homun.Source backed by choices.
-	// Returns ok=true iff fn returns normally without Overrun/Discard/Skip and consumes
-	// all choices exactly; unexpected user panics propagate untouched.
-	ReplayChoices func(choices []uint64, limits Limits, fn func(src any)) (ok bool)
+	// SourceSubSchemaHash returns the normalized SchemaHash for choices/spans recorded since (startChoice, startSpan).
+	SourceSubSchemaHash func(src any, startChoice, startSpan int) uint64
+
+	// ReplayChoices invokes fn with a strict ModeReplay *homun.Source (AtReplayBoundary disabled)
+	// backed by choices. Returns ok=true iff fn returns normally without Overrun/Discard/Skip,
+	// consumes all choices exactly, and produces the exact expectedSchema hash; unexpected user
+	// panics propagate untouched.
+	ReplayChoices func(choices []uint64, expectedSchema uint64, limits Limits, fn func(src any)) (ok bool)
 )

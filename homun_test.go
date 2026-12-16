@@ -903,11 +903,12 @@ func TestCoverClassifyAndStats(t *testing.T) {
 }
 
 func TestAssumeSizeRampDoesNotStallAtZero(t *testing.T) {
-	// Regression: when small inputs are rejected by t.Assume(len(xs) >= 10) or >= 20,
-	// `passed` starts at 0; size must escalate with discards instead of stalling at 0.0
-	// and giving up after 1001 discards.
-	for _, minLen := range []int{10, 20} {
-		res := homun.Run("assume_size_ramp", func(ht *homun.T) {
+	// Regression: bidirectional golden-ratio sweep on >=3 consecutive Assume discards must:
+	//  1. Unblock large-input preconditions (`len >= 10, 20, 30`).
+	//  2. NOT regress small-input preconditions (`len <= 2` over 1000 checks, Fable S1).
+	//  3. Preserve unbiased `t.Cover("empty_slice", ...)` under size-independent 50% Assume (Carbon SF-1).
+	for _, minLen := range []int{10, 20, 30} {
+		res := homun.Run("assume_size_ramp_large", func(ht *homun.T) {
 			xs := ht.Draw("xs", gen.SliceOf(gen.IntRange(0, 10), 0, 100))
 			ht.Assume(len(xs) >= minLen)
 		}, homun.WithChecks(100), homun.WithSeed(1))
@@ -915,5 +916,24 @@ func TestAssumeSizeRampDoesNotStallAtZero(t *testing.T) {
 			t.Fatalf("minLen=%d: expected 100 passed checks without giving up, got passed=%v checks=%d discards=%d\n%s",
 				minLen, res.Passed, res.Checks, res.Discards, res.FailureReport)
 		}
+	}
+
+	resSmall := homun.Run("assume_size_ramp_small", func(ht *homun.T) {
+		xs := ht.Draw("xs", gen.SliceOf(gen.IntRange(0, 9), 0, 100))
+		ht.Assume(len(xs) <= 2)
+	}, homun.WithChecks(1000), homun.WithSeed(1))
+	if !resSmall.Passed || resSmall.Checks != 1000 {
+		t.Fatalf("len<=2 (1000 checks): expected pass, got passed=%v checks=%d discards=%d",
+			resSmall.Passed, resSmall.Checks, resSmall.Discards)
+	}
+
+	resCov := homun.Run("assume_cover_unbiased", func(ht *homun.T) {
+		n := ht.Draw("n", gen.IntRange(0, 100))
+		ht.Assume(n%2 == 0)
+		xs := ht.Draw("xs", gen.SliceOf(gen.IntRange(0, 10), 0, 64))
+		ht.Cover("empty_slice", 5.0, len(xs) == 0)
+	}, homun.WithChecks(2000), homun.WithSeed(7))
+	if !resCov.Passed {
+		t.Fatalf("expected Cover(empty_slice, 5%%) under size-independent Assume to pass:\n%s", resCov.FailureReport)
 	}
 }

@@ -440,3 +440,80 @@ func (a rebindShapeAct) Invoke(*struct{}) stateful.Observation[int] {
 		return nil
 	})
 }
+
+// TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown verifies (Astra M2 + M3, Carbon SF-3):
+//  1. A retry that skips steps via rebindPreFalse (running a truncated Linearizable plan) must
+//     NOT clear allUnknown from a full-plan Unknown attempt 0.
+//  2. A retry whose Gen adds an optional Repeat(0, 4, ...) against an empty attempt-0 sub-tape
+//     must fail rebinding (AtReplayBoundary disabled + SubSchemaHash check) instead of silently EOFing.
+func TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown(t *testing.T) {
+	// Case 1 (Astra M2 + Carbon SF-3): partial Pre=false skip on retry leaves >= 2 active workers.
+	var modelRun1 atomic.Int64
+	cfgPre := stateful.ParallelConfig[*struct{}, int]{
+		Config: stateful.Config[*struct{}, int]{
+			NewSUT:   func() *struct{} { return &struct{}{} },
+			NewModel: func() int { return int(modelRun1.Add(1)) },
+			Actions: []stateful.ActionSpec[*struct{}, int]{
+				stateful.Spec("Step", 1, func(m int) homun.Gen[condPreAct] {
+					return gen.IntRange(0, 1).Map(func(k int) condPreAct { return condPreAct{k: k} })
+				}),
+			},
+		},
+		Workers:           4,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  2,
+		ParallelRetries:   2,
+		MaxLinearizeNodes: 3,
+		CloneModel:        func(m int) int { return m },
+		EqualModel:        func(a, b int) bool { return a == b },
+	}
+	resPre := homun.Run("rebind_preskip_unknown", stateful.ParallelProperty(cfgPre),
+		homun.WithChecks(1), homun.WithSeed(19))
+	if resPre.Passed && resPre.Checks > 0 && resPre.Discards == 0 {
+		t.Fatalf("expected truncated rebindPreSkipped retry not to approve Unknown attempt 0 (checks=%d discards=%d labels=%v)",
+			resPre.Checks, resPre.Discards, resPre.LabelCounts)
+	}
+
+	// Case 2 (Astra M3): empty attempt-0 sub-tape vs retry adding an optional Repeat(0, 4, ...).
+	var modelRun2 atomic.Int64
+	cfgRep := stateful.ParallelConfig[*struct{}, int]{
+		Config: stateful.Config[*struct{}, int]{
+			NewSUT:   func() *struct{} { return &struct{}{} },
+			NewModel: func() int { return int(modelRun2.Add(1)) },
+			Actions: []stateful.ActionSpec[*struct{}, int]{
+				stateful.Spec("OptRep", 1, func(m int) homun.Gen[rebindShapeAct] {
+					return homun.Custom(func(s *homun.Source) rebindShapeAct {
+						if m > 1 {
+							_ = s.Draw(gen.SliceOf(gen.IntRange(0, 3), 0, 4))
+						}
+						return rebindShapeAct{v: m}
+					})
+				}),
+			},
+		},
+		Workers:           3,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  1,
+		ParallelRetries:   2,
+		MaxLinearizeNodes: 1,
+		CloneModel:        func(m int) int { return m },
+		EqualModel:        func(a, b int) bool { return a == b },
+	}
+	resRep := homun.Run("rebind_extra_repeat_unknown", stateful.ParallelProperty(cfgRep),
+		homun.WithChecks(1), homun.WithSeed(9))
+	if resRep.Passed && resRep.Checks > 0 && resRep.Discards == 0 {
+		t.Fatalf("expected extra optional Repeat on retry to trigger rebindMismatch (checks=%d discards=%d)",
+			resRep.Checks, resRep.Discards)
+	}
+}
+
+type condPreAct struct{ k int }
+
+func (a condPreAct) String() string { return fmt.Sprintf("Step(%d)", a.k) }
+func (a condPreAct) Pre(m int) bool { return m == 1 || a.k == 0 }
+func (a condPreAct) Invoke(*struct{}) stateful.Observation[int] {
+	return stateful.Observe("ok", func(m *int) error {
+		*m++
+		return nil
+	})
+}

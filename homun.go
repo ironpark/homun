@@ -7,7 +7,9 @@
 package homun
 
 import (
+	"crypto/sha256"
 	"encoding"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -138,6 +140,11 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	if v := os.Getenv("HOMUN_MAX_SHRINKS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.maxShrinks = n
+		}
+	}
+	if v := os.Getenv("HOMUN_MAX_DRAWS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.maxDraws = n
 		}
 	}
 	if strings.EqualFold(os.Getenv("HOMUN_SHRINK"), "any") {
@@ -821,19 +828,20 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		return out
 	}
 
+	consecDiscards := 0
 	for passed < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
 			size = float64(passed) / float64(cfg.checks-1)
 		}
-		if discards > 0 {
-			// Advance a monotonic size floor as Assume/Filter discards accumulate so
-			// properties requiring larger inputs (e.g. `t.Assume(len(xs) >= 10)`) do not
-			// stall at size=0 while passed==0. Unchanged (bit-for-bit) when discards==0.
-			denom := float64(min(max(20, cfg.checks/2), 100))
-			if discardFloor := min(1.0, float64(discards)/denom); discardFloor > size {
-				size = discardFloor
-			}
+		if consecDiscards >= 3 {
+			// When consecutive Assume/Filter discards stall progress (whether rejecting
+			// small inputs at size=0 like `Assume(len(xs) >= 30)` OR rejecting large inputs
+			// at size=1 like `Assume(len(xs) <= 2)` / `Assume(IsSorted(xs))`), sweep
+			// bidirectionally across [0, 1) via golden-ratio low-discrepancy steps.
+			// Leaves zero-discard runs bit-for-bit identical and preserves unbiased Cover
+			// distributions for size-independent Assume predicates.
+			size = math.Mod(size+float64(consecDiscards-2)*goldenRatioFrac, 1.0)
 		}
 
 		isMutated := false
@@ -872,6 +880,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		switch out.outcome {
 		case tape.OutcomePass:
 			passed++
+			consecDiscards = 0
 			if isUnbiasedPostWarmup {
 				unbiasedPostWarmup++
 			} else if !isMutated {
@@ -941,6 +950,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				continue
 			}
 			discards++
+			consecDiscards++
 			if discards > cfg.maxDiscards {
 				_, cHits, cDenom, _ := effectiveCoverStats()
 				return checkExecution{
@@ -1148,7 +1158,7 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			// Belongs to another property; ignore cleanly.
 		} else if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
 			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
-				runStrictReplay(t, propID, cfg.replayOverride, cfg, prop)
+				runStrictReplay(t, propID, cfg.replayOverride, cfg, prop, true)
 				return
 			}
 		} else if os.Getenv("HOMUN_REPLAY") != "" {
@@ -1456,7 +1466,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 				return
 			}
 			ranReplay = true
-			runStrictReplay(t, propID, cfg.replayOverride, cfg, prop)
+			runStrictReplay(t, propID, cfg.replayOverride, cfg, prop, true)
 			return
 		}
 
@@ -1500,10 +1510,10 @@ func Replay(t *testing.T, encoded string, prop func(t *T), opts ...Option) {
 	if cfg.propID != "" {
 		propID = cfg.propID
 	}
-	runStrictReplay(t, propID, encoded, cfg, prop)
+	runStrictReplay(t, propID, encoded, cfg, prop, false)
 }
 
-func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, prop func(t *T)) {
+func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, prop func(t *T), fromEnv bool) {
 	t.Helper()
 	rd, err := tape.DecodeReplay(encoded, cfg.maxDraws)
 	if err != nil {
@@ -1513,8 +1523,11 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 		t.Fatalf("homun: replay prop hash mismatch: tape has %08x, test %q has %08x (pass homun.WithIgnorePropHash() to override)",
 			rd.PropHash, propID, want)
 	}
-	if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
-		appendPruneReport(evPath, fmt.Sprintf("REPLAY_RUN\t%08x\t%s", rd.PropHash, propID))
+	if fromEnv {
+		if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
+			sum := sha256.Sum256([]byte(strings.TrimSpace(encoded)))
+			appendPruneReport(evPath, fmt.Sprintf("REPLAY_RUN\t%s\t%s", hex.EncodeToString(sum[:]), propID))
+		}
 	}
 
 	src := tape.NewReplaySource(rd.Values, tape.Limits{MaxDraws: cfg.maxDraws})

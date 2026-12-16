@@ -551,16 +551,17 @@ func collectContiguousElementRuns(spans []Span, tapeLen int) [][]spanRange {
 // elements actually contain nested child SpanElements (e.g. [][]T) and end with a stop bit (0),
 // splicing the later element's inner sequence into the earlier element (2 choices shorter).
 func runSpanMerge(res *ShrinkResult, tryCand func([]uint64) bool, canProbe func() bool) bool {
-	hasChildElem := make(map[spanRange]bool)
+	childStartsByParent := make(map[spanRange][]int)
 	for _, sp := range res.BestSpans {
 		if sp.Kind == SpanElement && sp.Parent >= 0 && sp.Parent < len(res.BestSpans) {
 			p := res.BestSpans[sp.Parent]
 			if p.Kind == SpanElement {
-				hasChildElem[spanRange{start: p.Start, end: p.End}] = true
+				pr := spanRange{start: p.Start, end: p.End}
+				childStartsByParent[pr] = append(childStartsByParent[pr], sp.Start)
 			}
 		}
 	}
-	if len(hasChildElem) == 0 {
+	if len(childStartsByParent) == 0 {
 		return false
 	}
 
@@ -570,7 +571,8 @@ func runSpanMerge(res *ShrinkResult, tryCand func([]uint64) bool, canProbe func(
 	tries := 0
 
 	tryMerge := func(a, b spanRange) bool {
-		if !hasChildElem[a] || !hasChildElem[b] {
+		bChildren := childStartsByParent[b]
+		if len(childStartsByParent[a]) == 0 || len(bChildren) == 0 {
 			return false
 		}
 		if a.end-a.start < 3 || b.end-b.start < 3 || a.end > b.start {
@@ -583,15 +585,18 @@ func runSpanMerge(res *ShrinkResult, tryCand func([]uint64) bool, canProbe func(
 			return false
 		}
 		// Splice B's inner body into A before A's stop bit, dropping B's outer continue bit
-		// and A's redundant stop bit (2 choices shorter). If B's inner loop had minLen >= 1,
-		// its first inner element's ignored continue bit may have shrunk to 0; normalize it
-		// to 1 so A's inner Repeat loop continues reading B's spliced elements.
+		// and A's redundant stop bit (2 choices shorter). Normalize every moved inner child
+		// SpanElement continue bit from 0 to 1 so nested minLen >= 1/2/... loops continue
+		// reading all spliced elements instead of terminating on a shrunk mandatory bit.
 		cand := make([]uint64, 0, len(base)-2)
 		cand = append(cand, base[:a.end-1]...)
 		splicePos := len(cand)
 		cand = append(cand, base[b.start+1:b.end]...)
-		if cand[splicePos] == 0 && b.end-b.start >= 3 {
-			cand[splicePos] = 1
+		for _, cs := range bChildren {
+			rel := cs - (b.start + 1)
+			if rel >= 0 && splicePos+rel < len(cand) && cand[splicePos+rel] == 0 {
+				cand[splicePos+rel] = 1
+			}
 		}
 		cand = append(cand, base[a.end:b.start]...)
 		cand = append(cand, base[b.end:]...)

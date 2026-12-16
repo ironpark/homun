@@ -196,6 +196,7 @@ type drawnStep[S any, M any] struct {
 	specIdx    int
 	specName   string
 	genChoices []uint64
+	genSchema  uint64
 	limits     tape.Limits
 	act        Action[S, M]
 	actDesc    string
@@ -224,8 +225,12 @@ func drawStep[S any, M any](
 	})
 
 	startChoice := 0
+	startSpan := 0
 	if captureChoices && tape.SourceChoiceLen != nil {
 		startChoice = tape.SourceChoiceLen(s)
+		if tape.SourceSpanLen != nil {
+			startSpan = tape.SourceSpanLen(s)
+		}
 	}
 
 	var act Action[S, M]
@@ -238,9 +243,13 @@ func drawStep[S any, M any](
 	}
 
 	var genChoices []uint64
+	var genSchema uint64
 	var limits tape.Limits
 	if captureChoices && tape.SliceSourceChoices != nil {
 		genChoices = tape.SliceSourceChoices(s, startChoice)
+		if tape.SourceSubSchemaHash != nil {
+			genSchema = tape.SourceSubSchemaHash(s, startChoice, startSpan)
+		}
 		if tape.SourceLimits != nil {
 			limits = tape.SourceLimits(s)
 		}
@@ -261,6 +270,7 @@ func drawStep[S any, M any](
 		specIdx:    idx,
 		specName:   specName,
 		genChoices: genChoices,
+		genSchema:  genSchema,
 		limits:     limits,
 		act:        act,
 		actDesc:    actDesc,
