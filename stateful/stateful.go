@@ -303,9 +303,12 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			})
 		}
 
+		plannedSteps := 0
 		execCount := 0
+		executed := make([]bool, len(vc.names))
 		t.Repeat(0, vc.maxSteps, func(s *homun.Source, _ int) bool {
 			ds := drawStep(t, s, cfg, vc, model, false)
+			plannedSteps++
 			if !ds.preOK {
 				// Skip inapplicable step instead of discarding the entire run;
 				// Choice-Tape Pass 1 deletes skipped step spans cleanly.
@@ -341,6 +344,7 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			})
 
 			execCount++
+			executed[ds.specIdx] = true
 			stepDesc := formatStep(ds.actDesc, obsDesc)
 			t.Logf("  %d. %s", execCount, stepDesc)
 
@@ -363,6 +367,17 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			}
 			return true
 		})
+
+		for i, ran := range executed {
+			if ran {
+				t.Label("action:" + vc.names[i])
+			}
+		}
+		if plannedSteps == 0 {
+			t.Label("stateful:empty_plan")
+		} else if execCount == 0 {
+			t.Label("stateful:all_pre_skipped")
+		}
 	}
 }
 

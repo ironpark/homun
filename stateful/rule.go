@@ -1,0 +1,342 @@
+package stateful
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/valfmt"
+)
+
+// RuleOpts configures optional precondition, string formatting, and argument isolation hooks
+// for Rule and StaticRule.
+type RuleOpts[M any, A any] struct {
+	Pre       func(m M, args A) bool
+	Format    func(args A) string
+	CloneArgs func(args A) A
+}
+
+// BundleRuleOpts configures optional precondition, string formatting, and argument isolation
+// hooks for BundleRule.
+type BundleRuleOpts[M any, T comparable, A any] struct {
+	Pre       func(m M, handle T, args A) bool
+	Format    func(handle T, args A) string
+	CloneArgs func(args A) A
+}
+
+func ruleDisplayName(name string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return trimmed
+	}
+	return "action"
+}
+
+type ruleAction[S any, M any, A any, R any] struct {
+	displayName string
+	isEmptyArgs bool
+	isEmptyRes  bool
+	args        A
+	call        func(sut S, args A) R
+	step        func(m *M, args A, res R) error
+	pre         func(m M, args A) bool
+	format      func(args A) string
+	cloneArgs   func(args A) A
+}
+
+func (a ruleAction[S, M, A, R]) String() string {
+	if a.format != nil {
+		return a.format(a.args)
+	}
+	if a.isEmptyArgs {
+		return a.displayName + "()"
+	}
+	return fmt.Sprintf("%s(%s)", a.displayName, valfmt.Format(a.args))
+}
+
+func (a ruleAction[S, M, A, R]) Pre(m M) bool {
+	if a.pre == nil {
+		return true
+	}
+	return a.pre(m, a.args)
+}
+
+func (a ruleAction[S, M, A, R]) Invoke(sut S) Observation[M] {
+	callArgs := a.args
+	if a.cloneArgs != nil {
+		callArgs = a.cloneArgs(a.args)
+	}
+	res := a.call(sut, callArgs)
+	var obsDesc string
+	if a.isEmptyRes {
+		obsDesc = "ok"
+	} else {
+		obsDesc = valfmt.Format(res)
+	}
+	planArgs := a.args
+	stepFn := a.step
+	return Observe(obsDesc, func(m *M) error {
+		return stepFn(m, planArgs, res)
+	})
+}
+
+// Rule constructs a closure-based ActionSpec whose argument generator depends on model state M.
+//
+// Separation of call(sut, args) and step(m, args, res) makes the exact same rule compatible
+// with both sequential stateful.Run and concurrent stateful.RunParallel linearizability testing.
+// When RuleOpts.CloneArgs is provided, arguments are cloned once at draw/rebind time and again
+// immediately before call(sut, ...) so SUT in-place mutations cannot corrupt Pre, Format, or step.
+func Rule[S any, M any, A any, R any](
+	name string,
+	weight int,
+	genArgs func(m M) homun.Gen[A],
+	call func(sut S, args A) R,
+	step func(m *M, args A, res R) error,
+	opts ...RuleOpts[M, A],
+) ActionSpec[S, M] {
+	if genArgs == nil {
+		panic(fmt.Sprintf("stateful.Rule(%q): genArgs function must not be nil", name))
+	}
+	if call == nil {
+		panic(fmt.Sprintf("stateful.Rule(%q): call function must not be nil", name))
+	}
+	if step == nil {
+		panic(fmt.Sprintf("stateful.Rule(%q): step function must not be nil", name))
+	}
+	if len(opts) > 1 {
+		panic(fmt.Sprintf("stateful.Rule(%q): at most one RuleOpts argument may be provided (got %d)", name, len(opts)))
+	}
+	var opt RuleOpts[M, A]
+	if len(opts) == 1 {
+		opt = opts[0]
+	}
+
+	displayName := ruleDisplayName(name)
+	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
+	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+
+	buildAction := func(rawArgs A) Action[S, M] {
+		planArgs := rawArgs
+		if opt.CloneArgs != nil {
+			planArgs = opt.CloneArgs(rawArgs)
+		}
+		return ruleAction[S, M, A, R]{
+			displayName: displayName,
+			isEmptyArgs: isEmptyArgs,
+			isEmptyRes:  isEmptyRes,
+			args:        planArgs,
+			call:        call,
+			step:        step,
+			pre:         opt.Pre,
+			format:      opt.Format,
+			cloneArgs:   opt.CloneArgs,
+		}
+	}
+
+	return ActionSpec[S, M]{
+		Name:   name,
+		Weight: weight,
+		Gen: func(m M) homun.Gen[Action[S, M]] {
+			return genArgs(m).Map(buildAction)
+		},
+	}
+}
+
+// StaticRule constructs a closure-based ActionSpec whose argument generator does not depend on M.
+// genArgs is validated eagerly at construction time (zero-value homun.Gen[A]{} panics immediately).
+func StaticRule[S any, M any, A any, R any](
+	name string,
+	weight int,
+	genArgs homun.Gen[A],
+	call func(sut S, args A) R,
+	step func(m *M, args A, res R) error,
+	opts ...RuleOpts[M, A],
+) ActionSpec[S, M] {
+	if call == nil {
+		panic(fmt.Sprintf("stateful.StaticRule(%q): call function must not be nil", name))
+	}
+	if step == nil {
+		panic(fmt.Sprintf("stateful.StaticRule(%q): step function must not be nil", name))
+	}
+	if len(opts) > 1 {
+		panic(fmt.Sprintf("stateful.StaticRule(%q): at most one RuleOpts argument may be provided (got %d)", name, len(opts)))
+	}
+	var opt RuleOpts[M, A]
+	if len(opts) == 1 {
+		opt = opts[0]
+	}
+
+	displayName := ruleDisplayName(name)
+	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
+	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+
+	// Eagerly map genArgs so zero-value homun.Gen[A]{} panics immediately at construction.
+	wrapped := genArgs.Map(func(rawArgs A) Action[S, M] {
+		planArgs := rawArgs
+		if opt.CloneArgs != nil {
+			planArgs = opt.CloneArgs(rawArgs)
+		}
+		return ruleAction[S, M, A, R]{
+			displayName: displayName,
+			isEmptyArgs: isEmptyArgs,
+			isEmptyRes:  isEmptyRes,
+			args:        planArgs,
+			call:        call,
+			step:        step,
+			pre:         opt.Pre,
+			format:      opt.Format,
+			cloneArgs:   opt.CloneArgs,
+		}
+	})
+
+	return ActionSpec[S, M]{
+		Name:   name,
+		Weight: weight,
+		Gen: func(M) homun.Gen[Action[S, M]] {
+			return wrapped
+		},
+	}
+}
+
+type bundleRuleAction[S any, M any, T comparable, A any, R any] struct {
+	displayName string
+	isEmptyArgs bool
+	isEmptyRes  bool
+	noGenArgs   bool
+	hasItem     bool
+	extract     func(m M) Bundle[T]
+	handle      T
+	args        A
+	call        func(sut S, handle T, args A) R
+	step        func(m *M, handle T, args A, res R) error
+	pre         func(m M, handle T, args A) bool
+	format      func(handle T, args A) string
+	cloneArgs   func(args A) A
+}
+
+func (a bundleRuleAction[S, M, T, A, R]) String() string {
+	if !a.hasItem {
+		return "<empty bundle>"
+	}
+	if a.format != nil {
+		return a.format(a.handle, a.args)
+	}
+	if a.noGenArgs || a.isEmptyArgs {
+		return fmt.Sprintf("%s(%s)", a.displayName, valfmt.Format(a.handle))
+	}
+	return fmt.Sprintf("%s(%s, %s)", a.displayName, valfmt.Format(a.handle), valfmt.Format(a.args))
+}
+
+func (a bundleRuleAction[S, M, T, A, R]) Pre(m M) bool {
+	if !a.hasItem {
+		return false
+	}
+	if !a.extract(m).Contains(a.handle) {
+		return false
+	}
+	if a.pre == nil {
+		return true
+	}
+	return a.pre(m, a.handle, a.args)
+}
+
+func (a bundleRuleAction[S, M, T, A, R]) Invoke(sut S) Observation[M] {
+	callArgs := a.args
+	if a.cloneArgs != nil {
+		callArgs = a.cloneArgs(a.args)
+	}
+	res := a.call(sut, a.handle, callArgs)
+	var obsDesc string
+	if a.isEmptyRes {
+		obsDesc = "ok"
+	} else {
+		obsDesc = valfmt.Format(res)
+	}
+	handle := a.handle
+	planArgs := a.args
+	stepFn := a.step
+	return Observe(obsDesc, func(m *M) error {
+		return stepFn(m, handle, planArgs, res)
+	})
+}
+
+// BundleRule constructs a closure-based ActionSpec that draws a live handle from extract(m),
+// optionally draws per-handle arguments via genArgs (when non-nil; nil yields zero A with 0
+// extra choices), and automatically gates Pre on bundle membership.
+//
+// When extract(m) is empty, a single zero-max choice is consumed without calling genArgs,
+// CloneArgs, Format, Pre, call, or step, and the returned sentinel action reports
+// String() == "<empty bundle>" and Pre(m) == false.
+func BundleRule[S any, M any, T comparable, A any, R any](
+	name string,
+	weight int,
+	extract func(m M) Bundle[T],
+	genArgs func(handle T, m M) homun.Gen[A],
+	call func(sut S, handle T, args A) R,
+	step func(m *M, handle T, args A, res R) error,
+	opts ...BundleRuleOpts[M, T, A],
+) ActionSpec[S, M] {
+	if extract == nil {
+		panic(fmt.Sprintf("stateful.BundleRule(%q): extract function must not be nil", name))
+	}
+	if call == nil {
+		panic(fmt.Sprintf("stateful.BundleRule(%q): call function must not be nil", name))
+	}
+	if step == nil {
+		panic(fmt.Sprintf("stateful.BundleRule(%q): step function must not be nil", name))
+	}
+	if len(opts) > 1 {
+		panic(fmt.Sprintf("stateful.BundleRule(%q): at most one BundleRuleOpts argument may be provided (got %d)", name, len(opts)))
+	}
+	var opt BundleRuleOpts[M, T, A]
+	if len(opts) == 1 {
+		opt = opts[0]
+	}
+
+	displayName := ruleDisplayName(name)
+	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
+	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
+	noGenArgs := genArgs == nil
+
+	return ActionSpec[S, M]{
+		Name:   name,
+		Weight: weight,
+		Gen: func(m M) homun.Gen[Action[S, M]] {
+			items := extract(m).Items()
+			return homun.Custom(func(s *homun.Source) Action[S, M] {
+				if len(items) == 0 {
+					_ = s.DrawUint64(0)
+					return bundleRuleAction[S, M, T, A, R]{
+						extract: extract,
+						hasItem: false,
+					}
+				}
+				idx := s.DrawUint64(uint64(len(items) - 1))
+				handle := items[idx]
+				var rawArgs A
+				if genArgs != nil {
+					rawArgs = s.Draw(genArgs(handle, m))
+				}
+				planArgs := rawArgs
+				if opt.CloneArgs != nil {
+					planArgs = opt.CloneArgs(rawArgs)
+				}
+				return bundleRuleAction[S, M, T, A, R]{
+					displayName: displayName,
+					isEmptyArgs: isEmptyArgs,
+					isEmptyRes:  isEmptyRes,
+					noGenArgs:   noGenArgs,
+					hasItem:     true,
+					extract:     extract,
+					handle:      handle,
+					args:        planArgs,
+					call:        call,
+					step:        step,
+					pre:         opt.Pre,
+					format:      opt.Format,
+					cloneArgs:   opt.CloneArgs,
+				}
+			})
+		},
+	}
+}

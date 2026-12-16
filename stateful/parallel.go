@@ -320,6 +320,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		// Attempt 0: execute prefix live while drawing prefix steps from the Choice-Tape
 		// so state-aware Gen(m) and worker Pre(m) observe the true post-prefix model state.
 		var (
+			plannedSteps int
 			prefixPlan   []drawnStep[S, M]
 			workerPlans  [][]drawnStep[S, M]
 			attempt0     parallelAttempt[M]
@@ -403,6 +404,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				var prefixAborted bool
 				t.Repeat(0, vpc.maxPrefixSteps, func(s *homun.Source, _ int) bool {
 					ds := drawStep(t, s, cfg.Config, vpc.vc, model, true)
+					plannedSteps++
 					if !ds.preOK {
 						return true
 					}
@@ -437,6 +439,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			for w := range vpc.workers {
 				t.Repeat(0, vpc.maxParallelSteps, func(s *homun.Source, _ int) bool {
 					ds := drawStep(t, s, cfg.Config, vpc.vc, model, true)
+					plannedSteps++
 					if !ds.preOK {
 						return true
 					}
@@ -697,6 +700,34 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		// Never count an all-Unknown plan as a passing check!
 		if allUnknown {
 			t.Assume(false)
+		}
+
+		// Record action execution labels on the main property goroutine (never from workers).
+		totalSteps := len(prefixPlan)
+		for _, wp := range workerPlans {
+			totalSteps += len(wp)
+		}
+		if totalSteps == 0 {
+			if plannedSteps == 0 {
+				t.Label("stateful:empty_plan")
+			} else {
+				t.Label("stateful:all_pre_skipped")
+			}
+		} else {
+			executed := make([]bool, len(vpc.vc.names))
+			for _, ds := range prefixPlan {
+				executed[ds.specIdx] = true
+			}
+			for _, wp := range workerPlans {
+				for _, ds := range wp {
+					executed[ds.specIdx] = true
+				}
+			}
+			for i, ran := range executed {
+				if ran {
+					t.Label("action:" + vpc.vc.names[i])
+				}
+			}
 		}
 	}
 }
