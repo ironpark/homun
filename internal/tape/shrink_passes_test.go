@@ -1,0 +1,368 @@
+package tape
+
+import (
+	"slices"
+	"testing"
+)
+
+func evalWithSource(fn func(s *Source) bool) func([]uint64) EvalResult {
+	return func(cand []uint64) EvalResult {
+		s := NewShrinkSource(cand, Limits{})
+		var failed bool
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(OverrunSignal); ok {
+						failed = false
+						return
+					}
+					if _, ok := r.(DiscardSignal); ok {
+						failed = false
+						return
+					}
+					panic(r)
+				}
+			}()
+			failed = fn(s)
+		}()
+		s.CloseOpenSpans()
+		out := OutcomePass
+		if failed {
+			out = OutcomeFail
+		}
+		return EvalResult{
+			Outcome:   out,
+			Choices:   s.Choices(),
+			Canonical: s.RawValues(),
+			Spans:     s.Spans(),
+			Sig:       FailureSig{ID: "test"},
+		}
+	}
+}
+
+func TestNewShrinkPasses(t *testing.T) {
+	t.Run("SpanMerge_flattens_nested_lists", func(t *testing.T) {
+		eval := evalWithSource(func(s *Source) bool {
+			total := 0
+			for range 100 {
+				spOuter := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(spOuter)
+					break
+				}
+				for range 100 {
+					spInner := s.BeginSpan(SpanElement, "")
+					if !s.DrawBool(0.5) {
+						s.CancelSpan(spInner)
+						break
+					}
+					_ = s.Draw(0)
+					s.EndSpan(spInner)
+					total++
+				}
+				s.EndSpan(spOuter)
+			}
+			return total > 4
+		})
+
+		// Two inner lists: [0, 0] and [0, 0, 0] -> total 5 > 4.
+		initTape := []uint64{
+			1, 1, 0, 1, 0, 0,
+			1, 1, 0, 1, 0, 1, 0, 0,
+			0,
+		}
+		init := eval(initTape)
+		if init.Outcome != OutcomeFail {
+			t.Fatal("initial tape must fail")
+		}
+		res := Shrink(init, ShrinkConfig{MaxRuns: 200}, eval)
+		if res.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", res.Status)
+		}
+		// Merged single list of 5 zeros: [1, 1,0, 1,0, 1,0, 1,0, 1,0, 0, 0] (length 13).
+		want := []uint64{1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0}
+		if !slices.Equal(res.Best, want) {
+			t.Fatalf("got %v, want %v", res.Best, want)
+		}
+	})
+
+	t.Run("LengthElemShrink_shrinks_FlatMap_fixed_slice", func(t *testing.T) {
+		eval := evalWithSource(func(s *Source) bool {
+			n := int(s.Draw(99)) + 1
+			maxV := uint64(0)
+			for range n {
+				v := s.Draw(1000)
+				if v > maxV {
+					maxV = v
+				}
+			}
+			return maxV >= 900
+		})
+
+		// n=5, elems=[0, 0, 0, 0, 950] -> should shrink to n=1, [900] => [0, 900].
+		init := eval([]uint64{4, 0, 0, 0, 0, 950})
+		res := Shrink(init, ShrinkConfig{MaxRuns: 200}, eval)
+		if res.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", res.Status)
+		}
+		want := []uint64{0, 900}
+		if !slices.Equal(res.Best, want) {
+			t.Fatalf("got %v, want %v", res.Best, want)
+		}
+	})
+
+	t.Run("SpanDeleteReindex_shrinks_index_cycle", func(t *testing.T) {
+		eval := evalWithSource(func(s *Source) bool {
+			var xs []int
+			for range 20 {
+				sp := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(sp)
+					break
+				}
+				xs = append(xs, int(s.Draw(10)))
+				s.EndSpan(sp)
+			}
+			for _, v := range xs {
+				if v >= len(xs) {
+					return false
+				}
+			}
+			for i, j := range xs {
+				if i != j && xs[j] == i {
+					return true
+				}
+			}
+			return false
+		})
+
+		// [0, 0, 3, 2] -> 2-cycle at indices 2<->3, must reindex down to [1, 0].
+		init := eval([]uint64{1, 0, 1, 0, 1, 3, 1, 2, 0})
+		res := Shrink(init, ShrinkConfig{MaxRuns: 300}, eval)
+		if res.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", res.Status)
+		}
+		want := []uint64{1, 1, 1, 0, 0}
+		if !slices.Equal(res.Best, want) {
+			t.Fatalf("got %v, want %v", res.Best, want)
+		}
+	})
+
+	t.Run("PairDeltaAndRedistribute_delta_and_transfer", func(t *testing.T) {
+		// 1. Simultaneous delta decrease: x >= 10 && |x-y| == 1 starting near MaxInt64.
+		const bigMax uint64 = (1 << 62) - 1
+		evalDiff := evalWithSource(func(s *Source) bool {
+			x := s.Draw(bigMax) + 1
+			y := s.Draw(bigMax) + 1
+			if x < 10 {
+				return false
+			}
+			return (x > y && x-y == 1) || (y > x && y-x == 1)
+		})
+		initDiff := evalDiff([]uint64{bigMax - 2, bigMax - 1})
+		resDiff := Shrink(initDiff, ShrinkConfig{MaxRuns: 500}, evalDiff)
+		if resDiff.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", resDiff.Status)
+		}
+		if !slices.Equal(resDiff.Best, []uint64{9, 8}) {
+			t.Fatalf("diff got %v, want [9 8] ((10, 9))", resDiff.Best)
+		}
+
+		// 2. Redistribution: a + b >= 1000 with max=1000 -> shrinks to [0, 1000].
+		evalSum := evalWithSource(func(s *Source) bool {
+			a := s.Draw(1000)
+			b := s.Draw(1000)
+			return a+b >= 1000
+		})
+		initSum := evalSum([]uint64{600, 400})
+		resSum := Shrink(initSum, ShrinkConfig{MaxRuns: 300}, evalSum)
+		if resSum.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", resSum.Status)
+		}
+		if !slices.Equal(resSum.Best, []uint64{0, 1000}) {
+			t.Fatalf("sum got %v, want [0 1000]", resSum.Best)
+		}
+	})
+
+	t.Run("SpanOrderNormalize_sorts_sibling_elements", func(t *testing.T) {
+		eval := evalWithSource(func(s *Source) bool {
+			seen := map[uint64]bool{}
+			for range 20 {
+				sp := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(sp)
+					break
+				}
+				seen[s.Draw(100)] = true
+				s.EndSpan(sp)
+			}
+			return len(seen) >= 3
+		})
+
+		// Unsorted [2, 0, 1] -> sorted [0, 1, 2].
+		init := eval([]uint64{1, 2, 1, 0, 1, 1, 0})
+		res := Shrink(init, ShrinkConfig{MaxRuns: 200}, eval)
+		if res.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", res.Status)
+		}
+		want := []uint64{1, 0, 1, 1, 1, 2, 0}
+		if !slices.Equal(res.Best, want) {
+			t.Fatalf("got %v, want %v", res.Best, want)
+		}
+
+		// Variable-width elements (Astra S2 + Opus S1):
+		//   - [1, 9] followed by [1, 2, 7] MUST reorder to [1, 2, 7, 1, 9, 0] (concat-lex smaller).
+		//   - [1, 0, 0] followed by [1, 5] is ALREADY concat-lex minimal (0 wasted swaps).
+		evalVarWidth := evalWithSource(func(s *Source) bool {
+			var saw9, saw27 bool
+			for range 10 {
+				sp := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(sp)
+					break
+				}
+				v := s.Draw(10)
+				if v == 9 {
+					saw9 = true
+				} else if v == 2 {
+					if s.Draw(10) == 7 {
+						saw27 = true
+					}
+				}
+				s.EndSpan(sp)
+			}
+			return saw9 && saw27
+		})
+		initVW := evalVarWidth([]uint64{1, 9, 1, 2, 7, 0})
+		resVW := Shrink(initVW, ShrinkConfig{MaxRuns: 200}, evalVarWidth)
+		if resVW.Status != ShrinkConverged {
+			t.Fatalf("var-width expected converged, got %s", resVW.Status)
+		}
+		if !slices.Equal(resVW.Best, []uint64{1, 2, 7, 1, 9, 0}) {
+			t.Fatalf("var-width got %v, want [1 2 7 1 9 0]", resVW.Best)
+		}
+	})
+
+	t.Run("ReviewRegressions_OverheadReceiverZeroAndBudget", func(t *testing.T) {
+		// Regression (Astra M1): fixed-length 128-byte always-fail MUST converge to all-zero
+		// cleanly without Stage 2 burning budget before Pass 3 zeroes the bytes.
+		eval128 := evalWithSource(func(s *Source) bool {
+			for range 128 {
+				_ = s.Draw(255)
+			}
+			return true
+		})
+		raw128 := make([]uint64, 128)
+		for i := range raw128 {
+			raw128[i] = uint64((i*37 + 13) % 255)
+		}
+		res128 := Shrink(eval128(raw128), ShrinkConfig{MaxRuns: 1000}, eval128)
+		if res128.Status != ShrinkConverged {
+			t.Fatalf("128-byte always-fail expected converged, got %s (runs=%d)", res128.Status, res128.Runs)
+		}
+		for i, v := range res128.Best {
+			if v != 0 {
+				t.Fatalf("128-byte always-fail left non-zero byte at %d: %d (runs=%d)", i, v, res128.Runs)
+			}
+		}
+		if res128.Runs > 200 {
+			t.Fatalf("128-byte always-fail took too many runs: %d (want <= 200)", res128.Runs)
+		}
+
+		// Regression (Astra M3 + Opus M1): 16 independent minimal scalars [300..315] MUST
+		// converge cleanly well below default MaxRuns=1000.
+		eval16 := evalWithSource(func(s *Source) bool {
+			for i := range 16 {
+				if s.Draw(65535) < uint64(300+i) {
+					return false
+				}
+			}
+			return true
+		})
+		raw16 := make([]uint64, 16)
+		for i := range raw16 {
+			raw16[i] = uint64(300 + i)
+		}
+		res16 := Shrink(eval16(raw16), ShrinkConfig{MaxRuns: 1000}, eval16)
+		if res16.Status != ShrinkConverged {
+			t.Fatalf("16 independent scalars expected converged, got %s (runs=%d)", res16.Status, res16.Runs)
+		}
+		if res16.Runs > 450 {
+			t.Fatalf("16 independent scalars took too many runs: %d (want <= 450)", res16.Runs)
+		}
+
+		// Regression (Astra S1): receiver==0 pair [1000, 0] with a+b>=1000 MUST reach [0, 1000].
+		evalSum := evalWithSource(func(s *Source) bool {
+			return s.Draw(1000)+s.Draw(1000) >= 1000
+		})
+		resSum := Shrink(evalSum([]uint64{1000, 0}), ShrinkConfig{MaxRuns: 200}, evalSum)
+		if resSum.Status != ShrinkConverged || !slices.Equal(resSum.Best, []uint64{0, 1000}) {
+			t.Fatalf("[1000, 0] sum shrink got status=%s best=%v, want converged [0 1000]", resSum.Status, resSum.Best)
+		}
+
+		// Regression (Opus M1): 50 scalars where only index 25 must equal 77 must stay cheap (< 150 runs).
+		evalOne := evalWithSource(func(s *Source) bool {
+			hit := false
+			for i := range 50 {
+				v := s.Draw(1000)
+				if i == 25 && v == 77 {
+					hit = true
+				}
+			}
+			return hit
+		})
+		raw50 := make([]uint64, 50)
+		for i := range raw50 {
+			raw50[i] = uint64((i*29 + 7) % 200)
+		}
+		raw50[25] = 77
+		resOne := Shrink(evalOne(raw50), ShrinkConfig{MaxRuns: 1000}, evalOne)
+		if resOne.Status != ShrinkConverged || resOne.Runs > 150 {
+			t.Fatalf("50 scalars one==77 got status=%s runs=%d (want converged, <= 150)", resOne.Status, resOne.Runs)
+		}
+
+		// Regression (Opus M1): 50 scalars with sum > 2000 MUST converge under default MaxRuns=1000
+		// (must NOT exhaust budget in Stage 2 pair redistribution).
+		evalSum50 := evalWithSource(func(s *Source) bool {
+			var sum uint64
+			for range 50 {
+				sum += s.Draw(200)
+			}
+			return sum > 2000
+		})
+		rawSum50 := make([]uint64, 50)
+		for i := range rawSum50 {
+			rawSum50[i] = uint64(50 + (i*17)%150)
+		}
+		resSum50 := Shrink(evalSum50(rawSum50), ShrinkConfig{MaxRuns: 1000}, evalSum50)
+		if resSum50.Status != ShrinkConverged {
+			t.Fatalf("50 scalars sum>2000 expected converged, got %s (runs=%d)", resSum50.Status, resSum50.Runs)
+		}
+
+		// Regression (Astra M2): 4096-choice boolean run with 0 index-domain targets must allocate
+		// negligibly in runSpanDeleteReindex (no per-element tape cloning).
+		var boolTape []uint64
+		for range 2048 {
+			boolTape = append(boolTape, 1, 1)
+		}
+		boolTape = append(boolTape, 0)
+		evalBool := evalWithSource(func(s *Source) bool {
+			n := 0
+			for range 2048 {
+				sp := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(sp)
+					break
+				}
+				_ = s.DrawBool(0.5)
+				s.EndSpan(sp)
+				n++
+			}
+			return n >= 2048
+		})
+		resBool := Shrink(evalBool(boolTape), ShrinkConfig{MaxRuns: 50}, evalBool)
+		if resBool.Runs > 50 {
+			t.Fatalf("boolean run exceeded MaxRuns: %d", resBool.Runs)
+		}
+	})
+}
