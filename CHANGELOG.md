@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Dynamic Stateful Resource Pools (`stateful.Bundle[T]`)**:
+  - Copy-on-write ordered, deduplicated handle container (`Add`, `Remove`, `Contains`, `Len`, `Empty`, `Items`, `Clone`, `Equal`, `Gen`, `GenOr`) plus `stateful.BundleSpec` helper for zero-boilerplate lifecycle testing (`Create -> Update -> Delete`) with ordinal-index deterministic `Replay` across fresh runtime IDs and non-reflexive (`NaN`) guard on `Add`.
+  - `stateful.RunParallel` now captures per-step choice sub-tapes on attempt 0 and re-draws prefix and worker actions against each retry's fresh model (`ParallelRetries` / `ShrinkRetries`), binding `Bundle[T]` handles to every retry's live SUT.
+- **2nd-Gen Generator Distributions & Domain/Edge Generators (`homun/gen`)**:
+  - IEEE-754 exponent-ordered (`ieee-log`) tier in `gen.FloatRange[F]` (plus direct `FloatRange[float32]` backing for `gen.Float32()`, eliminating `-0.0` underflow and reaching `float32`/`float64` subnormals and full exponent spans up to `MaxFloat32`/`MaxFloat64`) with shrink-only tier-conversion hints preserving clean decimal shrinking (`500`, `-500`, `0.51`).
+  - Depth-decaying expansion probability in `gen.Recursive` (`0.60 / (1 + 0.5*level)`), cutting `MaxDraws` discards on deep binary trees (`Recursive(64)`) and `JSONValue(64)` to `< 1%` with zero schema changes.
+  - New generators: `gen.IPPrefix()` (`net/netip.Prefix`), `gen.AddrPort()` (`net/netip.AddrPort`), and `gen.StringUTF8Edge(minRunes, maxRunes)` (NUL, CR/LF, quotes, `U+2028`/`U+2029`, BOM, ZWSP/ZWJ, combining marks, RTL override, CJK, 4-byte emoji, `U+FFFD`, `utf8.MaxRune`).
+- **Failure Diagnostics CLI & `homun gen` Ergonomics (`cmd/homun`)**:
+  - New `homun replay` subcommand: inspect inline `v1:` tokens or `.replay` files (TOCTOU-safe, symlink-rejecting, non-blocking regular file reader), generate Go regression snippets (`-snippet=TestFoo`), and execute isolated strict replays (`-run=<pattern> [-pkg=./...]`, stripping inherited `HOMUN_*` prune/seed/checks vars and failing loudly when no tests match).
+  - `homun version` fallback to `debug.ReadBuildInfo()` so `go install github.com/ironpark/homun/cmd/homun@v0.4.0` prints the module version automatically.
+  - `homun gen` upgrades: `-tags=<tags>` build-tag loading and `//go:build` header emission (compatible with `-check` and overwrite guards), generated `<Iface>SuiteBuilder.AfterStep(...)`, sibling type alias chain delegation (`Other = ItemAlias = Item`), automatic `netip.Prefix`/`netip.AddrPort` codegen, strict `-pkg` Go identifier validation, and struct tag parser fixes (grammar-accurate `LookupHomunStructTag` for `myhomun:"..."`/`json:"ends homun:"`/`json:"a"homun:"\d+"` and regex-only nesting in `splitTagSegments` for `oneof=a[|b` & `regex =a{1,2}`).
+
+### Schema Evolution Note
+`gen.FloatRange` (and therefore `gen.Float64`, `gen.Float32`, and any `gen.JSONValue` path that draws floats) added the `ieee-log` tier (`tier Max += 1` when active), and `gen.Float32` now draws from `FloatRange[float32]` directly instead of mapping `Float64`. Existing committed `.replay` corpus entries or hardcoded `homun.Replay` literals created with `v0.3.x` for properties using those generators will report `schema_mismatch` (and fail under `HOMUN_CORPUS_STRICT=1`). Re-verify or re-capture affected failures with `HOMUN_SAVE_CORPUS=1` before cleaning stale entries with `homun corpus prune -stale`.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

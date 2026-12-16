@@ -9,6 +9,49 @@ import (
 
 const maxFilterAttempts = 64
 
+func init() {
+	tape.AddShrinkHint = func(src any, lastN int, replacement []uint64) {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			s.inner.AddShrinkHint(lastN, replacement)
+		}
+	}
+	tape.SourceChoiceLen = func(src any) int {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.ChoiceLen()
+		}
+		return 0
+	}
+	tape.SourceLimits = func(src any) tape.Limits {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.Limits()
+		}
+		return tape.Limits{}
+	}
+	tape.SliceSourceChoices = func(src any, start int) []uint64 {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.RawValuesSince(start)
+		}
+		return nil
+	}
+	tape.ReplayChoices = func(choices []uint64, limits tape.Limits, fn func(src any)) (ok bool) {
+		rs := tape.NewReplaySource(choices, limits)
+		hs := &Source{inner: rs}
+		defer func() {
+			if r := recover(); r != nil {
+				switch r.(type) {
+				case tape.OverrunSignal, tape.DiscardSignal, tape.SkipNowSignal:
+					ok = false
+					return
+				default:
+					panic(r)
+				}
+			}
+		}()
+		fn(hs)
+		return rs.ConsumedAllReplay()
+	}
+}
+
 // Source is the restricted primitive drawing interface passed to generators.
 // Generators can only draw choices, repeat elements, and call Assume; test assertions
 // (Fatalf, Cleanup, Label) are enforced at compile time to live on *homun.T only.
@@ -45,6 +88,12 @@ func (s *Source) DrawBiasedUint64(max uint64, edgeProb float64) uint64 {
 // edgeProb and edges affect Check mode distribution only; decoding is identical across all modes.
 func (s *Source) DrawBiasedEdges(max uint64, edgeProb float64, edges []uint64) uint64 {
 	return s.inner.DrawBiasedEdges(max, edgeProb, edges)
+}
+
+// DrawUniformEdges draws a choice in [0, max] uniformly in Check mode with domain-specific edge ranks.
+// edgeProb and edges affect Check mode distribution only; decoding is identical across all modes.
+func (s *Source) DrawUniformEdges(max uint64, edgeProb float64, edges []uint64) uint64 {
+	return s.inner.DrawUniformEdges(max, edgeProb, edges)
 }
 
 // DrawBool draws a boolean (0 -> false, 1 -> true). trueProb affects Check mode only.

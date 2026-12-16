@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/tape"
 )
 
 // Signed constrains signed integer types.
@@ -174,13 +175,15 @@ func WithSpecialFloats() FloatOption {
 // FloatRange generates finite floating-point numbers strictly within the closed interval [minVal, maxVal].
 //
 // Choice-Tape encoding ([tier, sign, mag] — 3 choices):
-//   - tier: selects rounding granularity (integer, tenths, hundredths, or full 53-bit precision).
-//     Simpler tiers are enabled only when the interval contains >= 2 distinct grid points within
-//     exact representable range for F (float32 or float64).
+//   - tier: selects rounding/sampling granularity in ascending complexity order:
+//     integer (1), tenths (10), hundredths (100), linear full precision (0), and
+//     IEEE-754 exponent-ordered bit-space (-1, enabled when the range touches 0 or spans
+//     multiple binary exponents so subnormals, tiny values < 1e-4, and huge magnitudes up
+//     to MaxFloat64/MaxFloat32 are all reachable).
 //   - sign: separates non-negative [0, hi] (0) from negative [lo, 0] (1) when the interval crosses 0,
 //     so binary search over mag is strictly monotonic without sign flips.
-//   - mag: normalized position in [0, 2^53-1] shared across ALL tiers, so dropping tier during
-//     shrinking rounds the current value in place (e.g. 500.0000002 -> 500, 0.5538 -> 0.55 -> 0.51).
+//   - mag: monotonic magnitude shared across decimal/linear tiers [0, 2^53-1], or IEEE-754 ordered
+//     bit offset for the exponent-ordered tier (monotonic away from 0).
 //
 // All-zero tape [0, 0, 0] produces the point closest to 0 (0.0 when 0 is in [minVal, maxVal]).
 func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
@@ -207,7 +210,10 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 	}
 	maxAbs := max(math.Abs(lo), math.Abs(hi))
 
-	// Active rounding scales in ascending complexity order: 1 (int), 10 (tenths), 100 (hundredths), 0 (full).
+	// Active tiers in ascending complexity order:
+	//   sc > 0: decimal grid (1=int, 10=tenths, 100=hundredths)
+	//   sc == 0: linear 53-bit continuum
+	//   sc < 0: IEEE-754 exponent-ordered bit-space continuum (subnormals & wide exponents)
 	var scales []float64
 	for _, sc := range []float64{1, 10, 100} {
 		if maxAbs > safeLimit/sc {
@@ -224,12 +230,46 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 			}
 		}
 	}
-	scales = append(scales, 0) // Full 53-bit continuum is always available as the highest tier.
+	scales = append(scales, 0) // Linear full continuum is always available.
 
-	// Check-mode weights: ~55% full continuum, remaining ~45% split across simpler rounding tiers.
+	crossesZero := lo < 0 && hi > 0
+	enableExpTier := false
+	if crossesZero || lo == 0 || hi == 0 {
+		enableExpTier = true
+	} else {
+		absLo := min(math.Abs(lo), math.Abs(hi))
+		absHi := max(math.Abs(lo), math.Abs(hi))
+		_, expLo := math.Frexp(absLo)
+		_, expHi := math.Frexp(absHi)
+		if expHi-expLo >= 2 {
+			enableExpTier = true
+		}
+	}
+	if enableExpTier {
+		scales = append(scales, -1)
+	}
+
+	// Check-mode weights:
+	//   - Decimal grids share ~30% (when present)
+	//   - Linear full gets 50% (60% without decimals, or ~55% without exp tier)
+	//   - IEEE exponent-log tier gets 20% (40% when no decimal grids are active)
 	tierWeights := make([]int, len(scales))
 	if len(scales) == 1 {
 		tierWeights[0] = 1
+	} else if enableExpTier {
+		simpleCount := len(scales) - 2
+		expWeight := 20
+		if simpleCount == 0 {
+			tierWeights[0] = 60
+			tierWeights[1] = 40
+		} else {
+			simpleWeight := 30 / simpleCount
+			for i := range simpleCount {
+				tierWeights[i] = simpleWeight
+			}
+			tierWeights[len(scales)-2] = 100 - expWeight - simpleWeight*simpleCount
+			tierWeights[len(scales)-1] = expWeight
+		}
 	} else {
 		simpleCount := len(scales) - 1
 		simpleWeight := 45 / simpleCount
@@ -239,11 +279,64 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 		tierWeights[len(scales)-1] = 100 - simpleWeight*simpleCount
 	}
 
-	crossesZero := lo < 0 && hi > 0
 	const maxSteps uint64 = (1 << 53) - 1
 
+	drawIEEEExp := func(s *homun.Source, absLo, absHi float64, negate bool) F {
+		if absLo == 0 {
+			absLo = 0 // normalize -0.0 -> +0.0
+		}
+		if absHi == 0 {
+			absHi = 0
+		}
+		var loBits, hiBits, minNormalBits uint64
+		if isF32 {
+			loBits = uint64(math.Float32bits(float32(absLo)))
+			hiBits = uint64(math.Float32bits(float32(absHi)))
+			minNormalBits = 1 << 23
+		} else {
+			loBits = math.Float64bits(absLo)
+			hiBits = math.Float64bits(absHi)
+			minNormalBits = 1 << 52
+		}
+		if hiBits < loBits {
+			hiBits = loBits
+		}
+		span := hiBits - loBits
+		var u uint64
+		if span > 0 {
+			edges := []uint64{0, 1, span}
+			if loBits == 0 && minNormalBits <= span {
+				edges = append(edges, minNormalBits)
+			}
+			u = s.DrawUniformEdges(span, 0.20, edges)
+		} else {
+			_ = s.DrawUint64(0)
+		}
+		bits := loBits + u
+		var val float64
+		if isF32 {
+			val = float64(math.Float32frombits(uint32(bits)))
+		} else {
+			val = math.Float64frombits(bits)
+		}
+		if negate && val != 0 {
+			val = -val
+		}
+		res := F(val)
+		if res < minVal {
+			res = minVal
+		}
+		if res > maxVal {
+			res = maxVal
+		}
+		if res == 0 {
+			res = 0
+		}
+		return res
+	}
+
 	return homun.Custom(func(s *homun.Source) F {
-		// Choice 0: rounding tier (0 = simplest active grid, last = full 53-bit).
+		// Choice 0: rounding/sampling tier (0 = simplest active grid, last = widest/finest).
 		var tierIdx int
 		if len(scales) == 1 {
 			_ = s.DrawUint64(0)
@@ -260,7 +353,81 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 			_ = s.DrawUint64(0)
 		}
 
-		// Choice 2: monotonic magnitude u in [0, 2^53-1] shared across ALL tiers.
+		// Choice 2: IEEE-754 exponent-ordered bit-space continuum.
+		if sc < 0 {
+			var res F
+			switch {
+			case crossesZero:
+				if !neg {
+					res = drawIEEEExp(s, 0, hi, false)
+				} else {
+					res = drawIEEEExp(s, 0, -lo, true)
+				}
+			case lo >= 0:
+				res = drawIEEEExp(s, lo, hi, false)
+			default:
+				res = drawIEEEExp(s, -hi, -lo, true)
+			}
+			// During shrinking, suggest converting this IEEE-tier value directly into
+			// equivalent linear/decimal-tier choices [t, negBit, uLinear] so tier reduction
+			// does not clamp a huge IEEE bit offset to maxSteps (and lose interior decimals
+			// like 0.5000000000000001 -> 0.51). No-op outside ModeShrink.
+			if tape.AddShrinkHint != nil && tierIdx > 0 {
+				val := float64(res)
+				var frac float64
+				switch {
+				case crossesZero:
+					if !neg {
+						frac = val / hi
+					} else {
+						frac = (-val) / (-lo)
+					}
+				case lo >= 0:
+					diff := hi - lo
+					if math.IsInf(diff, 0) {
+						frac = (val*0.5 - lo*0.5) / (hi*0.5 - lo*0.5)
+					} else {
+						frac = (val - lo) / diff
+					}
+				default:
+					diff := hi - lo
+					if math.IsInf(diff, 0) {
+						frac = (hi*0.5 - val*0.5) / (hi*0.5 - lo*0.5)
+					} else {
+						frac = (hi - val) / diff
+					}
+				}
+				if !math.IsNaN(frac) && !math.IsInf(frac, 0) {
+					if frac < 0 {
+						frac = 0
+					} else if frac > 1 {
+						frac = 1
+					}
+					scaled := frac * float64(maxSteps)
+					uFloor := uint64(math.Floor(scaled))
+					uCeil := uint64(math.Ceil(scaled))
+					if uFloor > maxSteps {
+						uFloor = maxSteps
+					}
+					if uCeil > maxSteps {
+						uCeil = maxSteps
+					}
+					var negBit uint64
+					if crossesZero && neg {
+						negBit = 1
+					}
+					for t := 0; t < tierIdx; t++ {
+						tape.AddShrinkHint(s, 3, []uint64{uint64(t), negBit, uCeil})
+						if uFloor != uCeil {
+							tape.AddShrinkHint(s, 3, []uint64{uint64(t), negBit, uFloor})
+						}
+					}
+				}
+			}
+			return res
+		}
+
+		// Choice 2: monotonic magnitude u in [0, 2^53-1] shared across decimal/linear tiers.
 		u := s.DrawBiasedUint64(maxSteps, 0.15)
 
 		var raw float64
@@ -379,9 +546,32 @@ func Float64(opts ...FloatOption) homun.Gen[float64] {
 	})
 }
 
-// Float32 generates finite float32 values by default (pass WithSpecialFloats for NaN/Inf/-0.0).
+// Float32 generates finite float32 values in [-1e12, 1e12] by default
+// (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN).
 func Float32(opts ...FloatOption) homun.Gen[float32] {
-	return Float64(opts...).Map(func(v float64) float32 {
-		return float32(v)
+	var cfg floatCfg
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
+	}
+	base := FloatRange[float32](-1e12, 1e12)
+	if !cfg.special {
+		return base
+	}
+	return homun.Custom(func(s *homun.Source) float32 {
+		kind := s.DrawWeighted([]int{85, 5, 4, 3, 3})
+		switch kind {
+		case 0:
+			return s.Draw(base)
+		case 1:
+			return float32(math.Copysign(0, -1))
+		case 2:
+			return float32(math.Inf(1))
+		case 3:
+			return float32(math.Inf(-1))
+		default:
+			return float32(math.NaN())
+		}
 	})
 }

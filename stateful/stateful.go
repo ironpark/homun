@@ -193,20 +193,26 @@ func validateConfig[S any, M any](cfg Config[S, M]) validatedConfig[S, M] {
 }
 
 type drawnStep[S any, M any] struct {
-	specName string
-	act      Action[S, M]
-	actDesc  string
-	preOK    bool
+	specIdx    int
+	specName   string
+	genChoices []uint64
+	limits     tape.Limits
+	act        Action[S, M]
+	actDesc    string
+	preOK      bool
 }
 
 // drawStep selects an action kind from the fixed spec slice, generates its arguments,
 // snapshots its string description, and evaluates Pre(model) under the model-panic guard.
+// When captureChoices is true, the raw choices consumed by spec.Gen(model) are saved so
+// RunParallel retries can re-draw actions against each retry's fresh SUT/model.
 func drawStep[S any, M any](
 	t *homun.T,
 	s *homun.Source,
 	cfg Config[S, M],
 	vc validatedConfig[S, M],
 	model M,
+	captureChoices bool,
 ) drawnStep[S, M] {
 	idx := s.DrawWeighted(vc.weights)
 	spec := cfg.Actions[idx]
@@ -217,6 +223,11 @@ func drawStep[S any, M any](
 		actGen = spec.Gen(model)
 	})
 
+	startChoice := 0
+	if captureChoices && tape.SourceChoiceLen != nil {
+		startChoice = tape.SourceChoiceLen(s)
+	}
+
 	var act Action[S, M]
 	callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Draw", specName), fmt.Sprintf("ActionSpec(%s).Draw", specName), func() {
 		act = s.Draw(actGen)
@@ -224,6 +235,15 @@ func drawStep[S any, M any](
 	if act == nil {
 		t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilAction", specName))
 		t.Fatalf("stateful: ActionSpec(%s).Gen returned nil Action", specName)
+	}
+
+	var genChoices []uint64
+	var limits tape.Limits
+	if captureChoices && tape.SliceSourceChoices != nil {
+		genChoices = tape.SliceSourceChoices(s, startChoice)
+		if tape.SourceLimits != nil {
+			limits = tape.SourceLimits(s)
+		}
 	}
 
 	// Snapshot act.String() before Invoke so a panicking String() cannot mask a SUT panic.
@@ -238,10 +258,13 @@ func drawStep[S any, M any](
 	})
 
 	return drawnStep[S, M]{
-		specName: specName,
-		act:      act,
-		actDesc:  actDesc,
-		preOK:    preOK,
+		specIdx:    idx,
+		specName:   specName,
+		genChoices: genChoices,
+		limits:     limits,
+		act:        act,
+		actDesc:    actDesc,
+		preOK:      preOK,
 	}
 }
 
@@ -272,7 +295,7 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 
 		execCount := 0
 		t.Repeat(0, vc.maxSteps, func(s *homun.Source, _ int) bool {
-			ds := drawStep(t, s, cfg, vc, model)
+			ds := drawStep(t, s, cfg, vc, model, false)
 			if !ds.preOK {
 				// Skip inapplicable step instead of discarding the entire run;
 				// Choice-Tape Pass 1 deletes skipped step spans cleanly.

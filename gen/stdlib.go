@@ -133,6 +133,42 @@ func IPAddr() homun.Gen[netip.Addr] {
 }
 
 var (
+	ipv4PrefixBitEdges = []uint64{0, 8, 16, 24, 32}
+	ipv6PrefixBitEdges = []uint64{0, 32, 48, 64, 128}
+	portEdges          = []uint64{0, 80, 443, 8080, 65535}
+)
+
+// IPPrefix generates valid IPv4 (/0../32) and IPv6 (/0../128) netip.Prefix CIDR values
+// (zone-free, matching IPAddr). Generated prefixes may retain non-zero host bits (e.g.
+// 192.168.1.5/24) to exercise CIDR-normalization code; call p.Masked() when canonical
+// network prefixes are required.
+// An all-zero tape produces 0.0.0.0/0; shrinking prefers IPv4 and smaller prefix lengths.
+func IPPrefix() homun.Gen[netip.Prefix] {
+	addrGen := IPAddr()
+	return homun.Custom(func(s *homun.Source) netip.Prefix {
+		addr := s.Draw(addrGen)
+		if addr.Is4() {
+			bits := int(s.DrawUniformEdges(32, 0.25, ipv4PrefixBitEdges))
+			return netip.PrefixFrom(addr, bits)
+		}
+		bits := int(s.DrawUniformEdges(128, 0.25, ipv6PrefixBitEdges))
+		return netip.PrefixFrom(addr, bits)
+	})
+}
+
+// AddrPort generates valid IPv4 and IPv6 netip.AddrPort values with ports in [0, 65535]
+// (edge-biased toward {0, 80, 443, 8080, 65535} in Check mode).
+// An all-zero tape produces 0.0.0.0:0.
+func AddrPort() homun.Gen[netip.AddrPort] {
+	addrGen := IPAddr()
+	return homun.Custom(func(s *homun.Source) netip.AddrPort {
+		addr := s.Draw(addrGen)
+		port := uint16(s.DrawBiasedEdges(65535, 0.20, portEdges))
+		return netip.AddrPortFrom(addr, port)
+	})
+}
+
+var (
 	urlSchemes = []string{"http", "https"}
 	urlTLDs    = []string{"com", "org", "net", "io", "dev", "example"}
 )

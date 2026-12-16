@@ -432,6 +432,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	fmt.Fprintf(b, "\tmaxSteps       int\n")
 	fmt.Fprintf(b, "\tcloseSUT       func(%s)\n", ifaceExpr)
 	fmt.Fprintf(b, "\tcheckInvariant func(%s, %s) error\n", ifaceExpr, modelTP)
+	fmt.Fprintf(b, "\tafterStep      func(*%s.T, %s, %s)\n", g.homunAlias, ifaceExpr, modelTP)
 	for _, tp := range tps {
 		fmt.Fprintf(b, "\t%s func(%s) %s\n", tpCloneFields[tp.name], tp.name, tp.name)
 		fmt.Fprintf(b, "\t%s bool\n", tpNoCloneFields[tp.name])
@@ -494,7 +495,8 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 
 	fmt.Fprintf(b, "func (%s *%s%s) MaxSteps(n int) *%s%s { %s.maxSteps = n; return %s }\n", bRecv, builderType, allArgs, builderType, allArgs, bRecv, bRecv)
 	fmt.Fprintf(b, "func (%s *%s%s) CloseSUT(fn func(%s)) *%s%s { %s.closeSUT = fn; return %s }\n", bRecv, builderType, allArgs, ifaceExpr, builderType, allArgs, bRecv, bRecv)
-	fmt.Fprintf(b, "func (%s *%s%s) CheckInvariant(fn func(%s, %s) error) *%s%s { %s.checkInvariant = fn; return %s }\n\n", bRecv, builderType, allArgs, ifaceExpr, modelTP, builderType, allArgs, bRecv, bRecv)
+	fmt.Fprintf(b, "func (%s *%s%s) CheckInvariant(fn func(%s, %s) error) *%s%s { %s.checkInvariant = fn; return %s }\n", bRecv, builderType, allArgs, ifaceExpr, modelTP, builderType, allArgs, bRecv, bRecv)
+	fmt.Fprintf(b, "func (%s *%s%s) AfterStep(fn func(*%s.T, %s, %s)) *%s%s { %s.afterStep = fn; return %s }\n\n", bRecv, builderType, allArgs, g.homunAlias, ifaceExpr, modelTP, builderType, allArgs, bRecv, bRecv)
 
 	for _, tp := range tps {
 		fmt.Fprintf(b, "// %s configures a deep-clone function for generic type parameter %s on SUT inputs and outputs.\n", tpWithCloneMethods[tp.name], tp.name)
@@ -549,6 +551,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	fmt.Fprintf(b, "\t\tCloseSUT:       %s.closeSUT,\n", bRecv)
 	fmt.Fprintf(b, "\t\tNewModel:       %s.spec.InitModel,\n", bRecv)
 	fmt.Fprintf(b, "\t\tCheckInvariant: %s.checkInvariant,\n", bRecv)
+	fmt.Fprintf(b, "\t\tAfterStep:      %s.afterStep,\n", bRecv)
 	fmt.Fprintf(b, "\t\tActions: []%s.ActionSpec[%s, %s]{\n", statefulAlias, ifaceExpr, modelTP)
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs

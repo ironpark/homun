@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/ironpark/homun/cmd/homun/internal/codegen"
@@ -12,6 +13,16 @@ import (
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
 var version = "dev"
+
+func resolvedVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -30,14 +41,16 @@ func run(args []string) error {
 		return runGen(args[1:])
 	case "corpus":
 		return runCorpus(args[1:], os.Stdout)
+	case "replay":
+		return runReplay(args[1:], os.Stdout)
 	case "version", "-v", "--version":
-		fmt.Printf("homun %s\n", version)
+		fmt.Printf("homun %s\n", resolvedVersion())
 		return nil
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\" or \"corpus\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", or \"version\")", args[0])
 	}
 }
 
@@ -50,6 +63,7 @@ func runGen(args []string) error {
 	outFlag := fs.String("out", "", "output file path (default: <first>_homun_test.go)")
 	pkgFlag := fs.String("pkg", "", "output package name (default: source package name)")
 	dirFlag := fs.String("dir", ".", "target package directory")
+	tagsFlag := fs.String("tags", "", "comma-separated build tags passed to go/packages and emitted as //go:build")
 	checkFlag := fs.Bool("check", false, "exit non-zero if existing output file differs from generated code")
 
 	if err := fs.Parse(args); err != nil {
@@ -66,6 +80,7 @@ func runGen(args []string) error {
 		Dir:         *dirFlag,
 		Out:         *outFlag,
 		Pkg:         *pkgFlag,
+		Tags:        strings.TrimSpace(*tagsFlag),
 		Types:       splitCSV(*typeFlag),
 		Stateful:    splitCSV(*statefulFlag),
 		SkipMethods: splitCSV(*skipMethodsFlag),
@@ -95,6 +110,7 @@ func printUsage() {
 Usage:
   homun gen [flags]
   homun corpus <list|prune> [flags]
+  homun replay [flags] <token-or-file>
   homun version
 
 gen Flags:
@@ -105,11 +121,18 @@ gen Flags:
   -out=<filename>            Output file path (default: <first>_homun_test.go)
   -pkg=<pkgname>             Output package name (default: source package name)
   -dir=<dir>                 Target package directory (default: ".")
+  -tags=<tag1,tag2>          Build tags for loading package and emitting //go:build constraint
   -check                     CI drift check (exit 1 if existing file differs)
 
 corpus Flags:
   -dir=<dir>                 Corpus directory (default: "testdata/homun")
   -dry-run                   Preview deletions without removing files (prune only)
   -stale                     Run go test with HOMUN_CORPUS_PRUNE to prune stale entries (prune only)
-  -pkg=<pattern>             Package pattern for -stale mode (default: "./...")`)
+  -pkg=<pattern>             Package pattern for -stale mode (default: "./...")
+
+replay Flags:
+  -snippet=<TestName>        Print a copy-pasteable Go regression test function calling homun.Replay
+  -run=<pattern>             Execute go test -count=1 -v -run=<pattern> with HOMUN_REPLAY set
+  -pkg=<pattern>             Package pattern for -run (default: "./...")
+  -limit=<n>                 Max choice values to preview (default: 16)`)
 }

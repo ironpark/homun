@@ -83,6 +83,25 @@ func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, e
 	if t == nil {
 		return
 	}
+	// Walk type alias chains step-by-step BEFORE full unaliasing so both direct sibling
+	// aliases (`-type=ItemAlias,Container`) and alias chains (`Other = ItemAlias = Item`)
+	// resolve to the first requested sibling alias in the chain.
+	for cur := t; cur != nil; {
+		alias, ok := cur.(*types.Alias)
+		if !ok {
+			break
+		}
+		if alias.Obj().Pkg() != nil && alias.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[alias.Obj().Name()] {
+			emit(alias.Obj().Name())
+			if targs := alias.TypeArgs(); targs != nil {
+				for ta := range targs.Types() {
+					g.collectSiblingRefs(ta, seen, emit)
+				}
+			}
+			return
+		}
+		cur = alias.Rhs()
+	}
 	u := types.Unalias(t)
 	if _, isTP := u.(*types.TypeParam); isTP {
 		return
@@ -286,6 +305,36 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		return "", fmt.Errorf("recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
 	}
 
+	// Walk type alias chains step-by-step BEFORE full unaliasing so both direct sibling
+	// aliases (`-type=ItemAlias,Container`) and alias chains (`Other = ItemAlias = Item`)
+	// delegate to the first requested sibling alias generator.
+	for cur := t; cur != nil; {
+		alias, ok := cur.(*types.Alias)
+		if !ok {
+			break
+		}
+		if alias.Obj().Pkg() != nil && alias.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[alias.Obj().Name()] {
+			objName := alias.Obj().Name()
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
+			}
+			if targs := alias.TypeArgs(); targs != nil && targs.Len() > 0 {
+				var typeArgStrs, genArgStrs []string
+				for ta := range targs.Types() {
+					typeArgStrs = append(typeArgStrs, g.typeString(ta))
+					ge, err := g.genExprForType(ta, FieldTag{}, visiting, isStructField)
+					if err != nil {
+						return "", err
+					}
+					genArgStrs = append(genArgStrs, ge)
+				}
+				return fmt.Sprintf("Default%sGens[%s](%s).Gen()", objName, strings.Join(typeArgStrs, ", "), strings.Join(genArgStrs, ", ")), nil
+			}
+			return fmt.Sprintf("Default%sGens().Gen()", objName), nil
+		}
+		cur = alias.Rhs()
+	}
+
 	// Recognize well-known Go 1.27 standard library types and sibling structs after unwrapping type aliases.
 	if named, ok := unaliased.(*types.Named); ok && named.Obj().Pkg() != nil {
 		pkgPath := named.Obj().Pkg().Path()
@@ -303,6 +352,18 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".IPAddr()", nil
+		case pkgPath == "net/netip" && objName == "Prefix":
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.Prefix")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".IPPrefix()", nil
+		case pkgPath == "net/netip" && objName == "AddrPort":
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.AddrPort")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".AddrPort()", nil
 		case pkgPath == "time" && objName == "Time":
 			if ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min_len/max_len/regex/oneof tags are not valid on time.Time")

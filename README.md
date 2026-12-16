@@ -28,7 +28,7 @@ English | [한국어](README.ko.md)
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
 - **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
 - **Unified Choice-Tape Engine & Targeted PBT**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`) to reach deep/extreme inputs that pure random sampling misses. Shortlex shrinking (delta debugging `ddmin` + `SpanNode` recursive subtree unwrap + pairwise deletion + clean decimal float shrinking + binary value reduction + equal-value reduction) works identically across scalar, recursive tree/JSON, nested struct, targeted, and stateful tests.
-- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
+- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `stateful.Bundle[T]` dynamic resource pools & retry handle re-binding, `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
 - **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
 
 ---
@@ -212,6 +212,7 @@ homun.Check(t, func(t *homun.T) {
 | `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
 | `-pkg=<name>` | Output package name (default: source package name; supports `_test` external test packages) |
 | `-dir=<dir>` | Target package directory (default: `.`) |
+| `-tags=<tags>` | Build tags passed to package loading/type-checking and emitted as `//go:build` header |
 | `-check` | CI drift check: exit 1 if the existing generated file differs |
 
 #### Supported `homun` Struct Tags
@@ -225,9 +226,12 @@ homun.Check(t, func(t *homun.T) {
 | `oneof=A\|B\|C` | `string`, Int/Uint (and named types) | Discrete value set via `gen.OneOf` |
 | `custom=<fn>` | Any field | Call local zero-arg function `fn() homun.Gen[FieldType]` |
 
-#### Corpus CLI (`homun corpus`)
+#### Replay & Corpus CLI (`homun replay`, `homun corpus`)
 
 ```bash
+homun replay <token-or-file>                                  # Decode & inspect replay metadata and choice values
+homun replay -snippet=TestSortRegression <token-or-file>      # Emit copy-pasteable homun.Replay regression test
+homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated strict replay via go test
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
@@ -239,10 +243,10 @@ homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with H
 
 - **Primitives**: `Bool`, `Byte`, `Rune`, `ASCII`, `AlphaNumRune`
 - **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
-- **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
-- **Strings & Bytes**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringRegex`, `Bytes`
+- **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (decimal grids + linear + IEEE-754 exponent-ordered subnormal/wide-range tier)
+- **Strings & Bytes**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`
 - **Collections & Combinators**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `URL`, `JSONValue` (`encoding/json/v2`)
+- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
 

@@ -79,7 +79,8 @@ const maxRecursiveDepth = 1024
 // Contracts:
 //   - maxDepth must be in [0, 1024].
 //   - extend must be pure and deterministic (it may be invoked lazily during each recursive step).
-//   - The Check-mode expansion probability is shallow (~0.6) so trees stay bounded even at large maxDepth.
+//   - The Check-mode expansion probability decays with recursion level (`0.60 / (1 + 0.5*level)`)
+//     so branching trees (binary ASTs, JSON) remain subcritical and rarely hit MaxDraws even at large maxDepth.
 func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen[T]) homun.Gen[T]) homun.Gen[T] {
 	if maxDepth < 0 || maxDepth > maxRecursiveDepth {
 		panic(fmt.Sprintf("gen.Recursive: maxDepth (%d) must be in [0, %d]", maxDepth, maxRecursiveDepth))
@@ -87,8 +88,8 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 	if extend == nil {
 		panic("gen.Recursive: extend function must not be nil")
 	}
-	var atDepth func(depth int) homun.Gen[T]
-	atDepth = func(depth int) homun.Gen[T] {
+	var atDepth func(depth, level int) homun.Gen[T]
+	atDepth = func(depth, level int) homun.Gen[T] {
 		return homun.Custom(func(s *homun.Source) T {
 			var out T
 			s.Node("recursive", func() {
@@ -100,18 +101,18 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 					out = s.Draw(base)
 					return
 				}
-				extendProb := 0.6
-				if depth == 1 {
+				extendProb := 0.60 / (1.0 + 0.5*float64(level))
+				if depth == 1 && extendProb > 0.5 {
 					extendProb = 0.5
 				}
 				if !s.DrawBool(extendProb) {
 					out = s.Draw(base)
 					return
 				}
-				out = s.Draw(extend(atDepth(depth - 1)))
+				out = s.Draw(extend(atDepth(depth-1, level+1)))
 			})
 			return out
 		})
 	}
-	return atDepth(maxDepth)
+	return atDepth(maxDepth, 0)
 }

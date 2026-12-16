@@ -17,8 +17,48 @@ func LookupHomunStructTag(structTag string) (string, error) {
 	if val, ok := reflect.StructTag(structTag).Lookup("homun"); ok {
 		return val, nil
 	}
-	if strings.Contains(structTag, `homun:"`) {
-		return "", fmt.Errorf("malformed Go struct tag %q (check quoting/escapes, e.g. use \\\\d inside backtick tags)", structTag)
+	// Walk Go struct tag key:"value" pairs (mirroring reflect.StructTag.Lookup grammar) so:
+	//   - unrelated keys (`myhomun:"\bad"`) are ignored,
+	//   - quoted values containing `homun:` (`json:"ends homun:"`) are skipped,
+	//   - malformed `homun:"..."` tags even right after another tag (`json:"a"homun:"\bad"`)
+	//     are still diagnosed as explicit errors.
+	tag := structTag
+	for tag != "" {
+		// Skip leading spaces/tabs.
+		i := 0
+		for i < len(tag) && (tag[i] == ' ' || tag[i] == '\t') {
+			i++
+		}
+		tag = tag[i:]
+		if tag == "" {
+			break
+		}
+		// Scan key up to ':', space, quote, or DEL/control char.
+		i = 0
+		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
+			i++
+		}
+		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			break
+		}
+		key := tag[:i]
+		tag = tag[i+1:] // now starts at opening '"'
+
+		// Scan quoted string value (recognizing escaped quotes and backslashes).
+		i = 1
+		for i < len(tag) && tag[i] != '"' {
+			if tag[i] == '\\' {
+				i++
+			}
+			i++
+		}
+		if key == "homun" {
+			return "", fmt.Errorf("malformed Go struct tag %q (check quoting/escapes, e.g. use \\\\d inside backtick tags)", structTag)
+		}
+		if i >= len(tag) {
+			break
+		}
+		tag = tag[i+1:]
 	}
 	return "", nil
 }
@@ -144,7 +184,7 @@ func ParseFieldTag(raw string) (FieldTag, error) {
 
 // splitTagSegments splits comma-separated tag segments while keeping commas inside
 // regex quantifiers/groups (`{m,n}`, `[...]`, `[[:alpha:],]`, `(...)`, `\Q...\E`) intact
-// and supporting `\,` for literal commas.
+// when parsing a `regex=...` segment, and supporting `\,` for literal commas everywhere.
 func splitTagSegments(raw string) ([]string, error) {
 	var parts []string
 	var cur strings.Builder
@@ -154,6 +194,11 @@ func splitTagSegments(raw string) ([]string, error) {
 	inPOSIX := false
 	inQuote := false // inside \Q...\E
 	escaped := false
+
+	inRegexValue := func() bool {
+		k, _, ok := strings.Cut(cur.String(), "=")
+		return ok && strings.TrimSpace(k) == "regex"
+	}
 
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
@@ -170,7 +215,7 @@ func splitTagSegments(raw string) ([]string, error) {
 		if escaped {
 			if ch == ',' {
 				cur.WriteByte(',')
-			} else if ch == 'Q' {
+			} else if ch == 'Q' && inRegexValue() {
 				cur.WriteString(`\Q`)
 				inQuote = true
 			} else {
@@ -208,23 +253,30 @@ func splitTagSegments(raw string) ([]string, error) {
 			cur.WriteByte(ch)
 			continue
 		}
+		isRe := inRegexValue()
 		switch ch {
 		case '[':
-			inBracket = true
+			if isRe {
+				inBracket = true
+			}
 			cur.WriteByte(ch)
 		case '{':
-			braceDepth++
+			if isRe {
+				braceDepth++
+			}
 			cur.WriteByte(ch)
 		case '}':
-			if braceDepth > 0 {
+			if isRe && braceDepth > 0 {
 				braceDepth--
 			}
 			cur.WriteByte(ch)
 		case '(':
-			parenDepth++
+			if isRe {
+				parenDepth++
+			}
 			cur.WriteByte(ch)
 		case ')':
-			if parenDepth > 0 {
+			if isRe && parenDepth > 0 {
 				parenDepth--
 			}
 			cur.WriteByte(ch)

@@ -1,0 +1,32 @@
+package tape
+
+// ShrinkHint suggests an optional strictly shortlex-smaller replacement sub-tape for
+// choices[Start:End] during shrinking. ShrinkHints are recorded only in ModeShrink and
+// never participate in SchemaHash or Replay.
+type ShrinkHint struct {
+	Start int
+	End   int
+	Cand  []uint64
+}
+
+// Internal runtime bridge callbacks registered by package homun's init() so sibling
+// packages in this module (gen, stateful) can coordinate shrink hints and strict
+// sub-tape replay without expanding homun's public Source API.
+var (
+	// AddShrinkHint records a ShrinkHint for the last n choices on a *homun.Source when in ModeShrink.
+	AddShrinkHint func(src any, lastN int, replacement []uint64)
+
+	// SourceChoiceLen returns the current number of recorded choices on a *homun.Source.
+	SourceChoiceLen func(src any) int
+
+	// SourceLimits returns the Limits configured on a *homun.Source.
+	SourceLimits func(src any) Limits
+
+	// SliceSourceChoices returns a fresh slice of raw choice values recorded since start on a *homun.Source.
+	SliceSourceChoices func(src any, start int) []uint64
+
+	// ReplayChoices invokes fn with a strict ModeReplay *homun.Source backed by choices.
+	// Returns ok=true iff fn returns normally without Overrun/Discard/Skip and consumes
+	// all choices exactly; unexpected user panics propagate untouched.
+	ReplayChoices func(choices []uint64, limits Limits, fn func(src any)) (ok bool)
+)

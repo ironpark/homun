@@ -69,6 +69,49 @@ func StringUTF8(minLen, maxLen int) homun.Gen[string] {
 	return stringOfRune(Rune(), minLen, maxLen)
 }
 
+var utf8EdgeRunes = []rune{
+	'a',        // rank 0: minimal ASCII
+	0x0000,     // NUL byte
+	'\r',       // CR
+	'\n',       // LF
+	'\t',       // TAB
+	'"',        // double quote
+	'\'',       // single quote
+	'\\',       // backslash
+	'<',        // HTML/XML open
+	'>',        // HTML/XML close
+	'&',        // entity
+	'/',        // path sep
+	'\u00A0',   // NBSP
+	'\u0301',   // combining acute accent
+	'\u200B',   // zero-width space
+	'\u200D',   // zero-width joiner
+	'\u2028',   // Unicode line separator
+	'\u2029',   // Unicode paragraph separator
+	'\u202E',   // right-to-left override
+	'\uFEFF',   // UTF-8 BOM
+	'\uFFFD',   // Unicode replacement char
+	'한',        // 3-byte CJK/Hangul
+	'🚀',        // 4-byte emoji
+	0x0010FFFF, // utf8.MaxRune
+}
+
+// StringUTF8Edge generates valid UTF-8 strings of rune length [minRunes, maxRunes] heavily
+// biased toward parser- and codec-breaking boundary runes (NUL, CR/LF, quotes, backslashes,
+// U+2028/U+2029 line/paragraph separators, UTF-8 BOM, zero-width space/joiner, combining
+// marks, RTL override, CJK, 4-byte emoji, U+FFFD, and utf8.MaxRune). An all-zero tape
+// produces minimal ASCII 'a' repeated minRunes times.
+func StringUTF8Edge(minRunes, maxRunes int) homun.Gen[string] {
+	edgeMax := uint64(len(utf8EdgeRunes) - 1)
+	edgeRuneGen := homun.Custom(func(s *homun.Source) rune {
+		if s.DrawWeighted([]int{65, 35}) == 0 {
+			return utf8EdgeRunes[s.DrawUniformEdges(edgeMax, 0.15, []uint64{0, 1, edgeMax})]
+		}
+		return s.Draw(Rune())
+	})
+	return stringOfRune(edgeRuneGen, minRunes, maxRunes)
+}
+
 func stringOfRune(rGen homun.Gen[rune], minLen, maxLen int) homun.Gen[string] {
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen: invalid string length range [%d, %d]", minLen, maxLen))

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/build/constraint"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -28,6 +30,7 @@ type Options struct {
 	Dir         string
 	Out         string
 	Pkg         string
+	Tags        string
 	Types       []string
 	Stateful    []string
 	SkipMethods []string
@@ -40,6 +43,17 @@ type Options struct {
 func Run(opts Options) (outPath string, generated []byte, err error) {
 	if len(opts.Types) == 0 && len(opts.Stateful) == 0 {
 		return "", nil, errors.New("homun gen: specify at least one -type or -stateful target")
+	}
+	if opts.Pkg != "" && (!token.IsIdentifier(opts.Pkg) || opts.Pkg == "_") {
+		return "", nil, fmt.Errorf("homun gen: invalid -pkg identifier %q", opts.Pkg)
+	}
+	buildTags, buildExpr, err := parseBuildTags(opts.Tags)
+	if err != nil {
+		return "", nil, err
+	}
+	var buildFlags []string
+	if len(buildTags) > 0 {
+		buildFlags = []string{"-tags=" + strings.Join(buildTags, ",")}
 	}
 	dir := opts.Dir
 	if dir == "" {
@@ -78,10 +92,15 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	// the target directory with our header, stub it out via Overlay during the initial load so
 	// regenerating or `-check` never self-collides with its own prior declarations or stale errors.
 	var initialOverlay map[string][]byte
-	if sameOutDir && outExists && bytes.HasPrefix(existingOut, []byte(generatedHeader)) {
+	if sameOutDir && outExists && hasGeneratedHeader(existingOut) {
 		if pkgName := parsePackageClause(existingOut); pkgName != "" {
+			var stub bytes.Buffer
+			if buildExpr != "" {
+				fmt.Fprintf(&stub, "//go:build %s\n\n", buildExpr)
+			}
+			fmt.Fprintf(&stub, "%s\n\npackage %s\n", generatedHeader, pkgName)
 			initialOverlay = map[string][]byte{
-				absOutPath: []byte(fmt.Sprintf("%s\n\npackage %s\n", generatedHeader, pkgName)),
+				absOutPath: stub.Bytes(),
 			}
 		}
 	}
@@ -93,8 +112,9 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 			packages.NeedDeps |
 			packages.NeedTypes |
 			packages.NeedTypesSizes,
-		Dir:     dir,
-		Overlay: initialOverlay,
+		Dir:        dir,
+		BuildFlags: buildFlags,
+		Overlay:    initialOverlay,
 	}
 	pkgs, err := packages.Load(cfg, ".")
 	if err != nil {
@@ -192,6 +212,9 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	var full bytes.Buffer
+	if buildExpr != "" {
+		fmt.Fprintf(&full, "//go:build %s\n\n", buildExpr)
+	}
 	fmt.Fprintf(&full, "%s\n", generatedHeader)
 	if flagLine := g.auditFlagHeader(); flagLine != "" {
 		fmt.Fprintf(&full, "%s\n", flagLine)
@@ -209,7 +232,7 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 
 	// Pre-write go/types verification via in-memory overlay when writing into the target package directory.
 	if sameOutDir && strings.HasSuffix(absOutPath, ".go") {
-		if err := validateGeneratedWithTypes(absDir, absOutPath, formatted, g.customFns, opts.Check); err != nil {
+		if err := validateGeneratedWithTypes(absDir, absOutPath, formatted, buildFlags, g.customFns, opts.Check); err != nil {
 			return "", formatted, err
 		}
 	}
@@ -234,7 +257,7 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	if readErr != nil {
 		return outPath, formatted, fmt.Errorf("homun gen: cannot verify existing file %s before overwrite: %w", outPath, readErr)
 	}
-	if exists && !bytes.HasPrefix(existing, []byte(generatedHeader)) {
+	if exists && !hasGeneratedHeader(existing) {
 		return outPath, formatted, fmt.Errorf("homun gen: refusing to overwrite non-generated file %s", outPath)
 	}
 
@@ -242,6 +265,62 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		return outPath, formatted, err
 	}
 	return outPath, formatted, nil
+}
+
+func hasGeneratedHeader(src []byte) bool {
+	if bytes.HasPrefix(src, []byte(generatedHeader)) {
+		return true
+	}
+	// Also recognize files with a leading //go:build constraint line followed by generatedHeader.
+	rest := src
+	for range 4 {
+		line, after, found := bytes.Cut(rest, []byte("\n"))
+		trimmed := bytes.TrimSpace(line)
+		if bytes.Equal(trimmed, []byte(generatedHeader)) {
+			return true
+		}
+		if len(trimmed) > 0 && !bytes.HasPrefix(trimmed, []byte("//go:build ")) && !bytes.HasPrefix(trimmed, []byte("// +build ")) {
+			return false
+		}
+		if !found {
+			break
+		}
+		rest = after
+	}
+	return false
+}
+
+func parseBuildTags(raw string) (tags []string, expr string, err error) {
+	if raw == "" {
+		return nil, "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", errors.New("homun gen: -tags must not be empty whitespace")
+	}
+	seen := make(map[string]bool)
+	for _, commaSeg := range strings.Split(trimmed, ",") {
+		fields := strings.Fields(commaSeg)
+		if len(fields) == 0 {
+			return nil, "", fmt.Errorf("homun gen: invalid -tags %q (empty tag entry)", raw)
+		}
+		for _, t := range fields {
+			for _, r := range t {
+				if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' {
+					return nil, "", fmt.Errorf("homun gen: invalid build tag %q (allowed characters: Unicode letters, digits, '_', '.')", t)
+				}
+			}
+			if !seen[t] {
+				seen[t] = true
+				tags = append(tags, t)
+			}
+		}
+	}
+	expr = strings.Join(tags, " && ")
+	if _, err := constraint.Parse("//go:build " + expr); err != nil {
+		return nil, "", fmt.Errorf("homun gen: invalid build constraint %q: %w", expr, err)
+	}
+	return tags, expr, nil
 }
 
 func sameDirPath(a, b string) bool {
@@ -290,7 +369,7 @@ func parsePackageClause(src []byte) string {
 
 // validateGeneratedWithTypes type-checks the freshly generated file in memory against
 // the target package (including its *_test.go files) before writing anything to disk.
-func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, customFns map[string]bool, strictCustom bool) error {
+func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, buildFlags []string, customFns map[string]bool, strictCustom bool) error {
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedFiles |
@@ -298,8 +377,9 @@ func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, cus
 			packages.NeedImports |
 			packages.NeedDeps |
 			packages.NeedTypes,
-		Dir:   absDir,
-		Tests: true,
+		Dir:        absDir,
+		BuildFlags: buildFlags,
+		Tests:      true,
 		Overlay: map[string][]byte{
 			absOutPath: formatted,
 		},

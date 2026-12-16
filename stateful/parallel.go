@@ -36,8 +36,11 @@ const (
 //     generation hint), and steps with Pre == false are skipped before worker execution.
 //   - Concurrent actions must be total operations (domain errors/empty results encoded inside
 //     Observation rather than panicking when another worker races ahead).
-//   - Action values are reused across ParallelRetries and must be immutable; Observation.Step
-//     is invoked repeatedly across backtracking branches and must not mutate captured state.
+//   - On each ParallelRetries retry (attempt >= 1), prefix and worker actions are re-drawn
+//     from their recorded per-step choice sub-tapes against the fresh retry's model so
+//     stateful.Bundle[T] handles bind to the current retry's SUT. Within an attempt, Action
+//     values must remain immutable and Observation.Step must not mutate captured state across
+//     linearizer backtracking branches.
 //   - FinalSnapshot (preferred over CheckInvariant for parallel final-state verification) is
 //     invoked ONCE at quiescence before CloseSUT and must return a non-nil pure func(M) error
 //     closure that does not touch the SUT. This allows linearizability search to run outside
@@ -397,7 +400,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			if vpc.maxPrefixSteps > 0 {
 				var prefixAborted bool
 				t.Repeat(0, vpc.maxPrefixSteps, func(s *homun.Source, _ int) bool {
-					ds := drawStep(t, s, cfg.Config, vpc.vc, model)
+					ds := drawStep(t, s, cfg.Config, vpc.vc, model, true)
 					if !ds.preOK {
 						return true
 					}
@@ -431,7 +434,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			workerPlans = make([][]drawnStep[S, M], vpc.workers)
 			for w := range vpc.workers {
 				t.Repeat(0, vpc.maxParallelSteps, func(s *homun.Source, _ int) bool {
-					ds := drawStep(t, s, cfg.Config, vpc.vc, model)
+					ds := drawStep(t, s, cfg.Config, vpc.vc, model, true)
 					if !ds.preOK {
 						return true
 					}
@@ -669,10 +672,10 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				)
 				if cfg.UseSyncTest {
 					runInSyncTestBubble(outerT, &activeState, &res, func() {
-						runParallelReplayAttempt(cfg, vpc.attemptTimeout, prefixPlan, workerPlans, true, &activeState, &res)
+						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, prefixPlan, workerPlans, true, &activeState, &res)
 					})
 				} else {
-					runParallelReplayAttempt(cfg, vpc.attemptTimeout, prefixPlan, workerPlans, false, &activeState, &res)
+					runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, prefixPlan, workerPlans, false, &activeState, &res)
 				}
 				handleAttempt(attempt, &res)
 			}
@@ -687,6 +690,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 
 func runParallelReplayAttempt[S any, M any](
 	cfg ParallelConfig[S, M],
+	vc validatedConfig[S, M],
 	attemptTimeout time.Duration,
 	prefixPlan []drawnStep[S, M],
 	workerPlans [][]drawnStep[S, M],
@@ -750,23 +754,105 @@ func runParallelReplayAttempt[S any, M any](
 	}
 
 	for _, ds := range prefixPlan {
-		var preOK bool
-		if pval, stack, ok := guardRecover(func() { preOK = ds.act.Pre(model) }); ok {
-			res.modelPanic = pval
-			res.modelPanicWhere = ds.actDesc + ".Pre"
-			res.modelPanicStack = stack
+		stepDS, usable, panicked := rebindStep(cfg.Config, vc, ds, model, res)
+		if panicked {
 			return
 		}
-		if !preOK {
+		if !usable {
 			continue
 		}
-		if stop := execPrefixStep(cfg, sut, &model, ds, res); stop {
+		if stop := execPrefixStep(cfg, sut, &model, stepDS, res); stop {
 			return
 		}
 	}
 
 	res.prefixModel = model
-	runWorkersAndCheck(cfg, attemptTimeout, sut, model, workerPlans, inSyncTest, activeState, res)
+
+	// Re-bind every worker step against this retry's post-prefix model so runtime-allocated
+	// handles (e.g. stateful.Bundle[T]) resolve to this retry's live SUT.
+	reboundWorkers := make([][]drawnStep[S, M], len(workerPlans))
+	for w, wp := range workerPlans {
+		for _, ds := range wp {
+			stepDS, usable, panicked := rebindStep(cfg.Config, vc, ds, model, res)
+			if panicked {
+				return
+			}
+			if !usable {
+				continue
+			}
+			reboundWorkers[w] = append(reboundWorkers[w], stepDS)
+		}
+	}
+	runWorkersAndCheck(cfg, attemptTimeout, sut, model, reboundWorkers, inSyncTest, activeState, res)
+}
+
+func rebindStep[S any, M any](
+	cfg Config[S, M],
+	vc validatedConfig[S, M],
+	ds drawnStep[S, M],
+	model M,
+	res *parallelAttempt[M],
+) (rebound drawnStep[S, M], usable bool, modelPanicked bool) {
+	spec := cfg.Actions[ds.specIdx]
+	specName := vc.names[ds.specIdx]
+
+	var actGen homun.Gen[Action[S, M]]
+	if pval, stack, ok := guardRecover(func() { actGen = spec.Gen(model) }); ok {
+		res.modelPanic = pval
+		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Gen", specName)
+		res.modelPanicStack = stack
+		return drawnStep[S, M]{}, false, true
+	}
+
+	var act Action[S, M]
+	var replayOK bool
+	if pval, stack, ok := guardRecover(func() {
+		replayOK = tape.ReplayChoices(ds.genChoices, ds.limits, func(rawSrc any) {
+			hs := rawSrc.(*homun.Source)
+			act = hs.Draw(actGen)
+		})
+	}); ok {
+		res.modelPanic = pval
+		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Draw", specName)
+		res.modelPanicStack = stack
+		return drawnStep[S, M]{}, false, true
+	}
+	if !replayOK {
+		return drawnStep[S, M]{}, false, false
+	}
+	if act == nil {
+		res.modelPanic = fmt.Sprintf("ActionSpec(%s).Gen returned nil Action", specName)
+		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Gen", specName)
+		return drawnStep[S, M]{}, false, true
+	}
+
+	var actDesc string
+	if pval, stack, ok := guardRecover(func() { actDesc = act.String() }); ok {
+		res.modelPanic = pval
+		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).String", specName)
+		res.modelPanicStack = stack
+		return drawnStep[S, M]{}, false, true
+	}
+
+	var preOK bool
+	if pval, stack, ok := guardRecover(func() { preOK = act.Pre(model) }); ok {
+		res.modelPanic = pval
+		res.modelPanicWhere = actDesc + ".Pre"
+		res.modelPanicStack = stack
+		return drawnStep[S, M]{}, false, true
+	}
+	if !preOK {
+		return drawnStep[S, M]{}, false, false
+	}
+	return drawnStep[S, M]{
+		specIdx:    ds.specIdx,
+		specName:   specName,
+		genChoices: ds.genChoices,
+		limits:     ds.limits,
+		act:        act,
+		actDesc:    actDesc,
+		preOK:      true,
+	}, true, false
 }
 
 func execPrefixStep[S any, M any](

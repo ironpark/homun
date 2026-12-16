@@ -209,6 +209,7 @@ type RepositorySuiteBuilder[K comparable, V any, M any] struct {
 	maxSteps       int
 	closeSUT       func(Repository[K, V])
 	checkInvariant func(Repository[K, V], M) error
+	afterStep      func(*homun.T, Repository[K, V], M)
 	cloneK         func(K) K
 	noCloneK       bool
 	cloneV         func(V) V
@@ -267,6 +268,10 @@ func (b *RepositorySuiteBuilder[K, V, M]) CloseSUT(fn func(Repository[K, V])) *R
 }
 func (b *RepositorySuiteBuilder[K, V, M]) CheckInvariant(fn func(Repository[K, V], M) error) *RepositorySuiteBuilder[K, V, M] {
 	b.checkInvariant = fn
+	return b
+}
+func (b *RepositorySuiteBuilder[K, V, M]) AfterStep(fn func(*homun.T, Repository[K, V], M)) *RepositorySuiteBuilder[K, V, M] {
+	b.afterStep = fn
 	return b
 }
 
@@ -359,6 +364,7 @@ func (b *RepositorySuiteBuilder[K, V, M]) Config() stateful.Config[Repository[K,
 		CloseSUT:       b.closeSUT,
 		NewModel:       b.spec.InitModel,
 		CheckInvariant: b.checkInvariant,
+		AfterStep:      b.afterStep,
 		Actions: []stateful.ActionSpec[Repository[K, V], M]{
 			stateful.Spec("Delete", b.weightDelete, func(m M) homun.Gen[RepositoryDeleteAction[K, V, M]] {
 				return b.genDelete(m).Map(func(args RepositoryDeleteArgs[K, V]) RepositoryDeleteAction[K, V, M] {
@@ -468,6 +474,7 @@ type BlobStoreSuiteBuilder[M any] struct {
 	maxSteps       int
 	closeSUT       func(BlobStore)
 	checkInvariant func(BlobStore, M) error
+	afterStep      func(*homun.T, BlobStore, M)
 	genGet         func(M) homun.Gen[BlobStoreGetArgs]
 	preGet         func(M, BlobStoreGetArgs) bool
 	weightGet      int
@@ -505,6 +512,10 @@ func (b *BlobStoreSuiteBuilder[M]) CloseSUT(fn func(BlobStore)) *BlobStoreSuiteB
 }
 func (b *BlobStoreSuiteBuilder[M]) CheckInvariant(fn func(BlobStore, M) error) *BlobStoreSuiteBuilder[M] {
 	b.checkInvariant = fn
+	return b
+}
+func (b *BlobStoreSuiteBuilder[M]) AfterStep(fn func(*homun.T, BlobStore, M)) *BlobStoreSuiteBuilder[M] {
+	b.afterStep = fn
 	return b
 }
 
@@ -559,6 +570,7 @@ func (b *BlobStoreSuiteBuilder[M]) Config() stateful.Config[BlobStore, M] {
 		CloseSUT:       b.closeSUT,
 		NewModel:       b.spec.InitModel,
 		CheckInvariant: b.checkInvariant,
+		AfterStep:      b.afterStep,
 		Actions: []stateful.ActionSpec[BlobStore, M]{
 			stateful.Spec("Get", b.weightGet, func(m M) homun.Gen[BlobStoreGetAction[M]] {
 				return b.genGet(m).Map(func(args BlobStoreGetArgs) BlobStoreGetAction[M] {

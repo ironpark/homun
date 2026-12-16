@@ -119,6 +119,7 @@ type CacheSuiteBuilder[M any] struct {
 	maxSteps       int
 	closeSUT       func(Cache)
 	checkInvariant func(Cache, M) error
+	afterStep      func(*homun.T, Cache, M)
 	genDelete      func(M) homun.Gen[CacheDeleteArgs]
 	preDelete      func(M, CacheDeleteArgs) bool
 	weightDelete   int
@@ -172,6 +173,10 @@ func (b *CacheSuiteBuilder[M]) CheckInvariant(fn func(Cache, M) error) *CacheSui
 	b.checkInvariant = fn
 	return b
 }
+func (b *CacheSuiteBuilder[M]) AfterStep(fn func(*homun.T, Cache, M)) *CacheSuiteBuilder[M] {
+	b.afterStep = fn
+	return b
+}
 
 func (b *CacheSuiteBuilder[M]) WithDeleteArgs(fn func(M) homun.Gen[CacheDeleteArgs]) *CacheSuiteBuilder[M] {
 	b.genDelete = fn
@@ -214,6 +219,7 @@ func (b *CacheSuiteBuilder[M]) Config() stateful.Config[Cache, M] {
 		CloseSUT:       b.closeSUT,
 		NewModel:       b.spec.InitModel,
 		CheckInvariant: b.checkInvariant,
+		AfterStep:      b.afterStep,
 		Actions: []stateful.ActionSpec[Cache, M]{
 			stateful.Spec("Delete", b.weightDelete, func(m M) homun.Gen[CacheDeleteAction[M]] {
 				return b.genDelete(m).Map(func(args CacheDeleteArgs) CacheDeleteAction[M] {

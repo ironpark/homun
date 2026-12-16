@@ -33,6 +33,9 @@ type Source struct {
 	trackRepeats bool
 	repeats      []RepeatMeta
 
+	// Optional shrink hints recorded only in ModeShrink (never hashed into SchemaHash).
+	shrinkHints []ShrinkHint
+
 	// Resource guard for zero-choice loops / collection elements.
 	steps int
 }
@@ -115,6 +118,49 @@ func (s *Source) Repeats() []RepeatMeta { return s.repeats }
 // ChoiceLen returns the number of choices recorded so far.
 func (s *Source) ChoiceLen() int { return len(s.choices) }
 
+// Limits returns the resource limits active on this source.
+func (s *Source) Limits() Limits { return s.limits }
+
+// RawValuesSince returns a fresh copy of raw choice values recorded from index start onward.
+func (s *Source) RawValuesSince(start int) []uint64 {
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(s.choices) {
+		return nil
+	}
+	out := make([]uint64, len(s.choices)-start)
+	for i := start; i < len(s.choices); i++ {
+		out[i-start] = s.choices[i].Value
+	}
+	return out
+}
+
+// AddShrinkHint registers an optional replacement sub-tape for the last lastN choices
+// drawn on s. It is a no-op outside ModeShrink and never affects SchemaHash.
+func (s *Source) AddShrinkHint(lastN int, replacement []uint64) {
+	if s.mode != ModeShrink || lastN <= 0 || lastN > len(s.choices) || len(replacement) == 0 {
+		return
+	}
+	end := len(s.choices)
+	start := end - lastN
+	cand := make([]uint64, len(replacement))
+	copy(cand, replacement)
+	s.shrinkHints = append(s.shrinkHints, ShrinkHint{
+		Start: start,
+		End:   end,
+		Cand:  cand,
+	})
+}
+
+// ShrinkHints returns recorded shrink hints (non-empty only in ModeShrink).
+func (s *Source) ShrinkHints() []ShrinkHint { return s.shrinkHints }
+
+// ConsumedAllReplay reports whether a ModeReplay source consumed every input choice.
+func (s *Source) ConsumedAllReplay() bool {
+	return s.mode == ModeReplay && s.replayPos == len(s.replayVals)
+}
+
 func (s *Source) isLiveDraw() bool {
 	return s.mode == ModeCheck || (s.mode == ModeMutate && s.replayPos >= len(s.replayVals))
 }
@@ -183,6 +229,13 @@ func (s *Source) DrawBiased(max uint64, edgeProb float64) uint64 {
 // without emitting any extra choices. In all other modes, edgeProb and edges are ignored.
 func (s *Source) DrawBiasedEdges(max uint64, edgeProb float64, edges []uint64) uint64 {
 	return s.drawInternal(max, edgeProb, edges, true)
+}
+
+// DrawUniformEdges returns a normalized choice in [0, max].
+// In ModeCheck, with probability edgeProb it selects uniformly from edges (clamped to <= max)
+// and otherwise draws uniformly across [0, max] without log-uniform skew.
+func (s *Source) DrawUniformEdges(max uint64, edgeProb float64, edges []uint64) uint64 {
+	return s.drawInternal(max, edgeProb, edges, false)
 }
 
 func (s *Source) drawInternal(max uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {

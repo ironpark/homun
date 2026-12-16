@@ -1597,3 +1597,208 @@ type StringIntRepo = Repo[string, int]
 	runGo(t, dir, "vet", "./...")
 	runGo(t, dir, "test", "-count=1", ".")
 }
+
+func TestCodegenV04BuildTagsAfterStepAliasNetipAndTagParser(t *testing.T) {
+	// Verifies all v0.4.0 Pillar 3 codegen features end-to-end:
+	//  1. -tags=customtag loads build-tagged files, emits //go:build customtag, passes -check & overwrite guard.
+	//  2. Generated <Iface>SuiteBuilder.AfterStep(...) compiles and runs after every step.
+	//  3. Sibling type alias (-type=ItemAlias,Container) delegates to DefaultItemAliasGens().Gen().
+	//  4. netip.Prefix & netip.AddrPort emit gen.IPPrefix() / gen.AddrPort().
+	//  5. Tag parser fixes: myhomun:"bad" ignored; oneof=a[|b splits into ["a[", "b"].
+	//  6. Invalid -pkg and invalid -tags rejected explicitly.
+	dir := setupTempFixtureModule(t, map[string]string{
+		"tagged.go": `//go:build customtag
+
+package v04fx
+
+import "net/netip"
+
+type Item struct {
+	Code string ` + "`homun:\"oneof=a(|b\" myhomun:\"\\bad\"`" + `
+	CIDR netip.Prefix
+	Ep   netip.AddrPort
+}
+
+type ItemAlias = Item
+type ChainAlias = ItemAlias
+
+type Container struct {
+	Primary ItemAlias
+	Chained ChainAlias
+}
+
+type Counter interface {
+	Inc(n int) int
+}
+
+type memCounter struct{ v int }
+
+func (c *memCounter) Inc(n int) int {
+	c.v += n
+	return c.v
+}
+`,
+		"tagged_test.go": `//go:build customtag
+
+package v04fx
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+type counterSpec struct{}
+
+func (counterSpec) InitSUT() Counter { return &memCounter{} }
+func (counterSpec) InitModel() int   { return 0 }
+func (counterSpec) ModelInc(m *int, args CounterIncArgs, got int) error {
+	*m += args.N
+	if got != *m {
+		return &badCountErr{}
+	}
+	return nil
+}
+
+type badCountErr struct{}
+
+func (*badCountErr) Error() string { return "count mismatch" }
+
+func TestV04CodegenFeatures(t *testing.T) {
+	// 1. Container uses DefaultItemAliasGens().Gen(), netip.Prefix/AddrPort, and oneof=a[|b.
+	homun.Check(t, func(t *homun.T) {
+		c := t.Draw("c", DefaultContainerGens().Gen())
+		if c.Primary.Code != "a(" && c.Primary.Code != "b" {
+			t.Fatalf("unexpected Code %q", c.Primary.Code)
+		}
+		if !c.Primary.CIDR.IsValid() || !c.Primary.Ep.IsValid() {
+			t.Fatalf("invalid netip fields: %+v", c.Primary)
+		}
+	}, homun.WithChecks(40), homun.WithSeed(1), homun.WithNoCache())
+
+	// 2. SuiteBuilder.AfterStep runs after init and every step.
+	afterCalls := 0
+	suite := NewCounterSuite(counterSpec{}).
+		WithIncArgs(func(int) homun.Gen[CounterIncArgs] {
+			return gen.IntRange(1, 5).Map(func(n int) CounterIncArgs { return CounterIncArgs{N: n} })
+		}).
+		AfterStep(func(t *homun.T, _ Counter, m int) {
+			afterCalls++
+			t.Target(float64(m))
+		}).
+		MaxSteps(6)
+
+	stateful.Run(t, suite.Config(), homun.WithChecks(15), homun.WithSeed(2), homun.WithNoCache())
+	if afterCalls == 0 {
+		t.Fatal("expected SuiteBuilder.AfterStep to be invoked")
+	}
+}
+`,
+	})
+
+	// Generate with -tags=customtag
+	outPath, code, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"ItemAlias", "Container"},
+		Stateful: []string{"Counter"},
+		Tags:     "customtag",
+		Out:      "v04_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run with -tags=customtag failed: %v", err)
+	}
+	src := string(code)
+	if !strings.HasPrefix(src, "//go:build customtag\n") {
+		t.Fatalf("expected //go:build customtag header, got:\n%s", src[:min(len(src), 200)])
+	}
+	if strings.Count(src, "DefaultItemAliasGens().Gen()") < 2 {
+		t.Fatalf("expected Container.Primary and Container.Chained to both delegate to DefaultItemAliasGens().Gen():\n%s", src)
+	}
+	if !strings.Contains(src, "gen.IPPrefix()") || !strings.Contains(src, "gen.AddrPort()") {
+		t.Fatalf("expected gen.IPPrefix() and gen.AddrPort() in output:\n%s", src)
+	}
+	if !strings.Contains(src, `gen.OneOf[string]("a(", "b")`) {
+		t.Fatalf("expected oneof=a(|b to emit gen.OneOf[string](\"a(\", \"b\"):\n%s", src)
+	}
+	if !strings.Contains(src, "func (b *CounterSuiteBuilder[M]) AfterStep(") {
+		t.Fatalf("expected CounterSuiteBuilder.AfterStep method:\n%s", src)
+	}
+
+	// Re-run with -check (must succeed with //go:build header) and re-generate (must pass overwrite guard).
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"ItemAlias", "Container"},
+		Stateful: []string{"Counter"},
+		Tags:     "customtag",
+		Out:      outPath,
+		Check:    true,
+	}); err != nil {
+		t.Fatalf("-check with -tags=customtag failed: %v", err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Types:    []string{"ItemAlias", "Container"},
+		Stateful: []string{"Counter"},
+		Tags:     "customtag",
+		Out:      outPath,
+	}); err != nil {
+		t.Fatalf("re-generating file with //go:build header failed overwrite guard: %v", err)
+	}
+
+	// Compile & run tests under -tags=customtag!
+	runGo(t, dir, "vet", "-tags=customtag", "./...")
+	runGo(t, dir, "test", "-tags=customtag", "-count=1", "-race", "-v", ".")
+
+	// Invalid -pkg and invalid -tags must fail explicitly.
+	for _, badPkg := range []string{"123bad", "_", "foo-bar", "func"} {
+		if _, _, err := codegen.Run(codegen.Options{
+			Dir:   dir,
+			Types: []string{"ItemAlias"},
+			Tags:  "customtag",
+			Pkg:   badPkg,
+		}); err == nil {
+			t.Fatalf("expected invalid -pkg=%q to fail", badPkg)
+		}
+	}
+	for _, badTag := range []string{",", "foo,,bar", "   ", "foo;bar", "a||b", "!customtag"} {
+		_, _, err := codegen.Run(codegen.Options{
+			Dir:   dir,
+			Types: []string{"ItemAlias"},
+			Tags:  badTag,
+		})
+		if err == nil || (!strings.Contains(err.Error(), "build tag") && !strings.Contains(err.Error(), "-tags")) {
+			t.Fatalf("expected explicit -tags validation error for %q, got %v", badTag, err)
+		}
+	}
+
+	// Direct tag parser edge cases (Astra S4 + Opus S8):
+	//   - unrelated `myhomun:"\bad"` ignored
+	//   - `json:"ends homun:"` quoted value containing `homun:` ignored
+	//   - `json:"a"homun:"\bad"` without space still diagnosed as malformed
+	//   - `oneof=a[|b` and `regex =a{1,2}` both parse cleanly
+	for _, benign := range []string{`myhomun:"\d+" json:"x"`, `json:"ends homun:"`} {
+		raw, err := codegen.LookupHomunStructTag(benign)
+		if err != nil || raw != "" {
+			t.Fatalf("expected %q to be ignored, got raw=%q err=%v", benign, raw, err)
+		}
+	}
+	if _, err := codegen.LookupHomunStructTag(`json:"a"homun:"\d+"`); err == nil {
+		t.Fatal(`expected malformed json:"a"homun:"\d+" to return an error`)
+	}
+	parsed, err := codegen.ParseFieldTag("oneof=a[|b")
+	if err != nil {
+		t.Fatalf("ParseFieldTag(oneof=a[|b) failed: %v", err)
+	}
+	if !parsed.HasOneOf || len(parsed.OneOf) != 2 || parsed.OneOf[0] != "a[" || parsed.OneOf[1] != "b" {
+		t.Fatalf("unexpected parsed tag: %+v", parsed)
+	}
+	reParsed, err := codegen.ParseFieldTag("regex =a{1,2}")
+	if err != nil {
+		t.Fatalf("ParseFieldTag(regex =a{1,2}) failed: %v", err)
+	}
+	if !reParsed.HasRegex || reParsed.Regex != "a{1,2}" {
+		t.Fatalf("unexpected regex parsed tag: %+v", reParsed)
+	}
+}

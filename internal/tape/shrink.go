@@ -35,12 +35,13 @@ func (s ShrinkStatus) String() string {
 
 // EvalResult is returned by the caller's evaluator for each candidate tape.
 type EvalResult struct {
-	Outcome   Outcome
-	Choices   []Choice
-	Canonical []uint64
-	Spans     []Span
-	Sig       FailureSig
-	Payload   any
+	Outcome     Outcome
+	Choices     []Choice
+	Canonical   []uint64
+	Spans       []Span
+	ShrinkHints []ShrinkHint
+	Sig         FailureSig
+	Payload     any
 }
 
 // ShrinkConfig controls budgets and failure-matching behavior.
@@ -202,6 +203,8 @@ func shrinkWithBudget(
 		return res
 	}
 
+	curHints := slices.Clone(initCheck.ShrinkHints)
+
 	if len(res.Best) == 0 && !mutatedBest {
 		res.Status = ShrinkConverged
 		syncCounts()
@@ -268,6 +271,7 @@ func shrinkWithBudget(
 		res.BestChoices = slices.Clone(out.Choices)
 		res.BestSpans = slices.Clone(out.Spans)
 		res.BestPayload = out.Payload
+		curHints = slices.Clone(out.ShrinkHints)
 		if cfg.AnyFailure {
 			res.BestSig = out.Sig
 		}
@@ -299,6 +303,15 @@ func shrinkWithBudget(
 
 		// Pass 2.5: Recursive SpanNode unwrap (replace outer SpanNode with descendant SpanNode).
 		if runSpanUnwrap(&res, tryCandidate, &budgetHit) {
+			changed = true
+			continue
+		}
+		if budgetHit {
+			break
+		}
+
+		// Pass 2.75: Generator-supplied shrink hints (e.g. FloatRange IEEE-log -> decimal tier snap).
+		if runShrinkHints(&res, curHints, tryCandidate, &budgetHit) {
 			changed = true
 			continue
 		}
@@ -619,6 +632,29 @@ func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bo
 			if tryCand(cand) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func runShrinkHints(res *ShrinkResult, hints []ShrinkHint, tryCand func([]uint64) bool, budgetHit *bool) bool {
+	if len(hints) == 0 {
+		return false
+	}
+	tapeLen := len(res.Best)
+	for _, h := range hints {
+		if *budgetHit {
+			break
+		}
+		if h.Start < 0 || h.End > tapeLen || h.Start >= h.End || len(h.Cand) == 0 {
+			continue
+		}
+		cand := make([]uint64, 0, tapeLen-(h.End-h.Start)+len(h.Cand))
+		cand = append(cand, res.Best[:h.Start]...)
+		cand = append(cand, h.Cand...)
+		cand = append(cand, res.Best[h.End:]...)
+		if tryCand(cand) {
+			return true
 		}
 	}
 	return false

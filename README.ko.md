@@ -28,7 +28,7 @@
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`은 Go 표준 라이브러리만 사용합니다. 코드 생성 CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`가 애플리케이션 `go.mod`에 유입되지 않습니다.
 - **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
 - **통합 Choice-Tape 엔진 & Targeted PBT**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, 그리고 순수 무작위 탐색으로 도달하기 어려운 극단 입력을 찾아내는 Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)까지 모두 구동합니다. Shortlex 축소(델타 디버깅 `ddmin` + `SpanNode` 재귀 서브트리 unwrap + 인접 쌍 삭제 + 깔끔한 십진 실수 축소 + 이진 값 축소 + 동일 값 동시 축소)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 상태 기반 테스트 전체에 일관되게 동작합니다.
-- **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
+- **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `stateful.Bundle[T]` 동적 리소스 풀 및 재시도 핸들 재바인딩, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
 - **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
 
 ---
@@ -212,6 +212,7 @@ homun.Check(t, func(t *homun.T) {
 | `-out=<file>` | 출력 파일 경로 (기본값: `<첫번째타입>_homun_test.go`) |
 | `-pkg=<name>` | 출력 패키지 이름 (기본값: 소스 패키지 이름, `_test` 외부 테스트 패키지 지원) |
 | `-dir=<dir>` | 대상 패키지 디렉터리 (기본값: `.`) |
+| `-tags=<tags>` | 패키지 로드·타입 검사에 전달하고 생성 파일에 `//go:build` 헤더로 출력할 빌드 태그 |
 | `-check` | CI 드리프트 검사 (기존 생성 파일과 다르면 종료 코드 1 반환) |
 
 #### 지원 `homun` 구조체 태그
@@ -225,9 +226,12 @@ homun.Check(t, func(t *homun.T) {
 | `oneof=A\|B\|C` | `string`, 정수 (및 이름 있는 타입) | `gen.OneOf` 기반 이산 후보 집합 |
 | `custom=<fn>` | 모든 필드 | 로컬 무인자 함수 `fn() homun.Gen[FieldType]` 호출 |
 
-#### 코퍼스 CLI (`homun corpus`)
+#### 리플레이 & 코퍼스 CLI (`homun replay`, `homun corpus`)
 
 ```bash
+homun replay <token-or-file>                                  # 리플레이 토큰/파일 메타데이터 및 선택 값 조회
+homun replay -snippet=TestSortRegression <token-or-file>      # 복사해 바로 쓸 수 있는 homun.Replay 회귀 테스트 생성
+homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경에서 go test 엄격 리플레이 실행
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
@@ -239,10 +243,10 @@ homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRU
 
 - **기본형**: `Bool`, `Byte`, `Rune`, `ASCII`, `AlphaNumRune`
 - **정수**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `UintRange`
-- **실수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
-- **문자열·바이트**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringRegex`, `Bytes`
+- **실수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (십진 그리드 + 선형 + IEEE-754 지수 정렬 subnormal/광역 티어)
+- **문자열·바이트**: `String`, `StringN`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`
 - **컬렉션·조합자**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `MapOf`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `URL`, `JSONValue` (`encoding/json/v2`)
+- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
 
 ---
 

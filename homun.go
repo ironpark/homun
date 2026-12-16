@@ -383,13 +383,14 @@ type runPayload struct {
 }
 
 type runOutcome struct {
-	outcome   tape.Outcome
-	sig       tape.FailureSig
-	choices   []tape.Choice
-	canonical []uint64
-	spans     []tape.Span
-	repeats   []tape.RepeatMeta
-	payload   runPayload
+	outcome     tape.Outcome
+	sig         tape.FailureSig
+	choices     []tape.Choice
+	canonical   []uint64
+	spans       []tape.Span
+	repeats     []tape.RepeatMeta
+	shrinkHints []tape.ShrinkHint
+	payload     runPayload
 }
 
 // runSingle executes prop once on the caller's goroutine with sentinel panic isolation.
@@ -426,6 +427,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		res.canonical = src.RawValues()
 		res.spans = src.Spans()
 		res.repeats = src.Repeats()
+		res.shrinkHints = src.ShrinkHints()
 		res.payload.drawn = drawn
 		res.payload.logs = logs
 		res.payload.labels = labels
@@ -600,12 +602,13 @@ func shrinkFailure(
 			bestSoFarReplay = tape.EncodeReplay(propID, r.choices, r.spans)
 		}
 		return tape.EvalResult{
-			Outcome:   r.outcome,
-			Choices:   r.choices,
-			Canonical: r.canonical,
-			Spans:     r.spans,
-			Sig:       r.sig,
-			Payload:   r.payload,
+			Outcome:     r.outcome,
+			Choices:     r.choices,
+			Canonical:   r.canonical,
+			Spans:       r.spans,
+			ShrinkHints: r.shrinkHints,
+			Sig:         r.sig,
+			Payload:     r.payload,
 		}
 	})
 }
