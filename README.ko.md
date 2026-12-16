@@ -330,7 +330,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — 기본 PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` 의존 생성, 축소 시연, `homun.Fuzz` 연동
 - [`examples/stateful/`](examples/stateful/) — 순차 `stateful.Run`, 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL 테스트, lost-update 동시성 버그 탐지, [`recipes_test.go`](examples/stateful/recipes_test.go)(협력적 yield gap, 액션별 장애 주입, `FinalSnapshot` 크래시 복구)
-- [`examples/e2e/`](examples/e2e/) — 실전 엔드-투-엔드 대표 예제: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go)(CRC32 프레임 WAL + 원자적 배치 + 체크포인트 컴팩션 + 장애 주입 + `t.TargetNamed` + 크래시 복구) 및 [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]`, `UseSyncTest` 15분 가상 TTL·백그라운드 ticker 리퍼, `IndeterminateResult`/`ObserveIndeterminate` 504 타임아웃, `t.Target`을 결합한 HTTP 세션·지갑 게이트웨이)
+- [`examples/e2e/`](examples/e2e/) — 실전 엔드-투-엔드 대표 예제: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go)(CRC32 프레임 WAL + 원자적 배치 + 체크포인트 컴팩션 + 장애 주입 + `t.TargetNamed` + 크래시 복구), [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]`, `UseSyncTest` 15분 가상 TTL·백그라운드 ticker 리퍼, `IndeterminateResult`/`ObserveIndeterminate` 504 타임아웃, `t.Target`을 결합한 HTTP 세션·지갑 게이트웨이), [`dst_leader_lease_kv_e2e_test.go`](examples/e2e/dst_leader_lease_kv_e2e_test.go)(`homun/sim` + `homun.SyncTest` 기반 3노드 리더 리스 복제 KV 결정론적 시뮬레이션)
 - [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 도메인 구조체 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`)
 
 ---
@@ -342,6 +342,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 ├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # 코어 PBT/Diff/SyncTest 러너, Gen[T], *homun.T, 코퍼스/캐시
 ├── gen/                                # 무리플렉션 표준 생성기
 ├── stateful/                           # 순차 & 병렬 선형화 러너, Call/Step Rules, Bundle[T]
+├── sim/                                # Go 1.27 testing/synctest 결정론적 네트워크·장애 시뮬레이션 (DST)
 ├── internal/
 │   ├── tape/                           # Choice-Tape 코덱, 2단계 shortlex 축소기 & Targeted PBT 변이기
 │   ├── linearize/                      # 백트래킹 선형화 검사기 + ASCII/HTML 타임라인
@@ -351,7 +352,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 ├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # 격리 서브모듈: rapid 대비 축소 품질 벤치마크
 ├── examples/                           # 실행 가능한 예제 (basic, stateful, e2e, codegen)
-└── docs/                               # 튜토리얼 및 주제별 설계 문서 (DESIGN, GENERATORS, STATEFUL, CODEGEN)
+└── docs/                               # 튜토리얼 및 주제별 설계 문서 (DESIGN, GENERATORS, STATEFUL, DST, CODEGEN)
 ```
 
-단계별 실전 가이드는 [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md)를, 주제별 아키텍처 명세는 [`docs/DESIGN.md`](docs/DESIGN.md)([생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md))를 참고하세요.
+단계별 실전 가이드는 [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md)를, 주제별 아키텍처 명세는 [`docs/DESIGN.md`](docs/DESIGN.md)([생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [결정론적 시뮬레이션(DST)](docs/DST.md), [CLI & 코드 생성](docs/CODEGEN.md))를 참고하세요.

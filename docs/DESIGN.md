@@ -9,6 +9,7 @@ This document describes the core architecture, invariants, and execution model o
 | **[DESIGN.md](DESIGN.md)** (this document) | Core principles, Go 1.27 API rules, module layout, Choice-Tape engine, two-stage shortlex shrinker, corpus/cache & `HOMUN_*` contracts |
 | **[GENERATORS.md](GENERATORS.md)** | Standard generators (`homun/gen`), float/integer/recursive/regex/edge distributions, and Targeted PBT (`t.Target`, `ModeMutate`, `Cover`) |
 | **[STATEFUL.md](STATEFUL.md)** | Sequential model-based testing (`stateful.Run`), Call/Step rules (`Rule`/`StaticRule`/`BundleRule`), dynamic resource pools (`stateful.Bundle[T]`), concurrent linearizability (`stateful.RunParallel`, `testing/synctest`, `internal/linearize`), and concurrency/fault/crash-recovery recipes |
+| **[DST.md](DST.md)** | Deterministic Simulation Testing (`homun/sim`) on Go 1.27 `testing/synctest` bubbles: pull-driven `Network[M]`, quiescent sealing, `Endpoint[M]`, link-addressed `sim.Actions`, and virtual-time fault contracts |
 | **[CODEGEN.md](CODEGEN.md)** | Static codegen CLI (`homun gen`), replay diagnostics (`homun replay`), corpus maintenance (`homun corpus`), and `homun version` |
 | **[TUTORIAL.md](TUTORIAL.md)** ([한국어](TUTORIAL.ko.md)) | Step-by-step hands-on guide |
 

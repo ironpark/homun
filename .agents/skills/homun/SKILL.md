@@ -26,6 +26,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Guard against vacuous passes | `t.Classify(name, cond)` + `t.Cover(name, minPct, cond)` + `HOMUN_STATS=1` | [references/generators.md](references/generators.md) |
 | Virtual-time property (TTL, timers, deadlines) | `homun.SyncTest(t, func(t *homun.T) { ... })` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Sequential / concurrent stateful & linearizability | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | [references/stateful-parallel.md](references/stateful-parallel.md) |
+| Deterministic network/fault simulation (DST) | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.Actions` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Dynamic runtime handles (sessions, IDs, FDs) | `stateful.Bundle[T]` + `stateful.BundleRule` (or `homun gen -bundle`) | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Ambiguous RPC timeouts in parallel tests | Implement `stateful.IndeterminateResult` (`IsIndeterminate() bool`) or `ObserveIndeterminate` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Zero-leak struct & interface test generation | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |

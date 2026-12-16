@@ -1,0 +1,84 @@
+# homun — Deterministic Simulation Testing (`sim`)
+
+`github.com/ironpark/homun/sim` provides zero-dependency deterministic simulation testing (DST) primitives built directly on Go 1.27's `testing/synctest` virtual-time bubbles and `homun`'s Choice-Tape engine.
+
+By running `stateful.Property(cfg)` inside `homun.SyncTest`, distributed protocols using real Go `time.NewTimer` / `time.NewTicker` / `time.Now()` simulate minutes of heartbeats, leases, elections, partitions, delays, message drops/duplications, and crash/restarts in milliseconds — while automatically shrinking counterexamples to minimal fault sequences and emitting strict `v1:` replay tokens.
+
+---
+
+## 1. Core Model: Pull-Driven Virtual Network & Quiescent Sealing
+
+### Why Quiescent Sealing Matters
+Inside Go 1.27 `testing/synctest`, when multiple timers or tickers wake at the exact same virtual timestamp, the Go runtime intentionally randomizes their wake order (`runtime/time.go`). If a simulated network assigns global message IDs or trace order at `Send()` time, two runs of the exact same Choice-Tape produce different schedules, causing flaky shrinking (`ShrinkFlaky`) and failed replays.
+
+`sim.Network[M]` solves this with **quiescent sealing**:
+1. `Send(from, to, payload)` / `Endpoint.Send(to, payload)` (safe to call concurrently from node goroutines or synchronously from `Deliver`) clones `payload` (when `Config.Clone != nil`), assigns a per-link monotonic `LinkSeq` keyed by `(From, To)`, and places the message in an unsealed buffer.
+2. When the single driver goroutine calls `Settle()` (or `Advance`, `Deliver`, `DeliverDue`, `Crash`, `Restart`), `Network` waits for bubble quiescence (`synctest.Wait()` / `synctest.Sleep(d)`), then canonically sorts all newly buffered sends by `(SentAt, fromIdx, toIdx, LinkSeq)` before assigning monotonic global `Envelope.ID`s, enforcing `MaxPending`, and appending `SEND` trace events.
+3. Pending envelopes are ordered canonically by `(ReadyAt, SentAt, fromIdx, toIdx, LinkSeq, Copy)`. `DeliverDue(limit)` settles the bubble after **every individual delivery** so handlers never race across concurrent inbox deliveries.
+
+---
+
+## 2. API Overview (`github.com/ironpark/homun/sim`)
+
+### `sim.New[M]` & `sim.Config[M]`
+
+```go
+net := sim.New(sim.Config[MyMsg]{
+    Nodes:     []sim.NodeID{"n0", "n1", "n2"},
+    Deliver:   func(env sim.Envelope[MyMsg]) { /* dispatch to node inbox */ },
+    Clone:     cloneMyMsg, // required when MyMsg contains slices/maps/pointers
+    OnCrash:   func(id sim.NodeID) { /* stop & join node goroutines */ },
+    OnRestart: func(id sim.NodeID) { /* boot node from durable state */ },
+})
+```
+
+- `sim.New` **must** be called inside `homun.SyncTest` or `testing/synctest.Test` (panics clearly if called outside a bubble).
+- **Single-driver contract**: Driver methods (`Settle`, `Advance`, `Deliver`, `DeliverDue`, `Drop`, `Duplicate`, `Cut`, `Heal`, `Partition`, `Isolate`, `HealAll`, `SetDelay`, `ClearDelays`, `Crash`, `Restart`) must run sequentially on the bubble root goroutine (guarded by an atomic check that panics on concurrent or re-entrant driver calls). Node goroutines and `Deliver` callbacks may call `Send` or `Endpoint.Send`.
+- **Do not use `sim.Network` with `stateful.RunParallel`**: `RunParallel` drives multiple concurrent worker goroutines; use sequential `stateful.Property(cfg)` wrapped in `homun.SyncTest`.
+
+### Node Incarnation Safety (`Endpoint[M]`)
+
+Call `ep := net.Endpoint(id)` when booting or restarting a node. `Crash(id)` increments the node's incarnation counter, immediately invalidating older `Endpoint` handles so stale goroutines cannot emit ghost messages after `Restart(id)`.
+
+### Fault Semantics
+
+| Method | Semantics |
+| --- | --- |
+| `Advance(d)` | Advances bubble virtual clock via `synctest.Sleep(d)` and seals newly emitted messages. |
+| `Deliver(id)` | Delivers sealed envelope `id` if `ReadyAt <= time.Now()`, recipient alive, and link uncut; settles afterwards. |
+| `DeliverDue(limit)` | Delivers up to `limit` (`> 0`) due envelopes in canonical order, settling after each; returns `(delivered, more)`. |
+| `Drop(id)` / `Duplicate(id)` | Drops or clones pending envelope `id` (duplicate keeps `(SentAt, ReadyAt, From, To, LinkSeq)` and increments `Copy`). |
+| `Cut(from, to)` / `Heal(from, to)` | Asymmetric one-way link cut. Sends during cut drop immediately (`DROP_CUT`); pre-cut in-flight envelopes remain queued and resume after `Heal`. |
+| `Partition(a, b)` / `Isolate(id)` / `HealAll()` | Symmetric cuts; `HealAll` clears cuts while preserving delays (`ClearDelays` resets delays). |
+| `SetDelay(from, to, d)` | Applies propagation delay `d` to future sends on `from -> to`. |
+| `Crash(id)` / `Restart(id)` | Marks `id` crashed, invalidates old `Endpoint(id)`, drops pending envelopes `To == id` (keeping already-sent `From == id` in flight), runs `OnCrash` / `OnRestart`, and settles. |
+| `Stats()` / `Trace()` / `FormatTrace()` | Activity counters (for `t.Cover`/`t.Target`) and bounded, address-free chronological trace of sealed events (call `Settle()` first to flush newly sent messages). |
+
+### `sim.Actions[S, Model, Msg]`
+
+`sim.Actions(getNet, sim.DefaultFaultConfig(nodes, tickStep))` generates shrink-friendly `stateful.ActionSpec[S, Model]` rules in shortlex-optimal order (harmless progress actions `sim:DeliverDue` and quantized `sim:Advance` first; link-addressed `sim:DeliverLink`/`DropLink`/`DuplicateLink`, topology/delay faults, and `sim:CrashNode`/`RestartNode` after).
+
+Link-addressed `(linkIdx, k)` selection keeps Choice-Tape indices stable when earlier steps are deleted during shrinking, dramatically improving minimal counterexample convergence compared to global queue modulo indexing.
+
+---
+
+## 3. Determinism & `testing/synctest` Contracts
+
+To achieve deterministic shrinking and strict `homun.Replay` under `-race` (when every node follows these rules):
+
+1. **One event-loop goroutine per node**: Avoid concurrent senders from the same node on the same link; avoid shared mutable memory between nodes.
+2. **Stagger intra-node timers**: Give timers on the same node coprime or staggered intervals so a single node's `select` does not face same-instant timer ties.
+3. **Protect node state with short mutexes**: `synctest.Wait()` does not create a happens-before edge for ticker/timer wakeups against unlocked driver reads under `-race`. Protect state read by `CheckInvariant` with a short `sync.Mutex` (never held across channel waits or `time.Sleep`).
+4. **No mutex-across-channel blocking or `time.After(0)` spin loops**: Locking a `sync.Mutex` is not durably blocking in `testing/synctest`; a goroutine holding a mutex across a channel wait while another waits on that mutex will stall until `go test -timeout`.
+5. **Join goroutines in `OnCrash` and `CloseSUT`**: Every node goroutine must exit before `OnCrash` returns and before `CloseSUT` returns so `synctest.Test` sees a quiescent bubble.
+6. **Model async client workloads via `Submit` + history invariants**: In sequential `stateful.Run`, `ObserveIndeterminate` discards the entire iteration. Instead, submit client operations as actions (`ClientWrite`, `ClientLeaseRead`), let `sim.Actions` drive delivery/time/faults, and verify cluster-wide safety invariants inside `CheckInvariant`.
+7. **Settle at boundaries**: Call `net.Settle()` at the end of `NewSUT` and after any client action `Invoke` that enqueues messages or signals node goroutines.
+
+---
+
+## 4. Runnable Flagship Example
+
+See [`examples/e2e/dst_leader_lease_kv_e2e_test.go`](../examples/e2e/dst_leader_lease_kv_e2e_test.go) for a complete 3-node Leader-Lease Replicated KV simulation that:
+- Runs heartbeats, staggered election timeouts, asymmetric partitions, link delays, and crash/restarts inside `homun.SyncTest(t, stateful.Property(cfg))` with `t.TargetNamed` and `HOMUN_STATS=1`.
+- Verifies the fixed cluster (lease anchored to heartbeat `SentAt`, follower durable lease promise, and Raft §5.4.1/§5.4.2 log/commit safety) passes directed regression schedules and randomized DST under `-race`.
+- Automatically discovers, shrinks (`status=converged` to a minimal fault sequence), prints a full `sim.FormatTrace()`, and strictly replays (`homun.Replay`) a split-brain dual-lease bug caused by extending leases on heartbeat ACK receipt time.

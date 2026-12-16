@@ -14,7 +14,7 @@ make bench-shrinking  # Re-run jlink + Hypothesis shrinking benchmarks vs rapid 
 
 For targeted test runs:
 ```bash
-go test -count=1 -race . ./gen/... ./stateful/... ./internal/... ./examples/...
+go test -count=1 -race . ./gen/... ./stateful/... ./sim/... ./internal/... ./examples/...
 (cd cmd/homun && go test -count=1 -race ./...)
 (cd internal/difftest && go test -count=1 -race ./...)
 (cd bench/shrinking && go test -count=1 -race ./...)
@@ -22,7 +22,7 @@ go test -count=1 -race . ./gen/... ./stateful/... ./internal/... ./examples/...
 
 ## 2. Module Graph & Hard Dependency Boundary
 
-- **Root module (`github.com/ironpark/homun`)**: MUST remain **100% Go 1.27 standard library only**. Never add third-party `require` entries to root `go.mod` or import nested modules from root packages (`homun`, `gen`, `stateful`, `internal/tape`, `internal/linearize`, `internal/regexgen`, `internal/valfmt`, `examples/*`).
+- **Root module (`github.com/ironpark/homun`)**: MUST remain **100% Go 1.27 standard library only**. Never add third-party `require` entries to root `go.mod` or import nested modules from root packages (`homun`, `gen`, `stateful`, `sim`, `internal/tape`, `internal/linearize`, `internal/regexgen`, `internal/valfmt`, `examples/*`).
 - **Isolated nested modules** (each has its own `go.mod`):
   - `cmd/homun/` — `homun` CLI (`gen`, `replay`, `corpus`, `version`; uses `golang.org/x/tools`).
   - `internal/difftest/` — differential oracle tests against Porcupine.

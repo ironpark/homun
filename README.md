@@ -330,7 +330,7 @@ All examples live under `examples/` and are verified continuously with `go test 
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — Core PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` dependent generation, shrinking demo, and `homun.Fuzz`.
 - [`examples/stateful/`](examples/stateful/) — Sequential `stateful.Run`, concurrent `stateful.RunParallel`, `UseSyncTest` virtual-time TTL testing, lost-update race detection, and [`recipes_test.go`](examples/stateful/recipes_test.go) (cooperative yield gaps, per-action fault injection, and `FinalSnapshot` crash recovery).
-- [`examples/e2e/`](examples/e2e/) — End-to-end showcases: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go) (CRC32-framed WAL + atomic batching + checkpoint compaction + fault injection + `t.TargetNamed` + crash recovery) and [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go) (HTTP session & wallet gateway combining `Bundle[T]`, `UseSyncTest` virtual-time 15m TTLs & ticker reaper, `IndeterminateResult`/`ObserveIndeterminate` 504 timeouts, and `t.Target`).
+- [`examples/e2e/`](examples/e2e/) — End-to-end showcases: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go) (CRC32-framed WAL + atomic batching + checkpoint compaction + fault injection + `t.TargetNamed` + crash recovery), [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go) (HTTP session & wallet gateway combining `Bundle[T]`, `UseSyncTest` virtual-time 15m TTLs & ticker reaper, `IndeterminateResult`/`ObserveIndeterminate` 504 timeouts, and `t.Target`), and [`dst_leader_lease_kv_e2e_test.go`](examples/e2e/dst_leader_lease_kv_e2e_test.go) (3-node Leader-Lease Replicated KV deterministic simulation with `homun/sim` + `homun.SyncTest`).
 - [`examples/codegen/`](examples/codegen/) — Production zero-leak structs & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` using `ArgsGens` & `-bundle`).
 
 ---
@@ -342,6 +342,7 @@ All examples live under `examples/` and are verified continuously with `go test 
 ├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # Core PBT/Diff/SyncTest runner, Gen[T], *homun.T, corpus/cache
 ├── gen/                                # Zero-reflection standard generators
 ├── stateful/                           # Sequential & parallel linearizability runner, Call/Step Rules, Bundle[T]
+├── sim/                                # Go 1.27 testing/synctest deterministic network & fault simulation (DST)
 ├── internal/
 │   ├── tape/                           # Choice-Tape codec, two-stage shortlex shrinker & Targeted PBT mutator
 │   ├── linearize/                      # Backtracking linearizability checker + ASCII/HTML timelines
@@ -351,7 +352,7 @@ All examples live under `examples/` and are verified continuously with `go test 
 ├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # Isolated nested module: shrinking quality benchmarks vs rapid
 ├── examples/                           # Runnable examples (basic, stateful, e2e, codegen)
-└── docs/                               # Tutorials & modular design specs (DESIGN, GENERATORS, STATEFUL, CODEGEN)
+└── docs/                               # Tutorials & modular design specs (DESIGN, GENERATORS, STATEFUL, DST, CODEGEN)
 ```
 
-See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step hands-on tutorial and [`docs/DESIGN.md`](docs/DESIGN.md) for the modular architecture documentation ([Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md)).
+See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step hands-on tutorial and [`docs/DESIGN.md`](docs/DESIGN.md) for the modular architecture documentation ([Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [Deterministic Simulation Testing](docs/DST.md), [CLI & Codegen](docs/CODEGEN.md)).

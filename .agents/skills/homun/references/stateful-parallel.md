@@ -116,3 +116,31 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
   ```
 - **Fault injection shrinking**: Define fault enums with `0 = FaultNone` (`FaultNone`, `FaultTornTail`, `FaultENOSPC`) so Choice-Tape shortlex shrinking strips unneeded faults automatically.
 - **Visual debugging**: Run with `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/tmp/out`) to save a self-contained HTML swimlane timeline for the final shrunk parallel failure, and `HOMUN_STATS=1` to inspect automatic `action:<name>` execution coverage.
+
+## 5. Deterministic Network & Fault Simulation (`github.com/ironpark/homun/sim`)
+
+For distributed protocols with virtual-time heartbeats, leases, elections, partitions, delays, message drops/duplication, and crash/restart, combine `homun.SyncTest` + sequential `stateful.Property` + `sim.Network[Msg]` + `sim.Actions`:
+
+```go
+cfg := stateful.Config[*Cluster, struct{}]{
+	MaxSteps: 80,
+	NewSUT:   func() *Cluster { c := newCluster(); c.net.Settle(); return c },
+	CloseSUT: func(c *Cluster) { c.close() }, // stop & join all node goroutines
+	NewModel: func() struct{} { return struct{}{} },
+	CheckInvariant: func(c *Cluster, _ struct{}) error {
+		return c.checkSafety() // format c.net.FormatTrace() on failure
+	},
+	Actions: append(
+		sim.Actions[*Cluster, struct{}, Msg](func(c *Cluster) *sim.Network[Msg] { return c.net }, sim.DefaultFaultConfig(nodes, 100*time.Millisecond)),
+		clientRules...,
+	),
+}
+homun.Check(t, func(t *homun.T) {
+	homun.SyncTest(t, stateful.Property(cfg))
+})
+```
+
+### Critical `sim` Contracts
+- **Bubble-only & single-driver**: `sim.New` panics outside `homun.SyncTest`/`testing/synctest.Test`. Driver methods (`Settle`, `Advance`, `Deliver`, `DeliverDue`, `Drop`, `Duplicate`, `Cut`, `Heal`, `Partition`, `Isolate`, `HealAll`, `SetDelay`, `ClearDelays`, `Crash`, `Restart`) run sequentially on the bubble root goroutine — never combine `sim.Network` with `stateful.RunParallel`.
+- **Quiescent sealing & incarnation endpoints**: Use `ep := net.Endpoint(id)` inside each node incarnation so `Crash(id)` immediately invalidates stale goroutines. `Settle()` canonically sorts concurrent same-timestamp timer sends by `(SentAt, From, To, LinkSeq)` for deterministic shrinking and `homun.Replay`.
+- **`-race` safety**: Protect node state read by `CheckInvariant` with a short `sync.Mutex` (never held across channel waits or sleeps); stagger intra-node timers; join all node goroutines in `OnCrash` and `CloseSUT`; model async client RPCs via submit actions + history invariants (not `ObserveIndeterminate`).
