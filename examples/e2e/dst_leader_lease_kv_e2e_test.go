@@ -1162,6 +1162,12 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 			if !dstDeliverKind(c, "n0", "n2", msgAppendEntries) || !dstDeliverKind(c, "n2", "n0", msgAppendResp) {
 				ht.Fatalf("expected idx=2 replication on n0<->n2")
 			}
+			// Propose an uncommitted idx=3 on n0 (drop its AE) so n0.lastLogIndex()=3 > n0.commitIndex=2;
+			// subsequent rejected AppendResp messages must NOT advance n0.commitIndex or n0.matchIndex["n2"].
+			if res := c.submitWrite("n0", 33); res != "proposed(idx=3,val=33)" {
+				ht.Fatalf("expected idx=3, got %q", res)
+			}
+			dstDropKind(c, "n0", "n2", msgAppendEntries)
 
 			// Case A: PrevLogIndex=3 exceeds n2's lastLogIndex=2 (gap rejection).
 			c.net.Send("n0", "n2", dstMsg{
@@ -1223,9 +1229,14 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 
 			c.nodes["n0"].mu.Lock()
 			gotCommit := c.nodes["n0"].commitIndex
+			gotMatch := c.nodes["n0"].matchIndex["n2"]
 			c.nodes["n0"].mu.Unlock()
-			if gotCommit != 2 {
-				ht.Fatalf("expected n0.commitIndex to remain 2 after rejected AppendEntries, got %d", gotCommit)
+			c.nodes["n2"].mu.Lock()
+			n2LogLen := c.nodes["n2"].lastLogIndexLocked()
+			c.nodes["n2"].mu.Unlock()
+			if gotCommit != 2 || gotMatch != 2 || n2LogLen != 2 {
+				ht.Fatalf("expected n0.commitIndex=2, matchIndex[n2]=2, n2.lastLogIndex=2 after rejections; got commit=%d match=%d n2Len=%d",
+					gotCommit, gotMatch, n2LogLen)
 			}
 			if err := c.checkSafety(); err != nil {
 				ht.Fatalf("unexpected safety error: %v", err)

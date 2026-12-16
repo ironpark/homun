@@ -452,10 +452,71 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int) {
 		return cmp.Compare(a.cValStr, b.cValStr)
 	})
 
-	for _, e := range entries {
+	for i := 0; i < len(entries); {
 		if st.limitReached() {
 			return
 		}
+		// Detect a contiguous tie-group where distinct keys format identically AND their
+		// truncated value strings also tie (e.g. *int pointer keys pointing to [96]int arrays
+		// sharing the same first 64 elements). Compute bounded sub-diffs for the group and
+		// sort them deterministically before emitting into st's global line budget.
+		j := i + 1
+		if entries[i].inRef && entries[i].inCand {
+			for j < len(entries) &&
+				entries[j].inRef && entries[j].inCand &&
+				entries[j].keyStr == entries[i].keyStr &&
+				entries[j].keyTypeStr == entries[i].keyTypeStr &&
+				entries[j].rValStr == entries[i].rValStr &&
+				entries[j].cValStr == entries[i].cValStr {
+				j++
+			}
+		}
+		if j-i > 1 {
+			kp := joinMapKey(path, entries[i].keyStr)
+			type subResult struct {
+				lines     []string
+				joined    string
+				truncated bool
+			}
+			results := make([]subResult, 0, j-i)
+			for k := i; k < j; k++ {
+				sub := &diffState{active: st.active}
+				sub.diff(kp, entries[k].rVal, entries[k].cVal, depth+1)
+				if len(sub.lines) > 0 || sub.truncated {
+					results = append(results, subResult{
+						lines:     sub.lines,
+						joined:    strings.Join(sub.lines, "\n"),
+						truncated: sub.truncated,
+					})
+				}
+			}
+			slices.SortFunc(results, func(a, b subResult) int {
+				if d := cmp.Compare(a.joined, b.joined); d != 0 {
+					return d
+				}
+				if a.truncated != b.truncated {
+					if a.truncated {
+						return 1
+					}
+					return -1
+				}
+				return 0
+			})
+			for _, res := range results {
+				for _, ln := range res.lines {
+					if st.limitReached() {
+						return
+					}
+					st.addLine(ln)
+				}
+				if res.truncated {
+					st.truncated = true
+				}
+			}
+			i = j
+			continue
+		}
+		e := entries[i]
 		kp := joinMapKey(path, e.keyStr)
 		switch {
 		case e.inRef && !e.inCand:
@@ -465,6 +526,7 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int) {
 		default:
 			st.diff(kp, e.rVal, e.cVal, depth+1)
 		}
+		i++
 	}
 }
 

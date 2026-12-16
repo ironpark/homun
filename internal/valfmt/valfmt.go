@@ -348,14 +348,28 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 	for _, ke := range keys {
 		keyCounts[ke.keyStr]++
 	}
+	// Use a dedicated bounded scratch state (sharing st.active for cycle safety) for tie-break
+	// sorting so wide colliding maps do not exhaust the main output budget before emitting entries.
+	var tieSt *fmtState
+	tieExhausted := false
 	for i := range keys {
 		if keyCounts[keys[i].keyStr] > 1 {
-			if st.budgetExceeded() {
-				extra = true
+			if tieSt == nil {
+				tieSt = &fmtState{active: st.active}
+			}
+			if tieSt.budgetExceeded() {
+				tieExhausted = true
 				break
 			}
-			keys[i].valStr = st.format(rv.MapIndex(keys[i].keyVal), depth+1)
+			keys[i].valStr = tieSt.format(rv.MapIndex(keys[i].keyVal), depth+1)
 			keys[i].hasVal = true
+		}
+	}
+	if tieExhausted {
+		// Drop partial tie-break strings so sort order never depends on MapRange order.
+		for i := range keys {
+			keys[i].valStr = ""
+			keys[i].hasVal = false
 		}
 	}
 	slices.SortFunc(keys, func(a, b mapKeyEntry) int {
@@ -385,7 +399,8 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 		b.WriteByte(':')
 		st.bytes++
 		if keys[i].hasVal {
-			b.WriteString(keys[i].valStr)
+			st.nodes++
+			b.WriteString(st.charge(keys[i].valStr))
 		} else {
 			b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1))
 		}

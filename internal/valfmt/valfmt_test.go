@@ -279,6 +279,42 @@ func TestFormatCyclicContainersNoStackOverflow(t *testing.T) {
 	if d := valfmt.Diff(cm, cm2); strings.Contains(d, "0x") {
 		t.Fatalf("Diff on colliding cyclic maps leaked heap address: %q", d)
 	}
+
+	// Wide colliding cyclic map (64 keys) must still emit actual <cycle> entries rather than
+	// exhausting the main output budget during tie-breaking and collapsing to T{...}.
+	wideColl := map[*int]any{}
+	for range 64 {
+		k := new(int)
+		*k = 1
+		wideColl[k] = wideColl
+	}
+	gotWideColl := valfmt.Format(wideColl)
+	if !strings.Contains(gotWideColl, "<cycle>") || strings.Contains(gotWideColl, "0x") {
+		t.Fatalf("expected wide colliding cyclic map to emit <cycle> entries, got %q", gotWideColl)
+	}
+
+	// Colliding pointer keys whose truncated value strings ALSO tie ([96]int sharing [0..63])
+	// must still produce 100% deterministic Diff output across repeated runs.
+	k1, k2 := new(int), new(int)
+	*k1, *k2 = 1, 1
+	var zero96, arrA, arrB [96]int
+	for i := 64; i < 80; i++ {
+		arrA[i] = 1
+	}
+	for i := 80; i < 96; i++ {
+		arrB[i] = 1
+	}
+	ref96 := map[*int][96]int{k1: zero96, k2: zero96}
+	cand96 := map[*int][96]int{k1: arrA, k2: arrB}
+	firstDiff := valfmt.Diff(ref96, cand96)
+	if !strings.Contains(firstDiff, "[64]: 0 != 1") {
+		t.Fatalf("expected deterministic [64] diff first, got:\n%s", firstDiff)
+	}
+	for range 100 {
+		if got := valfmt.Diff(ref96, cand96); got != firstDiff {
+			t.Fatalf("nondeterministic Diff on colliding truncated-value map:\n--- first ---\n%s\n--- got ---\n%s", firstDiff, got)
+		}
+	}
 }
 
 func TestFormatNestedErrorsPointersAndPanics(t *testing.T) {
