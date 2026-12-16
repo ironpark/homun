@@ -54,7 +54,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 ### Codegen, Replay & Corpus
 9. **Production zero-leak**: Never import `homun` in production `.go` files. Annotate structs with `homun:"..."` tags and emit generated code strictly into `*_homun_test.go`.
-10. **`-bundle` vs `With<Method>Args`**: Methods bound via `-bundle=Pool:Method.param` reject `With<Method>Args` in `Validate()`. To mix live handles and synthetic IDs (`Bundle.GenOr`), omit that method from `-bundle` and override a single field via `Default<Iface><Method>ArgsGens()` inside `With<Method>Args`.
+10. **`-bundle` vs `With<Method>Args` / `With<Method>UnboundArgs`**: Methods bound via `-bundle=Pool:Method.param` reject `With<Method>Args` in `Validate()`. To customize unbound parameters while keeping `-bundle` strict, use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })`. To mix live handles and synthetic IDs (`Bundle.GenOr`), omit that method from `-bundle` and override a single field via `Default<Iface><Method>ArgsGens()` inside `With<Method>Args`.
 11. **Replay & corpus hygiene**: Never manually edit `.replay` tokens. Use `HOMUN_REPLAY='<token>' go test -run '^TestName$'` or `homun replay -run`. Assign `homun.WithPropID("stable_id")` whenever a test calls `homun.Check` multiple times or shares a corpus with `homun.Fuzz`.
 
 ## 3. References (Load Only What You Need)

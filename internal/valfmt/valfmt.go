@@ -55,10 +55,44 @@ func Format(v any) string {
 	if v == nil {
 		return "<nil>"
 	}
+	return formatValue(reflect.ValueOf(v))
+}
+
+func formatValue(rv reflect.Value) string {
+	if !rv.IsValid() {
+		return "<nil>"
+	}
 	st := &fmtState{
 		active: make(map[visitKey]bool),
 	}
-	return st.format(reflect.ValueOf(v), 0)
+	return st.format(rv, 0)
+}
+
+func truncateUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	// Trim at a valid UTF-8 boundary when possible.
+	n := limit
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if n == 0 {
+		n = limit
+	}
+	return s[:n] + "..."
+}
+
+func truncateUserString(s string) string {
+	return truncateUTF8(s, maxOutputBytes/2)
+}
+
+func quoteCapped(s string) string {
+	q := strconv.Quote(truncateUserString(s))
+	if len(q) <= maxOutputBytes/2 {
+		return q
+	}
+	return truncateUTF8(q, maxOutputBytes/2)
 }
 
 func safeCallString(fn func() string) (out string, panicked bool) {
@@ -70,7 +104,7 @@ func safeCallString(fn func() string) (out string, panicked bool) {
 			out = fmt.Sprintf("<panic: %T>", r)
 		}
 	}()
-	return fn(), false
+	return truncateUserString(fn()), false
 }
 
 func (st *fmtState) format(rv reflect.Value, depth int) string {
@@ -126,7 +160,7 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 			if panicked {
 				return st.charge(fmt.Sprintf("error(%s)", msg))
 			}
-			return st.charge(fmt.Sprintf("error(%q)", msg))
+			return st.charge(fmt.Sprintf("error(%s)", quoteCapped(msg)))
 		}
 		if kind == reflect.Pointer {
 			if s, ok := v.(fmt.Stringer); ok {
@@ -196,11 +230,7 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		return st.charge(strconv.FormatComplex(rv.Complex(), 'g', -1, 128))
 
 	case reflect.String:
-		s := rv.String()
-		if len(s) > maxOutputBytes/2 {
-			return st.charge(strconv.Quote(s[:maxOutputBytes/2]) + "...")
-		}
-		return st.charge(strconv.Quote(s))
+		return st.charge(quoteCapped(rv.String()))
 
 	case reflect.Slice:
 		if rv.IsNil() {
@@ -287,18 +317,21 @@ func (st *fmtState) formatSequence(rv reflect.Value, depth int) string {
 
 type mapKeyEntry struct {
 	keyStr string
+	valStr string
 	keyVal reflect.Value
 }
 
 func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 	const maxSortScan = maxCollectionElems * 2
 	total := rv.Len()
-	scanLimit := min(total, maxSortScan)
-	keys := make([]mapKeyEntry, 0, scanLimit)
+	if total > maxSortScan {
+		return st.charge(fmt.Sprintf("%s{len=%d, ...}", rv.Type().String(), total))
+	}
+	keys := make([]mapKeyEntry, 0, total)
 	iter := rv.MapRange()
-	extra := total > scanLimit
+	extra := false
 	for iter.Next() {
-		if len(keys) >= scanLimit || st.budgetExceeded() {
+		if st.budgetExceeded() {
 			extra = true
 			break
 		}
@@ -308,8 +341,22 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 			keyVal: k,
 		})
 	}
+	// When multiple distinct keys format to the same keyStr (e.g. *int pointers with equal
+	// dereferenced values), include formatted value strings as a deterministic tie-breaker.
+	keyCounts := make(map[string]int, len(keys))
+	for _, ke := range keys {
+		keyCounts[ke.keyStr]++
+	}
+	for i := range keys {
+		if keyCounts[keys[i].keyStr] > 1 {
+			keys[i].valStr = formatValue(rv.MapIndex(keys[i].keyVal))
+		}
+	}
 	slices.SortFunc(keys, func(a, b mapKeyEntry) int {
-		return cmp.Compare(a.keyStr, b.keyStr)
+		if d := cmp.Compare(a.keyStr, b.keyStr); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.valStr, b.valStr)
 	})
 
 	var b strings.Builder

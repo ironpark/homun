@@ -141,7 +141,7 @@ func (b Bundle[T]) GenOr(pickProb float64, fallback homun.Gen[T]) homun.Gen[T]
 
 ## 5. Concurrent Linearizability (`stateful.RunParallel`)
 
-`ParallelConfig[S, M]` embeds `Config[S, M]` and adds `CloneModel`, `EqualModel` (optional, enables DFS state memoization), `Workers`, `MaxPrefixSteps`, `MaxParallelSteps`, `ParallelRetries`, `ShrinkRetries`, `AttemptTimeout`, `AbortSUT`, `FinalSnapshot`, `MaxUnknownRatio`, `MaxLinearizeNodes`, `MaxLinearizeTime`, and `UseSyncTest`.
+`ParallelConfig[S, M]` embeds `Config[S, M]` and adds `CloneModel`, `EqualModel` (optional, enables DFS state memoization), `Workers`, `MaxPrefixSteps`, `MaxParallelSteps`, `ParallelRetries`, `ShrinkRetries`, `AttemptTimeout`, `AbortSUT`, `FinalSnapshot`, `MaxUnknownRatio`, `MaxLinearizeNodes`, `LinearizeTimeout`, and `UseSyncTest`.
 
 ### 5.1 Execution & Retry Rebinding
 
@@ -161,14 +161,15 @@ func (b Bundle[T]) GenOr(pickProb float64, fallback homun.Gen[T]) homun.Gen[T]
 ### 5.2 Incomplete / Indeterminate Operations & Backtracking Checker (`internal/linearize`)
 
 - **`stateful.ObserveIndeterminate(desc, step)`**: Models operations whose effect on the SUT is ambiguous (e.g., RPC timeout, client disconnect) — the linearizer searches both "applied at some point after `CallSeq`" and "never applied" branches.
-- **Bitset DFS + memoization**: Uses a compact `uint64` bitset for up to 64 operations (falling back to general slice bitsets above 64), caches failed `(doneMask, state)` pairs when `EqualModel` is provided, and bounds search via `MaxLinearizeNodes` and `MaxLinearizeTime` (returning `Unknown` instead of hanging).
+- **Bitset DFS + WGL pruning + memoization**: Uses a `sorted`-indexed single-word `uint64` bitmask (`math/bits.TrailingZeros64`) for up to 64 operations (falling back to multi-word bitsets above 64), applies O(1) WGL earliest-return real-time bound pruning, caches failed `(doneMask, state)` pairs with zero-allocation inline FNV-1a hashing when `EqualModel` is provided, and bounds search via `MaxLinearizeNodes` and `LinearizeTimeout` (returning `Unknown` instead of hanging).
+- **Failure localization (`BestPrefix` & `Blocked`)**: On `NonLinearizable` verdicts, `internal/linearize` records the valid linearization prefix maximizing completed operations first (breaking ties by total length including incomplete operations) (`BestPrefix`) and the eligible next completed operations that failed `Step` (`Blocked`), annotating `[ok #k]` / `[BLOCKED]` directly in both ASCII timelines (`FormatTimelineWithResult`) and HTML timelines (`HOMUN_HTML_TIMELINE=1`).
 - **Porcupine differential oracle**: `internal/difftest` verifies `internal/linearize` against Porcupine across 500 randomized histories (including incomplete/subset-OR operations) with 0 disagreements.
 
 ### 5.3 Deadlock Watchdog, `AbortSUT`, `FinalSnapshot` & `testing/synctest`
 
 - **Deadlock watchdog (`AttemptTimeout`)**: Cancels step barriers and sets a mutex-guarded `cancelled` flag before each worker registers `inFlight` so zero new `Invoke` calls start after timeout. When `AbortSUT` is provided, `AbortSUT` and worker join share a unified grace window; if workers or `AbortSUT` fail to exit in time, `CloseSUT` is skipped to avoid blocking on a leaked lock or racing with a live worker.
 - **Quiescent `FinalSnapshot`**: Captures SUT state once all workers finish (inside the bubble when `UseSyncTest` is enabled) and validates it against every candidate linearization's final model state inside `linearize.Check` without touching the live SUT during DFS backtracking.
-- **Virtual-time testing (`UseSyncTest: true`)**: Executes each attempt inside Go 1.27 `testing/synctest.Test` (deterministic virtual clock for TTLs/timers; `linearize.Check` runs outside the bubble so wall-clock `MaxLinearizeTime` works normally).
+- **Virtual-time testing (`UseSyncTest: true`)**: Executes each attempt inside Go 1.27 `testing/synctest.Test` (deterministic virtual clock for TTLs/timers; `linearize.Check` runs outside the bubble so wall-clock `LinearizeTimeout` works normally).
 - **HTML timeline export (`HOMUN_HTML_TIMELINE=1|<dir>`)**: Writes a self-contained, XSS-escaped swimlane HTML timeline once for the final shrunk parallel failure.
 
 ---

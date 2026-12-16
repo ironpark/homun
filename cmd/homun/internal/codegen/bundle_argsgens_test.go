@@ -1432,3 +1432,184 @@ func TestParamNamedGenCompilesAndRuns(t *testing.T) {
 		runGo(t, dir, "test", "-count=1", "./...")
 	})
 }
+
+func TestBundleWithUnboundArgsCustomization(t *testing.T) {
+	dir := setupTempFixtureModule(t, map[string]string{
+		"svc.go": `package svcfx
+
+import (
+	"fmt"
+	"sync"
+)
+
+type Cache[V any] interface {
+	Create(val V) string
+	Get(id string) (V, bool)
+	Update(id string, tag string, val V) error
+}
+
+type memCache[V any] struct {
+	mu   sync.Mutex
+	next int
+	data map[string]V
+}
+
+func newMemCache[V any]() *memCache[V] { return &memCache[V]{data: make(map[string]V)} }
+
+func (c *memCache[V]) Create(val V) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.next++
+	id := fmt.Sprintf("id-%d", c.next)
+	c.data[id] = val
+	return id
+}
+
+func (c *memCache[V]) Get(id string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.data[id]
+	return v, ok
+}
+
+func (c *memCache[V]) Update(id string, tag string, val V) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.data[id]; !ok {
+		return fmt.Errorf("missing %s", id)
+	}
+	c.data[id] = val
+	return nil
+}
+`,
+		"svc_test.go": `package svcfx
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+type cacheModel struct {
+	IDs     stateful.Bundle[string]
+	Data    map[string]int
+	SawTag  map[string]int
+}
+
+type cacheSpec struct{}
+
+func (cacheSpec) InitSUT() Cache[int] { return newMemCache[int]() }
+func (cacheSpec) InitModel() cacheModel {
+	return cacheModel{Data: make(map[string]int), SawTag: make(map[string]int)}
+}
+func (cacheSpec) BundleIDs(m cacheModel) stateful.Bundle[string] { return m.IDs }
+
+func (cacheSpec) ModelCreate(m *cacheModel, args CacheCreateArgs[int], got string) error {
+	m.IDs.Add(got)
+	m.Data[got] = args.Val
+	return nil
+}
+
+func (cacheSpec) ModelGet(m *cacheModel, args CacheGetArgs[int], got int, ok bool) error {
+	want, wantOK := m.Data[args.Id]
+	if ok != wantOK || (wantOK && got != want) {
+		return fmt.Errorf("Get(%q) = (%d, %v), want (%d, %v)", args.Id, got, ok, want, wantOK)
+	}
+	return nil
+}
+
+func (cacheSpec) ModelUpdate(m *cacheModel, args CacheUpdateArgs[int], gotErr error) error {
+	if gotErr != nil {
+		return fmt.Errorf("unexpected Update error: %w", gotErr)
+	}
+	if !strings.HasPrefix(args.Id, "id-") {
+		return fmt.Errorf("bound Id escaped bundle: %q", args.Id)
+	}
+	if args.Tag != "custom-tag" {
+		return fmt.Errorf("expected customized unbound Tag=custom-tag, got %q", args.Tag)
+	}
+	if args.Val < 100 || args.Val > 110 {
+		return fmt.Errorf("expected customized unbound Val in [100,110], got %d", args.Val)
+	}
+	m.Data[args.Id] = args.Val
+	return nil
+}
+
+func TestWithUnboundArgsKeepsBundleStrict(t *testing.T) {
+	suite := NewCacheSuite(cacheSpec{}, gen.IntRange(1, 5)).
+		MaxSteps(20).
+		WeightCreate(2).
+		WeightUpdate(3).
+		WithUpdateUnboundArgs(func(m cacheModel, gens *CacheUpdateArgsGens[int]) {
+			gens.Tag = gen.Const("custom-tag")
+			gens.Val = gen.IntRange(100, 110)
+		})
+	if err := suite.Validate(); err != nil {
+		t.Fatalf("Validate() failed: %v", err)
+	}
+	stateful.Run(t, suite.Config(), homun.WithChecks(30), homun.WithSeed(5), homun.WithNoCache())
+
+	// WithUpdateArgs still fails Validate() and mentions WithUpdateUnboundArgs.
+	bad := NewCacheSuite(cacheSpec{}, gen.IntRange(1, 5)).
+		WithUpdateArgs(func(cacheModel) homun.Gen[CacheUpdateArgs[int]] {
+			return DefaultCacheUpdateArgsGens(gen.IntRange(1, 5)).Gen()
+		})
+	err := bad.Validate()
+	if err == nil || !strings.Contains(err.Error(), "WithUpdateUnboundArgs") {
+		t.Fatalf("expected Validate error mentioning WithUpdateUnboundArgs, got %v", err)
+	}
+}
+`,
+	})
+
+	_, src, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Stateful: []string{"Cache"},
+		Bundles:  []string{"IDs:Get.id,Update.id"},
+		Out:      "svc_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
+	}
+	code := string(src)
+	if !strings.Contains(code, "WithUpdateUnboundArgs(fn func(M, *CacheUpdateArgsGens[V]))") {
+		t.Fatalf("expected WithUpdateUnboundArgs on CacheSuiteBuilder:\n%s", code)
+	}
+	if strings.Contains(code, "WithGetUnboundArgs") {
+		t.Fatalf("Get has no unbound params and must not emit WithGetUnboundArgs")
+	}
+
+	runGo(t, dir, "test", "-count=1", "-race", "./...")
+
+	// Regression: Touch(id, ttl) + TouchUnbound(x) must NOT collide on WithTouchUnboundArgs.
+	colDir := setupTempFixtureModule(t, map[string]string{
+		"col.go": `package colfx
+
+type Store interface {
+	Create() string
+	Touch(id string, ttl int) error
+	TouchUnbound(x int) error
+}
+`,
+	})
+	_, colSrc, err := codegen.Run(codegen.Options{
+		Dir:      colDir,
+		Stateful: []string{"Store"},
+		Bundles:  []string{"Sessions:Touch.id"},
+		Out:      "col_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("Touch + TouchUnbound collision regression failed: %v\n%s", err, string(colSrc))
+	}
+	colCode := string(colSrc)
+	if !strings.Contains(colCode, "WithTouchUnboundArgs(fn func(M) homun.Gen[StoreTouchUnboundArgs])") {
+		t.Fatalf("expected TouchUnbound to keep WithTouchUnboundArgs:\n%s", colCode)
+	}
+	if !strings.Contains(colCode, "WithTouchUnboundArgs2(fn func(M, *StoreTouchArgsGens))") {
+		t.Fatalf("expected Touch's unbound hook to escape to WithTouchUnboundArgs2:\n%s", colCode)
+	}
+}

@@ -1,6 +1,11 @@
 package homun
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun/internal/valfmt"
+)
 
 // DiffSpec configures differential testing between a Reference oracle and a Candidate
 // implementation under test.
@@ -68,21 +73,26 @@ func DiffProperty[In any, Out any](spec DiffSpec[In, Out]) func(t *T) {
 		switch {
 		case refErr != nil && candErr == nil:
 			t.FailureID("diff:ref_err_only")
-			t.Fatalf("differential mismatch: reference returned error, candidate succeeded\n  reference error: %v\n  candidate value: %s",
-				refErr, formatDrawnValue(candOut))
+			t.Fatalf("differential mismatch: reference returned error, candidate succeeded\n  reference error: %s\n  candidate value: %s",
+				formatDiffError(refErr), formatDrawnValue(candOut))
 		case refErr == nil && candErr != nil:
 			t.FailureID("diff:cand_err_only")
-			t.Fatalf("differential mismatch: reference succeeded, candidate returned error\n  reference value: %s\n  candidate error: %v",
-				formatDrawnValue(refOut), candErr)
+			t.Fatalf("differential mismatch: reference succeeded, candidate returned error\n  reference value: %s\n  candidate error: %s",
+				formatDrawnValue(refOut), formatDiffError(candErr))
 		case refErr != nil && candErr != nil:
 			if spec.EqualErr != nil && !spec.EqualErr(refErr, candErr) {
 				t.FailureID("diff:err_mismatch")
-				t.Fatalf("differential error mismatch\n  reference error: %v\n  candidate error: %v",
-					refErr, candErr)
+				t.Fatalf("differential error mismatch\n  reference error: %s\n  candidate error: %s",
+					formatDiffError(refErr), formatDiffError(candErr))
 			}
 		default:
 			if !spec.Equal(refOut, candOut) {
 				t.FailureID("diff:value_mismatch")
+				if structural := valfmt.Diff(refOut, candOut); structural != "" {
+					indented := "    " + strings.ReplaceAll(structural, "\n", "\n    ")
+					t.Fatalf("differential value mismatch\n  diff:\n%s\n  reference: %s\n  candidate: %s",
+						indented, formatDrawnValue(refOut), formatDrawnValue(candOut))
+				}
 				t.Fatalf("differential value mismatch\n  reference: %s\n  candidate: %s",
 					formatDrawnValue(refOut), formatDrawnValue(candOut))
 			}
@@ -94,4 +104,18 @@ func DiffProperty[In any, Out any](spec DiffSpec[In, Out]) func(t *T) {
 func CheckDiff[In any, Out any](t *testing.T, spec DiffSpec[In, Out], opts ...Option) {
 	t.Helper()
 	Check(t, DiffProperty(spec), opts...)
+}
+
+func formatDiffError(err error) (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = formatDrawnValue(err)
+		}
+	}()
+	const maxErrBytes = 4096
+	s := err.Error()
+	if len(s) <= maxErrBytes {
+		return s
+	}
+	return valfmt.Format(err)
 }

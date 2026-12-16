@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -478,13 +479,18 @@ func TestRuntimeStaleCorpusPruneAndWithPropID(t *testing.T) {
 	// Compute the exact propSubdir name for "stable_prop" by re-using filepath.Base(propSubdir).
 	symLinkPath := filepath.Join(symCorpusBase, filepath.Base(propSubdir))
 	if err := os.Symlink(extDir, symLinkPath); err != nil {
-		t.Fatalf("symlink setup failed: %v", err)
-	}
-	if out, err := runSub("fixed_changed_schema", symCorpusBase, "HOMUN_CORPUS_PRUNE=1"); err != nil {
-		t.Fatalf("symlinked propSubdir run failed: %v\n%s", err, out)
-	}
-	if _, err := os.Stat(extFile); err != nil {
-		t.Fatalf("Astra M1 regression: symlinked propSubdir deleted external file %s!", extFile)
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink escape subcheck on windows: %v", err)
+		} else {
+			t.Fatalf("symlink setup failed: %v", err)
+		}
+	} else {
+		if out, err := runSub("fixed_changed_schema", symCorpusBase, "HOMUN_CORPUS_PRUNE=1"); err != nil {
+			t.Fatalf("symlinked propSubdir run failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(extFile); err != nil {
+			t.Fatalf("Astra M1 regression: symlinked propSubdir deleted external file %s!", extFile)
+		}
 	}
 
 	// 8. Regression for Astra M6: homun.Run & homun.Replay both honor WithPropID("stable_prop") without WithIgnorePropHash!

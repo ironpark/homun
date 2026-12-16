@@ -10,11 +10,16 @@ import (
 	"time"
 )
 
-// checkSiblingCycles detects direct and mutual recursion cycles across requested sibling structs
+// checkSiblingCycles detects mutual recursion cycles across requested sibling structs
 // (e.g., `type A struct{ B *B }; type B struct{ A *A }`), stopping at `homun:"-"` and `homun:"custom=..."`.
+// Direct self-recursion (`u -> u`) is allowed here and validated/emitted via gen.Recursive in emitStruct.
 func (g *generator) checkSiblingCycles(typeNames []string) error {
 	// Build adjacency list: sibling struct -> sibling structs referenced by non-ignored, non-custom fields.
+	// Also map each requested type name to its canonical underlying type key so alias pairs
+	// (`type NodeAlias = Node` with `-type=Node,NodeAlias`) are treated as self-edges rather
+	// than mutual cycles.
 	adj := make(map[string][]string, len(typeNames))
+	canonicalKey := make(map[string]types.Type, len(typeNames))
 	for _, tname := range typeNames {
 		obj := g.srcPkg.Scope().Lookup(tname)
 		if obj == nil {
@@ -24,7 +29,13 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 		if !ok {
 			continue
 		}
-		st, ok := types.Unalias(tn.Type()).Underlying().(*types.Struct)
+		unaliased := types.Unalias(tn.Type())
+		if named, ok := unaliased.(*types.Named); ok {
+			canonicalKey[tname] = named.Origin()
+		} else {
+			canonicalKey[tname] = unaliased
+		}
+		st, ok := unaliased.Underlying().(*types.Struct)
 		if !ok {
 			continue
 		}
@@ -55,6 +66,9 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 		color[u] = 1
 		path = append(path, u)
 		for _, v := range adj[u] {
+			if v == u || (canonicalKey[u] != nil && canonicalKey[u] == canonicalKey[v]) {
+				continue // Direct self-recursion (including alias to self) is validated and generated via gen.Recursive in emitStruct.
+			}
 			if color[v] == 1 {
 				return fmt.Errorf("homun gen: recursive struct cycle detected (%s -> %s); break the cycle with `homun:\"custom=<fn>\"` or `homun:\"-\"`",
 					strings.Join(path, " -> "), v)
@@ -204,9 +218,10 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	}
 
 	type fieldIR struct {
-		name     string
-		typeExpr string
-		genExpr  string
+		name      string
+		typeExpr  string
+		genExpr   string
+		recursive bool
 	}
 
 	rootVisitKey := unaliased
@@ -214,7 +229,28 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		rootVisitKey = named.Origin()
 	}
 
+	pkgReserved := make(map[string]bool, len(tpSet)+len(g.imports.byAlias)+16)
+	pkgReserved[recvName] = true
+	pkgReserved[srcName] = true
+	pkgReserved[typeName] = true
+	pkgReserved[gensName] = true
+	pkgReserved[g.srcPkg.Name()] = true
+	for tp := range tpSet {
+		pkgReserved[tp] = true
+	}
+	for _, name := range g.srcPkg.Scope().Names() {
+		pkgReserved[name] = true
+	}
+	for alias := range g.imports.byAlias {
+		pkgReserved[alias] = true
+	}
+
+	subName := uniqueIdent("_sub", pkgReserved)
+
 	fields := make([]fieldIR, 0, st.NumFields())
+	usedFieldNames := make(map[string]bool, st.NumFields()+1)
+	usedFieldNames["Gen"] = true
+	hasRecursiveField := false
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Name() == "_" {
@@ -242,21 +278,48 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
 
-		genExpr, err := g.genExprForType(f.Type(), ft, map[types.Type]bool{rootVisitKey: true}, true)
+		selfCtx := &selfRecCtx{
+			rootType:   unaliased,
+			rootNamed:  named,
+			rootOrigin: rootVisitKey,
+			subVar:     subName,
+		}
+		genExpr, err := g.genExprForTypeRec(f.Type(), ft, map[types.Type]bool{rootVisitKey: true}, true, selfCtx)
 		if err != nil {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
+		usedFieldNames[f.Name()] = true
+		if selfCtx.usedSelf {
+			hasRecursiveField = true
+		}
 		fields = append(fields, fieldIR{
-			name:     f.Name(),
-			typeExpr: g.typeString(f.Type()),
-			genExpr:  genExpr,
+			name:      f.Name(),
+			typeExpr:  g.typeString(f.Type()),
+			genExpr:   genExpr,
+			recursive: selfCtx.usedSelf,
 		})
+	}
+
+	depthField := ""
+	if hasRecursiveField {
+		if !usedFieldNames["MaxDepth"] {
+			depthField = "MaxDepth"
+		} else {
+			depthField = uniqueIdent("RecursiveMaxDepth", usedFieldNames)
+		}
 	}
 
 	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, typeName)
 	fmt.Fprintf(b, "type %s%s struct {\n", gensName, tpDecl)
 	for _, f := range fields {
-		fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
+		if f.recursive {
+			fmt.Fprintf(b, "\t%s func(%s.Gen[%s]) %s.Gen[%s]\n", f.name, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
+		} else {
+			fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
+		}
+	}
+	if hasRecursiveField {
+		fmt.Fprintf(b, "\t%s int\n", depthField)
 	}
 	fmt.Fprintf(b, "}\n\n")
 
@@ -264,23 +327,138 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	fmt.Fprintf(b, "func Default%s%s(%s) %s%s {\n", gensName, tpDecl, strings.Join(genParamDecls, ", "), gensName, tpArgs)
 	fmt.Fprintf(b, "\treturn %s%s{\n", gensName, tpArgs)
 	for _, f := range fields {
-		fmt.Fprintf(b, "\t\t%s: %s,\n", f.name, f.genExpr)
+		if f.recursive {
+			fmt.Fprintf(b, "\t\t%s: func(%s %s.Gen[%s]) %s.Gen[%s] {\n", f.name, subName, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
+			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
+			fmt.Fprintf(b, "\t\t},\n")
+		} else {
+			fmt.Fprintf(b, "\t\t%s: %s,\n", f.name, f.genExpr)
+		}
+	}
+	if hasRecursiveField {
+		fmt.Fprintf(b, "\t\t%s: 4,\n", depthField)
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
 
 	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, typeExpr)
 	fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", recvName, gensName, tpArgs, g.homunAlias, typeExpr)
-	fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
-	fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
-	for _, f := range fields {
-		fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+	if !hasRecursiveField {
+		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
+		for _, f := range fields {
+			fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+		}
+		fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
+	} else {
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+		usedLocals := make(map[string]bool, len(pkgReserved)+len(g.imports.byAlias)+4)
+		for k := range pkgReserved {
+			usedLocals[k] = true
+		}
+		for alias := range g.imports.byAlias {
+			usedLocals[alias] = true
+		}
+		usedLocals[subName] = true
+		for _, f := range fields {
+			if f.recursive {
+				fmt.Fprintf(b, "\tif %s.%s == nil {\n\t\tpanic(\"homun: %s.%s must not be nil\")\n\t}\n", recvName, f.name, gensName, f.name)
+			}
+		}
+		baseVar := uniqueIdent("_base", usedLocals)
+		fmt.Fprintf(b, "\t%s := %s.Custom(func(%s *%s.Source) %s {\n", baseVar, g.homunAlias, srcName, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
+		for _, f := range fields {
+			if f.recursive {
+				continue
+			}
+			fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+		}
+		fmt.Fprintf(b, "\t\t}\n\t})\n")
+		fmt.Fprintf(b, "\treturn %s.Recursive(%s.%s, %s, func(%s %s.Gen[%s]) %s.Gen[%s] {\n",
+			genAlias, recvName, depthField, baseVar, subName, g.homunAlias, typeExpr, g.homunAlias, typeExpr)
+		recVars := make(map[string]string)
+		for _, f := range fields {
+			if f.recursive {
+				v := uniqueIdent("_rec"+f.name, usedLocals)
+				recVars[f.name] = v
+				fmt.Fprintf(b, "\t\t%s := %s.%s(%s)\n", v, recvName, f.name, subName)
+			}
+		}
+		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
+		for _, f := range fields {
+			if f.recursive {
+				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s),\n", f.name, srcName, recVars[f.name])
+			} else {
+				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+			}
+		}
+		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t})\n}\n\n")
 	}
-	fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
 
 	return nil
 }
 
+type selfRecCtx struct {
+	rootType    types.Type
+	rootNamed   *types.Named
+	rootOrigin  types.Type
+	subVar      string
+	guarded     bool
+	blockReason string
+	usedSelf    bool
+}
+
+func (c *selfRecCtx) child(guarded bool, blockReason string) *selfRecCtx {
+	if c == nil {
+		return nil
+	}
+	br := c.blockReason
+	if br == "" {
+		br = blockReason
+	}
+	return &selfRecCtx{
+		rootType:    c.rootType,
+		rootNamed:   c.rootNamed,
+		rootOrigin:  c.rootOrigin,
+		subVar:      c.subVar,
+		guarded:     guarded,
+		blockReason: br,
+	}
+}
+
+func (c *selfRecCtx) matchesUniformSelf(unaliased types.Type) bool {
+	if c.rootType != nil && types.Identical(unaliased, c.rootType) {
+		return true
+	}
+	if c.rootNamed == nil {
+		return types.Identical(unaliased, c.rootOrigin)
+	}
+	elemNamed, ok := unaliased.(*types.Named)
+	if !ok || elemNamed.Origin() != c.rootNamed.Origin() {
+		return false
+	}
+	rootTPs := c.rootNamed.TypeParams()
+	if rootTPs == nil || rootTPs.Len() == 0 {
+		return elemNamed.TypeArgs() == nil || elemNamed.TypeArgs().Len() == 0
+	}
+	elemTAs := elemNamed.TypeArgs()
+	if elemTAs == nil || elemTAs.Len() != rootTPs.Len() {
+		return false
+	}
+	for i := range rootTPs.Len() {
+		if !types.Identical(elemTAs.At(i), rootTPs.At(i)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types.Type]bool, isStructField bool) (string, error) {
+	return g.genExprForTypeRec(t, ft, visiting, isStructField, nil)
+}
+
+func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, error) {
 	if ft.Custom != "" {
 		g.customFns[ft.Custom] = true
 		return ft.Custom + "()", nil
@@ -302,6 +480,22 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		visitKey = named.Origin()
 	}
 	if visiting[visitKey] {
+		if selfRec != nil && visitKey == selfRec.rootOrigin {
+			if selfRec.blockReason != "" {
+				return "", fmt.Errorf("recursive type %s: %s; use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t), selfRec.blockReason)
+			}
+			if !selfRec.guarded {
+				return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
+			}
+			if !selfRec.matchesUniformSelf(unaliased) {
+				return "", fmt.Errorf("non-uniform recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
+			}
+			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on recursive struct field %s", g.typeString(t))
+			}
+			selfRec.usedSelf = true
+			return selfRec.subVar, nil
+		}
 		return "", fmt.Errorf("recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
 	}
 
@@ -322,9 +516,16 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				var typeArgStrs, genArgStrs []string
 				for ta := range targs.Types() {
 					typeArgStrs = append(typeArgStrs, g.typeString(ta))
-					ge, err := g.genExprForType(ta, FieldTag{}, visiting, isStructField)
+					var childSelf *selfRecCtx
+					if selfRec != nil && selfRec.guarded {
+						childSelf = selfRec.child(true, "")
+					}
+					ge, err := g.genExprForTypeRec(ta, FieldTag{}, visiting, isStructField, childSelf)
 					if err != nil {
 						return "", err
+					}
+					if childSelf != nil && childSelf.usedSelf {
+						selfRec.usedSelf = true
 					}
 					genArgStrs = append(genArgStrs, ge)
 				}
@@ -443,9 +644,16 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				var typeArgStrs, genArgStrs []string
 				for ta := range targs.Types() {
 					typeArgStrs = append(typeArgStrs, g.typeString(ta))
-					ge, err := g.genExprForType(ta, FieldTag{}, visiting, isStructField)
+					var childSelf *selfRecCtx
+					if selfRec != nil && selfRec.guarded {
+						childSelf = selfRec.child(true, "")
+					}
+					ge, err := g.genExprForTypeRec(ta, FieldTag{}, visiting, isStructField, childSelf)
 					if err != nil {
 						return "", err
+					}
+					if childSelf != nil && childSelf.usedSelf {
+						selfRec.usedSelf = true
 					}
 					genArgStrs = append(genArgStrs, ge)
 				}
@@ -479,9 +687,13 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 				return "", fmt.Errorf("min_len/max_len tags are not valid on %s", typeExpr)
 			}
 		}
-		elemExpr, err := g.genExprForType(u.Elem(), ft, visiting, isStructField)
+		childSelf := selfRec.child(true, "")
+		elemExpr, err := g.genExprForTypeRec(u.Elem(), ft, visiting, isStructField, childSelf)
 		if err != nil {
 			return "", err
+		}
+		if childSelf != nil && childSelf.usedSelf {
+			selfRec.usedSelf = true
 		}
 		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		base := fmt.Sprintf("%s.PtrOrNil(0.3, %s)", genAlias, elemExpr)
@@ -504,9 +716,13 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return fmt.Sprintf("%s.Const(%s{})", genAlias, typeExpr), nil
 		}
-		elemExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+		childSelf := selfRec.child(selfRec != nil && selfRec.guarded, "")
+		elemExpr, err := g.genExprForTypeRec(u.Elem(), FieldTag{}, visiting, isStructField, childSelf)
 		if err != nil {
 			return "", err
+		}
+		if childSelf != nil && childSelf.usedSelf {
+			selfRec.usedSelf = true
 		}
 		return fmt.Sprintf("%s.Custom(func(_s *%s.Source) %s { var _out %s; for _i := range _out { _out[_i] = _s.Draw(%s) }; return _out })",
 			g.homunAlias, g.homunAlias, typeExpr, typeExpr, elemExpr), nil
@@ -531,9 +747,22 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		if basic, ok := types.Unalias(u.Elem()).(*types.Basic); ok && basic.Kind() == types.Byte {
 			base = fmt.Sprintf("%s.Bytes(%d, %d)", genAlias, minLen, maxLen)
 		} else {
-			elemExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+			var childSelf *selfRecCtx
+			if selfRec != nil {
+				if minLen == 0 {
+					childSelf = selfRec.child(true, "")
+				} else if selfRec.guarded {
+					childSelf = selfRec.child(true, "")
+				} else {
+					childSelf = selfRec.child(false, fmt.Sprintf("slice min_len=%d > 0 cannot terminate at leaf depth (set min_len=0)", minLen))
+				}
+			}
+			elemExpr, err := g.genExprForTypeRec(u.Elem(), FieldTag{}, visiting, isStructField, childSelf)
 			if err != nil {
 				return "", err
+			}
+			if childSelf != nil && childSelf.usedSelf {
+				selfRec.usedSelf = true
 			}
 			base = fmt.Sprintf("%s.SliceOf(%s, %d, %d)", genAlias, elemExpr, minLen, maxLen)
 		}
@@ -557,13 +786,27 @@ func (g *generator) genExprForType(t types.Type, ft FieldTag, visiting map[types
 		if !ft.HasMaxLen && minLen > maxLen {
 			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit max_len tag", minLen, maxLen, typeExpr)
 		}
-		kExpr, err := g.genExprForType(u.Key(), FieldTag{}, visiting, isStructField)
+		var childSelfK, childSelfV *selfRecCtx
+		if selfRec != nil {
+			if minLen == 0 || selfRec.guarded {
+				childSelfK = selfRec.child(true, "")
+				childSelfV = selfRec.child(true, "")
+			} else {
+				reason := fmt.Sprintf("map min_len=%d > 0 cannot terminate at leaf depth (set min_len=0)", minLen)
+				childSelfK = selfRec.child(false, reason)
+				childSelfV = selfRec.child(false, reason)
+			}
+		}
+		kExpr, err := g.genExprForTypeRec(u.Key(), FieldTag{}, visiting, isStructField, childSelfK)
 		if err != nil {
 			return "", err
 		}
-		vExpr, err := g.genExprForType(u.Elem(), FieldTag{}, visiting, isStructField)
+		vExpr, err := g.genExprForTypeRec(u.Elem(), FieldTag{}, visiting, isStructField, childSelfV)
 		if err != nil {
 			return "", err
+		}
+		if (childSelfK != nil && childSelfK.usedSelf) || (childSelfV != nil && childSelfV.usedSelf) {
+			selfRec.usedSelf = true
 		}
 		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		base := fmt.Sprintf("%s.MapOf(%s, %s, %d, %d)", genAlias, kExpr, vExpr, minLen, maxLen)

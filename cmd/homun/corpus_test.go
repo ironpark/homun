@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -54,8 +55,13 @@ func TestCorpusListAndPruneSafety(t *testing.T) {
 	}
 
 	sym := filepath.Join(subA, "link.replay")
+	hasSymlink := true
 	if err := os.Symlink(fValid, sym); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			hasSymlink = false
+		} else {
+			t.Fatal(err)
+		}
 	}
 
 	// 1. list
@@ -93,8 +99,10 @@ func TestCorpusListAndPruneSafety(t *testing.T) {
 			t.Fatalf("expected %s to be preserved, got err=%v", kept, err)
 		}
 	}
-	if _, err := os.Lstat(sym); err != nil {
-		t.Fatalf("expected symlink to be preserved: %v", err)
+	if hasSymlink {
+		if _, err := os.Lstat(sym); err != nil {
+			t.Fatalf("expected symlink to be preserved: %v", err)
+		}
 	}
 
 	// Pruned: duplicate + 3 corrupt v1 files + now-empty subCorrupt!

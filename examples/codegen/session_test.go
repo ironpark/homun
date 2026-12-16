@@ -113,6 +113,9 @@ func newConfiguredSessionSuite() *SessionStoreSuiteBuilder[sessionModel] {
 			gens := DefaultSessionStoreCreateArgsGens()
 			gens.User = gen.OneOf("alice", "bob", "carol")
 			return gens.Gen()
+		}).
+		WithTouchUnboundArgs(func(_ sessionModel, gens *SessionStoreTouchArgsGens) {
+			gens.Ttl = gen.Duration(time.Second, 5*time.Minute)
 		})
 }
 

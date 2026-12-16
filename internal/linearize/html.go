@@ -39,11 +39,21 @@ func FormatHTMLTimeline[M any](title string, prefixLogs []string, ops []Op[M], c
 		}
 	}
 
-	// Build 1-based linearization witness index map when Linearizable.
+	// Build 1-based linearization witness index map (Order when Linearizable,
+	// BestPrefix + Blocked when NonLinearizable).
 	orderPos := make(map[int]int)
+	prefixPos := make(map[int]int)
+	blockedErr := make(map[int]string)
 	if checked && res.Verdict == Linearizable {
 		for stepIdx, opIdx := range res.Order {
 			orderPos[opIdx] = stepIdx + 1
+		}
+	} else if checked && res.Verdict == NonLinearizable {
+		for stepIdx, opIdx := range res.BestPrefix {
+			prefixPos[opIdx] = stepIdx + 1
+		}
+		for _, bo := range res.Blocked {
+			blockedErr[bo.OpIdx] = bo.Err
 		}
 	}
 
@@ -113,9 +123,12 @@ h1{margin:0;font-size:20px;font-weight:600}
 .track{position:relative;height:28px;background:#0b1220;border-radius:5px;overflow:hidden}
 .op{position:absolute;top:2px;height:24px;min-width:10px;padding:0 6px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff}
 .op-complete{background:var(--bar);border:1px solid #60a5fa}
+.op-prefix-ok{background:#15803d;border:1px solid #4ade80}
+.op-blocked{background:#b91c1c;border:2px solid #fca5a5}
 .op-indet-exec{background:var(--indet-ok);border:1px dashed #5eead4}
 .op-indet-omit{background:var(--indet-omit);border:1px dashed #cbd5e1;opacity:.85}
 .witness{display:inline-block;margin-right:4px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,.55);font-weight:700}
+.diag-box{margin-top:12px;padding:10px 12px;background:#0b1220;border-left:3px solid var(--warn);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;white-space:pre-wrap;word-break:break-word}
 table{width:100%;border-collapse:collapse;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 th,td{text-align:left;padding:6px 8px;border-top:1px solid var(--border)}
 th{color:var(--muted);border-top:none}
@@ -140,6 +153,34 @@ th{color:var(--muted);border-top:none}
 	if checked && res.Reason != "" {
 		fmt.Fprintf(&b, "<div class=\"reason\">%s</div>\n", html.EscapeString(res.Reason))
 	}
+	if checked && res.Verdict == NonLinearizable && (len(res.BestPrefix) > 0 || len(res.Blocked) > 0) {
+		completedInPrefix := 0
+		for _, opIdx := range res.BestPrefix {
+			if opIdx >= 0 && opIdx < len(ops) && !ops[opIdx].Incomplete {
+				completedInPrefix++
+			}
+		}
+		var diag strings.Builder
+		fmt.Fprintf(&diag, "Longest Valid Prefix (%d/%d completed ops):", completedInPrefix, completedCount)
+		if len(res.BestPrefix) == 0 {
+			diag.WriteString("\n  (none)")
+		} else {
+			for i, opIdx := range res.BestPrefix {
+				if opIdx >= 0 && opIdx < len(ops) {
+					fmt.Fprintf(&diag, "\n  #%d W%d %s", i+1, ops[opIdx].Worker, ops[opIdx].Desc)
+				}
+			}
+		}
+		if len(res.Blocked) > 0 {
+			diag.WriteString("\nBlocked Next Ops:")
+			for _, bo := range res.Blocked {
+				if bo.OpIdx >= 0 && bo.OpIdx < len(ops) {
+					fmt.Fprintf(&diag, "\n  W%d %s -> %s", ops[bo.OpIdx].Worker, ops[bo.OpIdx].Desc, bo.Err)
+				}
+			}
+		}
+		fmt.Fprintf(&b, "<div class=\"diag-box\">%s</div>\n", html.EscapeString(diag.String()))
+	}
 	if len(prefixLogs) > 0 {
 		b.WriteString("<div style=\"margin-top:12px;color:var(--muted);font-size:12px\">Sequential Prefix:</div>\n")
 		b.WriteString("<pre class=\"prefix\">")
@@ -157,6 +198,8 @@ th{color:var(--muted);border-top:none}
 	b.WriteString("<section class=\"card\">\n")
 	b.WriteString(`<div class="legend">
 <span><i class="swatch" style="background:var(--bar)"></i>Completed</span>
+<span><i class="swatch" style="background:#15803d;border:1px solid #4ade80"></i>Longest Valid Prefix</span>
+<span><i class="swatch" style="background:#b91c1c;border:1px solid #fca5a5"></i>Blocked Next Op</span>
 <span><i class="swatch" style="background:var(--indet-ok);border:1px dashed #5eead4"></i>Incomplete (linearized)</span>
 <span><i class="swatch" style="background:var(--indet-omit);border:1px dashed #cbd5e1"></i>Incomplete (omitted / in-flight)</span>
 </div>
@@ -192,7 +235,7 @@ th{color:var(--muted);border-top:none}
 				if op.Incomplete {
 					widthPct = 100.0 - leftPct
 					interval = fmt.Sprintf("[%d..?]", op.CallSeq)
-					if orderPos[idx] > 0 {
+					if orderPos[idx] > 0 || prefixPos[idx] > 0 {
 						opClass = "op-indet-exec"
 					} else {
 						opClass = "op-indet-omit"
@@ -201,6 +244,11 @@ th{color:var(--muted);border-top:none}
 					end := max(op.ReturnSeq, op.CallSeq)
 					widthPct = float64(end-op.CallSeq) * 100.0 / float64(span)
 					interval = fmt.Sprintf("[%d..%d]", op.CallSeq, op.ReturnSeq)
+					if prefixPos[idx] > 0 {
+						opClass = "op-prefix-ok"
+					} else if _, isBlocked := blockedErr[idx]; isBlocked {
+						opClass = "op-blocked"
+					}
 				}
 				if widthPct < 1.5 {
 					widthPct = 1.5
@@ -216,6 +264,10 @@ th{color:var(--muted);border-top:none}
 				tip := fmt.Sprintf("W%d op#%d %s %s", w, idx, interval, op.Desc)
 				if pos := orderPos[idx]; pos > 0 {
 					tip = fmt.Sprintf("#%d %s", pos, tip)
+				} else if pos := prefixPos[idx]; pos > 0 {
+					tip = fmt.Sprintf("prefix #%d %s", pos, tip)
+				} else if bErr, isBlocked := blockedErr[idx]; isBlocked {
+					tip = fmt.Sprintf("BLOCKED: %s (%s)", bErr, tip)
 				} else if op.Incomplete {
 					tip += " [INCOMPLETE]"
 				}
@@ -225,6 +277,10 @@ th{color:var(--muted);border-top:none}
 					opClass, leftPct, widthPct, html.EscapeString(tip))
 				if pos := orderPos[idx]; pos > 0 {
 					fmt.Fprintf(&b, "<span class=\"witness\">#%d</span>", pos)
+				} else if pos := prefixPos[idx]; pos > 0 {
+					fmt.Fprintf(&b, "<span class=\"witness\">ok #%d</span>", pos)
+				} else if _, isBlocked := blockedErr[idx]; isBlocked {
+					b.WriteString("<span class=\"witness\">BLOCKED</span>")
 				}
 				fmt.Fprintf(&b, "%s %s</div></div>\n", html.EscapeString(interval), html.EscapeString(op.Desc))
 			}
@@ -243,11 +299,17 @@ th{color:var(--muted);border-top:none}
 				interval = fmt.Sprintf("[%d..?]", op.CallSeq)
 				if pos := orderPos[idx]; pos > 0 {
 					status = fmt.Sprintf("incomplete (linearized #%d)", pos)
+				} else if pos := prefixPos[idx]; pos > 0 {
+					status = fmt.Sprintf("incomplete (longest prefix #%d)", pos)
 				} else {
 					status = "incomplete"
 				}
 			} else if pos := orderPos[idx]; pos > 0 {
 				status = fmt.Sprintf("completed (#%d)", pos)
+			} else if pos := prefixPos[idx]; pos > 0 {
+				status = fmt.Sprintf("longest prefix (#%d)", pos)
+			} else if bErr, isBlocked := blockedErr[idx]; isBlocked {
+				status = fmt.Sprintf("blocked (%s)", bErr)
 			}
 			fmt.Fprintf(&b, "<tr><td>%d</td><td>W%d</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 				idx, op.Worker, html.EscapeString(interval), html.EscapeString(status), html.EscapeString(op.Desc))

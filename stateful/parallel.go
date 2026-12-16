@@ -655,7 +655,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.FailureID("stateful:parallel:non_linearizable")
 				t.Fatalf("stateful parallel non-linearizable execution (attempt %d/%d, nodes=%d): %s\nprefix:\n%s\ntimeline:\n%s",
 					attemptIdx+1, targetRetries, res.linRes.Nodes, res.linRes.Reason,
-					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
+					formatPrefixLogs(res.prefixLogs), linearize.FormatTimelineWithResult(res.ops, res.linRes))
 			case linearize.Unknown:
 				if stats != nil {
 					stats.unknowns.Add(1)

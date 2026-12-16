@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -626,7 +627,7 @@ func TestIncompleteOperationsAndHTMLTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat HTML timeline: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions on HTML timeline, got %o", fi.Mode().Perm())
 	}
 }
@@ -649,5 +650,188 @@ func TestPrecedenceMatrixMemoryCapAndTimeout(t *testing.T) {
 	}
 	if !strings.Contains(res.Reason, "memory cap") {
 		t.Fatalf("expected memory cap reason, got %q", res.Reason)
+	}
+}
+
+func TestNonLinearizableBestPrefixAndBlockedDiagnostics(t *testing.T) {
+	// Classic stale-read violation:
+	//   op 0: Write(1)   [1..6]
+	//   op 1: Read()->1  [2..3]
+	//   op 2: Read()->0  [4..5]  (strictly after op 1, so after [Write(1), Read()->1] it is BLOCKED!)
+	ops := []linearize.Op[regModel]{
+		writeOp(0, 0, 1, 6, 1),
+		readOp(1, 1, 2, 3, 1),
+		{
+			ID: 2, Worker: 2, CallSeq: 4, ReturnSeq: 5,
+			Desc: "Read()->0",
+			Step: func(m *regModel) error {
+				if int(*m) != 0 {
+					return fmt.Errorf("got 0, model has <%d>", *m)
+				}
+				return nil
+			},
+		},
+	}
+
+	res := linearize.Check(ops, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		HashModel:  hashReg,
+	})
+	if res.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable, got %s", res.Verdict)
+	}
+	if len(res.BestPrefix) != 2 || res.BestPrefix[0] != 0 || res.BestPrefix[1] != 1 {
+		t.Fatalf("expected BestPrefix=[0 1], got %v", res.BestPrefix)
+	}
+	if len(res.Blocked) != 1 || res.Blocked[0].OpIdx != 2 || !strings.Contains(res.Blocked[0].Err, "model has <1>") {
+		t.Fatalf("expected Blocked=[{OpIdx:2, Err:...model has <1>...}], got %+v", res.Blocked)
+	}
+
+	// ASCII timeline with result highlights prefix ops and blocked ops.
+	tl := linearize.FormatTimelineWithResult(ops, res)
+	for _, want := range []string{
+		"[ok #1]",
+		"[ok #2]",
+		"[BLOCKED]",
+		"longest valid prefix (2/3 completed ops)",
+		"blocked next ops:",
+		"Read()->0 -> got 0, model has <1>",
+	} {
+		if !strings.Contains(tl, want) {
+			t.Fatalf("FormatTimelineWithResult missing %q:\n%s", want, tl)
+		}
+	}
+
+	// HTML timeline highlights prefix ops, blocked ops, diag-box, and escapes error strings.
+	htmlOut := linearize.FormatHTMLTimeline("diag-test", nil, ops, true, res)
+	for _, want := range []string{
+		"op-prefix-ok",
+		"op-blocked",
+		"diag-box",
+		"Longest Valid Prefix (2/3 completed ops)",
+		"Blocked Next Ops",
+		"ok #1",
+		"ok #2",
+		"BLOCKED",
+		"longest prefix (#1)",
+		"model has &lt;1&gt;",
+	} {
+		if !strings.Contains(htmlOut, want) {
+			t.Fatalf("FormatHTMLTimeline missing %q", want)
+		}
+	}
+	if strings.Contains(htmlOut, "model has <1>") {
+		t.Fatalf("FormatHTMLTimeline failed to HTML-escape blocked op error")
+	}
+
+	// FinalCheck failure records full completed prefix (2/2) with no blocked step ops.
+	fcOps := []linearize.Op[regModel]{
+		writeOp(0, 0, 1, 4, 1),
+		writeOp(1, 1, 2, 5, 2),
+	}
+	rFC := linearize.Check(fcOps, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		FinalCheck: func(m regModel) error { return errors.New("final invariant broken") },
+	})
+	if rFC.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable, got %s", rFC.Verdict)
+	}
+	if len(rFC.BestPrefix) != 2 || len(rFC.Blocked) != 0 {
+		t.Fatalf("expected BestPrefix len 2 and Blocked len 0 on FinalCheck failure, got prefix=%v blocked=%+v", rFC.BestPrefix, rFC.Blocked)
+	}
+
+	// Multi-word (>64 ops) NonLinearizable also reports exact BestPrefix & Blocked at op 69.
+	bigOps := make([]linearize.Op[regModel], 70)
+	for i := range 70 {
+		seq := int64(i * 2)
+		if i%2 == 0 {
+			bigOps[i] = writeOp(i, 0, seq, seq+1, i)
+		} else {
+			bigOps[i] = readOp(i, 1, seq, seq+1, i-1)
+		}
+	}
+	bigOps[69] = readOp(69, 1, 138, 139, 999)
+	resBig := linearize.Check(bigOps, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: equalReg,
+		HashModel:  hashReg,
+	})
+	if resBig.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable for 70-op history, got %s", resBig.Verdict)
+	}
+	if len(resBig.BestPrefix) != 69 {
+		t.Fatalf("expected 69-op BestPrefix, got %d", len(resBig.BestPrefix))
+	}
+	if len(resBig.Blocked) != 1 || resBig.Blocked[0].OpIdx != 69 {
+		t.Fatalf("expected Blocked=[{OpIdx:69}], got %+v", resBig.Blocked)
+	}
+}
+
+type panickingErr struct{}
+
+func (panickingErr) Error() string { panic("error.Error boom") }
+
+func TestPanickingErrorAndFinalErrMatchesBestPrefix(t *testing.T) {
+	// 1. Step returning an error whose Error() panics must be caught as Unknown + ModelPanic.
+	stepErrOps := []linearize.Op[regModel]{
+		{
+			ID: 0, Worker: 0, CallSeq: 1, ReturnSeq: 2, Desc: "BadErr",
+			Step: func(*regModel) error { return panickingErr{} },
+		},
+	}
+	rStep := linearize.Check(stepErrOps, linearize.Config[regModel]{InitModel: 0, CloneModel: cloneReg})
+	if rStep.Verdict != linearize.Unknown || rStep.ModelPanic == nil || rStep.ModelPanicOp != 0 {
+		t.Fatalf("expected Unknown+ModelPanic on panicking Step error.Error, got %+v", rStep)
+	}
+
+	// 2. FinalCheck returning an error whose Error() panics must be caught as Unknown + ModelPanic
+	//    on BOTH non-empty (n>=1) and empty (n==0) histories.
+	okOps := []linearize.Op[regModel]{writeOp(0, 0, 1, 2, 1)}
+	rFC := linearize.Check(okOps, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		FinalCheck: func(regModel) error { return panickingErr{} },
+	})
+	if rFC.Verdict != linearize.Unknown || rFC.ModelPanic == nil || rFC.ModelPanicOp != -1 {
+		t.Fatalf("expected Unknown+ModelPanic on panicking FinalCheck error.Error (n=1), got %+v", rFC)
+	}
+	rFCEmpty := linearize.Check(nil, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		FinalCheck: func(regModel) error { return panickingErr{} },
+	})
+	if rFCEmpty.Verdict != linearize.Unknown || rFCEmpty.ModelPanic == nil || rFCEmpty.ModelPanicOp != -1 {
+		t.Fatalf("expected Unknown+ModelPanic on panicking FinalCheck error.Error (n=0), got %+v", rFCEmpty)
+	}
+
+	// 3. FinalCheck failing on multiple branches must keep FinalErr/Reason aligned with BestPrefix.
+	appendOps := []linearize.Op[regModel]{
+		{
+			ID: 0, Worker: 0, CallSeq: 1, ReturnSeq: 4, Desc: "Append(1)",
+			Step: func(m *regModel) error { *m = *m*10 + 1; return nil },
+		},
+		{
+			ID: 1, Worker: 1, CallSeq: 2, ReturnSeq: 5, Desc: "Append(2)",
+			Step: func(m *regModel) error { *m = *m*10 + 2; return nil },
+		},
+	}
+	rAlign := linearize.Check(appendOps, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		FinalCheck: func(m regModel) error { return fmt.Errorf("state=%d", m) },
+	})
+	if rAlign.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable, got %s", rAlign.Verdict)
+	}
+	if len(rAlign.BestPrefix) != 2 || rAlign.BestPrefix[0] != 0 || rAlign.BestPrefix[1] != 1 {
+		t.Fatalf("expected BestPrefix=[0 1], got %v", rAlign.BestPrefix)
+	}
+	if rAlign.FinalErr == nil || rAlign.FinalErr.Error() != "state=12" || !strings.Contains(rAlign.Reason, "state=12") {
+		t.Fatalf("expected FinalErr/Reason aligned with BestPrefix [0 1] (state=12), got err=%v reason=%q", rAlign.FinalErr, rAlign.Reason)
 	}
 }

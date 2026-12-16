@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Linearization Failure Diagnostics & WGL Solver Optimization (`internal/linearize`, `stateful`)**:
+  - `linearize.Result` now captures `BestPrefix` (valid linearization prefix maximizing completed operations first, breaking ties by total length including incomplete operations) and `Blocked` (`[]BlockedOp{OpIdx, Err}` — eligible next completed operations whose `Step` failed at that prefix, with `FinalErr`/`Reason` aligned to `BestPrefix` and `recover`-protected `error.Error()`).
+  - ASCII failure timelines (`FormatTimelineWithResult`, used automatically by `stateful.RunParallel`) annotate `[ok #k]` / `[BLOCKED]` on worker bars and append the best valid prefix and blocked next operations with per-op errors; HTML timelines (`HOMUN_HTML_TIMELINE=1`) highlight `.op-prefix-ok` / `.op-blocked` bars, display a diagnostic summary box, and include status details in the op table.
+  - Optimized `internal/linearize` with `sorted`-indexed `uint64` single-word bitmasks (`n <= 64`) using `math/bits.TrailingZeros64`, O(1) WGL earliest-return real-time bound pruning, and zero-allocation inline FNV-1a cache hashing (~2.3× faster with -61% allocations on the cached 12-op benchmark, ~3.0× faster without cache, with 0 disagreements on the 500-history Porcupine differential suite).
+- **Structural Diff Output for `CheckDiff` / `DiffProperty` (`internal/valfmt`, `homun`)**:
+  - Added cycle-safe, depth/node/line/byte-bounded, panic-recovering, address-free `internal/valfmt.Diff(ref, cand)` producing deterministic path-level diffs (`.Field`, `[i]`, `["key"]`, slice length mismatches, missing/extra map keys with deterministic summary for maps `> 128` entries, interface concrete type mismatches) for composite values (structs, slices, arrays, maps, pointers) while keeping top-level scalar/`[]byte` mismatches concise.
+  - Wired structural diff output directly into `homun.DiffProperty` / `homun.CheckDiff` `diff:value_mismatch` failure reports.
+- **`homun gen` Self-Recursive Structs & `-bundle` Unbound Parameter Overrides (`cmd/homun`)**:
+  - Direct self-recursive structs (`*Node`, `[]Node`, `map[K]*Node`, `[N]*Node`, uniform generic `Tree[T]`, and concrete instantiated aliases like `type IntTree = Tree[int]`) are now generated automatically via `gen.Recursive(g.MaxDepth, base, extend)` with configurable `MaxDepth` (default `4`, escaping to `RecursiveMaxDepth` if the struct already has a `MaxDepth` field), eager `nil` hook validation in `Gen()`, and per-field `func(homun.Gen[S]) homun.Gen[FieldType]` hooks while still rejecting non-terminable `min_len > 0` recursive slices/maps, non-uniform generic recursion, and mutual cycles (`A <-> B`).
+  - For `-bundle`-bound stateful methods that also have unbound parameters (e.g., `Touch(ctx, id, ttl)`), `homun gen` now emits `With<Method>UnboundArgs(fn func(M, *<Iface><Method>ArgsGens))` (escaping cleanly if another method already claims that builder name) on `<Iface>SuiteBuilder` to customize unbound parameters dynamically while keeping `-bundle` handle binding and `Bundle.Contains` strict.
+- **Cross-Platform Windows CI (`.github/workflows/ci.yml`, `.gitattributes`)**:
+  - Added `windows-latest` alongside `ubuntu-latest` and `macos-latest` in GitHub Actions CI with portable bash verification steps, `.gitattributes` LF line-ending normalization (`*.go text eol=lf`), and Windows-safe guards for Unix-only `chmod 000`, `0600`/`0644` mode bit, and symlink privilege assertions in tests.
+
+### Schema Compatibility
+Existing `v0.5.0` Choice-Tape `v1:` replay tokens, non-recursive struct generators, and generated stateful suites remain 100% schema-compatible.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

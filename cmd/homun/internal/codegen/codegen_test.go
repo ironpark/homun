@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,7 +28,7 @@ func setupTempFixtureModule(t *testing.T, files map[string]string) string {
 	dir := t.TempDir()
 	root := repoRoot(t)
 
-	gomod := fmt.Sprintf("module example.com/fixture\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %s\n", root)
+	gomod := fmt.Sprintf("module example.com/fixture\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %s\n", filepath.ToSlash(root))
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -680,7 +681,7 @@ type Item struct {
 	if err != nil {
 		t.Fatalf("first non-test codegen.Run failed: %v", err)
 	}
-	if fi, err := os.Stat(genOut); err != nil || fi.Mode().Perm() != 0o644 {
+	if fi, err := os.Stat(genOut); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644) {
 		t.Fatalf("expected 0644 permissions on generated file, got %v (err=%v)", fi.Mode().Perm(), err)
 	}
 	if _, _, err := codegen.Run(codegen.Options{
@@ -1506,27 +1507,29 @@ type Sample struct {
 	if err := os.WriteFile(manualPath, []byte("package guardfx\n// hand-written\n"), 0o644); err != nil {
 		t.Fatalf("write manual_out.go: %v", err)
 	}
-	if err := os.Chmod(manualPath, 0o000); err != nil {
-		t.Skipf("chmod 000 unsupported: %v", err)
-	}
-	defer func() { _ = os.Chmod(manualPath, 0o644) }()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(manualPath, 0o000); err != nil {
+			t.Skipf("chmod 000 unsupported: %v", err)
+		}
+		defer func() { _ = os.Chmod(manualPath, 0o644) }()
 
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"Sample"},
-		Out:   manualPath,
-	}); err == nil {
-		t.Fatal("expected codegen.Run to refuse overwriting unreadable manual file (chmod 000)")
-	}
+		if _, _, err := codegen.Run(codegen.Options{
+			Dir:   dir,
+			Types: []string{"Sample"},
+			Out:   manualPath,
+		}); err == nil {
+			t.Fatal("expected codegen.Run to refuse overwriting unreadable manual file (chmod 000)")
+		}
 
-	// Verify file contents were untouched.
-	_ = os.Chmod(manualPath, 0o644)
-	got, err := os.ReadFile(manualPath)
-	if err != nil {
-		t.Fatalf("read back manual_out.go: %v", err)
-	}
-	if !strings.Contains(string(got), "// hand-written") {
-		t.Fatalf("unreadable manual file was modified: %q", string(got))
+		// Verify file contents were untouched.
+		_ = os.Chmod(manualPath, 0o644)
+		got, err := os.ReadFile(manualPath)
+		if err != nil {
+			t.Fatalf("read back manual_out.go: %v", err)
+		}
+		if !strings.Contains(string(got), "// hand-written") {
+			t.Fatalf("unreadable manual file was modified: %q", string(got))
+		}
 	}
 
 	// Symlink target must also be refused.
@@ -1803,4 +1806,359 @@ func TestV04CodegenFeatures(t *testing.T) {
 	if !reParsed.HasRegex || reParsed.Regex != "a{1,2}" {
 		t.Fatalf("unexpected regex parsed tag: %+v", reParsed)
 	}
+}
+
+func TestSelfRecursiveStructCodegen(t *testing.T) {
+	dir := setupTempFixtureModule(t, map[string]string{
+		"tree.go": `package treefx
+
+type Node struct {
+	Val      int ` + "`homun:\"min=0,max=50\"`" + `
+	Next     *Node
+	Children []Node ` + "`homun:\"max_len=3\"`" + `
+	Links    map[string]*Node ` + "`homun:\"max_len=2\"`" + `
+	Pair     [2]*Node
+}
+
+type Outer struct {
+	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	Root *Node
+}
+
+type Tree[T comparable] struct {
+	Value    T
+	Left     *Tree[T]
+	Branches map[T]*Tree[T] ` + "`homun:\"max_len=2\"`" + `
+}
+
+// DepthCollision verifies that an existing field named MaxDepth does not collide with the
+// generated recursive depth knob (which falls back to RecursiveMaxDepth).
+type DepthCollision struct {
+	MaxDepth int ` + "`homun:\"min=0,max=10\"`" + `
+	Next     *DepthCollision
+}
+`,
+		"tree_test.go": `package treefx
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func nodeDepth(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	best := nodeDepth(n.Next)
+	for i := range n.Children {
+		if d := nodeDepth(&n.Children[i]); d > best {
+			best = d
+		}
+	}
+	for _, c := range n.Links {
+		if d := nodeDepth(c); d > best {
+			best = d
+		}
+	}
+	for _, c := range n.Pair {
+		if d := nodeDepth(c); d > best {
+			best = d
+		}
+	}
+	return 1 + best
+}
+
+func TestGeneratedRecursiveStructsRunAndShrink(t *testing.T) {
+	// 1. Concrete recursive struct generates non-trivial depth and passes all-zero replay.
+	maxSeen := 0
+	homun.Check(t, func(ht *homun.T) {
+		n := ht.Draw("n", DefaultNodeGens().Gen())
+		if n.Val < 0 || n.Val > 50 {
+			ht.Fatalf("Val out of bounds: %d", n.Val)
+		}
+		if d := nodeDepth(&n); d > maxSeen {
+			maxSeen = d
+		}
+	}, homun.WithChecks(80), homun.WithSeed(7), homun.WithNoCache())
+	if maxSeen < 2 {
+		t.Fatalf("expected recursive Node to reach depth >= 2, maxSeen=%d", maxSeen)
+	}
+
+	// 2. MaxDepth=0 forces strictly leaves.
+	leafGens := DefaultNodeGens()
+	leafGens.MaxDepth = 0
+	homun.Check(t, func(ht *homun.T) {
+		n := ht.Draw("leaf", leafGens.Gen())
+		if n.Next != nil || len(n.Children) != 0 || len(n.Links) != 0 || n.Pair[0] != nil || n.Pair[1] != nil {
+			ht.Fatalf("expected leaf with MaxDepth=0, got %+v", n)
+		}
+	}, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+
+	// 3. Sibling struct referencing recursive struct works cleanly.
+	homun.Check(t, func(ht *homun.T) {
+		o := ht.Draw("o", DefaultOuterGens().Gen())
+		if len(o.Name) < 1 || len(o.Name) > 8 {
+			ht.Fatalf("unexpected Outer.Name: %q", o.Name)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(2), homun.WithNoCache())
+
+	// 4. Generic recursive Tree[T] captures type-param generator inside recursive map field.
+	homun.Check(t, func(ht *homun.T) {
+		tr := ht.Draw("tr", DefaultTreeGens(gen.OneOf("a", "b")).Gen())
+		if tr.Value != "a" && tr.Value != "b" {
+			ht.Fatalf("unexpected Tree.Value: %q", tr.Value)
+		}
+		for k := range tr.Branches {
+			if k != "a" && k != "b" {
+				ht.Fatalf("unexpected branch key: %q", k)
+			}
+		}
+	}, homun.WithChecks(40), homun.WithSeed(3), homun.WithNoCache())
+
+	// 5. DepthCollision uses RecursiveMaxDepth without colliding with MaxDepth field.
+	dcGens := DefaultDepthCollisionGens()
+	dcGens.RecursiveMaxDepth = 0
+	homun.Check(t, func(ht *homun.T) {
+		dc := ht.Draw("dc", dcGens.Gen())
+		if dc.Next != nil || dc.MaxDepth < 0 || dc.MaxDepth > 10 {
+			ht.Fatalf("unexpected DepthCollision: %+v", dc)
+		}
+	}, homun.WithChecks(20), homun.WithSeed(4), homun.WithNoCache())
+
+	// 6. Shrinking minimizes a failing recursive tree cleanly.
+	res := homun.Run("shrink_node", func(ht *homun.T) {
+		n := ht.Draw("n", DefaultNodeGens().Gen())
+		if n.Next != nil && n.Next.Val >= 10 {
+			ht.Fatalf("found Next.Val=%d", n.Next.Val)
+		}
+	}, homun.WithChecks(300), homun.WithSeed(11))
+	if res.Passed {
+		t.Fatalf("expected shrink_node to fail")
+	}
+	if res.MinChoices > res.OrigChoices {
+		t.Fatalf("expected shrinking to reduce choices: %d -> %d", res.OrigChoices, res.MinChoices)
+	}
+}
+`,
+	})
+
+	_, src, err := codegen.Run(codegen.Options{
+		Dir:   dir,
+		Types: []string{"Node", "Outer", "Tree", "DepthCollision"},
+		Out:   "tree_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run recursive structs failed: %v\n%s", err, string(src))
+	}
+	code := string(src)
+	for _, want := range []string{
+		"gen.Recursive(g.MaxDepth,",
+		"func(homun.Gen[Node]) homun.Gen[*Node]",
+		"MaxDepth int",
+		"RecursiveMaxDepth int",
+		"gen.Recursive(g.RecursiveMaxDepth,",
+		"func(homun.Gen[Tree[T]]) homun.Gen[map[T]*Tree[T]]",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated recursive code missing %q\n--- code ---\n%s", want, code)
+		}
+	}
+
+	runGo(t, dir, "test", "-count=1", "-race", "./...")
+
+	// Verify invalid recursive shapes are rejected cleanly.
+	rejectCases := []struct {
+		name  string
+		src   string
+		types []string
+		want  string
+	}{
+		{
+			name: "slice_min_len_gt_zero",
+			src: `package badrec
+type Bad struct {
+	Kids []Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+}
+`,
+			types: []string{"Bad"},
+			want:  "min_len=1 > 0",
+		},
+		{
+			name: "slice_of_ptr_min_len_gt_zero",
+			src: `package badrec
+type Bad struct {
+	Kids []*Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+}
+`,
+			types: []string{"Bad"},
+			want:  "min_len=1 > 0",
+		},
+		{
+			name: "map_min_len_gt_zero",
+			src: `package badrec
+type Bad struct {
+	Kids map[string]*Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+}
+`,
+			types: []string{"Bad"},
+			want:  "min_len=1 > 0",
+		},
+		{
+			name: "non_uniform_generic_recursion",
+			src: `package badrec
+type Weird[T any] struct {
+	Next *Weird[int]
+}
+`,
+			types: []string{"Weird"},
+			want:  "non-uniform recursive type",
+		},
+		{
+			name: "mutual_cycle_still_rejected",
+			src: `package badrec
+type A struct { B *B }
+type B struct { A *A }
+`,
+			types: []string{"A", "B"},
+			want:  "recursive struct cycle detected",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badDir := setupTempFixtureModule(t, map[string]string{"bad.go": tc.src})
+			_, _, err := codegen.Run(codegen.Options{
+				Dir:   badDir,
+				Types: tc.types,
+				Out:   "bad_homun_test.go",
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Verify review edge cases:
+	//  - concrete instantiated generic alias `type IntTree = Tree[int]`
+	//  - alias pair `-type=Node,NodeAlias` with mixed `*Node` / `*NodeAlias` fields
+	//  - recursive struct names matching generated local vars (`base`, `sub`, `recNext`)
+	//  - nil recursive field hook panics eagerly in Gen() with clear message
+	edgeDir := setupTempFixtureModule(t, map[string]string{
+		"edge.go": `package edgefx
+
+type Tree[T any] struct {
+	Val  T
+	Left *Tree[T]
+}
+
+type IntTree = Tree[int]
+
+type NodeAlias = MixNode
+
+type MixNode struct {
+	V int
+	A *MixNode
+	B *NodeAlias
+}
+
+type base struct {
+	V    int
+	Next *base
+}
+
+type sub struct {
+	V    int
+	Next *sub
+}
+
+type recNext struct {
+	V    int
+	Next *recNext
+}
+`,
+		"edge_test.go": `package edgefx
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+)
+
+func TestRecursiveEdgeCasesRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("it", DefaultIntTreeGens().Gen())
+		_ = ht.Draw("mn", DefaultMixNodeGens().Gen())
+		_ = ht.Draw("na", DefaultNodeAliasGens().Gen())
+		_ = ht.Draw("b", DefaultbaseGens().Gen())
+		_ = ht.Draw("s", DefaultsubGens().Gen())
+		_ = ht.Draw("r", DefaultrecNextGens().Gen())
+	}, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+
+	// Nil recursive hook must panic eagerly in Gen() with a clear message.
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic on nil recursive field hook")
+		}
+		if msg, ok := r.(string); !ok || !strings.Contains(msg, "IntTreeGens.Left must not be nil") {
+			t.Fatalf("unexpected panic value: %#v", r)
+		}
+	}()
+	bad := DefaultIntTreeGens()
+	bad.Left = nil
+	_ = bad.Gen()
+}
+`,
+	})
+	if _, src, err := codegen.Run(codegen.Options{
+		Dir:   edgeDir,
+		Types: []string{"IntTree", "MixNode", "NodeAlias", "base", "sub", "recNext"},
+		Out:   "edge_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen.Run recursive edge cases failed: %v\n%s", err, string(src))
+	}
+	runGo(t, edgeDir, "test", "-count=1", "-race", "./...")
+
+	// Regression: package named `base` generated into external `base_test` with a sibling type `sub`
+	// must NOT shadow package qualifiers or sibling types with generated local vars.
+	extDir := setupTempFixtureModule(t, map[string]string{
+		"node.go": `package base
+
+type Sub struct {
+	K string
+}
+
+type Node struct {
+	V    int
+	Next *Node
+	Kids map[Sub]*Node ` + "`homun:\"max_len=2\"`" + `
+}
+`,
+		"node_test.go": `package base_test
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+)
+
+func TestExternalBasePkgRecursiveCompiles(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("n", DefaultNodeGens().Gen())
+	}, homun.WithChecks(15), homun.WithSeed(1), homun.WithNoCache())
+}
+`,
+	})
+	if _, src, err := codegen.Run(codegen.Options{
+		Dir:   extDir,
+		Types: []string{"Sub", "Node"},
+		Pkg:   "base_test",
+		Out:   "node_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen.Run external base_test recursive failed: %v\n%s", err, string(src))
+	}
+	runGo(t, extDir, "test", "-count=1", "-race", "./...")
 }

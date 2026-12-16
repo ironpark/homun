@@ -1,0 +1,552 @@
+package valfmt
+
+import (
+	"cmp"
+	"encoding"
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	maxDiffDepth   = 8
+	maxDiffLines   = 16
+	maxDiffNodes   = 4096
+	maxDiffMapKeys = 128
+	maxDiffBytes   = 8192
+)
+
+type diffVisitKey struct {
+	typ     reflect.Type
+	refPtr  uintptr
+	candPtr uintptr
+	refLen  int
+	candLen int
+}
+
+type diffState struct {
+	active    map[diffVisitKey]bool
+	lines     []string
+	nodes     int
+	bytes     int
+	truncated bool
+}
+
+// Diff computes a concise, deterministic, path-level structural diff between ref and cand.
+//
+// It returns "" when both values are structurally equal or when both are top-level atomic
+// leaves (primitives, strings, []byte, time.Time, error, etc.) where printing ref and cand
+// side-by-side is already clear. Maps exceeding maxDiffMapKeys entries emit a deterministic
+// summary line instead of sampling a random key subset.
+//
+// Diff obeys the same safety invariants as Format: active-path cycle detection, bounded
+// depth/nodes/lines/bytes, panic-safe leaf comparison and formatting, and zero raw pointer
+// address leaks.
+func Diff(ref, cand any) (out string) {
+	defer func() {
+		if recover() != nil {
+			out = ""
+		}
+	}()
+	if ref == nil && cand == nil {
+		return ""
+	}
+	r := reflect.ValueOf(ref)
+	c := reflect.ValueOf(cand)
+	if !r.IsValid() || !c.IsValid() {
+		return ""
+	}
+	// Do not emit a redundant pathless diff for top-level atomic leaves, nil pointers, or differing top-level types.
+	if r.Type() != c.Type() || isAtomicLeaf(r) || isAtomicLeaf(c) {
+		return ""
+	}
+	if r.Kind() == reflect.Pointer && (r.IsNil() || c.IsNil()) {
+		return ""
+	}
+
+	st := &diffState{
+		active: make(map[diffVisitKey]bool),
+	}
+	st.diff("", r, c, 0)
+	if len(st.lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, line := range st.lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+	}
+	if st.truncated {
+		b.WriteString("\n... (more differences omitted)")
+	}
+	return b.String()
+}
+
+func (st *diffState) addLine(line string) {
+	if len(st.lines) >= maxDiffLines || (len(st.lines) > 0 && st.bytes+len(line) > maxDiffBytes) {
+		st.truncated = true
+		return
+	}
+	if len(line) > maxDiffBytes {
+		line = truncateUTF8(line, maxDiffBytes)
+		st.truncated = true
+	}
+	st.bytes += len(line)
+	st.lines = append(st.lines, line)
+}
+
+func (st *diffState) limitReached() bool {
+	if len(st.lines) >= maxDiffLines || st.nodes >= maxDiffNodes || st.bytes >= maxDiffBytes {
+		st.truncated = true
+		return true
+	}
+	return false
+}
+
+func pathLabel(path string) string {
+	if path == "" {
+		return "<root>"
+	}
+	return path
+}
+
+func joinField(path, field string) string {
+	if path == "" {
+		return "." + field
+	}
+	return path + "." + field
+}
+
+func joinIndex(path string, idx int) string {
+	return fmt.Sprintf("%s[%d]", path, idx)
+}
+
+func joinMapKey(path, keyStr string) string {
+	return fmt.Sprintf("%s[%s]", path, keyStr)
+}
+
+func isAtomicLeaf(rv reflect.Value) bool {
+	if !rv.IsValid() {
+		return true
+	}
+	kind := rv.Kind()
+	switch kind {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String,
+		reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return true
+	}
+	if rv.Type() == timeType || rv.Type() == byteSliceType {
+		return true
+	}
+	if rv.CanInterface() {
+		if kind == reflect.Pointer && rv.IsNil() {
+			return false
+		}
+		v := rv.Interface()
+		if _, isErr := v.(error); isErr {
+			return true
+		}
+		if kind == reflect.Struct {
+			if _, isText := v.(encoding.TextMarshaler); isText {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (st *diffState) diff(path string, r, c reflect.Value, depth int) {
+	if st.limitReached() {
+		return
+	}
+	st.nodes++
+
+	if !r.IsValid() && !c.IsValid() {
+		return
+	}
+	if !r.IsValid() || !c.IsValid() {
+		st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+		return
+	}
+
+	// Unwrap interfaces.
+	if r.Kind() == reflect.Interface || c.Kind() == reflect.Interface {
+		rNil := r.Kind() == reflect.Interface && r.IsNil()
+		cNil := c.Kind() == reflect.Interface && c.IsNil()
+		if rNil && cNil {
+			return
+		}
+		if rNil || cNil {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+			return
+		}
+		if r.Kind() == reflect.Interface {
+			r = r.Elem()
+		}
+		if c.Kind() == reflect.Interface {
+			c = c.Elem()
+		}
+	}
+
+	if r.Type() != c.Type() {
+		st.addLine(fmt.Sprintf("%s: type %s != %s (%s != %s)",
+			pathLabel(path), r.Type().String(), c.Type().String(), formatValue(r), formatValue(c)))
+		return
+	}
+
+	// Special atomic types (time.Time, []byte, error, encoding.TextMarshaler structs).
+	if r.Type() == timeType && r.CanInterface() && c.CanInterface() {
+		rt := r.Interface().(time.Time)
+		ct := c.Interface().(time.Time)
+		rs := formatValue(r)
+		cs := formatValue(c)
+		if !rt.Equal(ct) || rs != cs {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), rs, cs))
+		}
+		return
+	}
+	if r.Type() == byteSliceType && r.CanInterface() && c.CanInterface() {
+		rb := r.Interface().([]byte)
+		cb := c.Interface().([]byte)
+		if (rb == nil) != (cb == nil) || !slices.Equal(rb, cb) {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+		}
+		return
+	}
+	if isAtomicLeaf(r) || isAtomicLeaf(c) {
+		if !atomicEqual(r, c) {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+		}
+		return
+	}
+
+	if depth >= maxDiffDepth {
+		rs := formatValue(r)
+		cs := formatValue(c)
+		if rs != cs {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), rs, cs))
+		}
+		return
+	}
+
+	switch r.Kind() {
+	case reflect.Pointer:
+		if r.IsNil() && c.IsNil() {
+			return
+		}
+		if r.IsNil() || c.IsNil() {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+			return
+		}
+		if r.Pointer() == c.Pointer() {
+			return
+		}
+		key := diffVisitKey{typ: r.Type(), refPtr: r.Pointer(), candPtr: c.Pointer()}
+		if st.active[key] {
+			return
+		}
+		st.active[key] = true
+		defer delete(st.active, key)
+		st.diff(path, r.Elem(), c.Elem(), depth+1)
+
+	case reflect.Struct:
+		rt := r.Type()
+		for i := range rt.NumField() {
+			if st.limitReached() {
+				return
+			}
+			f := rt.Field(i)
+			st.diff(joinField(path, f.Name), r.Field(i), c.Field(i), depth+1)
+		}
+
+	case reflect.Slice:
+		if r.IsNil() != c.IsNil() {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+			return
+		}
+		rLen, cLen := r.Len(), c.Len()
+		if rLen > 0 && cLen > 0 {
+			if rLen == cLen && r.Pointer() == c.Pointer() {
+				return
+			}
+			key := diffVisitKey{typ: r.Type(), refPtr: r.Pointer(), candPtr: c.Pointer(), refLen: rLen, candLen: cLen}
+			if st.active[key] {
+				return
+			}
+			st.active[key] = true
+			defer delete(st.active, key)
+		}
+		st.diffSequence(path, r, c, depth)
+
+	case reflect.Array:
+		st.diffSequence(path, r, c, depth)
+
+	case reflect.Map:
+		if r.IsNil() != c.IsNil() {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValue(r), formatValue(c)))
+			return
+		}
+		if r.IsNil() && c.IsNil() {
+			return
+		}
+		if r.Pointer() == c.Pointer() {
+			return
+		}
+		key := diffVisitKey{typ: r.Type(), refPtr: r.Pointer(), candPtr: c.Pointer()}
+		if st.active[key] {
+			return
+		}
+		st.active[key] = true
+		defer delete(st.active, key)
+		st.diffMap(path, r, c, depth)
+
+	default:
+		rs := formatValue(r)
+		cs := formatValue(c)
+		if rs != cs {
+			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), rs, cs))
+		}
+	}
+}
+
+func (st *diffState) diffSequence(path string, r, c reflect.Value, depth int) {
+	rLen, cLen := r.Len(), c.Len()
+	if rLen != cLen {
+		st.addLine(fmt.Sprintf("%s: len %d != %d", pathLabel(path), rLen, cLen))
+	}
+	common := min(rLen, cLen)
+	for i := range common {
+		if st.limitReached() {
+			return
+		}
+		st.diff(joinIndex(path, i), r.Index(i), c.Index(i), depth+1)
+	}
+	if rLen > common {
+		for i := common; i < rLen; i++ {
+			if st.limitReached() {
+				return
+			}
+			st.addLine(fmt.Sprintf("%s: %s != <missing>", joinIndex(path, i), formatValue(r.Index(i))))
+		}
+	} else if cLen > common {
+		for i := common; i < cLen; i++ {
+			if st.limitReached() {
+				return
+			}
+			st.addLine(fmt.Sprintf("%s: <missing> != %s", joinIndex(path, i), formatValue(c.Index(i))))
+		}
+	}
+}
+
+type diffMapKey struct {
+	keyStr     string
+	keyTypeStr string
+	rValStr    string
+	cValStr    string
+	rVal       reflect.Value
+	cVal       reflect.Value
+	inRef      bool
+	inCand     bool
+}
+
+func (st *diffState) diffMap(path string, r, c reflect.Value, depth int) {
+	if r.Len() > maxDiffMapKeys || c.Len() > maxDiffMapKeys {
+		// For equal-length large maps within the node budget, verify whether all entries
+		// match before emitting an omission summary so identical large maps stay silent.
+		if r.Len() == c.Len() && r.Len() <= maxDiffNodes && st.largeMapsEqual(r, c, depth) {
+			return
+		}
+		st.addLine(fmt.Sprintf("%s: map diff omitted (len %d vs %d exceeds %d-key limit)",
+			pathLabel(path), r.Len(), c.Len(), maxDiffMapKeys))
+		return
+	}
+
+	entries := make([]diffMapKey, 0, r.Len()+c.Len())
+
+	rIter := r.MapRange()
+	for rIter.Next() {
+		k := rIter.Key()
+		cv := c.MapIndex(k)
+		inCand := cv.IsValid()
+		keyType := k.Type().String()
+		if k.Kind() == reflect.Interface && !k.IsNil() {
+			keyType = k.Elem().Type().String()
+		}
+		entries = append(entries, diffMapKey{
+			keyStr:     formatValue(k),
+			keyTypeStr: keyType,
+			rVal:       rIter.Value(),
+			cVal:       cv,
+			inRef:      true,
+			inCand:     inCand,
+		})
+	}
+
+	cIter := c.MapRange()
+	for cIter.Next() {
+		k := cIter.Key()
+		if r.MapIndex(k).IsValid() {
+			continue
+		}
+		keyType := k.Type().String()
+		if k.Kind() == reflect.Interface && !k.IsNil() {
+			keyType = k.Elem().Type().String()
+		}
+		entries = append(entries, diffMapKey{
+			keyStr:     formatValue(k),
+			keyTypeStr: keyType,
+			cVal:       cIter.Value(),
+			inCand:     true,
+		})
+	}
+
+	// Detect colliding formatted keys (e.g., distinct pointer keys formatting identically or
+	// interface keys with different concrete types) so tie-breaking is completely deterministic.
+	keyCounts := make(map[string]int, len(entries))
+	for _, e := range entries {
+		keyCounts[e.keyStr]++
+	}
+	for i := range entries {
+		if keyCounts[entries[i].keyStr] > 1 {
+			if entries[i].inRef {
+				entries[i].rValStr = formatValue(entries[i].rVal)
+			}
+			if entries[i].inCand {
+				entries[i].cValStr = formatValue(entries[i].cVal)
+			}
+		}
+	}
+
+	slices.SortFunc(entries, func(a, b diffMapKey) int {
+		if d := cmp.Compare(a.keyStr, b.keyStr); d != 0 {
+			return d
+		}
+		if d := cmp.Compare(a.keyTypeStr, b.keyTypeStr); d != 0 {
+			return d
+		}
+		if a.inRef != b.inRef {
+			if a.inRef {
+				return -1
+			}
+			return 1
+		}
+		if a.inCand != b.inCand {
+			if a.inCand {
+				return -1
+			}
+			return 1
+		}
+		if d := cmp.Compare(a.rValStr, b.rValStr); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.cValStr, b.cValStr)
+	})
+
+	for _, e := range entries {
+		if st.limitReached() {
+			return
+		}
+		kp := joinMapKey(path, e.keyStr)
+		switch {
+		case e.inRef && !e.inCand:
+			st.addLine(fmt.Sprintf("%s: %s != <missing>", kp, formatValue(e.rVal)))
+		case !e.inRef && e.inCand:
+			st.addLine(fmt.Sprintf("%s: <missing> != %s", kp, formatValue(e.cVal)))
+		default:
+			st.diff(kp, e.rVal, e.cVal, depth+1)
+		}
+	}
+}
+
+func (st *diffState) largeMapsEqual(r, c reflect.Value, depth int) bool {
+	iter := r.MapRange()
+	for iter.Next() {
+		if st.nodes >= maxDiffNodes {
+			return false
+		}
+		st.nodes++
+		cv := c.MapIndex(iter.Key())
+		if !cv.IsValid() {
+			return false
+		}
+		rv := iter.Value()
+		if eq, ok := safeEqualValues(rv, cv); ok {
+			if !eq {
+				return false
+			}
+			continue
+		}
+		// Fall back to bounded sub-diff on non-comparable values (e.g. slices/maps).
+		sub := &diffState{
+			active: st.active,
+			nodes:  st.nodes,
+		}
+		sub.diff("", rv, cv, depth+1)
+		st.nodes = sub.nodes
+		if len(sub.lines) > 0 || sub.truncated {
+			return false
+		}
+	}
+	return true
+}
+
+func safeEqualValues(r, c reflect.Value) (eq bool, ok bool) {
+	defer func() {
+		if recover() != nil {
+			eq = false
+			ok = false
+		}
+	}()
+	if !r.Comparable() || !c.Comparable() {
+		return false, false
+	}
+	return r.Equal(c), true
+}
+
+func atomicEqual(r, c reflect.Value) bool {
+	if r.Kind() == reflect.Pointer && (r.IsNil() || c.IsNil()) {
+		return r.IsNil() && c.IsNil()
+	}
+	switch r.Kind() {
+	case reflect.Bool:
+		return r.Bool() == c.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return r.Int() == c.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return r.Uint() == c.Uint()
+	case reflect.Float32, reflect.Float64:
+		rf, cf := r.Float(), c.Float()
+		if math.IsNaN(rf) || math.IsNaN(cf) {
+			return false
+		}
+		return rf == cf
+	case reflect.Complex64, reflect.Complex128:
+		return r.Complex() == c.Complex()
+	case reflect.String:
+		return r.String() == c.String()
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return r.Pointer() == c.Pointer()
+	}
+	if r.CanInterface() && c.CanInterface() {
+		if rErr, ok := r.Interface().(error); ok {
+			cErr := c.Interface().(error)
+			rm, rp := safeCallString(rErr.Error)
+			cm, cp := safeCallString(cErr.Error)
+			return rp == cp && rm == cm && r.Type() == c.Type()
+		}
+		if eq, ok := safeEqualValues(r, c); ok {
+			return eq
+		}
+	}
+	return formatValue(r) == formatValue(c)
+}

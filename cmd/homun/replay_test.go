@@ -129,7 +129,7 @@ func TestReplayRunIsolatesEnvAndDetectsNoTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	goMod := "module example.com/replayfx\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => " + rootMod + "\n"
+	goMod := "module example.com/replayfx\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => " + filepath.ToSlash(rootMod) + "\n"
 	testSrc := `package replayfx
 
 import (

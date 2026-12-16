@@ -18,16 +18,16 @@ Install CLI: `go install github.com/ironpark/homun/cmd/homun@latest` (isolated m
 - `custom=<fn>` local zero-arg `fn() homun.Gen[FieldType]`
 
 ### Key `homun gen` Flags
-- `-type=A,B` — generates `<Type>Gens` + `Default<Type>Gens(...)` (supports generic structs like `Page[T]`, `[N]T` arrays, `netip.Addr`/`Prefix`/`AddrPort`, type aliases).
+- `-type=A,B` — generates `<Type>Gens` + `Default<Type>Gens(...)` (supports generic structs like `Page[T]`, guarded self-recursive structs like `*Node`/`[]Node`/`Tree[T]` via `gen.Recursive` + `MaxDepth`, `[N]T` arrays, `netip.Addr`/`Prefix`/`AddrPort`, type aliases).
 - `-stateful=Iface` — generates `<Iface>Model`, `<Iface><Method>Args`, `<Iface><Method>ArgsGens`, `Default<Iface><Method>ArgsGens(...)`, and `New<Iface>Suite` (supports generic interfaces with `WithClone<T>`/`NoClone<T>`).
 - `-bundle=Pool:Method.param,...` — binds params to compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` on `<Iface>Model` (repeatable or `;`-separated for multiple pools). Rejects non-value-comparable handle types (interfaces, floats, complex, chans, slices, maps, funcs, and nested generics like `Box[Box[float64]]`). Preserves pointer handle `==` identity without deep-cloning.
-  - **Conflict rule**: `-bundle`-bound methods fail `Validate()` if `With<Method>Args` is also called. For mixed `Bundle.GenOr` customization, omit the method from `-bundle` and customize one field via `Default<Iface><Method>ArgsGens()`.
+  - **Conflict rule**: `-bundle`-bound methods fail `Validate()` if `With<Method>Args` is also called. Use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })` (escaped to `With<Method>UnboundArgs2` on builder-name collision; edits to bound fields are ignored) to customize unbound parameters while keeping `-bundle` strict; for mixed `Bundle.GenOr` customization, omit the method from `-bundle` and customize one field via `Default<Iface><Method>ArgsGens()`.
 - `-skip-methods=M1,I.M2`, `-custom-args=M1,I.M2` (adds `Prepare<M>` per-retry hook), `-tags=<tags>`, `-pkg=<name>`, `-dir=<dir>`, `-out=<file>`, `-check` (CI drift check).
 
 ## 2. Differential Testing, Fuzzing, `SyncTest` & `T` Helpers
 
 ```go
-// Differential testing (double-clone isolation + directional FailureID)
+// Differential testing (double-clone isolation + path-level structural diff + directional FailureID)
 homun.CheckDiff(t, homun.DiffSpec[[]byte, Parsed]{
 	Gen:       gen.Bytes(0, 64),
 	Clone:     slices.Clone[[]byte],

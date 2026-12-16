@@ -2,18 +2,19 @@
 // linearizability checker over concurrent operation histories.
 //
 // Properties:
-//   - Dynamic multi-word bitset supports histories with > 64 operations.
-//   - Collision-safe memoization cache requires EqualModel (disabled when EqualModel == nil);
-//     HashModel is used strictly as a bucket key.
+//   - Fast 64-op single-word bitmask path + dynamic multi-word bitset for > 64 operations.
+//   - WGL earliest-return real-time bound pruning.
+//   - Collision-safe memoization cache with zero-allocation inline FNV-1a hashing (requires
+//     EqualModel; HashModel is used strictly as a bucket key).
 //   - Guards ALL user hooks (Step, FinalCheck, CloneModel, EqualModel, HashModel) against panics.
-//   - Classifies results strictly into Linearizable, NonLinearizable, or Unknown
-//     (incomplete ops, search budget/timeout exhaustion, or model panic).
+//   - Classifies results strictly into Linearizable, NonLinearizable (with longest valid prefix
+//     and blocked-op diagnostics), or Unknown (incomplete ops without Step, search budget/timeout
+//     exhaustion, or model panic).
 package linearize
 
 import (
-	"encoding/binary"
 	"fmt"
-	"hash/fnv"
+	"math/bits"
 	"slices"
 	"time"
 )
@@ -49,9 +50,16 @@ type Op[M any] struct {
 	Worker     int
 	CallSeq    int64            // Monotonic logical call timestamp (shared atomic counter).
 	ReturnSeq  int64            // Monotonic logical return timestamp (shared atomic counter).
-	Incomplete bool             // True if the operation never returned cleanly (e.g. panicked).
+	Incomplete bool             // True if the operation never returned cleanly (e.g. panicked or indeterminate).
 	Desc       string           // Human-readable description for timeline output.
 	Step       func(m *M) error // Reference model transition; nil == legal, error == illegal.
+}
+
+// BlockedOp describes an eligible next completed operation whose model Step failed
+// at the deepest valid linearization prefix (Result.BestPrefix) during a non-linearizable search.
+type BlockedOp struct {
+	OpIdx int
+	Err   string
 }
 
 // Config configures the linearizability search.
@@ -76,11 +84,13 @@ type Result[M any] struct {
 	Verdict      Verdict
 	Reason       string
 	Nodes        int
-	Order        []int // Indices into ops forming a valid linearization (when Linearizable).
-	FinalModel   M     // Final model state along Order (when Linearizable).
-	FinalErr     error // Last FinalCheck error when a valid linearization existed except FinalCheck failed.
-	ModelPanic   any   // Non-nil if any model hook panicked (harness error, not SUT bug).
-	ModelPanicOp int   // Index into ops that panicked (-1 if non-op hook panicked).
+	Order        []int       // Indices into ops forming a valid linearization (when Linearizable).
+	FinalModel   M           // Final model state along Order (when Linearizable).
+	BestPrefix   []int       // Valid prefix maximizing completed ops, then total length (when NonLinearizable).
+	Blocked      []BlockedOp // Eligible next completed ops rejected at BestPrefix (when NonLinearizable).
+	FinalErr     error       // FinalCheck error matching BestPrefix when all completed ops linearized except FinalCheck failed.
+	ModelPanic   any         // Non-nil if any model hook panicked (harness error, not SUT bug).
+	ModelPanicOp int         // Index into ops that panicked (-1 if non-op hook panicked).
 }
 
 // Check determines whether ops is linearizable with respect to cfg.InitModel and each op's Step.
@@ -167,9 +177,18 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				}
 			}
 			if err != nil {
+				errMsg, errPanicked, errPanicVal := safeErrorString(err)
+				if errPanicked {
+					return Result[M]{
+						Verdict:      Unknown,
+						Reason:       fmt.Sprintf("model panic in FinalCheck error.Error: %v", errPanicVal),
+						ModelPanic:   errPanicVal,
+						ModelPanicOp: -1,
+					}
+				}
 				return Result[M]{
 					Verdict:      NonLinearizable,
-					Reason:       fmt.Sprintf("final invariant mismatch: %v", err),
+					Reason:       fmt.Sprintf("final invariant mismatch: %s", errMsg),
 					FinalErr:     err,
 					ModelPanicOp: -1,
 				}
@@ -183,7 +202,8 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	}
 
 	// Order completed operations first (by ReturnSeq, CallSeq, ID), followed by incomplete
-	// operations (by CallSeq, ID) so valid complete-only linearizations are found quickly.
+	// operations (by CallSeq, ID) so valid complete-only linearizations are found quickly
+	// and WGL earliest-return pruning works in O(1) scan from the front.
 	sorted := make([]int, n)
 	for i := range n {
 		sorted[i] = i
@@ -217,45 +237,94 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	words := (n + 63) / 64
 	if int64(n)*int64(words)*8 > maxPrecedenceBytes {
 		return Result[M]{
-			Verdict: Unknown,
-			Reason:  fmt.Sprintf("history too large for precedence matrix (%d ops exceeds memory cap)", n),
+			Verdict:      Unknown,
+			Reason:       fmt.Sprintf("history too large for precedence matrix (%d ops exceeds memory cap)", n),
+			ModelPanicOp: -1,
 		}
 	}
-	preds := make([][]uint64, n)
-	for j := range n {
-		if isTimedOut() {
-			return Result[M]{
-				Verdict: Unknown,
-				Reason:  fmt.Sprintf("linearizability check timed out during precedence matrix construction (%s)", timeout),
-			}
-		}
-		p := make([]uint64, words)
-		for i := range n {
-			if i != j && !ops[i].Incomplete && ops[i].ReturnSeq < ops[j].CallSeq {
-				p[i/64] |= 1 << uint(i%64)
-			}
-		}
-		preds[j] = p
+	singleWord := words == 1
+	sortedCall := make([]int64, n)
+	sortedRet := make([]int64, n)
+	for pos, idx := range sorted {
+		sortedCall[pos] = ops[idx].CallSeq
+		sortedRet[pos] = ops[idx].ReturnSeq
 	}
 
-	completed := make([]uint64, words)
+	var preds0 []uint64
+	var preds [][]uint64
+	var allCompletedMask, allMask uint64
+	if singleWord {
+		if numCompleted > 0 {
+			allCompletedMask = ^uint64(0) >> uint(64-numCompleted)
+		}
+		allMask = ^uint64(0) >> uint(64-n)
+		preds0 = make([]uint64, n)
+		for pos := range n {
+			if isTimedOut() {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("linearizability check timed out during precedence matrix construction (%s)", timeout),
+					ModelPanicOp: -1,
+				}
+			}
+			var mask uint64
+			callJ := sortedCall[pos]
+			for p := range numCompleted {
+				if p != pos && sortedRet[p] < callJ {
+					mask |= uint64(1) << uint(p)
+				}
+			}
+			preds0[pos] = mask
+		}
+	} else {
+		preds = make([][]uint64, n)
+		for pos := range n {
+			if isTimedOut() {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("linearizability check timed out during precedence matrix construction (%s)", timeout),
+					ModelPanicOp: -1,
+				}
+			}
+			pMask := make([]uint64, words)
+			callJ := sortedCall[pos]
+			for p := range numCompleted {
+				if p != pos && sortedRet[p] < callJ {
+					pMask[p/64] |= uint64(1) << uint(p%64)
+				}
+			}
+			preds[pos] = pMask
+		}
+	}
+
+	var completed0 uint64
+	var completed []uint64
+	if !singleWord {
+		completed = make([]uint64, words)
+	}
 	order := make([]int, 0, n)
 
 	var cache *stateCache[M]
 	if cfg.EqualModel != nil {
-		cache = newStateCache(cfg.EqualModel, cfg.HashModel, defaultMaxCacheEntries)
+		cache = newStateCache(cfg.EqualModel, cfg.HashModel, defaultMaxCacheEntries, singleWord)
 	}
 
 	nodes := 0
 	budgetExhausted := false
 	timedOut := false
 	var (
-		modelPanicked bool
-		modelPanicVal any
-		modelPanicOp  = -1
-		modelPanicAt  string
-		finalModel    M
-		lastFinalErr  error
+		modelPanicked   bool
+		modelPanicVal   any
+		modelPanicOp    = -1
+		modelPanicAt    string
+		finalModel      M
+		bestFinalErr    error
+		bestFinalErrMsg string
+
+		bestDoneCompleted = -1
+		bestPrefixLen     = -1
+		bestPrefix        []int
+		bestBlocked       []BlockedOp
 	)
 
 	aborted := func() bool {
@@ -289,7 +358,25 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				finalModel = state
 				return true
 			}
-			lastFinalErr = err
+			errMsg, errPanicked, errPanicVal := safeErrorString(err)
+			if errPanicked {
+				modelPanicked = true
+				modelPanicVal = errPanicVal
+				modelPanicOp = -1
+				modelPanicAt = "FinalCheck error.Error"
+				return false
+			}
+			if doneCompleted > bestDoneCompleted || (doneCompleted == bestDoneCompleted && len(order) > bestPrefixLen) {
+				bestDoneCompleted = doneCompleted
+				bestPrefixLen = len(order)
+				bestPrefix = append(bestPrefix[:0], order...)
+				bestBlocked = nil
+				bestFinalErr = err
+				bestFinalErrMsg = errMsg
+			} else if bestFinalErr == nil {
+				bestFinalErr = err
+				bestFinalErrMsg = errMsg
+			}
 			// If all operations (completed + incomplete) have already been applied, backtrack.
 			if len(order) == n {
 				return false
@@ -305,7 +392,13 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		nodes++
 
 		if cache != nil {
-			hit, panicked, pval := cache.has(completed, state)
+			var hit, panicked bool
+			var pval any
+			if singleWord {
+				hit, panicked, pval = cache.hasSingle(completed0, state)
+			} else {
+				hit, panicked, pval = cache.has(completed, state)
+			}
 			if panicked {
 				modelPanicked = true
 				modelPanicVal = pval
@@ -318,27 +411,17 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 			}
 		}
 
-		for _, idx := range sorted {
-			if isTimedOut() {
-				timedOut = true
-				return false
-			}
-			w := idx / 64
-			bit := uint64(1) << uint(idx%64)
-			if (completed[w] & bit) != 0 {
-				continue
-			}
-			if !bitsetSubset(preds[idx], completed) {
-				continue
-			}
+		var localBlocked []BlockedOp
 
+		tryOp := func(pos int) (solved bool, stop bool) {
+			idx := sorted[pos]
 			next, panicked, pval := runClone(cfg.CloneModel, state)
 			if panicked {
 				modelPanicked = true
 				modelPanicVal = pval
 				modelPanicOp = -1
 				modelPanicAt = "CloneModel"
-				return false
+				return false, true
 			}
 
 			err, panicked, pval := runStep(ops[idx].Step, &next)
@@ -347,30 +430,124 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				modelPanicVal = pval
 				modelPanicOp = idx
 				modelPanicAt = fmt.Sprintf("op %d Step", idx)
-				return false
+				return false, true
 			}
 			if isTimedOut() {
 				timedOut = true
-				return false
+				return false, true
 			}
 			if err != nil {
-				continue
+				if pos < numCompleted && (doneCompleted > bestDoneCompleted || (doneCompleted == bestDoneCompleted && (len(order) > bestPrefixLen || (len(order) == bestPrefixLen && len(bestBlocked) == 0)))) {
+					errMsg, errPanicked, errPanicVal := safeErrorString(err)
+					if errPanicked {
+						modelPanicked = true
+						modelPanicVal = errPanicVal
+						modelPanicOp = idx
+						modelPanicAt = fmt.Sprintf("op %d Step error.Error", idx)
+						return false, true
+					}
+					localBlocked = append(localBlocked, BlockedOp{OpIdx: idx, Err: errMsg})
+				}
+				return false, false
 			}
 
-			completed[w] |= bit
+			if singleWord {
+				completed0 |= uint64(1) << uint(pos)
+			} else {
+				completed[pos/64] |= uint64(1) << uint(pos%64)
+			}
 			order = append(order, idx)
 			nextDone := doneCompleted
-			if !ops[idx].Incomplete {
+			if pos < numCompleted {
 				nextDone++
 			}
 			if dfs(next, nextDone) {
-				return true
+				return true, true
 			}
 			order = order[:len(order)-1]
-			completed[w] &^= bit
+			if singleWord {
+				completed0 &^= uint64(1) << uint(pos)
+			} else {
+				completed[pos/64] &^= uint64(1) << uint(pos%64)
+			}
 
 			if aborted() {
-				return false
+				return false, true
+			}
+			return false, false
+		}
+
+		if singleWord {
+			// WGL earliest-return bound in O(1): bit pos < numCompleted is sorted by ReturnSeq
+			// ascending, so TZCNT on remaining completed ops yields the exact minimum ReturnSeq.
+			remComp := allCompletedMask &^ completed0
+			var minRet int64
+			if remComp != 0 {
+				minRet = sortedRet[bits.TrailingZeros64(remComp)]
+			}
+			for rem := allMask &^ completed0; rem != 0; rem &= rem - 1 {
+				pos := bits.TrailingZeros64(rem)
+				if remComp != 0 && sortedCall[pos] > minRet {
+					if pos >= numCompleted {
+						break
+					}
+					continue
+				}
+				if (preds0[pos] &^ completed0) != 0 {
+					continue
+				}
+				solved, stop := tryOp(pos)
+				if solved {
+					return true
+				}
+				if stop {
+					return false
+				}
+			}
+		} else {
+			hasMinRet := false
+			var minRet int64
+			if doneCompleted < numCompleted {
+				for p := range numCompleted {
+					if (completed[p/64] & (uint64(1) << uint(p%64))) == 0 {
+						minRet = sortedRet[p]
+						hasMinRet = true
+						break
+					}
+				}
+			}
+			for pos := range n {
+				if (completed[pos/64] & (uint64(1) << uint(pos%64))) != 0 {
+					continue
+				}
+				if hasMinRet && sortedCall[pos] > minRet {
+					if pos >= numCompleted {
+						break
+					}
+					continue
+				}
+				if !bitsetSubset(preds[pos], completed) {
+					continue
+				}
+				solved, stop := tryOp(pos)
+				if solved {
+					return true
+				}
+				if stop {
+					return false
+				}
+			}
+		}
+
+		if !aborted() {
+			if doneCompleted > bestDoneCompleted || (doneCompleted == bestDoneCompleted && len(order) > bestPrefixLen) {
+				bestDoneCompleted = doneCompleted
+				bestPrefixLen = len(order)
+				bestPrefix = append(bestPrefix[:0], order...)
+				bestBlocked = slices.Clone(localBlocked)
+			} else if doneCompleted == bestDoneCompleted && len(order) == bestPrefixLen && len(bestBlocked) == 0 && len(localBlocked) > 0 {
+				bestPrefix = append(bestPrefix[:0], order...)
+				bestBlocked = slices.Clone(localBlocked)
 			}
 		}
 
@@ -384,9 +561,16 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				modelPanicAt = "CloneModel"
 				return false
 			}
-			if panicked, pval := cache.add(completed, cloned); panicked {
+			var cp bool
+			var cpv any
+			if singleWord {
+				cp, cpv = cache.addSingle(completed0, cloned)
+			} else {
+				cp, cpv = cache.add(completed, cloned)
+			}
+			if cp {
 				modelPanicked = true
-				modelPanicVal = pval
+				modelPanicVal = cpv
 				modelPanicOp = -1
 				modelPanicAt = "EqualModel/HashModel"
 				return false
@@ -430,12 +614,14 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 			ModelPanicOp: -1,
 		}
 	}
-	if lastFinalErr != nil {
+	if bestFinalErr != nil {
 		return Result[M]{
 			Verdict:      NonLinearizable,
-			Reason:       fmt.Sprintf("valid linearization exists, but quiescent final invariant failed: %v", lastFinalErr),
+			Reason:       fmt.Sprintf("valid linearization exists, but quiescent final invariant failed: %s", bestFinalErrMsg),
 			Nodes:        nodes,
-			FinalErr:     lastFinalErr,
+			BestPrefix:   bestPrefix,
+			Blocked:      bestBlocked,
+			FinalErr:     bestFinalErr,
 			ModelPanicOp: -1,
 		}
 	}
@@ -443,6 +629,8 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		Verdict:      NonLinearizable,
 		Reason:       "no valid sequential linearization satisfies real-time order and reference model",
 		Nodes:        nodes,
+		BestPrefix:   bestPrefix,
+		Blocked:      bestBlocked,
 		ModelPanicOp: -1,
 	}
 }
@@ -467,6 +655,16 @@ func runStep[M any](step func(*M) error, m *M) (err error, panicked bool, panicV
 	return step(m), false, nil
 }
 
+func safeErrorString(err error) (msg string, panicked bool, panicVal any) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			panicVal = r
+		}
+	}()
+	return err.Error(), false, nil
+}
+
 func runFinalCheck[M any](check func(M) error, m M) (err error, panicked bool, panicVal any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -486,26 +684,68 @@ func bitsetSubset(sub, super []uint64) bool {
 	return true
 }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvMixUint64(h, v uint64) uint64 {
+	h ^= v & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 8) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 16) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 24) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 32) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 40) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 48) & 0xff
+	h *= fnvPrime64
+	h ^= (v >> 56) & 0xff
+	h *= fnvPrime64
+	return h
+}
+
 type cacheEntry[M any] struct {
+	bits0 uint64
 	bits  []uint64
 	model M
 }
 
 type stateCache[M any] struct {
-	equal   func(a, b M) bool
-	hash    func(M) uint64
-	buckets map[uint64][]cacheEntry[M]
-	count   int
-	maxSize int
+	equal      func(a, b M) bool
+	hash       func(M) uint64
+	buckets    map[uint64][]cacheEntry[M]
+	count      int
+	maxSize    int
+	singleWord bool
 }
 
-func newStateCache[M any](equal func(a, b M) bool, hash func(M) uint64, maxSize int) *stateCache[M] {
+func newStateCache[M any](equal func(a, b M) bool, hash func(M) uint64, maxSize int, singleWord bool) *stateCache[M] {
 	return &stateCache[M]{
-		equal:   equal,
-		hash:    hash,
-		buckets: make(map[uint64][]cacheEntry[M]),
-		maxSize: maxSize,
+		equal:      equal,
+		hash:       hash,
+		buckets:    make(map[uint64][]cacheEntry[M]),
+		maxSize:    maxSize,
+		singleWord: singleWord,
 	}
+}
+
+func (c *stateCache[M]) bucketKeySingle(bits0 uint64, m M) (key uint64, panicked bool, panicVal any) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			panicVal = r
+		}
+	}()
+	h := fnvMixUint64(fnvOffset64, bits0)
+	if c.hash != nil {
+		h = fnvMixUint64(h, c.hash(m))
+	}
+	return h, false, nil
 }
 
 func (c *stateCache[M]) bucketKey(bits []uint64, m M) (key uint64, panicked bool, panicVal any) {
@@ -515,17 +755,60 @@ func (c *stateCache[M]) bucketKey(bits []uint64, m M) (key uint64, panicked bool
 			panicVal = r
 		}
 	}()
-	h := fnv.New64a()
-	var buf [8]byte
+	h := fnvOffset64
 	for _, w := range bits {
-		binary.LittleEndian.PutUint64(buf[:], w)
-		_, _ = h.Write(buf[:])
+		h = fnvMixUint64(h, w)
 	}
 	if c.hash != nil {
-		binary.LittleEndian.PutUint64(buf[:], c.hash(m))
-		_, _ = h.Write(buf[:])
+		h = fnvMixUint64(h, c.hash(m))
 	}
-	return h.Sum64(), false, nil
+	return h, false, nil
+}
+
+func (c *stateCache[M]) hasSingle(bits0 uint64, m M) (hit bool, panicked bool, panicVal any) {
+	k, p, pv := c.bucketKeySingle(bits0, m)
+	if p {
+		return false, true, pv
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			panicVal = r
+		}
+	}()
+	for _, entry := range c.buckets[k] {
+		if entry.bits0 == bits0 && c.equal(entry.model, m) {
+			return true, false, nil
+		}
+	}
+	return false, false, nil
+}
+
+func (c *stateCache[M]) addSingle(bits0 uint64, m M) (panicked bool, panicVal any) {
+	if c.count >= c.maxSize {
+		return false, nil
+	}
+	k, p, pv := c.bucketKeySingle(bits0, m)
+	if p {
+		return true, pv
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			panicVal = r
+		}
+	}()
+	for _, entry := range c.buckets[k] {
+		if entry.bits0 == bits0 && c.equal(entry.model, m) {
+			return false, nil
+		}
+	}
+	c.buckets[k] = append(c.buckets[k], cacheEntry[M]{
+		bits0: bits0,
+		model: m,
+	})
+	c.count++
+	return false, nil
 }
 
 func (c *stateCache[M]) has(bits []uint64, m M) (hit bool, panicked bool, panicVal any) {

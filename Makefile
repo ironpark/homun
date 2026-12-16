@@ -36,19 +36,24 @@ codegen-check:
 	cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go -check
 
 zero-dep-check:
-	@mods=$$(go list -m all); \
+	@set -eu; \
+	mods=$$(go list -m all); \
+	mods=$$(printf '%s' "$$mods" | tr -d '\r'); \
 	if [ "$$mods" != "github.com/ironpark/homun" ]; then \
 		echo "Root module must have zero external dependencies, got:"; \
 		echo "$$mods"; \
 		exit 1; \
-	fi
-	@nonstd=$$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' $$(go list -f '{{range .Deps}}{{.}} {{end}}' ./... | tr ' ' '\n' | sort -u) | grep -v '^github.com/ironpark/homun' || true); \
+	fi; \
+	raw_deps=$$(go list -f '{{range .Deps}}{{.}} {{end}}' ./...); \
+	deps=$$(printf '%s' "$$raw_deps" | tr -d '\r' | tr ' ' '\n' | sort -u | grep -v '^$$'); \
+	nonstd_all=$$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' $$deps); \
+	nonstd=$$(printf '%s\n' "$$nonstd_all" | tr -d '\r' | grep -v '^$$' | grep -v '^github.com/ironpark/homun' || true); \
 	if [ -n "$$nonstd" ]; then \
 		echo "Non-stdlib packages found in root module dependency graph:"; \
 		echo "$$nonstd"; \
 		exit 1; \
-	fi
-	@echo "Root module verified: 100% stdlib only"
+	fi; \
+	echo "Root module verified: 100% stdlib only"
 
 bench:
 	go test -run='^$$' -bench=. -benchmem ./...

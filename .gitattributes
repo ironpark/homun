@@ -1,0 +1,9 @@
+# Enforce LF line endings across platforms (especially Windows CI gofmt & homun gen -check).
+* text=auto eol=lf
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Makefile text eol=lf

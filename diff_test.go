@@ -406,3 +406,72 @@ func TestDiffPropertyConstructionPanics(t *testing.T) {
 		})
 	}
 }
+
+func TestDiffStructuralOutputInFailureReport(t *testing.T) {
+	type record struct {
+		Key   string
+		Count int
+		Tags  []string
+	}
+	res := homun.Run("diff_structural", homun.DiffProperty(homun.DiffSpec[int, record]{
+		Gen: gen.IntRange(1, 50),
+		Reference: func(n int) (record, error) {
+			return record{Key: "k", Count: n, Tags: []string{"a", "b"}}, nil
+		},
+		Candidate: func(n int) (record, error) {
+			tags := []string{"a", "b"}
+			if n >= 5 {
+				tags[1] = "wrong"
+			}
+			return record{Key: "k", Count: n, Tags: tags}, nil
+		},
+		Equal: func(a, b record) bool {
+			return a.Key == b.Key && a.Count == b.Count && slices.Equal(a.Tags, b.Tags)
+		},
+	}), homun.WithChecks(200), homun.WithSeed(3))
+
+	if res.Passed {
+		t.Fatalf("expected structural diff mismatch failure")
+	}
+	for _, want := range []string{
+		"diff:",
+		`.Tags[1]: "b" != "wrong"`,
+		"reference:",
+		"candidate:",
+	} {
+		if !strings.Contains(res.FailureReport, want) {
+			t.Fatalf("expected %q in failure report:\n%s", want, res.FailureReport)
+		}
+	}
+}
+
+type diffTestUncompTM struct {
+	V any
+}
+
+func (diffTestUncompTM) MarshalText() ([]byte, error) { return []byte("tm"), nil }
+
+func TestDiffPropertyTextMarshalerUncomparableNoPanic(t *testing.T) {
+	type box struct {
+		A diffTestUncompTM
+	}
+	res := homun.Run("diff_tm_uncomp", homun.DiffProperty(homun.DiffSpec[int, box]{
+		Gen: gen.IntRange(1, 5),
+		Reference: func(n int) (box, error) {
+			return box{A: diffTestUncompTM{V: []int{n}}}, nil
+		},
+		Candidate: func(n int) (box, error) {
+			return box{A: diffTestUncompTM{V: []int{n + 1}}}, nil
+		},
+		Equal: func(a, b box) bool { return false },
+	}), homun.WithChecks(5), homun.WithSeed(1))
+	if res.Passed {
+		t.Fatalf("expected mismatch failure")
+	}
+	if !strings.Contains(res.FailureReport, "differential value mismatch") {
+		t.Fatalf("expected clean differential value mismatch report (no panic masking), got:\n%s", res.FailureReport)
+	}
+	if strings.Contains(res.FailureReport, "comparing uncomparable type") {
+		t.Fatalf("valfmt.Diff panicked and leaked into report:\n%s", res.FailureReport)
+	}
+}

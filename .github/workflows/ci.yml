@@ -14,8 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     env:
       CI: "true"
     steps:
@@ -30,22 +33,51 @@ jobs:
           cache-dependency-path: cmd/homun/go.sum
 
       - name: Format check
-        run: make fmt-check
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Verify zero external dependencies in root module
-        run: make zero-dep-check
+        run: |
+          set -euo pipefail
+          mods=$(go list -m all | tr -d '\r')
+          if [ "$mods" != "github.com/ironpark/homun" ]; then
+            echo "Root module must have zero external dependencies, got:"
+            echo "$mods"
+            exit 1
+          fi
+          deps=$(go list -f '{{range .Deps}}{{.}} {{end}}' ./... | tr -d '\r' | tr ' ' '\n' | sort -u | grep -v '^$')
+          nonstd_all=$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' $deps | tr -d '\r')
+          nonstd=$(printf '%s\n' "$nonstd_all" | grep -v '^$' | grep -v '^github.com/ironpark/homun' || true)
+          if [ -n "$nonstd" ]; then
+            echo "Non-stdlib packages found in root module dependency graph:"
+            echo "$nonstd"
+            exit 1
+          fi
+          echo "Root module verified: 100% stdlib only"
 
       - name: Go vet (all modules)
-        run: make vet
+        run: |
+          go vet ./...
+          (cd cmd/homun && go vet ./...)
+          (cd internal/difftest && go vet ./...)
 
       - name: Verify generated examples have no drift
-        run: make codegen-check
+        run: |
+          (cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Order,LineItem -out=order_homun_test.go -check)
+          (cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=Cache -out=cache_homun_test.go -check)
+          (cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Page,Event -stateful=Repository,BlobStore -skip-methods=BlobStore.Close -custom-args=BlobStore.Put -out=repo_homun_test.go -check)
+          (cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go -check)
 
       - name: Test root module and examples (-race)
-        run: make test-root
+        run: go test -count=1 -race ./...
 
       - name: Test cmd/homun codegen CLI (-race)
-        run: make test-codegen
+        run: (cd cmd/homun && go test -count=1 -race ./...)
 
       - name: Test internal/difftest vs porcupine (-race)
-        run: make test-difftest
+        run: (cd internal/difftest && go test -count=1 -race ./...)

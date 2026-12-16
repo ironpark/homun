@@ -1013,7 +1013,7 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat html file: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions on HTML file, got %o", fi.Mode().Perm())
 	}
 	raw, err := os.ReadFile(htmlFiles[0])

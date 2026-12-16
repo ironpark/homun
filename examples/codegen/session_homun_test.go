@@ -283,6 +283,7 @@ type SessionStoreSuiteBuilder[M any] struct {
 	weightRevoke       int
 	genTouch           func(M) homun.Gen[SessionStoreTouchArgs]
 	customGenSetTouch  bool
+	unboundTouch       func(M, *SessionStoreTouchArgsGens)
 	preTouch           func(M, SessionStoreTouchArgs) bool
 	weightTouch        int
 }
@@ -374,6 +375,12 @@ func (b *SessionStoreSuiteBuilder[M]) WithTouchArgs(fn func(M) homun.Gen[Session
 	b.customGenSetTouch = true
 	return b
 }
+
+// WithTouchUnboundArgs customizes the unbound argument generators for Touch while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).
+func (b *SessionStoreSuiteBuilder[M]) WithTouchUnboundArgs(fn func(M, *SessionStoreTouchArgsGens)) *SessionStoreSuiteBuilder[M] {
+	b.unboundTouch = fn
+	return b
+}
 func (b *SessionStoreSuiteBuilder[M]) PreTouch(fn func(M, SessionStoreTouchArgs) bool) *SessionStoreSuiteBuilder[M] {
 	b.preTouch = fn
 	return b
@@ -392,7 +399,7 @@ func (b *SessionStoreSuiteBuilder[M]) Validate() error {
 		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithRevokeArgs cannot be combined with -bundle on SessionStore.Revoke; remove it from -bundle and use DefaultSessionStoreRevokeArgsGens() inside WithRevokeArgs instead")
 	}
 	if b.customGenSetTouch {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithTouchArgs cannot be combined with -bundle on SessionStore.Touch; remove it from -bundle and use DefaultSessionStoreTouchArgsGens() inside WithTouchArgs instead")
+		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithTouchArgs cannot be combined with -bundle on SessionStore.Touch; remove it from -bundle and use DefaultSessionStoreTouchArgsGens() inside WithTouchArgs instead, or use WithTouchUnboundArgs to customize unbound params")
 	}
 	return nil
 }
@@ -454,6 +461,9 @@ func (b *SessionStoreSuiteBuilder[M]) Config() stateful.Config[SessionStore, M] 
 					})
 				}
 				gens := DefaultSessionStoreTouchArgsGens()
+				if b.unboundTouch != nil {
+					b.unboundTouch(m, &gens)
+				}
 				return homun.Custom(func(s *homun.Source) SessionStoreTouchAction[M] {
 					args := SessionStoreTouchArgs{
 						Id:  s.Draw(poolSessions.Gen()),

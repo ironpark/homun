@@ -737,6 +737,10 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		fmt.Fprintf(b, "\tgen%s    func(%s) %s.Gen[%s]\n", m.name, modelTP, g.homunAlias, argsExpr)
 		if m.hasBundles() {
 			fmt.Fprintf(b, "\tcustomGenSet%s bool\n", m.name)
+			if m.hasUnboundParams() {
+				argsGensExpr := ifaceName + m.name + "ArgsGens" + tpArgs
+				fmt.Fprintf(b, "\tunbound%s func(%s, *%s)\n", m.name, modelTP, argsGensExpr)
+			}
 		}
 		fmt.Fprintf(b, "\tpre%s    func(%s, %s) bool\n", m.name, modelTP, argsExpr)
 		if m.customArgs {
@@ -805,11 +809,49 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			bRecv, builderType, allArgs, tpNoCloneMethods[tp.name], builderType, allArgs, bRecv, tpCloneFields[tp.name], bRecv, tpNoCloneFields[tp.name], bRecv)
 	}
 
+	// Reserve all standard and per-method builder names first so newly added
+	// With<Method>UnboundArgs hooks never collide with another interface method
+	// (e.g. Touch + TouchUnbound).
+	usedBuilderMethods := map[string]bool{
+		"MaxSteps":       true,
+		"CloseSUT":       true,
+		"CheckInvariant": true,
+		"AfterStep":      true,
+		"Validate":       true,
+		"Config":         true,
+		"ParallelConfig": true,
+	}
+	for _, tp := range tps {
+		usedBuilderMethods[tpWithCloneMethods[tp.name]] = true
+		usedBuilderMethods[tpNoCloneMethods[tp.name]] = true
+	}
+	for _, m := range methods {
+		usedBuilderMethods["With"+m.name+"Args"] = true
+		usedBuilderMethods["Pre"+m.name] = true
+		usedBuilderMethods["Weight"+m.name] = true
+		if m.customArgs {
+			usedBuilderMethods["Prepare"+m.name] = true
+		}
+	}
+	unboundMethodName := make(map[string]string)
+	for _, m := range methods {
+		if m.hasBundles() && m.hasUnboundParams() {
+			unboundMethodName[m.name] = uniqueIdent("With"+m.name+"UnboundArgs", usedBuilderMethods)
+		}
+	}
+
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		if m.hasBundles() {
 			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; %s.customGenSet%s = true; return %s }\n",
 				bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv, m.name, bRecv)
+			if m.hasUnboundParams() {
+				argsGensExpr := ifaceName + m.name + "ArgsGens" + tpArgs
+				uName := unboundMethodName[m.name]
+				fmt.Fprintf(b, "// %s customizes the unbound argument generators for %s while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).\n", uName, m.name)
+				fmt.Fprintf(b, "func (%s *%s%s) %s(fn func(%s, *%s)) *%s%s { %s.unbound%s = fn; return %s }\n",
+					bRecv, builderType, allArgs, uName, modelTP, argsGensExpr, builderType, allArgs, bRecv, m.name, bRecv)
+			}
 		} else {
 			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; return %s }\n",
 				bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv)
@@ -836,8 +878,13 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 		for _, m := range methods {
 			if m.hasBundles() {
-				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead\")\n\t}\n",
-					bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name)
+				if m.hasUnboundParams() {
+					fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead, or use %s to customize unbound params\")\n\t}\n",
+						bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name, unboundMethodName[m.name])
+				} else {
+					fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead\")\n\t}\n",
+						bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name)
+				}
 			}
 		}
 		for _, pool := range bundlePools {
@@ -910,6 +957,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 					bTPGenArgs = append(bTPGenArgs, bRecv+"."+tpGenFields[tp.name])
 				}
 				fmt.Fprintf(b, "\t\t\t\t%s := Default%s%sArgsGens(%s)\n", gensVar, ifaceName, m.name, strings.Join(bTPGenArgs, ", "))
+				fmt.Fprintf(b, "\t\t\t\tif %s.unbound%s != nil {\n\t\t\t\t\t%s.unbound%s(%s, &%s)\n\t\t\t\t}\n", bRecv, m.name, bRecv, m.name, mVar, gensVar)
 			}
 			fmt.Fprintf(b, "\t\t\t\treturn %s.Custom(func(%s *%s.Source) %s%s {\n", g.homunAlias, sVar, g.homunAlias, actType, allArgs)
 			fmt.Fprintf(b, "\t\t\t\t\t%s := %s{\n", argsVar, argsExpr)
