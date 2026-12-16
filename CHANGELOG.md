@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Added
 - **Dynamic Stateful Resource Pools (`stateful.Bundle[T]`)**:
   - Copy-on-write ordered, deduplicated handle container (`Add`, `Remove`, `Contains`, `Len`, `Empty`, `Items`, `Clone`, `Equal`, `Gen`, `GenOr`) plus `stateful.BundleSpec` helper for zero-boilerplate lifecycle testing (`Create -> Update -> Delete`) with ordinal-index deterministic `Replay` across fresh runtime IDs and non-reflexive (`NaN`) guard on `Add`.
