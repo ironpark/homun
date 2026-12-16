@@ -11,8 +11,9 @@ import (
 type ShrinkStatus uint8
 
 const (
-	// ShrinkConverged indicates a full pass over all defined neighborhoods produced no improvement
-	// and the final counterexample reproduced on verification.
+	// ShrinkConverged indicates all Stage 1 passes reached a local minimum (with optional
+	// bounded Stage 2 polishing within its run quota) and the final counterexample reproduced
+	// on verification.
 	ShrinkConverged ShrinkStatus = iota
 	// ShrinkBudgetExhausted indicates MaxRuns, MaxCandidates, or Timeout stopped shrinking early.
 	ShrinkBudgetExhausted
@@ -132,7 +133,7 @@ func (b *sharedBudget) canEnumerate() bool {
 
 // Shrink minimizes an initial failing tape using a two-stage fixpoint shortlex shrinker:
 //
-// Stage 1 (core fast fixpoint, runs to convergence first):
+// Stage 1 (core fast passes, executed first on each iteration):
 //   - Pass 1: Sibling SpanElement chunk deletion (ddmin, including single-element deletion)
 //   - Pass 2: Adjacent sibling SpanElement pair deletion (k=2)
 //   - Pass 2.5: Recursive SpanNode subtree unwrap
@@ -140,17 +141,16 @@ func (b *sharedBudget) canEnumerate() bool {
 //   - Pass 3: Choice value reduction (0, binary search, zigzag stride-2, explicit v-1)
 //   - Pass 4: Simultaneous equal-(Value, Max) choice reduction with binary search
 //
-// Stage 2 (bounded relational & structural polishing, runs only after Stage 1 converges;
-// any improvement returns to Stage 1):
+// Stage 2 (bounded relational & structural polishing, runs when MaxRuns >= 100 and capped
+// to at most 25% of MaxRuns total runs while reserving >= 20% for Stage 1 & final verify):
 //   - Pass 5A: Nested sibling SpanElement merge/flatten
-//   - Pass 5B: Length-prefixed suffix ddmin (FlatMap fixed-length slices)
+//   - Pass 5B: Length-prefixed suffix deletion (halving/endpoint + interior-zero probes)
 //   - Pass 5C: SpanElement deletion with index re-indexing
 //   - Pass 5D: Correlated pair delta decrease (-d, -d), swap, and redistribution (-d, +d)
 //   - Pass 5E: Sibling SpanElement concatenation-lex order normalization
 //
 // Only candidates that strictly decrease in shortlex order are accepted, guaranteeing
-// acyclicity and termination. Stage 2 failed probes are capped to protect normal PBT and
-// stateful workloads from budget exhaustion.
+// acyclicity and termination.
 func Shrink(
 	initial EvalResult,
 	cfg ShrinkConfig,
@@ -292,32 +292,38 @@ func shrinkWithBudget(
 		return true
 	}
 
-	// Global Stage-2 failed-probe cap (at most 20% of MaxRuns, floor 64, capped by remaining
-	// runs minus 2 for final verification) so speculative relational passes never starve
-	// Stage 1 or trigger false ShrinkBudgetExhausted on normal PBT / stateful tests.
-	stage2FailedCap := max(64, cfg.MaxRuns/5)
-	stage2Failed := 0
+	// Stage 2 total run cap: skipped entirely for tiny budgets (MaxRuns < 100), otherwise
+	// capped at 25% of MaxRuns (counting both successful and failed Stage 2 evaluations)
+	// while always reserving at least max(4, MaxRuns/5) runs for Stage 1 cleanup and final
+	// re-verification. This preserves fast convergence on low-budget stateful/PBT tests.
+	stage2RunCap := 0
+	stage2Reserve := max(4, cfg.MaxRuns/5)
+	if cfg.MaxRuns >= 100 {
+		stage2RunCap = cfg.MaxRuns / 4
+	}
+	stage2Runs := 0
+	stage2CanProbe := func() bool {
+		return stage2RunCap > 0 &&
+			!budgetHit &&
+			!budget.timedOut() &&
+			stage2Runs < stage2RunCap &&
+			budget.maxRuns-budget.runs > stage2Reserve
+	}
 	stage2Try := func(cand []uint64) bool {
-		// Reserve at least 2 runs for final verification / Stage-1 cleanup when budget is tight.
-		if stage2Failed >= stage2FailedCap || budget.maxRuns-budget.runs <= 2 {
+		if !stage2CanProbe() {
 			return false
 		}
 		runsBefore := budget.runs
 		ok := tryCandidate(cand)
-		if !ok && budget.runs > runsBefore {
-			stage2Failed += budget.runs - runsBefore
-		}
+		stage2Runs += budget.runs - runsBefore
 		return ok
-	}
-	stage2CanProbe := func() bool {
-		return !budgetHit && !budget.timedOut() && stage2Failed < stage2FailedCap && budget.maxRuns-budget.runs > 2
 	}
 
 	// Outer Fixpoint Loop:
-	//   1. Drive Stage 1 (core fast passes) to a full fixpoint FIRST so dead elements and
-	//      irrelevant scalar values are eliminated cheaply before speculative passes run.
-	//   2. Only when Stage 1 makes zero progress, run bounded Stage 2 relational/structural
-	//      polishing passes; any accepted improvement jumps back to Stage 1.
+	//   1. Run Stage 1 core passes first on every iteration (Pass 1, 2, 2.5, 2.75, 4 restart
+	//      immediately on progress; Pass 3 zeroes/reduces scalars once per iteration).
+	//   2. Run bounded Stage 2 relational/structural polishing passes when Stage 2 budget
+	//      permits; any Stage 2 improvement restarts at Pass 1.
 	for !budgetHit {
 		changed := false
 
@@ -718,6 +724,18 @@ func runLengthElemShrink(res *ShrinkResult, tryCand func([]uint64) bool, canProb
 					tries++
 					if tryCand(cand) {
 						return true
+					}
+				}
+			}
+			// Interior block probe (e.g. [4, 1, 0, 0, 0, 2] -> [1, 1, 2] when both endpoints are required).
+			if canProbe() && tries < maxTries && nElems >= 3 && nElems <= 32 {
+				midDrop := min(nElems-2, int(c))
+				if midDrop >= 1 {
+					if cand := buildCand(1, 1+midDrop); cand != nil {
+						tries++
+						if tryCand(cand) {
+							return true
+						}
 					}
 				}
 			}

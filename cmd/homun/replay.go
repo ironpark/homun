@@ -89,7 +89,23 @@ func runReplay(args []string, stdout io.Writer) error {
 			}
 			env = append(env, kv)
 		}
-		env = append(env, "HOMUN_REPLAY="+info.Raw, "HOMUN_NO_CACHE=1")
+		// Record structured REPLAY_RUN events from the runtime into a private temp file so
+		// multi-package runs (`-pkg=./...` with sibling `[no test files]` packages) succeed
+		// whenever the target replay actually executed, while mismatched PropHash or no-test
+		// runs fail loudly instead of exiting 0.
+		evFile, err := os.CreateTemp("", "homun-replay-events-*")
+		if err != nil {
+			return fmt.Errorf("homun replay: create events file: %w", err)
+		}
+		evPath := evFile.Name()
+		_ = evFile.Close()
+		defer func() { _ = os.Remove(evPath) }()
+
+		env = append(env,
+			"HOMUN_REPLAY="+info.Raw,
+			"HOMUN_REPLAY_EVENTS="+evPath,
+			"HOMUN_NO_CACHE=1",
+		)
 		var captured bytes.Buffer
 		w := io.MultiWriter(stdout, &captured)
 		cmd := exec.Command("go", "test", "-count=1", "-v", "-run="+*runFlag, pkgPat)
@@ -99,9 +115,19 @@ func runReplay(args []string, stdout io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("homun replay: go test failed: %w", err)
 		}
-		outStr := captured.String()
-		if strings.Contains(outStr, "testing: warning: no tests to run") || strings.Contains(outStr, "[no test files]") {
-			return fmt.Errorf("homun replay: -run %q matched no tests in %s", *runFlag, pkgPat)
+		evBytes, _ := os.ReadFile(evPath)
+		replayed := false
+		for _, line := range strings.Split(string(evBytes), "\n") {
+			if strings.HasPrefix(line, "REPLAY_RUN\t"+info.PropHash+"\t") {
+				replayed = true
+				break
+			}
+		}
+		if !replayed {
+			if !strings.Contains(captured.String(), "=== RUN ") {
+				return fmt.Errorf("homun replay: -run %q matched no tests in %s", *runFlag, pkgPat)
+			}
+			return fmt.Errorf("homun replay: -run %q ran test(s) but no property consumed replay prop_hash %s (check -run pattern or prop_hash)", *runFlag, info.PropHash)
 		}
 		return nil
 	}

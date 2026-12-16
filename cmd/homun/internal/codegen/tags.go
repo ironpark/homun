@@ -39,6 +39,13 @@ func LookupHomunStructTag(structTag string) (string, error) {
 			i++
 		}
 		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			// Malformed preceding struct tag token; if the remaining unparsed tail contains a
+			// `homun:"` tag, fail loudly instead of silently ignoring homun constraints.
+			for j := 0; j < len(tag); j++ {
+				if strings.HasPrefix(tag[j:], `homun:"`) && (j == 0 || tag[j-1] == ' ' || tag[j-1] == '\t' || tag[j-1] == '"') {
+					return "", fmt.Errorf("malformed Go struct tag %q (check quoting/escapes, e.g. use \\\\d inside backtick tags)", structTag)
+				}
+			}
 			break
 		}
 		key := tag[:i]

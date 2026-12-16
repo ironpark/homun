@@ -210,17 +210,30 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 	}
 	maxAbs := max(math.Abs(lo), math.Abs(hi))
 
+	const maxSteps uint64 = (1 << 53) - 1
+
 	// Active tiers in ascending complexity order:
 	//   sc > 0: decimal grid (1=int, 10=tenths, 100=hundredths)
 	//   sc == 0: linear 53-bit continuum
 	//   sc < 0: IEEE-754 exponent-ordered bit-space continuum (subnormals & wide exponents)
+	// A decimal tier sc is enabled whenever [lo, hi] intersects the precision-safe window
+	// [-safeLimit/sc, safeLimit/sc] with at least 2 distinct grid points AND linear resolution
+	// (maxAbs / maxSteps) is finer than 1/sc (so e.g. Float32()'s [-1e12, 1e12] keeps clean
+	// integer/tenths/hundredths shrinking for values inside [-1e6, 1e6] while [0, MaxFloat64]
+	// does not add unreachable grids).
 	var scales []float64
 	for _, sc := range []float64{1, 10, 100} {
-		if maxAbs > safeLimit/sc {
+		gridBound := safeLimit / sc
+		if maxAbs/float64(maxSteps) >= 1.0/sc {
 			continue
 		}
-		loG := math.Ceil(lo * sc)
-		hiG := math.Floor(hi * sc)
+		effLo := max(lo, -gridBound)
+		effHi := min(hi, gridBound)
+		if effLo >= effHi {
+			continue
+		}
+		loG := math.Ceil(effLo * sc)
+		hiG := math.Floor(effHi * sc)
 		if !math.IsNaN(loG) && !math.IsNaN(hiG) && !math.IsInf(loG, 0) && !math.IsInf(hiG, 0) && hiG-loG >= 1 {
 			// Verify at least 2 distinct grid points actually round back inside [minVal, maxVal].
 			g0 := F(loG / sc)
@@ -278,8 +291,6 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 		}
 		tierWeights[len(scales)-1] = 100 - simpleWeight*simpleCount
 	}
-
-	const maxSteps uint64 = (1 << 53) - 1
 
 	drawIEEEExp := func(s *homun.Source, absLo, absHi float64, negate bool) F {
 		if absLo == 0 {
@@ -372,7 +383,7 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 			// equivalent linear/decimal-tier choices [t, negBit, uLinear] so tier reduction
 			// does not clamp a huge IEEE bit offset to maxSteps (and lose interior decimals
 			// like 0.5000000000000001 -> 0.51). No-op outside ModeShrink.
-			if tape.AddShrinkHint != nil && tierIdx > 0 {
+			if tape.IsShrinkSource != nil && tape.IsShrinkSource(s) && tape.AddShrinkHint != nil && tierIdx > 0 {
 				val := float64(res)
 				var frac float64
 				switch {
@@ -476,7 +487,7 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 		}
 
 		val := raw
-		if sc > 0 {
+		if sc > 0 && math.Abs(raw) <= safeLimit/sc {
 			// Round away from zero so values just above a lower boundary (e.g. 0.50001 > 0.5
 			// or 500.01 >= 500.25) snap onto the grid point that preserves the failure condition;
 			// if that exceeds [minVal, maxVal], snap back toward zero so narrow bounds (like

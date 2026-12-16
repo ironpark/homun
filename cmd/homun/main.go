@@ -80,7 +80,7 @@ func runGen(args []string) error {
 		Dir:         *dirFlag,
 		Out:         *outFlag,
 		Pkg:         *pkgFlag,
-		Tags:        strings.TrimSpace(*tagsFlag),
+		Tags:        *tagsFlag,
 		Types:       splitCSV(*typeFlag),
 		Stateful:    splitCSV(*statefulFlag),
 		SkipMethods: splitCSV(*skipMethodsFlag),

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,6 +153,12 @@ func TestReplayTarget(t *testing.T) {
 		t.Fatalf("expected strict single replay run (calls=1), got calls=%d", calls)
 	}
 }
+
+func TestNormalPass(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithNoCache())
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
@@ -182,6 +189,15 @@ func TestMakeToken(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "make_tok_test.go"), []byte(genTokTest), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Add a sibling package with NO test files (`[no test files]`) to verify default `-pkg=./...`
+	// succeeds when the target property actually executes its strict replay (Astra M2 + Opus M1).
+	emptyPkgDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyPkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyPkgDir, "empty.go"), []byte("package empty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	origWD, err := os.Getwd()
 	if err != nil {
@@ -193,28 +209,37 @@ func TestMakeToken(t *testing.T) {
 	defer func() { _ = os.Chdir(origWD) }()
 
 	// Obtain exact valid token from the fixture module itself.
-	var tokBuf bytes.Buffer
-	if err := runReplay([]string{"-run=^TestMakeToken$", "-pkg=.", "v1:00000000:0:0000000000000000:"}, &tokBuf); err != nil {
-		t.Fatalf("failed to run TestMakeToken: %v\n%s", err, tokBuf.String())
+	tokCmd := exec.Command("go", "test", "-count=1", "-v", "-run=^TestMakeToken$", ".")
+	tokOut, err := tokCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to run TestMakeToken: %v\n%s", err, string(tokOut))
 	}
 	var realTok string
-	for _, line := range strings.Split(tokBuf.String(), "\n") {
+	for _, line := range strings.Split(string(tokOut), "\n") {
 		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "TOKEN="); ok {
 			realTok = strings.TrimSpace(after)
 			break
 		}
 	}
 	if !strings.HasPrefix(realTok, "v1:") {
-		t.Fatalf("failed to capture real token from output:\n%s", tokBuf.String())
+		t.Fatalf("failed to capture real token from output:\n%s", string(tokOut))
 	}
 
-	// Pollute parent env with HOMUN_CORPUS_PRUNE=dry-run and HOMUN_CHECKS=20.
+	// Pollute parent env with HOMUN_CORPUS_PRUNE=dry-run and HOMUN_CHECKS=20, and run with
+	// default `-pkg=./...` (which includes `empty` with `[no test files]`).
 	t.Setenv("HOMUN_CORPUS_PRUNE", "dry-run")
 	t.Setenv("HOMUN_CHECKS", "20")
 
 	var runOut bytes.Buffer
-	if err := runReplay([]string{"-run=^TestReplayTarget$", "-pkg=.", realTok}, &runOut); err != nil {
-		t.Fatalf("runReplay -run failed under HOMUN_CORPUS_PRUNE=dry-run: %v\n%s", err, runOut.String())
+	if err := runReplay([]string{"-run=^TestReplayTarget$", realTok}, &runOut); err != nil {
+		t.Fatalf("runReplay -run failed under HOMUN_CORPUS_PRUNE=dry-run with multi-pkg ./...: %v\n%s", err, runOut.String())
+	}
+
+	// Mismatched PropHash against an existing passing test MUST fail loudly (Astra M1).
+	runOut.Reset()
+	wrongHashTok := "v1:deadbeef:0:0000000000000000:"
+	if err := runReplay([]string{"-run=^TestNormalPass$", "-pkg=.", wrongHashTok}, &runOut); err == nil || !strings.Contains(err.Error(), "no property consumed replay prop_hash") {
+		t.Fatalf("expected mismatched prop_hash error, got err=%v\n%s", err, runOut.String())
 	}
 
 	// Non-existent test name MUST return an explicit error (not exit 0).

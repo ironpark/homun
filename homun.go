@@ -826,6 +826,15 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		if cfg.checks > 1 {
 			size = float64(passed) / float64(cfg.checks-1)
 		}
+		if discards > 0 {
+			// Advance a monotonic size floor as Assume/Filter discards accumulate so
+			// properties requiring larger inputs (e.g. `t.Assume(len(xs) >= 10)`) do not
+			// stall at size=0 while passed==0. Unchanged (bit-for-bit) when discards==0.
+			denom := float64(min(max(20, cfg.checks/2), 100))
+			if discardFloor := min(1.0, float64(discards)/denom); discardFloor > size {
+				size = discardFloor
+			}
+		}
 
 		isMutated := false
 		isUnbiasedPostWarmup := false
@@ -1503,6 +1512,9 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 	if want := tape.PropHash(propID); !cfg.ignorePropHash && rd.PropHash != want {
 		t.Fatalf("homun: replay prop hash mismatch: tape has %08x, test %q has %08x (pass homun.WithIgnorePropHash() to override)",
 			rd.PropHash, propID, want)
+	}
+	if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
+		appendPruneReport(evPath, fmt.Sprintf("REPLAY_RUN\t%08x\t%s", rd.PropHash, propID))
 	}
 
 	src := tape.NewReplaySource(rd.Values, tape.Limits{MaxDraws: cfg.maxDraws})

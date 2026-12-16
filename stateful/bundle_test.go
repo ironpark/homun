@@ -385,3 +385,58 @@ func (a bundleReadAction) Invoke(s *sessionStore) stateful.Observation[sessionMo
 		return nil
 	})
 }
+
+// TestParallelRebindMismatchDoesNotApproveUnknown verifies (Astra M3) that when attempt 0
+// returns Unknown (MaxLinearizeNodes=1) and retry rebinding fails due to changed generator
+// draw count on a non-deterministic model, the retry is treated as inconclusive instead of
+// executing 0 ops and approving the run as Linearizable.
+func TestParallelRebindMismatchDoesNotApproveUnknown(t *testing.T) {
+	var modelRuns atomic.Int64
+	cfg := stateful.ParallelConfig[*struct{}, int]{
+		Config: stateful.Config[*struct{}, int]{
+			NewSUT: func() *struct{} { return &struct{}{} },
+			NewModel: func() int {
+				// Attempt 0 gets model=1 (draws 1 choice); retry gets model=2 (draws 2 choices -> EOF).
+				return int(modelRuns.Add(1))
+			},
+			Actions: []stateful.ActionSpec[*struct{}, int]{
+				stateful.Spec("Op", 1, func(m int) homun.Gen[rebindShapeAct] {
+					return homun.Custom(func(s *homun.Source) rebindShapeAct {
+						v := s.Draw(gen.IntRange(0, 5))
+						if m > 1 {
+							_ = s.Draw(gen.IntRange(0, 5))
+						}
+						return rebindShapeAct{v: v}
+					})
+				}),
+			},
+		},
+		Workers:           2,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  1,
+		ParallelRetries:   2,
+		MaxLinearizeNodes: 1,
+		CloneModel:        func(m int) int { return m },
+		EqualModel:        func(a, b int) bool { return a == b },
+	}
+
+	res := homun.Run("rebind_unknown_guard", stateful.ParallelProperty(cfg),
+		homun.WithChecks(1), homun.WithSeed(9))
+	if res.Passed && res.Checks > 0 && res.Discards == 0 {
+		t.Fatalf("expected rebind mismatch after Unknown attempt 0 to discard rather than pass (checks=%d discards=%d)",
+			res.Checks, res.Discards)
+	}
+}
+
+type rebindShapeAct struct {
+	stateful.AlwaysPre[int]
+	v int
+}
+
+func (a rebindShapeAct) String() string { return fmt.Sprintf("Op(%d)", a.v) }
+func (a rebindShapeAct) Invoke(*struct{}) stateful.Observation[int] {
+	return stateful.Observe("ok", func(m *int) error {
+		*m++
+		return nil
+	})
+}

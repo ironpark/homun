@@ -901,3 +901,19 @@ func TestCoverClassifyAndStats(t *testing.T) {
 		t.Fatalf("expected [FAIL] rare_exact_42 in output, got:\n%s", string(out2))
 	}
 }
+
+func TestAssumeSizeRampDoesNotStallAtZero(t *testing.T) {
+	// Regression: when small inputs are rejected by t.Assume(len(xs) >= 10) or >= 20,
+	// `passed` starts at 0; size must escalate with discards instead of stalling at 0.0
+	// and giving up after 1001 discards.
+	for _, minLen := range []int{10, 20} {
+		res := homun.Run("assume_size_ramp", func(ht *homun.T) {
+			xs := ht.Draw("xs", gen.SliceOf(gen.IntRange(0, 10), 0, 100))
+			ht.Assume(len(xs) >= minLen)
+		}, homun.WithChecks(100), homun.WithSeed(1))
+		if !res.Passed || res.Checks != 100 {
+			t.Fatalf("minLen=%d: expected 100 passed checks without giving up, got passed=%v checks=%d discards=%d\n%s",
+				minLen, res.Passed, res.Checks, res.Discards, res.FailureReport)
+		}
+	}
+}

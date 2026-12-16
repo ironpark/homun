@@ -1784,8 +1784,10 @@ func TestV04CodegenFeatures(t *testing.T) {
 			t.Fatalf("expected %q to be ignored, got raw=%q err=%v", benign, raw, err)
 		}
 	}
-	if _, err := codegen.LookupHomunStructTag(`json:"a"homun:"\d+"`); err == nil {
-		t.Fatal(`expected malformed json:"a"homun:"\d+" to return an error`)
+	for _, bad := range []string{`json:"a"homun:"\d+"`, `broken homun:"min=6,max=7"`} {
+		if _, err := codegen.LookupHomunStructTag(bad); err == nil {
+			t.Fatalf("expected malformed tag %q to return an error", bad)
+		}
 	}
 	parsed, err := codegen.ParseFieldTag("oneof=a[|b")
 	if err != nil {

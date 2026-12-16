@@ -144,6 +144,8 @@ type parallelAttempt[M any] struct {
 	prefixSpecName      string
 	prefixStepDesc      string
 	prefixIndeterminate bool
+	rebindFailed        bool
+	rebindPreSkipped    int
 	initInvErr          error
 	prefixInvErr        error
 	sutPanic            any
@@ -486,7 +488,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		handleAttempt := func(attemptIdx int, res *parallelAttempt[M]) {
 			// Check CloseSUT teardown failures BEFORE prefixIndeterminate early return so a
 			// CloseSUT panic/Goexit/deadlock is never swallowed as a discard.
-			if res.prefixIndeterminate {
+			if res.prefixIndeterminate || res.rebindFailed {
 				if res.closePanic != nil {
 					t.FailureID("stateful:parallel:close_panic")
 					t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s",
@@ -502,10 +504,16 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s",
 						formatPrefixLogs(res.prefixLogs))
 				}
-				// Prefix hit an indeterminate/ambiguous outcome; skip this attempt rather than
-				// reporting a false prefix spec violation. If all attempts are indeterminate/Unknown,
-				// allUnknown remains true and the iteration is discarded via Assume(false).
+				if res.rebindFailed {
+					t.Label("parallel:rebind_mismatch")
+				}
+				// Prefix hit an indeterminate/ambiguous outcome or retry rebinding could not
+				// reproduce the attempt-0 choice structure; leave allUnknown unchanged so an
+				// inconclusive retry never approves an Unknown attempt as Linearizable.
 				return
+			}
+			if res.rebindPreSkipped > 0 {
+				t.Label("parallel:rebind_pre_skip")
 			}
 			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
 			if !res.linChecked &&
@@ -754,11 +762,15 @@ func runParallelReplayAttempt[S any, M any](
 	}
 
 	for _, ds := range prefixPlan {
-		stepDS, usable, panicked := rebindStep(cfg.Config, vc, ds, model, res)
-		if panicked {
+		stepDS, status := rebindStep(cfg.Config, vc, ds, model, res)
+		switch status {
+		case rebindModelPanic:
 			return
-		}
-		if !usable {
+		case rebindMismatch:
+			res.rebindFailed = true
+			return
+		case rebindPreFalse:
+			res.rebindPreSkipped++
 			continue
 		}
 		if stop := execPrefixStep(cfg, sut, &model, stepDS, res); stop {
@@ -771,20 +783,43 @@ func runParallelReplayAttempt[S any, M any](
 	// Re-bind every worker step against this retry's post-prefix model so runtime-allocated
 	// handles (e.g. stateful.Bundle[T]) resolve to this retry's live SUT.
 	reboundWorkers := make([][]drawnStep[S, M], len(workerPlans))
+	reboundActiveWorkers := 0
 	for w, wp := range workerPlans {
 		for _, ds := range wp {
-			stepDS, usable, panicked := rebindStep(cfg.Config, vc, ds, model, res)
-			if panicked {
+			stepDS, status := rebindStep(cfg.Config, vc, ds, model, res)
+			switch status {
+			case rebindModelPanic:
 				return
-			}
-			if !usable {
+			case rebindMismatch:
+				res.rebindFailed = true
+				return
+			case rebindPreFalse:
+				res.rebindPreSkipped++
 				continue
 			}
 			reboundWorkers[w] = append(reboundWorkers[w], stepDS)
 		}
+		if len(reboundWorkers[w]) > 0 {
+			reboundActiveWorkers++
+		}
+	}
+	if reboundActiveWorkers < 2 {
+		// Retry diverged so fewer than 2 workers remain executable; treat as inconclusive
+		// rather than approving an empty/sequential history as Linearizable.
+		res.rebindFailed = true
+		return
 	}
 	runWorkersAndCheck(cfg, attemptTimeout, sut, model, reboundWorkers, inSyncTest, activeState, res)
 }
+
+type rebindStatus uint8
+
+const (
+	rebindOK rebindStatus = iota
+	rebindPreFalse
+	rebindMismatch
+	rebindModelPanic
+)
 
 func rebindStep[S any, M any](
 	cfg Config[S, M],
@@ -792,7 +827,7 @@ func rebindStep[S any, M any](
 	ds drawnStep[S, M],
 	model M,
 	res *parallelAttempt[M],
-) (rebound drawnStep[S, M], usable bool, modelPanicked bool) {
+) (drawnStep[S, M], rebindStatus) {
 	spec := cfg.Actions[ds.specIdx]
 	specName := vc.names[ds.specIdx]
 
@@ -801,7 +836,7 @@ func rebindStep[S any, M any](
 		res.modelPanic = pval
 		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Gen", specName)
 		res.modelPanicStack = stack
-		return drawnStep[S, M]{}, false, true
+		return drawnStep[S, M]{}, rebindModelPanic
 	}
 
 	var act Action[S, M]
@@ -815,15 +850,15 @@ func rebindStep[S any, M any](
 		res.modelPanic = pval
 		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Draw", specName)
 		res.modelPanicStack = stack
-		return drawnStep[S, M]{}, false, true
+		return drawnStep[S, M]{}, rebindModelPanic
 	}
 	if !replayOK {
-		return drawnStep[S, M]{}, false, false
+		return drawnStep[S, M]{}, rebindMismatch
 	}
 	if act == nil {
 		res.modelPanic = fmt.Sprintf("ActionSpec(%s).Gen returned nil Action", specName)
 		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).Gen", specName)
-		return drawnStep[S, M]{}, false, true
+		return drawnStep[S, M]{}, rebindModelPanic
 	}
 
 	var actDesc string
@@ -831,7 +866,7 @@ func rebindStep[S any, M any](
 		res.modelPanic = pval
 		res.modelPanicWhere = fmt.Sprintf("ActionSpec(%s).String", specName)
 		res.modelPanicStack = stack
-		return drawnStep[S, M]{}, false, true
+		return drawnStep[S, M]{}, rebindModelPanic
 	}
 
 	var preOK bool
@@ -839,10 +874,10 @@ func rebindStep[S any, M any](
 		res.modelPanic = pval
 		res.modelPanicWhere = actDesc + ".Pre"
 		res.modelPanicStack = stack
-		return drawnStep[S, M]{}, false, true
+		return drawnStep[S, M]{}, rebindModelPanic
 	}
 	if !preOK {
-		return drawnStep[S, M]{}, false, false
+		return drawnStep[S, M]{}, rebindPreFalse
 	}
 	return drawnStep[S, M]{
 		specIdx:    ds.specIdx,
@@ -852,7 +887,7 @@ func rebindStep[S any, M any](
 		act:        act,
 		actDesc:    actDesc,
 		preOK:      true,
-	}, true, false
+	}, rebindOK
 }
 
 func execPrefixStep[S any, M any](

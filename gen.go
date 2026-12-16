@@ -10,6 +10,12 @@ import (
 const maxFilterAttempts = 64
 
 func init() {
+	tape.IsShrinkSource = func(src any) bool {
+		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
+			return s.inner.Mode() == tape.ModeShrink
+		}
+		return false
+	}
 	tape.AddShrinkHint = func(src any, lastN int, replacement []uint64) {
 		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
 			s.inner.AddShrinkHint(lastN, replacement)

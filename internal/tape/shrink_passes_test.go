@@ -109,6 +109,21 @@ func TestNewShrinkPasses(t *testing.T) {
 		if !slices.Equal(res.Best, want) {
 			t.Fatalf("got %v, want %v", res.Best, want)
 		}
+
+		// Regression (Astra S2): when BOTH first and last elements are required
+		// ([4, 1, 0, 0, 0, 2]), interior probe shrinks to [1, 1, 2].
+		evalEnds := evalWithSource(func(s *Source) bool {
+			n := int(s.Draw(99)) + 1
+			xs := make([]uint64, n)
+			for i := range n {
+				xs[i] = s.Draw(10)
+			}
+			return len(xs) >= 2 && xs[0] == 1 && xs[len(xs)-1] == 2
+		})
+		resEnds := Shrink(evalEnds([]uint64{4, 1, 0, 0, 0, 2}), ShrinkConfig{MaxRuns: 200}, evalEnds)
+		if resEnds.Status != ShrinkConverged || !slices.Equal(resEnds.Best, []uint64{1, 1, 2}) {
+			t.Fatalf("interior lengthlist got status=%s best=%v, want converged [1 1 2]", resEnds.Status, resEnds.Best)
+		}
 	})
 
 	t.Run("SpanDeleteReindex_shrinks_index_cycle", func(t *testing.T) {

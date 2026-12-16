@@ -13,6 +13,9 @@ type ShrinkHint struct {
 // packages in this module (gen, stateful) can coordinate shrink hints and strict
 // sub-tape replay without expanding homun's public Source API.
 var (
+	// IsShrinkSource reports whether a *homun.Source is currently running in ModeShrink.
+	IsShrinkSource func(src any) bool
+
 	// AddShrinkHint records a ShrinkHint for the last n choices on a *homun.Source when in ModeShrink.
 	AddShrinkHint func(src any, lastN int, replacement []uint64)
 

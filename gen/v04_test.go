@@ -313,5 +313,31 @@ func TestV04IPPrefixAddrPortAndStringUTF8Edge(t *testing.T) {
 		if !sawSubnormal {
 			t.Fatal("expected Float32() to reach float32 subnormal values within 2000 checks")
 		}
+
+		// Regression (Astra M4): default gen.Float32() MUST preserve clean decimal shrinking
+		// (0.5 < x < 0.6 -> float32(0.51), x >= 500 -> float32(500)).
+		var f32Interior float32
+		r1 := homun.Run("float32_shrink_051", func(ht *homun.T) {
+			x := ht.Draw("x", gen.Float32())
+			if x > 0.5 && x < 0.6 {
+				f32Interior = x
+				ht.Fatalf("interior float32 %g", x)
+			}
+		}, homun.WithChecks(5000), homun.WithSeed(7))
+		if r1.Passed || r1.ShrinkStatus != "converged" || math.Abs(float64(f32Interior)-0.51) > 1e-5 {
+			t.Fatalf("Float32() 0.5<x<0.6 shrunk to %g (status=%s passed=%v), want 0.51", f32Interior, r1.ShrinkStatus, r1.Passed)
+		}
+
+		var f32Ge500 float32
+		r2 := homun.Run("float32_shrink_500", func(ht *homun.T) {
+			x := ht.Draw("x", gen.Float32())
+			if x >= 500 {
+				f32Ge500 = x
+				ht.Fatalf("large float32 %g", x)
+			}
+		}, homun.WithChecks(500), homun.WithSeed(7))
+		if r2.Passed || r2.ShrinkStatus != "converged" || f32Ge500 != 500 {
+			t.Fatalf("Float32() x>=500 shrunk to %g (status=%s passed=%v), want 500", f32Ge500, r2.ShrinkStatus, r2.Passed)
+		}
 	})
 }
