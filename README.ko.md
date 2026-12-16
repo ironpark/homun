@@ -23,6 +23,7 @@
 | **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`) |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | 주제별 설계 명세: [코어 & Choice-Tape](docs/DESIGN.md), [생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비 [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(`99.5%`) 및 [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(`100.0%`) 실측 비교 |
+| **[AI 에이전트 스킬](.agents/skills/homun/SKILL.md)** | `agy`·Codex·Claude Code 공용 Agent Skills 패키지 (`npx skills add ironpark/homun`) |
 | **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 주요 변경 사항 및 스키마 변경 안내 |
 
 ---
@@ -72,6 +73,9 @@ go get github.com/ironpark/homun
 
 # 선택 사항: 정적 코드 생성기 CLI (`homun gen`)
 go install github.com/ironpark/homun/cmd/homun@latest
+
+# 선택 사항: AI 코딩 에이전트 공용 스킬 설치 (agy, Codex, Claude Code)
+npx skills add ironpark/homun
 ```
 
 ---

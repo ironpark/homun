@@ -23,6 +23,7 @@ English | [한국어](README.ko.md)
 | **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` with `ArgsGens` & `-bundle`) |
 | **[Architecture & Design](docs/DESIGN.md)** | Modular specs: [Core & Choice-Tape](docs/DESIGN.md), [Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | Head-to-head results vs `rapid v1.3.0` on [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (`99.5%`) and [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (`100.0%`) |
+| **[AI Agent Skill](.agents/skills/homun/SKILL.md)** | Cross-agent Agent Skills package (`agy`, Codex, Claude Code) for writing & debugging `homun` tests (`npx skills add ironpark/homun`) |
 | **[Changelog](CHANGELOG.md)** | Release notes and schema evolution notes across versions |
 
 ---
@@ -72,6 +73,9 @@ go get github.com/ironpark/homun
 
 # Optional: static code generator CLI (`homun gen`)
 go install github.com/ironpark/homun/cmd/homun@latest
+
+# Optional: install shared AI coding agent skill (agy, Codex, Claude Code)
+npx skills add ironpark/homun
 ```
 
 ---
