@@ -49,6 +49,7 @@ github.com/ironpark/homun (root module — Go stdlib only)
 ├── homun.go, gen.go, t.go, corpus.go, diff.go, synctest.go # Check, Run, Fuzz, Replay, CheckDiff, SyncTest, Gen[T], *homun.T, corpus/cache
 ├── gen/                                 # Zero-reflection standard generators
 ├── stateful/                            # Sequential Run, Call/Step Rules, Bundle[T], concurrent RunParallel
+├── sim/                                 # testing/synctest deterministic virtual network & shrink-friendly fault actions
 └── internal/
     ├── tape/                            # Choice-Tape Source, codec, two-stage shrinker, target engine, internal bridge
     ├── linearize/                       # Backtracking linearizability checker, incomplete ops, ASCII & HTML timelines

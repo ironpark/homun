@@ -78,7 +78,7 @@ To achieve deterministic shrinking and strict `homun.Replay` under `-race` (when
 
 ## 4. Runnable Flagship Example
 
-See [`examples/e2e/dst_leader_lease_kv_e2e_test.go`](../examples/e2e/dst_leader_lease_kv_e2e_test.go) for a complete 3-node Leader-Lease Replicated KV simulation that:
+See [`examples/e2e/dst_leader_lease_kv_e2e_test.go`](../examples/e2e/dst_leader_lease_kv_e2e_test.go) for a complete 3-node Mini-Raft Leader-Lease Replicated KV simulation (`[]dstLogEntry`, `PrevLogIndex`/`PrevLogTerm`, `nextIndex`/`matchIndex`, current-term no-op barrier & commit rule, and `sim.Config.Clone` deep-copying) that:
 - Runs heartbeats, staggered election timeouts, asymmetric partitions, link delays, and crash/restarts inside `homun.SyncTest(t, stateful.Property(cfg))` with `t.TargetNamed` and `HOMUN_STATS=1`.
-- Verifies the fixed cluster (lease anchored to heartbeat `SentAt`, follower durable lease promise, and Raft §5.4.1/§5.4.2 log/commit safety) passes directed regression schedules and randomized DST under `-race`.
+- Verifies the fixed cluster (lease anchored to heartbeat `SentAt`, follower durable lease promise, and Raft Figure 2 / §5.4.1 / §5.4.2 / §8 rules) passes directed regression schedules and randomized DST under `-race`.
 - Automatically discovers, shrinks (`status=converged` to a minimal fault sequence), prints a full `sim.FormatTrace()`, and strictly replays (`homun.Replay`) a split-brain dual-lease bug caused by extending leases on heartbeat ACK receipt time.

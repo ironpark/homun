@@ -427,6 +427,25 @@ func TestTraceRingCapAndValidationPanics(t *testing.T) {
 			}
 		}
 
+		// Burst exceeding MaxPending + MaxTraceEvents on a single link must retain the LATEST tail (#9, #10).
+		burst := sim.New(sim.Config[int]{
+			Nodes:          []sim.NodeID{"a", "b"},
+			Deliver:        func(sim.Envelope[int]) {},
+			MaxPending:     1,
+			MaxTraceEvents: 2,
+		})
+		for i := range 10 {
+			burst.Send("a", "b", i)
+		}
+		burst.Settle()
+		bEvents := burst.Trace()
+		if len(bEvents) != 2 || bEvents[0].LinkSeq != 9 || bEvents[1].LinkSeq != 10 {
+			t.Fatalf("expected burst trace to retain latest tail #9,#10, got %+v", bEvents)
+		}
+		if bFmt := burst.FormatTrace(); !strings.Contains(bFmt, "(8 trace events omitted)") {
+			t.Fatalf("expected 8 omitted trace events in burst header, got:\n%s", bFmt)
+		}
+
 		// DeliverDue(0) must panic.
 		mustPanic(t, "DeliverDue(0)", func() { _, _ = net.DeliverDue(0) })
 		// Negative delay must panic.

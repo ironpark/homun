@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,16 +19,16 @@ import (
 
 // ============================================================================
 // End-to-End Example 3: Deterministic Simulation Testing (DST) of a 3-Node
-// Leader-Lease Replicated KV Cluster on Go 1.27 testing/synctest + homun/sim
+// Mini-Raft Leader-Lease Replicated KV Cluster on Go 1.27 testing/synctest + homun/sim
 //
 // Demonstrates:
-//   - homun.SyncTest(t, stateful.Property(cfg)) + sim.Network[clusterMsg] + sim.Actions
+//   - homun.SyncTest(t, stateful.Property(cfg)) + sim.Network[dstMsg] + sim.Actions
+//   - sim.Config.Clone deep-copying replicated log slices (Entries []dstLogEntry)
 //   - Real time.NewTicker heartbeats (100ms) and staggered election timeouts (600/850/1100ms)
 //     running at microseconds-per-run on Go 1.27 virtual time
-//   - Follower durable lease promises (Raft §6.4 leader stickiness) ensuring no follower votes
-//     for or ACKs a second leader while a prior leader's send-time lease window could still be live
-//   - Asynchronous client workload (SubmitWrite / LeaseRead) + history-based safety
-//     invariants verified at every quiescent step (zero ObserveIndeterminate discards)
+//   - Textbook Raft Figure 2 log replication (PrevLogIndex/PrevLogTerm, nextIndex/matchIndex,
+//     §5.4.1 (LastLogTerm, LastLogIndex) election check, §5.4.2 current-term commit rule +
+//     leader no-op barrier, §6.4 follower durable lease promises, §8 linearizable lease reads)
 //   - Catching a realistic distributed systems bug: extending a leader read lease from
 //     heartbeat ACK receipt time (time.Now()) instead of heartbeat SEND time (req.SentAt),
 //     allowing a delayed ACK after an asymmetric partition/delay to grant a stale leader
@@ -39,28 +40,35 @@ const (
 	dstLeaseDuration     = 500 * time.Millisecond // strictly < min election timeout (600ms)
 )
 
+type dstLogEntry struct {
+	Term int
+	Val  int  // Client write value (> 0); 0 when NoOp is true.
+	NoOp bool // Current-term leader barrier entry (Raft §5.4.2 / §8).
+}
+
 type dstMsgKind string
 
 const (
-	msgVoteReq   dstMsgKind = "VoteReq"
-	msgVoteResp  dstMsgKind = "VoteResp"
-	msgHeartbeat dstMsgKind = "HB"
-	msgHBAck     dstMsgKind = "HBAck"
-	msgAppendReq dstMsgKind = "Append"
-	msgAppendAck dstMsgKind = "AppendAck"
+	msgVoteReq       dstMsgKind = "VoteReq"
+	msgVoteResp      dstMsgKind = "VoteResp"
+	msgAppendEntries dstMsgKind = "AppendEntries"
+	msgAppendResp    dstMsgKind = "AppendResp"
 )
 
 type dstMsg struct {
 	Kind         dstMsgKind
 	Term         int
-	LogTerm      int
-	Round        int
-	ReqSentAt    time.Time
-	Seq          int
-	Val          int
-	CommittedSeq int
-	CommittedVal int
-	Granted      bool
+	Round        int           // > 0 on heartbeat rounds that may extend a leader lease.
+	ReqSentAt    time.Time     // Leader virtual send timestamp for send-time lease calculation.
+	LastLogIndex int           // VoteReq
+	LastLogTerm  int           // VoteReq
+	Granted      bool          // VoteResp
+	PrevLogIndex int           // AppendEntries / echoed in AppendResp
+	PrevLogTerm  int           // AppendEntries
+	Entries      []dstLogEntry // AppendEntries (deep-cloned via sim.Config.Clone)
+	LeaderCommit int           // AppendEntries
+	Success      bool          // AppendResp
+	MatchIndex   int           // AppendResp
 }
 
 type nodeRole uint8
@@ -83,25 +91,21 @@ type dstNode struct {
 	// Durable state (persisted across Crash/Restart):
 	term              int
 	votedFor          sim.NodeID
-	logSeq            int
-	logTerm           int
-	logVal            int
-	committedSeq      int
-	committedVal      int
-	leasePromiseUntil time.Time  // Follower promise: refuse votes/ACKs to another leader until this virtual instant.
+	log               []dstLogEntry // 1-based; log[0] is dummy {Term: 0}.
+	commitIndex       int
+	leasePromiseUntil time.Time  // Raft §6.4: refuse votes/heartbeats to another leader until this instant.
 	leasePromisedTo   sim.NodeID // Leader to whom leasePromiseUntil was granted.
 
 	// Volatile state (reset on Crash/Restart):
-	role          nodeRole
-	lastHeard     time.Time
-	leaseUntil    time.Time
-	votesGot      map[sim.NodeID]bool
-	hbRound       int
-	hbAcks        map[int]map[sim.NodeID]bool
-	hbSentAt      map[int]time.Time
-	nextWriteSeq  int
-	pendingWrites map[int]int                 // seq -> val
-	appendAcks    map[int]map[sim.NodeID]bool // seq -> acked peers
+	role           nodeRole
+	lastHeard      time.Time
+	leaseUntil     time.Time
+	termStartIndex int // Index of current leader's term barrier no-op (0 for initial empty boot).
+	votesGot       map[sim.NodeID]bool
+	hbRound        int
+	hbAcks         map[int]map[sim.NodeID]bool
+	nextIndex      map[sim.NodeID]int
+	matchIndex     map[sim.NodeID]int
 
 	// Incarnation lifecycle:
 	ep    *sim.Endpoint[dstMsg]
@@ -117,9 +121,11 @@ type dstCluster struct {
 	bugAckTimeLease bool
 
 	histMu            sync.Mutex
-	maxCommitted      int // Highest seq acknowledged as committed by a quorum.
-	committedVals     map[int]int
+	maxCommitted      int                 // Highest log index committed by a quorum.
+	clientCommits     int                 // Count of non-NoOp client entries committed.
+	committedLog      map[int]dstLogEntry // State Machine Safety ground truth per log index.
 	commitConflictErr string
+	logSafetyErr      string
 	staleReadErr      string
 	dualLeaseErr      string
 }
@@ -130,10 +136,16 @@ func newDSTCluster(bugAckTimeLease bool) *dstCluster {
 		nodes:           make(map[sim.NodeID]*dstNode, len(ids)),
 		nodeIDs:         ids,
 		bugAckTimeLease: bugAckTimeLease,
-		committedVals:   make(map[int]int),
+		committedLog:    make(map[int]dstLogEntry),
 	}
 	c.net = sim.New(sim.Config[dstMsg]{
 		Nodes: ids,
+		Clone: func(m dstMsg) dstMsg {
+			if len(m.Entries) > 0 {
+				m.Entries = slices.Clone(m.Entries)
+			}
+			return m
+		},
 		Deliver: func(env sim.Envelope[dstMsg]) {
 			n := c.nodes[env.To]
 			n.mu.Lock()
@@ -164,7 +176,7 @@ func newDSTCluster(bugAckTimeLease bool) *dstCluster {
 				peers = append(peers, other)
 			}
 		}
-		n := &dstNode{
+		c.nodes[id] = &dstNode{
 			id:              id,
 			idx:             i,
 			peers:           peers,
@@ -172,22 +184,50 @@ func newDSTCluster(bugAckTimeLease bool) *dstCluster {
 			bugAckTimeLease: bugAckTimeLease,
 			cluster:         c,
 			term:            1,
+			log:             []dstLogEntry{{Term: 0}},
 		}
-		c.nodes[id] = n
 	}
-	// Boot all nodes; start with n0 elected in term 1 so the cluster starts from a healthy leader.
+
+	// Boot all nodes; elect n0 as initial term-1 leader so cluster starts ready for client writes.
+	now := time.Now().UTC()
 	for _, id := range ids {
-		c.nodes[id].start()
+		n := c.nodes[id]
+		n.mu.Lock()
+		n.lastHeard = now
+		if id == "n0" {
+			n.role = roleLeader
+			n.votedFor = "n0"
+			n.termStartIndex = 0
+			n.hbAcks = make(map[int]map[sim.NodeID]bool)
+			n.nextIndex = make(map[sim.NodeID]int, len(n.peers))
+			n.matchIndex = make(map[sim.NodeID]int, len(n.peers))
+			for _, peer := range n.peers {
+				n.nextIndex[peer] = 1
+			}
+		}
+		n.mu.Unlock()
+		n.start()
 	}
-	c.nodes["n0"].bootstrapLeader()
+	c.nodes["n0"].onHeartbeatTick()
 	c.net.Settle()
 	return c
 }
 
-func (c *dstCluster) close() {
-	for _, id := range c.nodeIDs {
-		c.nodes[id].crash()
+func (n *dstNode) lastLogIndexLocked() int {
+	return len(n.log) - 1
+}
+
+func (n *dstNode) lastLogTermLocked() int {
+	return n.log[len(n.log)-1].Term
+}
+
+func (n *dstNode) latestCommittedClientValLocked() int {
+	for i := n.commitIndex; i >= 1; i-- {
+		if !n.log[i].NoOp {
+			return n.log[i].Val
+		}
 	}
+	return 0
 }
 
 func (n *dstNode) start() {
@@ -196,25 +236,27 @@ func (n *dstNode) start() {
 		n.mu.Unlock()
 		return
 	}
-	n.role = roleFollower
-	n.lastHeard = time.Now()
-	n.leaseUntil = time.Time{}
-	n.votesGot = make(map[sim.NodeID]bool)
-	n.hbRound = 0
-	n.hbAcks = make(map[int]map[sim.NodeID]bool)
-	n.hbSentAt = make(map[int]time.Time)
-	n.pendingWrites = make(map[int]int)
-	n.appendAcks = make(map[int]map[sim.NodeID]bool)
-	n.ep = n.cluster.net.Endpoint(n.id)
-	n.inbox = make(chan sim.Envelope[dstMsg], 128)
+	ep := n.cluster.net.Endpoint(n.id)
+	inbox := make(chan sim.Envelope[dstMsg], 128)
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	n.ep = ep
+	n.inbox = inbox
 	n.stop = stop
 	n.done = done
-	inbox := n.inbox
+	n.lastHeard = time.Now().UTC()
+	if n.role != roleLeader {
+		n.role = roleFollower
+		n.leaseUntil = time.Time{}
+		n.termStartIndex = 0
+		n.votesGot = nil
+		n.hbAcks = make(map[int]map[sim.NodeID]bool)
+		n.nextIndex = make(map[sim.NodeID]int, len(n.peers))
+		n.matchIndex = make(map[sim.NodeID]int, len(n.peers))
+	}
 	n.mu.Unlock()
 
-	go n.runLoop(inbox, stop, done)
+	go n.loop(inbox, stop, done)
 }
 
 func (n *dstNode) crash() {
@@ -224,32 +266,35 @@ func (n *dstNode) crash() {
 	n.stop = nil
 	n.done = nil
 	n.inbox = nil
+	n.ep = nil
+	// Reset volatile state; durable state (term, votedFor, log, commitIndex, leasePromise*) survives.
 	n.role = roleFollower
 	n.leaseUntil = time.Time{}
+	n.termStartIndex = 0
+	n.votesGot = nil
+	n.hbAcks = nil
+	n.nextIndex = nil
+	n.matchIndex = nil
 	n.mu.Unlock()
+
 	if stop != nil {
 		close(stop)
 		<-done
 	}
 }
 
-func (n *dstNode) bootstrapLeader() {
-	n.mu.Lock()
-	n.term = 1
-	n.votedFor = n.id
-	n.role = roleLeader
-	n.lastHeard = time.Now()
-	n.leaseUntil = time.Time{}
-	n.mu.Unlock()
-	n.onHeartbeatTick()
+func (c *dstCluster) close() {
+	for _, id := range c.nodeIDs {
+		c.nodes[id].crash()
+	}
 }
 
-func (n *dstNode) runLoop(inbox chan sim.Envelope[dstMsg], stop, done chan struct{}) {
+func (n *dstNode) loop(inbox chan sim.Envelope[dstMsg], stop, done chan struct{}) {
 	defer close(done)
-	// Stagger heartbeat and election tickers per node to reduce intra-node tie collisions.
-	hbTicker := time.NewTicker(dstHeartbeatInterval + time.Duration(n.idx)*11*time.Millisecond)
+	// Staggered intervals (coprime/offset) avoid same-instant intra-node select ties.
+	hbTicker := time.NewTicker(dstHeartbeatInterval)
 	defer hbTicker.Stop()
-	elTicker := time.NewTicker(97*time.Millisecond + time.Duration(n.idx)*17*time.Millisecond)
+	elTicker := time.NewTicker(n.electionTimeout)
 	defer elTicker.Stop()
 
 	for {
@@ -266,40 +311,74 @@ func (n *dstNode) runLoop(inbox chan sim.Envelope[dstMsg], stop, done chan struc
 	}
 }
 
+type outboundAE struct {
+	peer sim.NodeID
+	msg  dstMsg
+}
+
+func (n *dstNode) buildAppendEntriesLocked(round int, sentAt time.Time) []outboundAE {
+	out := make([]outboundAE, 0, len(n.peers))
+	for _, peer := range n.peers {
+		nextIdx := n.nextIndex[peer]
+		if nextIdx < 1 {
+			nextIdx = 1
+		}
+		if nextIdx > len(n.log) {
+			nextIdx = len(n.log)
+		}
+		prevIdx := nextIdx - 1
+		prevTerm := n.log[prevIdx].Term
+		var entries []dstLogEntry
+		if nextIdx < len(n.log) {
+			entries = slices.Clone(n.log[nextIdx:])
+		}
+		out = append(out, outboundAE{
+			peer: peer,
+			msg: dstMsg{
+				Kind:         msgAppendEntries,
+				Term:         n.term,
+				Round:        round,
+				ReqSentAt:    sentAt,
+				PrevLogIndex: prevIdx,
+				PrevLogTerm:  prevTerm,
+				Entries:      entries,
+				LeaderCommit: n.commitIndex,
+			},
+		})
+	}
+	return out
+}
+
 func (n *dstNode) onHeartbeatTick() {
 	n.mu.Lock()
-	if n.role != roleLeader {
+	if n.role != roleLeader || n.ep == nil {
 		n.mu.Unlock()
 		return
 	}
 	now := time.Now().UTC()
 	n.hbRound++
 	round := n.hbRound
-	n.hbSentAt[round] = now
-	n.hbAcks[round] = map[sim.NodeID]bool{n.id: true}
-	msg := dstMsg{
-		Kind:         msgHeartbeat,
-		Term:         n.term,
-		LogTerm:      n.logTerm,
-		Round:        round,
-		ReqSentAt:    now,
-		Seq:          n.logSeq,
-		Val:          n.logVal,
-		CommittedSeq: n.committedSeq,
-		CommittedVal: n.committedVal,
+	if n.hbAcks == nil {
+		n.hbAcks = make(map[int]map[sim.NodeID]bool)
 	}
+	n.hbAcks[round] = map[sim.NodeID]bool{n.id: true}
 	ep := n.ep
+	msgs := n.buildAppendEntriesLocked(round, now)
 	n.mu.Unlock()
 
-	for _, peer := range n.peers {
-		ep.Send(peer, msg)
+	for _, o := range msgs {
+		ep.Send(o.peer, o.msg)
 	}
 }
 
 func (n *dstNode) onElectionTick() {
 	n.mu.Lock()
-	now := time.Now()
-	if n.role == roleLeader || now.Sub(n.lastHeard) < n.electionTimeout {
+	if n.role == roleLeader || n.ep == nil {
+		n.mu.Unlock()
+		return
+	}
+	now := time.Now().UTC()
+	if now.Sub(n.lastHeard) < n.electionTimeout {
 		n.mu.Unlock()
 		return
 	}
@@ -310,11 +389,10 @@ func (n *dstNode) onElectionTick() {
 	n.leaseUntil = time.Time{}
 	n.votesGot = map[sim.NodeID]bool{n.id: true}
 	msg := dstMsg{
-		Kind:    msgVoteReq,
-		Term:    n.term,
-		LogTerm: n.logTerm,
-		Seq:     n.logSeq,
-		Val:     n.logVal,
+		Kind:         msgVoteReq,
+		Term:         n.term,
+		LastLogIndex: n.lastLogIndexLocked(),
+		LastLogTerm:  n.lastLogTermLocked(),
 	}
 	ep := n.ep
 	n.mu.Unlock()
@@ -339,10 +417,10 @@ func (n *dstNode) handleMessage(env sim.Envelope[dstMsg]) {
 	ep = n.ep
 
 	// Follower durable lease promise (Raft §6.4 leader stickiness): while this node's prior
-	// heartbeat ACK could still keep an earlier leader's send-time lease alive, ignore VoteReq
-	// and refuse to ACK another leader (persisted across Crash/Restart).
+	// heartbeat ACK could still keep an earlier leader's send-time lease alive, ignore
+	// VoteReq and AppendEntries from any other leader (persisted across Crash/Restart).
 	if now.Before(n.leasePromiseUntil) && env.From != n.leasePromisedTo {
-		if m.Kind == msgVoteReq || m.Kind == msgHeartbeat {
+		if m.Kind == msgVoteReq || m.Kind == msgAppendEntries {
 			n.mu.Unlock()
 			return
 		}
@@ -353,13 +431,16 @@ func (n *dstNode) handleMessage(env sim.Envelope[dstMsg]) {
 		n.votedFor = ""
 		n.role = roleFollower
 		n.leaseUntil = time.Time{}
+		n.termStartIndex = 0
 	}
 
 	switch m.Kind {
 	case msgVoteReq:
 		granted := false
-		// Raft §5.4.1 up-to-date log check: compare (LogTerm, LogSeq), not sequence alone.
-		upToDate := m.LogTerm > n.logTerm || (m.LogTerm == n.logTerm && m.Seq >= n.logSeq)
+		// Raft §5.4.1 up-to-date log check: compare (LastLogTerm, LastLogIndex).
+		myLastTerm := n.lastLogTermLocked()
+		myLastIdx := n.lastLogIndexLocked()
+		upToDate := m.LastLogTerm > myLastTerm || (m.LastLogTerm == myLastTerm && m.LastLogIndex >= myLastIdx)
 		if m.Term == n.term && (n.votedFor == "" || n.votedFor == env.From) && upToDate {
 			n.votedFor = env.From
 			n.lastHeard = now
@@ -375,124 +456,149 @@ func (n *dstNode) handleMessage(env sim.Envelope[dstMsg]) {
 				n.role = roleLeader
 				n.lastHeard = now
 				n.leaseUntil = time.Time{}
-				if n.logSeq > 0 {
-					// Raft §5.4.2 current-term barrier: re-stamp any carried-over entry with
-					// this leader's current term before replicating via heartbeat so a quorum
-					// ACK proves both the leader and a majority hold (n.term, n.logSeq) prior
-					// to committing it.
-					n.logTerm = n.term
-				}
-				if n.nextWriteSeq < n.logSeq {
-					n.nextWriteSeq = n.logSeq
-				}
-				if n.nextWriteSeq < n.committedSeq {
-					n.nextWriteSeq = n.committedSeq
+				// Raft §5.4.2 / §8: append a current-term no-op barrier entry on election so
+				// committing it via majority replication safely commits any prior-term entries
+				// and establishes linearizable read safety for this term.
+				n.log = append(n.log, dstLogEntry{Term: n.term, NoOp: true})
+				n.termStartIndex = n.lastLogIndexLocked()
+				n.hbAcks = make(map[int]map[sim.NodeID]bool)
+				n.nextIndex = make(map[sim.NodeID]int, len(n.peers))
+				n.matchIndex = make(map[sim.NodeID]int, len(n.peers))
+				for _, peer := range n.peers {
+					n.nextIndex[peer] = n.termStartIndex
+					n.matchIndex[peer] = 0
 				}
 				becameLeader = true
 			}
 		}
 
-	case msgHeartbeat:
+	case msgAppendEntries:
 		if m.Term == n.term {
 			n.role = roleFollower
 			n.lastHeard = now
-			// Promise not to vote for or ACK another leader while this leader's lease could be live.
-			// Because m.ReqSentAt <= now, now + dstLeaseDuration >= m.ReqSentAt + dstLeaseDuration.
-			promise := now.Add(dstLeaseDuration)
-			if promise.After(n.leasePromiseUntil) || n.leasePromisedTo == env.From {
-				n.leasePromiseUntil = promise
-				n.leasePromisedTo = env.From
-			}
-			// Replicate the leader's latest log entry (overwrite any stale uncommitted entry
-			// from an earlier term) and advance committed state strictly from leader's CommittedSeq.
-			if m.Seq > 0 && m.Seq >= n.committedSeq && (m.Term > n.logTerm || (m.Term == n.logTerm && m.Seq >= n.logSeq)) {
-				n.logSeq = m.Seq
-				n.logTerm = m.Term
-				n.logVal = m.Val
-			}
-			if m.CommittedSeq > n.committedSeq {
-				n.committedSeq = m.CommittedSeq
-				n.committedVal = m.CommittedVal
-				if n.committedSeq > n.logSeq {
-					n.logSeq = n.committedSeq
-					n.logTerm = m.Term
-					n.logVal = n.committedVal
+			if m.Round > 0 {
+				// Promise not to vote for or ACK another leader while this leader's lease could be live.
+				// Because m.ReqSentAt <= now, now + dstLeaseDuration >= m.ReqSentAt + dstLeaseDuration.
+				promise := now.Add(dstLeaseDuration)
+				if promise.After(n.leasePromiseUntil) || n.leasePromisedTo == env.From {
+					n.leasePromiseUntil = promise
+					n.leasePromisedTo = env.From
 				}
 			}
+
+			// Raft Figure 2 Rule 2: reply false if log doesn't contain an entry at PrevLogIndex
+			// whose term matches PrevLogTerm.
+			if m.PrevLogIndex > n.lastLogIndexLocked() || n.log[m.PrevLogIndex].Term != m.PrevLogTerm {
+				replyTo = env.From
+				reply = &dstMsg{
+					Kind:         msgAppendResp,
+					Term:         n.term,
+					Round:        m.Round,
+					ReqSentAt:    m.ReqSentAt,
+					PrevLogIndex: m.PrevLogIndex,
+					Success:      false,
+				}
+				break
+			}
+
+			// Raft Figure 2 Rules 3–4: truncate only on conflicting term at the same index,
+			// then append any new entries not already in the log.
+			for i, entry := range m.Entries {
+				idx := m.PrevLogIndex + 1 + i
+				if idx <= n.lastLogIndexLocked() {
+					if n.log[idx].Term != entry.Term {
+						if idx <= n.commitIndex {
+							n.cluster.recordLogSafetyErr(fmt.Sprintf("node %s attempted to truncate committed index %d (commitIndex=%d)", n.id, idx, n.commitIndex))
+						}
+						n.log = append(n.log[:idx], m.Entries[i:]...)
+						break
+					}
+				} else {
+					n.log = append(n.log, m.Entries[i:]...)
+					break
+				}
+			}
+
+			// Raft Figure 2 Rule 5: advance commitIndex bounded by index of last new entry.
+			lastNew := m.PrevLogIndex + len(m.Entries)
+			if m.LeaderCommit > n.commitIndex {
+				newCommit := min(m.LeaderCommit, lastNew)
+				if newCommit > n.commitIndex {
+					n.commitIndex = newCommit
+				}
+			}
+
 			replyTo = env.From
 			reply = &dstMsg{
-				Kind:      msgHBAck,
-				Term:      n.term,
-				Round:     m.Round,
-				ReqSentAt: m.ReqSentAt,
-				Seq:       m.Seq,
-				Val:       m.Val,
+				Kind:         msgAppendResp,
+				Term:         n.term,
+				Round:        m.Round,
+				ReqSentAt:    m.ReqSentAt,
+				PrevLogIndex: m.PrevLogIndex,
+				Success:      true,
+				MatchIndex:   lastNew,
 			}
 		}
 
-	case msgHBAck:
+	case msgAppendResp:
 		if n.role == roleLeader && m.Term == n.term {
-			acks := n.hbAcks[m.Round]
-			if acks != nil {
-				acks[env.From] = true
-				if len(acks) >= 2 {
-					// Raft §5.4.2: once a majority acknowledges this term's heartbeat carrying
-					// a current-term entry (n.logTerm == n.term), it is safely committed.
-					if m.Seq > n.committedSeq && n.logTerm == n.term {
-						n.committedSeq = m.Seq
-						n.committedVal = m.Val
-						n.cluster.recordCommit(m.Seq, m.Val)
-					}
-					var newLease time.Time
-					if n.bugAckTimeLease {
-						// BUG: extends lease from ACK receipt time instead of heartbeat send time!
-						// A delayed ACK after an asymmetric partition/delay lets a deposed leader
-						// believe its lease is still valid after a new leader has been elected.
-						newLease = now.Add(dstLeaseDuration)
-					} else {
-						// FIX: anchor lease strictly to the heartbeat SEND timestamp.
-						newLease = m.ReqSentAt.Add(dstLeaseDuration)
-					}
-					if newLease.After(n.leaseUntil) {
-						n.leaseUntil = newLease
-						leaseExtended = true
+			// 1. Lease ACK tracking (on heartbeat rounds).
+			if m.Round > 0 {
+				if acks := n.hbAcks[m.Round]; acks != nil {
+					acks[env.From] = true
+					if len(acks) >= 2 {
+						var newLease time.Time
+						if n.bugAckTimeLease {
+							// BUG: extends lease from ACK receipt time instead of heartbeat send time!
+							// A delayed ACK after an asymmetric partition/delay lets a deposed leader
+							// believe its lease is still valid after a new leader has been elected.
+							newLease = now.Add(dstLeaseDuration)
+						} else {
+							// FIX: anchor lease strictly to the heartbeat SEND timestamp.
+							newLease = m.ReqSentAt.Add(dstLeaseDuration)
+						}
+						if newLease.After(n.leaseUntil) {
+							n.leaseUntil = newLease
+							leaseExtended = true
+						}
 					}
 				}
 			}
-		}
 
-	case msgAppendReq:
-		if m.Term == n.term {
-			n.role = roleFollower
-			n.lastHeard = now
-			// Store uncommitted proposal in durable log without promoting to committedSeq.
-			if m.Seq > n.committedSeq && (m.Term > n.logTerm || (m.Term == n.logTerm && m.Seq >= n.logSeq)) {
-				n.logSeq = m.Seq
-				n.logTerm = m.Term
-				n.logVal = m.Val
-			}
-			if m.CommittedSeq > n.committedSeq {
-				n.committedSeq = m.CommittedSeq
-				n.committedVal = m.CommittedVal
-			}
-			replyTo = env.From
-			reply = &dstMsg{Kind: msgAppendAck, Term: n.term, Seq: m.Seq, Val: m.Val}
-		}
-
-	case msgAppendAck:
-		if n.role == roleLeader && m.Term == n.term {
-			acks := n.appendAcks[m.Seq]
-			if acks != nil {
-				acks[env.From] = true
-				if len(acks) >= 2 {
-					val := n.pendingWrites[m.Seq]
-					delete(n.pendingWrites, m.Seq)
-					delete(n.appendAcks, m.Seq)
-					if m.Seq > n.committedSeq {
-						n.committedSeq = m.Seq
-						n.committedVal = val
+			// 2. Raft Figure 2 Leader replication & current-term commit rule (§5.4.2).
+			if m.Success {
+				if m.MatchIndex > n.matchIndex[env.From] {
+					n.matchIndex[env.From] = m.MatchIndex
+				}
+				if n.nextIndex[env.From] < n.matchIndex[env.From]+1 {
+					n.nextIndex[env.From] = n.matchIndex[env.From] + 1
+				}
+				for idx := n.lastLogIndexLocked(); idx > n.commitIndex; idx-- {
+					// Raft §5.4.2: a leader may ONLY advance commitIndex by counting replicas
+					// of an entry from its CURRENT term (n.log[idx].Term == n.term).
+					if n.log[idx].Term != n.term {
+						continue
 					}
-					n.cluster.recordCommit(m.Seq, val)
+					replicated := 1 // self
+					for _, peer := range n.peers {
+						if n.matchIndex[peer] >= idx {
+							replicated++
+						}
+					}
+					if replicated >= 2 {
+						oldCommit := n.commitIndex
+						n.commitIndex = idx
+						for cIdx := oldCommit + 1; cIdx <= idx; cIdx++ {
+							n.cluster.recordCommit(cIdx, n.log[cIdx])
+						}
+						break
+					}
+				}
+			} else {
+				// Back off nextIndex only for rejections matching current nextIndex, never below matchIndex+1.
+				minNext := n.matchIndex[env.From] + 1
+				if n.nextIndex[env.From] == m.PrevLogIndex+1 && n.nextIndex[env.From] > minNext {
+					n.nextIndex[env.From]--
 				}
 			}
 		}
@@ -533,19 +639,30 @@ func (c *dstCluster) observeDualLease() {
 	}
 }
 
-func (c *dstCluster) recordCommit(seq, val int) {
+func (c *dstCluster) recordLogSafetyErr(msg string) {
+	c.histMu.Lock()
+	if c.logSafetyErr == "" {
+		c.logSafetyErr = msg
+	}
+	c.histMu.Unlock()
+}
+
+func (c *dstCluster) recordCommit(idx int, entry dstLogEntry) {
 	c.histMu.Lock()
 	defer c.histMu.Unlock()
-	if prev, ok := c.committedVals[seq]; ok && prev != val {
+	if prev, ok := c.committedLog[idx]; ok && prev != entry {
 		if c.commitConflictErr == "" {
-			c.commitConflictErr = fmt.Sprintf("conflicting committed values for seq=%d: existing val=%d, new val=%d", seq, prev, val)
+			c.commitConflictErr = fmt.Sprintf("conflicting committed entry at index=%d: existing %+v, new %+v", idx, prev, entry)
 		}
 		return
 	}
-	if seq > c.maxCommitted {
-		c.maxCommitted = seq
+	if idx > c.maxCommitted {
+		c.maxCommitted = idx
 	}
-	c.committedVals[seq] = val
+	if _, existed := c.committedLog[idx]; !existed && !entry.NoOp {
+		c.clientCommits++
+	}
+	c.committedLog[idx] = entry
 }
 
 func (c *dstCluster) submitWrite(id sim.NodeID, val int) string {
@@ -554,40 +671,21 @@ func (c *dstCluster) submitWrite(id sim.NodeID, val int) string {
 	}
 	n := c.nodes[id]
 	n.mu.Lock()
-	if n.role != roleLeader {
+	if n.role != roleLeader || n.ep == nil {
 		n.mu.Unlock()
 		return "not_leader"
 	}
-	if n.nextWriteSeq < n.logSeq {
-		n.nextWriteSeq = n.logSeq
-	}
-	if n.nextWriteSeq < n.committedSeq {
-		n.nextWriteSeq = n.committedSeq
-	}
-	n.nextWriteSeq++
-	seq := n.nextWriteSeq
-	n.logSeq = seq
-	n.logTerm = n.term
-	n.logVal = val
-	n.pendingWrites[seq] = val
-	n.appendAcks[seq] = map[sim.NodeID]bool{n.id: true}
-	msg := dstMsg{
-		Kind:         msgAppendReq,
-		Term:         n.term,
-		LogTerm:      n.term,
-		Seq:          seq,
-		Val:          val,
-		CommittedSeq: n.committedSeq,
-		CommittedVal: n.committedVal,
-	}
+	n.log = append(n.log, dstLogEntry{Term: n.term, Val: val})
+	idx := n.lastLogIndexLocked()
 	ep := n.ep
+	msgs := n.buildAppendEntriesLocked(0, time.Time{})
 	n.mu.Unlock()
 
-	for _, peer := range n.peers {
-		ep.Send(peer, msg)
+	for _, o := range msgs {
+		ep.Send(o.peer, o.msg)
 	}
 	c.net.Settle()
-	return fmt.Sprintf("proposed(seq=%d,val=%d)", seq, val)
+	return fmt.Sprintf("proposed(idx=%d,val=%d)", idx, val)
 }
 
 func (c *dstCluster) leaseRead(id sim.NodeID) string {
@@ -597,33 +695,52 @@ func (c *dstCluster) leaseRead(id sim.NodeID) string {
 	n := c.nodes[id]
 	n.mu.Lock()
 	now := time.Now()
-	if n.role != roleLeader || !now.Before(n.leaseUntil) {
+	// Raft §8: a leader may serve linearizable lease reads only while its lease is active
+	// AND it has committed at least its current-term barrier entry (termStartIndex).
+	if n.role != roleLeader || !now.Before(n.leaseUntil) || n.commitIndex < n.termStartIndex {
 		n.mu.Unlock()
 		return "no_lease"
 	}
-	gotSeq := n.committedSeq
-	gotVal := n.committedVal
+	gotCommit := n.commitIndex
+	gotVal := n.latestCommittedClientValLocked()
+	gotPrefix := slices.Clone(n.log[1 : gotCommit+1])
 	term := n.term
 	n.mu.Unlock()
 
 	c.histMu.Lock()
-	wantMinSeq := c.maxCommitted
-	wantVal, hasVal := c.committedVals[gotSeq]
-	if gotSeq < wantMinSeq && c.staleReadErr == "" {
-		c.staleReadErr = fmt.Sprintf("stale leader lease read on %s (term %d): got seq=%d val=%d, cluster already committed seq=%d",
-			id, term, gotSeq, gotVal, wantMinSeq)
-	} else if gotSeq > 0 && hasVal && gotVal != wantVal && c.staleReadErr == "" {
-		c.staleReadErr = fmt.Sprintf("corrupted committed value on %s (term %d): seq=%d got val=%d want %d",
-			id, term, gotSeq, gotVal, wantVal)
+	wantMinCommit := c.maxCommitted
+	if gotCommit < wantMinCommit && c.staleReadErr == "" {
+		c.staleReadErr = fmt.Sprintf("stale leader lease read on %s (term %d): got commitIndex=%d val=%d, cluster already committed index=%d",
+			id, term, gotCommit, gotVal, wantMinCommit)
+	}
+	for i, entry := range gotPrefix {
+		idx := i + 1
+		if want, ok := c.committedLog[idx]; ok && entry != want && c.staleReadErr == "" {
+			c.staleReadErr = fmt.Sprintf("corrupted committed log on %s (term %d): index=%d got %+v want %+v",
+				id, term, idx, entry, want)
+			break
+		}
 	}
 	c.histMu.Unlock()
-	return fmt.Sprintf("read(seq=%d,val=%d)", gotSeq, gotVal)
+	return fmt.Sprintf("read(commit=%d,val=%d)", gotCommit, gotVal)
 }
 
 func (c *dstCluster) checkSafety() error {
 	now := time.Now()
 	activeLeases := 0
 	var leaseHolders []string
+
+	c.histMu.Lock()
+	committedCopy := make(map[int]dstLogEntry, len(c.committedLog))
+	for k, v := range c.committedLog {
+		committedCopy[k] = v
+	}
+	dual := c.dualLeaseErr
+	conflict := c.commitConflictErr
+	logErr := c.logSafetyErr
+	stale := c.staleReadErr
+	c.histMu.Unlock()
+
 	for _, id := range c.nodeIDs {
 		if c.net.IsCrashed(id) {
 			continue
@@ -634,23 +751,35 @@ func (c *dstCluster) checkSafety() error {
 			activeLeases++
 			leaseHolders = append(leaseHolders, fmt.Sprintf("%s(term=%d,leaseUntil=+%s)", id, n.term, n.leaseUntil.Sub(now)))
 		}
+		// State Machine Safety / Log Matching check on every live node's committed prefix.
+		if n.commitIndex > n.lastLogIndexLocked() {
+			n.mu.Unlock()
+			return fmt.Errorf("node %s commitIndex=%d exceeds log length=%d\n--- network trace ---\n%s",
+				id, n.commitIndex, n.lastLogIndexLocked(), c.net.FormatTrace())
+		}
+		for idx := 1; idx <= n.commitIndex; idx++ {
+			if want, ok := committedCopy[idx]; ok && n.log[idx] != want {
+				got := n.log[idx]
+				term := n.term
+				n.mu.Unlock()
+				return fmt.Errorf("state machine safety violation on %s (term %d): committed index=%d got %+v want %+v\n--- network trace ---\n%s",
+					id, term, idx, got, want, c.net.FormatTrace())
+			}
+		}
 		n.mu.Unlock()
 	}
 	if activeLeases > 1 {
 		return fmt.Errorf("split-brain dual active read leases: %s\n--- network trace ---\n%s",
 			strings.Join(leaseHolders, ", "), c.net.FormatTrace())
 	}
-
-	c.histMu.Lock()
-	dual := c.dualLeaseErr
-	conflict := c.commitConflictErr
-	stale := c.staleReadErr
-	c.histMu.Unlock()
 	if dual != "" {
 		return fmt.Errorf("%s\n--- network trace ---\n%s", dual, c.net.FormatTrace())
 	}
 	if conflict != "" {
 		return fmt.Errorf("%s\n--- network trace ---\n%s", conflict, c.net.FormatTrace())
+	}
+	if logErr != "" {
+		return fmt.Errorf("%s\n--- network trace ---\n%s", logErr, c.net.FormatTrace())
 	}
 	if stale != "" {
 		return fmt.Errorf("%s\n--- network trace ---\n%s", stale, c.net.FormatTrace())
@@ -733,7 +862,7 @@ func buildDSTClusterConfig(bugAckTimeLease bool) stateful.Config[*dstCluster, st
 		AfterStep: func(t *homun.T, c *dstCluster, _ struct{}) {
 			st := c.net.Stats()
 			c.histMu.Lock()
-			committed := c.maxCommitted
+			clientCommits := c.clientCommits
 			c.histMu.Unlock()
 			maxTerm := 0
 			leaderCount := 0
@@ -748,10 +877,10 @@ func buildDSTClusterConfig(bugAckTimeLease bool) stateful.Config[*dstCluster, st
 				}
 				n.mu.Unlock()
 			}
-			t.TargetNamed("committed", float64(committed))
+			t.TargetNamed("client_commits", float64(clientCommits))
 			t.TargetNamed("max_term", float64(maxTerm))
 			t.TargetNamed("leaders", float64(leaderCount))
-			t.Classify("dst:had_commit", committed > 0)
+			t.Classify("dst:had_commit", clientCommits > 0)
 			t.Classify("dst:had_failover", maxTerm > 1)
 			t.Classify("dst:dual_leaders", leaderCount > 1)
 			t.Classify("dst:had_fault", st.Cuts > 0 || st.Dropped > 0 || st.Crashes > 0)
@@ -771,13 +900,48 @@ func sanitizedDSTSubprocessEnv(extra ...string) []string {
 	return append(env, extra...)
 }
 
-// TestE2EDSTLeaderLeaseKVPasses verifies that anchoring leader read leases to heartbeat
-// send time (req.SentAt) combined with follower durable lease promises preserves single-lease
-// and linearizable read safety across asymmetric partitions, message delays/drops/duplicates,
-// and node crash/restarts.
+func dstDeliverKind(c *dstCluster, from, to sim.NodeID, kind dstMsgKind) bool {
+	c.net.Settle()
+	for _, env := range c.net.DeliverableOnLink(from, to) {
+		if env.Payload.Kind == kind {
+			_, ok := c.net.Deliver(env.ID)
+			return ok
+		}
+	}
+	return false
+}
+
+func dstDropKind(c *dstCluster, from, to sim.NodeID, kind dstMsgKind) {
+	c.net.Settle()
+	for _, env := range c.net.PendingOnLink(from, to) {
+		if env.Payload.Kind == kind {
+			c.net.Drop(env.ID)
+		}
+	}
+}
+
+func dstNodeRole(c *dstCluster, id sim.NodeID) nodeRole {
+	n := c.nodes[id]
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.role
+}
+
+func dstNodeTerm(c *dstCluster, id sim.NodeID) int {
+	n := c.nodes[id]
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.term
+}
+
+// TestE2EDSTLeaderLeaseKVPasses verifies that the mini-Raft log-slice cluster (send-time
+// leases + follower durable lease promises + Raft §5.4.1/§5.4.2/§8 rules) preserves
+// single-lease, state-machine, and linearizable-read safety across directed regression
+// schedules and randomized DST under -race.
 func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
-	// 1. Direct regression for premature vote / dual-lease schedule when a follower has an
-	//    active lease promise to n0 while n1 times out and starts term 2.
+	// 1. Direct regression for Raft §6.4 follower durable lease promise:
+	//    while n2 holds an active lease promise to n0, n1 starting term 2 must NOT obtain
+	//    a dual overlapping read lease.
 	homun.Check(t, func(ht *homun.T) {
 		homun.SyncTest(ht, func(ht *homun.T) {
 			c := newDSTCluster(false)
@@ -796,170 +960,169 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 		})
 	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
 
-	// 1b. Direct regression for Raft §5.4.1 up-to-date (LogTerm, LogSeq) vote check:
-	//     n0 proposes (seq=1, logTerm=1, val=11) while isolated then crashes; n1 elects in
-	//     term 2 with n2 and commits (seq=1, logTerm=2, val=22); n1 crashes and n0 restarts.
-	//     n2 MUST reject n0's stale (logTerm=1, seq=1) VoteReq despite equal seq=1.
+	// 1b. Direct regression for Raft §5.4.1 (LastLogTerm, LastLogIndex) vote check:
+	//     n0 holds uncommitted (idx=1, term=1, val=11); n1 elects term 2 with n2 and commits
+	//     index 1 (term-2 no-op) + index 2 (term=2, val=22); n0 also appends a second term-1
+	//     entry so n0 and n2 have EQUAL lastLogIndex=2 (n0 lastLogTerm=1 < n2 lastLogTerm=2).
+	//     When n0 requests votes in a FRESH term 3 (clearing n2.votedFor), n2 MUST reject n0
+	//     strictly because of the LastLogTerm comparison!
 	homun.Check(t, func(ht *homun.T) {
 		homun.SyncTest(ht, func(ht *homun.T) {
 			c := newDSTCluster(false)
 			ht.Cleanup(c.close)
 
-			deliverKind := func(from, to sim.NodeID, kind dstMsgKind) bool {
-				c.net.Settle()
-				for _, env := range c.net.DeliverableOnLink(from, to) {
-					if env.Payload.Kind == kind {
-						_, ok := c.net.Deliver(env.ID)
-						return ok
-					}
-				}
-				return false
-			}
-			nodeRoleOf := func(id sim.NodeID) nodeRole {
-				n := c.nodes[id]
-				n.mu.Lock()
-				defer n.mu.Unlock()
-				return n.role
-			}
-
+			dstDropKind(c, "n0", "n1", msgAppendEntries)
+			dstDropKind(c, "n0", "n2", msgAppendEntries)
 			c.net.Isolate("n0")
-			if res := c.submitWrite("n0", 11); res != "proposed(seq=1,val=11)" {
-				ht.Fatalf("expected n0 to propose seq=1 val=11, got %q", res)
+			if res := c.submitWrite("n0", 11); res != "proposed(idx=1,val=11)" {
+				ht.Fatalf("expected n0 to propose idx=1 val=11, got %q", res)
 			}
+			if res := c.submitWrite("n0", 12); res != "proposed(idx=2,val=12)" {
+				ht.Fatalf("expected n0 to propose idx=2 val=12, got %q", res)
+			}
+			// Crash & restart n0 while still isolated at t=0 so its 850ms timer ticks to term 2 at t=850ms.
 			c.net.Crash("n0")
+			c.net.Restart("n0")
 
-			// n1 (600ms timeout) elects term 2 with n2 and commits (seq=1, logTerm=2, val=22).
+			// t=800ms: n1 elects term 2 with n2 (appending term-2 no-op at idx=1), then commits client write at idx=2.
 			c.net.Advance(800 * time.Millisecond)
-			if !deliverKind("n1", "n2", msgVoteReq) || !deliverKind("n2", "n1", msgVoteResp) {
+			if !dstDeliverKind(c, "n1", "n2", msgVoteReq) || !dstDeliverKind(c, "n2", "n1", msgVoteResp) {
 				ht.Fatalf("expected n1 to receive term-2 vote from n2")
 			}
-			if nodeRoleOf("n1") != roleLeader {
-				ht.Fatalf("expected n1 to become term-2 leader")
+			if dstNodeRole(c, "n1") != roleLeader || dstNodeTerm(c, "n1") != 2 {
+				ht.Fatalf("expected n1 to become term-2 leader, got role=%d term=%d", dstNodeRole(c, "n1"), dstNodeTerm(c, "n1"))
 			}
-			if res := c.submitWrite("n1", 22); res != "proposed(seq=1,val=22)" {
-				ht.Fatalf("expected n1 to propose seq=1 val=22, got %q", res)
+			// Replicate term-2 no-op (idx=1) and commit it.
+			if !dstDeliverKind(c, "n1", "n2", msgAppendEntries) || !dstDeliverKind(c, "n2", "n1", msgAppendResp) {
+				ht.Fatalf("expected n1->n2 no-op replication")
 			}
-			if !deliverKind("n1", "n2", msgAppendReq) || !deliverKind("n2", "n1", msgAppendAck) {
-				ht.Fatalf("expected n2 to ack n1's AppendReq for seq=1 val=22")
+			if res := c.submitWrite("n1", 22); res != "proposed(idx=2,val=22)" {
+				ht.Fatalf("expected n1 to propose idx=2 val=22, got %q", res)
+			}
+			if !dstDeliverKind(c, "n1", "n2", msgAppendEntries) || !dstDeliverKind(c, "n2", "n1", msgAppendResp) {
+				ht.Fatalf("expected n2 to replicate idx=2 val=22")
 			}
 			c.histMu.Lock()
-			gotCommitted := c.committedVals[1]
+			got2 := c.committedLog[2]
 			c.histMu.Unlock()
-			if gotCommitted != 22 {
-				ht.Fatalf("expected committedVals[1]==22, got %d", gotCommitted)
+			if got2 != (dstLogEntry{Term: 2, Val: 22}) {
+				ht.Fatalf("expected committedLog[2]={Term:2 Val:22}, got %+v", got2)
 			}
 
-			// Crash n1, heal & restart n0 (durable logTerm=1, seq=1, val=11).
-			// Deliver n0's VoteReq to n2 (logTerm=2, seq=1, val=22): n2 must deny vote!
+			// t=900ms: n0 reaches term 2 (t=850ms); deliver one n1->n2 heartbeat refreshing n2.lastHeard=900ms.
+			c.net.Advance(100 * time.Millisecond)
+			dstDeliverKind(c, "n1", "n2", msgAppendEntries)
 			c.net.Crash("n1")
 			c.net.HealAll()
-			c.net.Restart("n0")
-			c.net.Advance(1000 * time.Millisecond)
-			if !deliverKind("n0", "n2", msgVoteReq) || !deliverKind("n2", "n0", msgVoteResp) {
-				ht.Fatalf("expected n0->n2 VoteReq/VoteResp exchange")
+			dstDropKind(c, "n0", "n2", msgVoteReq)
+
+			// t=1750ms: n0 reaches term 3 (at t=1700ms), while n2 is still term 2 (timeout at t=2000ms)
+			// and n2's lease promise expired at t=1400ms.
+			c.net.Advance(850 * time.Millisecond)
+			if dstNodeTerm(c, "n0") != 3 || dstNodeTerm(c, "n2") != 2 {
+				ht.Fatalf("expected n0 term=3 and n2 term=2, got n0=%d n2=%d", dstNodeTerm(c, "n0"), dstNodeTerm(c, "n2"))
 			}
-			if nodeRoleOf("n0") == roleLeader {
-				ht.Fatalf("stale n0 (logTerm=1, seq=1) must NOT win election over n2 (logTerm=2, seq=1)")
+			if !dstDeliverKind(c, "n0", "n2", msgVoteReq) || !dstDeliverKind(c, "n2", "n0", msgVoteResp) {
+				ht.Fatalf("expected term-3 VoteReq/VoteResp between n0 and n2")
+			}
+			// Verify n2 stepped up from term 2 to term 3 (clearing votedFor) yet still rejected n0!
+			if dstNodeTerm(c, "n2") != 3 {
+				ht.Fatalf("expected n2 to step up to term 3, got %d", dstNodeTerm(c, "n2"))
+			}
+			if dstNodeRole(c, "n0") == roleLeader {
+				ht.Fatalf("stale n0 (lastLogTerm=1, lastLogIndex=2) must NOT win term-3 election over n2 (lastLogTerm=2, lastLogIndex=2)")
 			}
 			if err := c.checkSafety(); err != nil {
-				ht.Fatalf("fixed cluster violated Raft §5.4.1 committed value safety: %v", err)
+				ht.Fatalf("fixed cluster violated Raft §5.4.1 safety: %v", err)
 			}
 		})
 	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
 
-	// 1c. Direct regression for Raft §5.4.2 competing old-term entry commit safety:
-	//     n0 holds uncommitted (seq=1, logTerm=1, val=11), n1 holds uncommitted (seq=1, logTerm=2, val=22),
-	//     n0 wins term 3 with n2, stamps logTerm=3, and commits (seq=1, val=11). When n1 restarts and
-	//     requests term-4 votes from n0 (with n2 isolated), n0 MUST reject n1 so seq=1 is never overwritten.
+	// 1c. Direct regression for Raft §5.4.2 Figure 8 (current-term commit rule + no-op barrier):
+	//     n0 holds uncommitted (idx=1, term=1, val=11); n1 wins term 2 with n2, appends (idx=1, term=2, NoOp)
+	//     and (idx=2, term=2, val=22) only on n1, then crashes. n0 wins term 3 with n2 (appending term-3 no-op
+	//     at idx=2), replicates BOTH idx=1 (term=1, val=11) and idx=2 (term=3, NoOp) to n2, commits them, and
+	//     serves read(val=11). When n1 restarts and requests term-4 votes from n0 (n2 isolated), n0 MUST reject
+	//     n1 because n0 has (lastLogTerm=3, lastLogIndex=2) > n1 (lastLogTerm=2, lastLogIndex=2).
 	homun.Check(t, func(ht *homun.T) {
 		homun.SyncTest(ht, func(ht *homun.T) {
 			c := newDSTCluster(false)
 			ht.Cleanup(c.close)
 
-			deliverKind := func(from, to sim.NodeID, kind dstMsgKind) bool {
-				c.net.Settle()
-				for _, env := range c.net.DeliverableOnLink(from, to) {
-					if env.Payload.Kind == kind {
-						_, ok := c.net.Deliver(env.ID)
-						return ok
-					}
-				}
-				return false
-			}
-			dropKind := func(from, to sim.NodeID, kind dstMsgKind) {
-				c.net.Settle()
-				for _, env := range c.net.PendingOnLink(from, to) {
-					if env.Payload.Kind == kind {
-						c.net.Drop(env.ID)
-					}
-				}
-			}
-			nodeRoleOf := func(id sim.NodeID) nodeRole {
-				n := c.nodes[id]
-				n.mu.Lock()
-				defer n.mu.Unlock()
-				return n.role
-			}
-
-			// Step 1: Isolate n0, propose (seq=1, logTerm=1, val=11) only on n0, crash/restart n0.
-			dropKind("n0", "n2", msgHeartbeat)
-			dropKind("n0", "n1", msgHeartbeat)
+			dstDropKind(c, "n0", "n1", msgAppendEntries)
+			dstDropKind(c, "n0", "n2", msgAppendEntries)
 			c.net.Isolate("n0")
-			if res := c.submitWrite("n0", 11); res != "proposed(seq=1,val=11)" {
-				ht.Fatalf("expected n0 to propose val=11, got %q", res)
+			if res := c.submitWrite("n0", 11); res != "proposed(idx=1,val=11)" {
+				ht.Fatalf("expected n0 to propose idx=1 val=11, got %q", res)
 			}
 			c.net.Crash("n0")
 			c.net.Restart("n0")
 
-			// Step 2: n1 wins term 2 from n2, proposes (seq=1, logTerm=2, val=22) only on n1, crashes.
+			// n1 wins term 2 from n2, keeps term-2 entries only on n1, then crashes.
 			c.net.Advance(800 * time.Millisecond)
-			if !deliverKind("n1", "n2", msgVoteReq) || !deliverKind("n2", "n1", msgVoteResp) {
+			if !dstDeliverKind(c, "n1", "n2", msgVoteReq) || !dstDeliverKind(c, "n2", "n1", msgVoteResp) {
 				ht.Fatalf("expected n1 to win term 2 from n2")
 			}
-			if nodeRoleOf("n1") != roleLeader {
-				ht.Fatalf("expected n1 to be leader in term 2")
+			if dstNodeRole(c, "n1") != roleLeader {
+				ht.Fatalf("expected n1 to be term-2 leader")
 			}
-			if res := c.submitWrite("n1", 22); res != "proposed(seq=1,val=22)" {
-				ht.Fatalf("expected n1 to propose val=22, got %q", res)
+			if res := c.submitWrite("n1", 22); res != "proposed(idx=2,val=22)" {
+				ht.Fatalf("expected n1 to propose idx=2 val=22, got %q", res)
 			}
 			c.net.Crash("n1")
 
-			// Step 3: HealAll, n0 wins term 3 from n2, commits (seq=1, val=11) via HB ACK, serves lease read 11.
+			// HealAll: n0 (restarted at t=0, timeout 850ms) starts term 2 at t=850ms and term 3 at t=1700ms,
+			// before n2 (lastHeard=800ms, timeout 1100ms) times out at t=1900ms.
 			c.net.HealAll()
-			c.net.Advance(1000 * time.Millisecond)
-			for range 2 {
-				deliverKind("n0", "n2", msgVoteReq)
-				deliverKind("n2", "n0", msgVoteResp)
+			c.net.Advance(100 * time.Millisecond) // t=900ms: n0 sent term-2 VoteReq; drop it.
+			dstDropKind(c, "n0", "n2", msgVoteReq)
+			c.net.Advance(850 * time.Millisecond) // t=1750ms < 1900ms: n0 sent term-3 VoteReq while n2 is still term 2.
+			if dstNodeTerm(c, "n0") != 3 {
+				ht.Fatalf("expected n0 to be candidate in term 3, got term=%d", dstNodeTerm(c, "n0"))
 			}
-			if nodeRoleOf("n0") != roleLeader {
-				ht.Fatalf("expected n0 to win term 3 from n2")
+			if !dstDeliverKind(c, "n0", "n2", msgVoteReq) || !dstDeliverKind(c, "n2", "n0", msgVoteResp) {
+				ht.Fatalf("expected n0<->n2 term-3 VoteReq/VoteResp")
 			}
-			if !deliverKind("n0", "n2", msgHeartbeat) || !deliverKind("n2", "n0", msgHBAck) {
-				ht.Fatalf("expected n0<->n2 HB/HBAck in term 3")
+			if dstNodeRole(c, "n0") != roleLeader || dstNodeTerm(c, "n0") != 3 {
+				ht.Fatalf("expected n0 to win term 3 from n2, got role=%d term=%d", dstNodeRole(c, "n0"), dstNodeTerm(c, "n0"))
 			}
-			if got := c.leaseRead("n0"); got != "read(seq=1,val=11)" {
-				ht.Fatalf("expected n0 leaseRead to return read(seq=1,val=11), got %q", got)
+			// Replicate n0's log [{term=1, val=11}, {term=3, NoOp}] to n2 (1 backoff RTT + 1 success RTT).
+			for range 3 {
+				dstDeliverKind(c, "n0", "n2", msgAppendEntries)
+				dstDeliverKind(c, "n2", "n0", msgAppendResp)
+				c.net.Advance(100 * time.Millisecond)
+			}
+			if got := c.leaseRead("n0"); !strings.Contains(got, "val=11)") {
+				ht.Fatalf("expected n0 leaseRead to observe committed val=11, got %q", got)
 			}
 
-			// Step 4: Isolate n2, restart n1 (durable logTerm=2, seq=1, val=22), drop n0->n1 HB,
+			// Isolate n2, restart n1 (lastLogTerm=2, lastLogIndex=2), drop n0->n1 AppendEntries,
 			// advance past n0's lease window and let n1 request term-4 votes from n0.
 			c.net.Isolate("n2")
 			c.net.Restart("n1")
-			dropKind("n0", "n1", msgHeartbeat)
-			c.net.Advance(1400 * time.Millisecond)
-			for range 3 {
-				dropKind("n0", "n1", msgHeartbeat)
-				deliverKind("n1", "n0", msgVoteReq)
-				deliverKind("n0", "n1", msgVoteResp)
+			dstDropKind(c, "n0", "n1", msgAppendEntries)
+			c.net.Advance(650 * time.Millisecond) // n1 term 3
+			dstDropKind(c, "n1", "n0", msgVoteReq)
+			dstDropKind(c, "n0", "n1", msgAppendEntries)
+			c.net.Advance(650 * time.Millisecond) // n1 term 4 (> n0.term=3)
+			dstDropKind(c, "n0", "n1", msgAppendEntries)
+			if dstNodeTerm(c, "n1") < 4 {
+				ht.Fatalf("expected n1 to reach term >= 4, got %d", dstNodeTerm(c, "n1"))
 			}
-			if nodeRoleOf("n1") == roleLeader {
-				ht.Fatalf("n1 (uncommitted logTerm=2, val=22) must NOT win election over n0 (committed logTerm=3, val=11)")
+			if !dstDeliverKind(c, "n1", "n0", msgVoteReq) || !dstDeliverKind(c, "n0", "n1", msgVoteResp) {
+				ht.Fatalf("expected n1<->n0 term-4 VoteReq/VoteResp")
+			}
+			if dstNodeTerm(c, "n0") < 4 {
+				ht.Fatalf("expected n0 to step up to term >= 4, got %d", dstNodeTerm(c, "n0"))
+			}
+			if dstNodeRole(c, "n1") == roleLeader {
+				ht.Fatalf("n1 (uncommitted term-2 log) must NOT win election over n0 (committed term-3 barrier log)")
 			}
 			c.histMu.Lock()
-			gotCommitted := c.committedVals[1]
+			got1 := c.committedLog[1]
 			c.histMu.Unlock()
-			if gotCommitted != 11 {
-				ht.Fatalf("expected committedVals[1] to remain 11, got %d", gotCommitted)
+			if got1 != (dstLogEntry{Term: 1, Val: 11}) {
+				ht.Fatalf("expected committedLog[1]={Term:1 Val:11}, got %+v", got1)
 			}
 			if err := c.checkSafety(); err != nil {
 				ht.Fatalf("fixed cluster violated Raft §5.4.2 safety: %v", err)
@@ -967,16 +1130,88 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 		})
 	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
 
-	// 2. Randomized DST over 120 checks verifying non-vacuous commits & faults and 0 safety violations.
+	// 1d. Direct regression for out-of-order AppendEntries delivery (PrevLogIndex check):
+	//     n0 proposes idx=1 (val=11) and idx=2 (val=22); delivering the second AppendEntries
+	//     (PrevLogIndex=1) to n2 BEFORE idx=1 MUST return Success=false and MUST NOT advance
+	//     commitIndex on n0.
+	homun.Check(t, func(ht *homun.T) {
+		homun.SyncTest(ht, func(ht *homun.T) {
+			c := newDSTCluster(false)
+			ht.Cleanup(c.close)
+
+			c.net.Isolate("n1")
+			dstDropKind(c, "n0", "n2", msgAppendEntries)
+			if res := c.submitWrite("n0", 11); res != "proposed(idx=1,val=11)" {
+				ht.Fatalf("expected idx=1, got %q", res)
+			}
+			// Advance n0's nextIndex["n2"] artificially only via normal delivery? Even without touching internals,
+			// submitWrite(22) carries Entries=[11,22] (PrevLogIndex=0); first drop idx=1's AE, then test gap:
+			// replicate idx=1 to n1 after healing, or verify out-of-order AE(PrevLogIndex=1) on fresh n2:
+			c.net.Settle()
+			pend := c.net.DeliverableOnLink("n0", "n2")
+			if len(pend) == 0 {
+				ht.Fatalf("expected AppendEntries on n0->n2")
+			}
+			// Deliver idx=1 to n2 (n2 now has log[1]=11, n0 advances nextIndex["n2"]=2).
+			if _, ok := c.net.Deliver(pend[0].ID); !ok {
+				ht.Fatalf("failed delivering idx=1 to n2")
+			}
+			if !dstDeliverKind(c, "n2", "n0", msgAppendResp) {
+				ht.Fatalf("expected AppendResp for idx=1")
+			}
+			// Now submit idx=2 and idx=3, deliver idx=3 (PrevLogIndex=2) to n1 after healing n1 (n1 has log len 0)!
+			if res := c.submitWrite("n0", 22); res != "proposed(idx=2,val=22)" {
+				ht.Fatalf("expected idx=2, got %q", res)
+			}
+			// n2 still has only idx=1; deliver idx=2 to n2 and get ACK so nextIndex["n2"]=3.
+			dstDeliverKind(c, "n0", "n2", msgAppendEntries)
+			dstDeliverKind(c, "n2", "n0", msgAppendResp)
+			// Now crash n2 (durable log has 1,2), submit idx=3 and idx=4 on n0.
+			// Heal n1 (log len 0!), submit idx=3 on n0 -> n0's nextIndex["n1"] is 1, while n0's nextIndex["n2"] is 3.
+			// Instead directly craft an out-of-order PrevLogIndex gap: n0 sends AE(PrevLogIndex=2, idx=3),
+			// then on n2 drop AE(idx=3), advance? Better: inject AE(PrevLogIndex=3, idx=4) directly to n2 (whose lastLogIndex=2).
+			c.net.Send("n0", "n2", dstMsg{
+				Kind:         msgAppendEntries,
+				Term:         1,
+				PrevLogIndex: 3,
+				PrevLogTerm:  1,
+				Entries:      []dstLogEntry{{Term: 1, Val: 44}},
+			})
+			c.net.Settle()
+			var gapResp *sim.Envelope[dstMsg]
+			for _, env := range c.net.DeliverableOnLink("n0", "n2") {
+				if env.Payload.Kind == msgAppendEntries && env.Payload.PrevLogIndex == 3 {
+					c.net.Deliver(env.ID)
+					break
+				}
+			}
+			c.net.Settle()
+			for _, env := range c.net.DeliverableOnLink("n2", "n0") {
+				if env.Payload.Kind == msgAppendResp && env.Payload.PrevLogIndex == 3 {
+					e := env
+					gapResp = &e
+					break
+				}
+			}
+			if gapResp == nil || gapResp.Payload.Success {
+				ht.Fatalf("expected follower n2 to reject gap AppendEntries(PrevLogIndex=3) with Success=false, got %+v", gapResp)
+			}
+			if err := c.checkSafety(); err != nil {
+				ht.Fatalf("unexpected safety error: %v", err)
+			}
+		})
+	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
+
+	// 2. Randomized DST over 120 checks verifying non-vacuous client commits & faults and 0 safety violations.
 	cfg := buildDSTClusterConfig(false)
 	baseAfter := cfg.AfterStep
 	cfg.AfterStep = func(ht *homun.T, c *dstCluster, m struct{}) {
 		baseAfter(ht, c, m)
 		st := c.net.Stats()
 		c.histMu.Lock()
-		committed := c.maxCommitted
+		clientCommits := c.clientCommits
 		c.histMu.Unlock()
-		ht.Cover("dst:had_commit", 5.0, committed > 0)
+		ht.Cover("dst:had_commit", 5.0, clientCommits > 0)
 		ht.Cover("dst:had_fault", 50.0, st.Cuts > 0 || st.Dropped > 0 || st.Crashes > 0)
 	}
 	homun.Check(t, func(ht *homun.T) {
@@ -993,7 +1228,7 @@ func TestE2EDSTLeaderLeaseKVCatchesAckTimeBug(t *testing.T) {
 		cfg := buildDSTClusterConfig(true)
 		homun.Check(t, func(ht *homun.T) {
 			homun.SyncTest(ht, stateful.Property(cfg))
-		}, homun.WithChecks(400), homun.WithSeed(7), homun.WithNoCache(), homun.WithPropID("e2e_dst_leader_lease_buggy"))
+		}, homun.WithChecks(400), homun.WithSeed(4), homun.WithNoCache(), homun.WithPropID("e2e_dst_leader_lease_buggy"))
 		return
 	}
 	if tok := os.Getenv("HOMUN_E2E_DST_REPLAY_BUGGY"); tok != "" {

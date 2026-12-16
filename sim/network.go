@@ -153,8 +153,15 @@ type unsealedEvent struct {
 	fromIdx int
 	toIdx   int
 	linkSeq uint64
+	dropOrd uint64
 	kind    TraceKind
 	detail  string
+}
+
+type unsealedDropRing struct {
+	buf  []unsealedEvent
+	head int
+	seq  uint64
 }
 
 type sealedEnv[M any] struct {
@@ -186,23 +193,22 @@ type Network[M any] struct {
 
 	driverActive atomic.Bool
 
-	mu                sync.Mutex
-	nextID            uint64
-	nodeGen           []uint64
-	crashed           []bool
-	cut               map[linkKey]bool
-	delay             map[linkKey]time.Duration
-	linkSeq           map[linkKey]uint64
-	copySeq           map[uint64]uint64
-	unsealed          []unsealedEnv[M]
-	unsealedEvents    []unsealedEvent
-	unsealedPerLink   map[linkKey]int
-	unsealedDropsLink map[linkKey]int
-	pending           []sealedEnv[M]
-	trace             []TraceEvent
-	traceHead         int
-	droppedTrace      int
-	stats             Stats
+	mu              sync.Mutex
+	nextID          uint64
+	nodeGen         []uint64
+	crashed         []bool
+	cut             map[linkKey]bool
+	delay           map[linkKey]time.Duration
+	linkSeq         map[linkKey]uint64
+	copySeq         map[uint64]uint64
+	unsealed        []unsealedEnv[M]
+	unsealedPerLink map[linkKey]int
+	unsealedDrops   map[linkKey]*unsealedDropRing
+	pending         []sealedEnv[M]
+	trace           []TraceEvent
+	traceHead       int
+	droppedTrace    int
+	stats           Stats
 }
 
 // Endpoint binds a sender NodeID to a specific node incarnation generation.
@@ -267,24 +273,24 @@ func New[M any](cfg Config[M]) *Network[M] {
 	}
 
 	return &Network[M]{
-		nodes:             nodes,
-		nodeIdx:           nodeIdx,
-		links:             links,
-		deliver:           cfg.Deliver,
-		clone:             cfg.Clone,
-		onCrash:           cfg.OnCrash,
-		onRestart:         cfg.OnRestart,
-		maxPending:        maxPending,
-		maxTraceEvents:    maxTrace,
-		startAt:           time.Now(),
-		nodeGen:           make([]uint64, len(nodes)),
-		crashed:           make([]bool, len(nodes)),
-		cut:               make(map[linkKey]bool),
-		delay:             make(map[linkKey]time.Duration),
-		linkSeq:           make(map[linkKey]uint64),
-		copySeq:           make(map[uint64]uint64),
-		unsealedPerLink:   make(map[linkKey]int),
-		unsealedDropsLink: make(map[linkKey]int),
+		nodes:           nodes,
+		nodeIdx:         nodeIdx,
+		links:           links,
+		deliver:         cfg.Deliver,
+		clone:           cfg.Clone,
+		onCrash:         cfg.OnCrash,
+		onRestart:       cfg.OnRestart,
+		maxPending:      maxPending,
+		maxTraceEvents:  maxTrace,
+		startAt:         time.Now(),
+		nodeGen:         make([]uint64, len(nodes)),
+		crashed:         make([]bool, len(nodes)),
+		cut:             make(map[linkKey]bool),
+		delay:           make(map[linkKey]time.Duration),
+		linkSeq:         make(map[linkKey]uint64),
+		copySeq:         make(map[uint64]uint64),
+		unsealedPerLink: make(map[linkKey]int),
+		unsealedDrops:   make(map[linkKey]*unsealedDropRing),
 	}
 }
 
@@ -368,19 +374,31 @@ func (n *Network[M]) Send(from, to NodeID, payload M) bool {
 
 func (n *Network[M]) recordUnsealedDropLocked(at time.Time, fromIdx, toIdx int, linkSeq uint64, kind TraceKind, detail string) {
 	lk := linkKey{from: fromIdx, to: toIdx}
-	if n.unsealedDropsLink[lk] >= n.maxTraceEvents {
-		n.droppedTrace++
-		return
+	ring := n.unsealedDrops[lk]
+	if ring == nil {
+		ring = &unsealedDropRing{}
+		n.unsealedDrops[lk] = ring
 	}
-	n.unsealedDropsLink[lk]++
-	n.unsealedEvents = append(n.unsealedEvents, unsealedEvent{
+	ring.seq++
+	ev := unsealedEvent{
 		at:      at,
 		fromIdx: fromIdx,
 		toIdx:   toIdx,
 		linkSeq: linkSeq,
+		dropOrd: ring.seq,
 		kind:    kind,
 		detail:  detail,
-	})
+	}
+	if len(ring.buf) < n.maxTraceEvents {
+		ring.buf = append(ring.buf, ev)
+		return
+	}
+	ring.buf[ring.head] = ev
+	ring.head++
+	if ring.head == n.maxTraceEvents {
+		ring.head = 0
+	}
+	n.droppedTrace++
 }
 
 func (n *Network[M]) sendInternal(from, to NodeID, payload M, checkGen bool, gen uint64) bool {
@@ -502,7 +520,7 @@ func (n *Network[M]) pruneAllCopySeqLocked() {
 }
 
 func (n *Network[M]) sealLocked() {
-	if len(n.unsealedEvents) == 0 && len(n.unsealed) == 0 {
+	if len(n.unsealedDrops) == 0 && len(n.unsealed) == 0 {
 		return
 	}
 
@@ -511,30 +529,38 @@ func (n *Network[M]) sealLocked() {
 		fromIdx int
 		toIdx   int
 		linkSeq uint64
+		dropOrd uint64
 		ev      TraceEvent
 	}
 	var merged []pendingTrace
 
-	if len(n.unsealedEvents) > 0 {
-		for _, ev := range n.unsealedEvents {
-			merged = append(merged, pendingTrace{
-				at:      ev.at,
-				fromIdx: ev.fromIdx,
-				toIdx:   ev.toIdx,
-				linkSeq: ev.linkSeq,
-				ev: TraceEvent{
-					At:      ev.at.Sub(n.startAt),
-					Kind:    ev.kind,
-					From:    n.nodes[ev.fromIdx],
-					To:      n.nodes[ev.toIdx],
-					LinkSeq: ev.linkSeq,
-					Detail:  ev.detail,
-				},
-			})
+	if len(n.unsealedDrops) > 0 {
+		for _, ring := range n.unsealedDrops {
+			appendEv := func(ev unsealedEvent) {
+				merged = append(merged, pendingTrace{
+					at:      ev.at,
+					fromIdx: ev.fromIdx,
+					toIdx:   ev.toIdx,
+					linkSeq: ev.linkSeq,
+					dropOrd: ev.dropOrd,
+					ev: TraceEvent{
+						At:      ev.at.Sub(n.startAt),
+						Kind:    ev.kind,
+						From:    n.nodes[ev.fromIdx],
+						To:      n.nodes[ev.toIdx],
+						LinkSeq: ev.linkSeq,
+						Detail:  ev.detail,
+					},
+				})
+			}
+			for _, ev := range ring.buf[ring.head:] {
+				appendEv(ev)
+			}
+			for _, ev := range ring.buf[:ring.head] {
+				appendEv(ev)
+			}
 		}
-		clear(n.unsealedEvents)
-		n.unsealedEvents = n.unsealedEvents[:0]
-		clear(n.unsealedDropsLink)
+		clear(n.unsealedDrops)
 	}
 
 	if len(n.unsealed) > 0 {
@@ -638,6 +664,9 @@ func (n *Network[M]) sealLocked() {
 			return c
 		}
 		if c := cmp.Compare(a.linkSeq, b.linkSeq); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.dropOrd, b.dropOrd); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(a.ev.Kind, b.ev.Kind); c != 0 {
