@@ -582,11 +582,17 @@ func runSpanMerge(res *ShrinkResult, tryCand func([]uint64) bool, canProbe func(
 		if !canProbe() || tries >= maxPerPass {
 			return false
 		}
-		// Splice B's inner body into A before A's stop bit, and drop B's outer continue bit
-		// and A's redundant stop bit (2 choices shorter).
+		// Splice B's inner body into A before A's stop bit, dropping B's outer continue bit
+		// and A's redundant stop bit (2 choices shorter). If B's inner loop had minLen >= 1,
+		// its first inner element's ignored continue bit may have shrunk to 0; normalize it
+		// to 1 so A's inner Repeat loop continues reading B's spliced elements.
 		cand := make([]uint64, 0, len(base)-2)
 		cand = append(cand, base[:a.end-1]...)
+		splicePos := len(cand)
 		cand = append(cand, base[b.start+1:b.end]...)
+		if cand[splicePos] == 0 && b.end-b.start >= 3 {
+			cand[splicePos] = 1
+		}
 		cand = append(cand, base[a.end:b.start]...)
 		cand = append(cand, base[b.end:]...)
 		tries++
@@ -912,6 +918,11 @@ func runPairDeltaAndRedistribute(res *ShrinkResult, tryCand func([]uint64) bool,
 		//    high-magnitude pairs like (MaxInt-1, MaxInt) jump straight to the lower
 		//    threshold in O(log v) evals instead of ping-ponging with Pass 3.
 		if vj > 0 {
+			// Zigzag zero-crossing boundary probe: (+1, +k) has ranks (1, 2k-1), while
+			// (0, +(k-1)) has ranks (0, 2k-3) -> delta (-1, -2).
+			if vi == 1 && vj >= 2 && tryPair(i, j, 0, vj-2) {
+				return true
+			}
 			minV := min(vi, vj)
 			for _, stride := range []uint64{1, 2} {
 				if !canProbe() || minV < stride {
@@ -965,14 +976,24 @@ func runPairDeltaAndRedistribute(res *ShrinkResult, tryCand func([]uint64) bool,
 				}
 				return v + d
 			}
-			// Direct saturation probes (0 and parity-matched minimum 1/2 for zigzag).
+			// Direct saturation probes:
+			//   - (0, vj+vi) and zigzag sign-flip (0, vj+vi-1) (e.g. (-3, 0) [6,0] -> (0, +3) [0,5])
+			//   - (parityMin, vj+d) and (parityMin, maxV) (handles ULP rounding in FloatRange sums
+			//     like {251, 750} -> {1, 1000} and int16 overflow saturation in bound5)
 			parityMin := uint64(2) - (vi & 1)
-			for _, targetI := range []uint64{0, parityMin} {
-				if !canProbe() || targetI >= vi {
-					continue
+			sumClamped := addClamped(vj, vi)
+			if tryPair(i, j, 0, sumClamped) {
+				return true
+			}
+			if sumClamped > 0 && canProbe() && tryPair(i, j, 0, sumClamped-1) {
+				return true
+			}
+			if parityMin < vi && canProbe() {
+				d := vi - parityMin
+				if tryPair(i, j, parityMin, addClamped(vj, d)) {
+					return true
 				}
-				d := vi - targetI
-				if tryPair(i, j, targetI, addClamped(vj, d)) {
+				if addClamped(vj, d) < maxV && canProbe() && tryPair(i, j, parityMin, maxV) {
 					return true
 				}
 			}
@@ -1345,9 +1366,37 @@ func runValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *b
 			break
 		}
 
+		// Exponential upper-bound probes (parity-matched for zigzag signed ints) before
+		// full binary search so huge 64-bit values with small thresholds collapse in ~6-18
+		// evals instead of ~63. Failed probes never advance lo so non-monotonic sets remain safe.
+		hi := res.Best[i]
+		parity := hi & 1
+		for _, baseProbe := range []uint64{16, 256, 65536} {
+			if *budgetHit || i >= len(res.Best) {
+				break
+			}
+			p := baseProbe | parity
+			if p >= res.Best[i] {
+				break
+			}
+			cand := slices.Clone(res.Best)
+			cand[i] = p
+			if tryCand(cand) {
+				improved = true
+				if i >= len(res.Best) {
+					break
+				}
+				hi = res.Best[i]
+				break
+			}
+		}
+		if *budgetHit || i >= len(res.Best) {
+			break
+		}
+
 		// Binary search in (lo=0, hi=res.Best[i]).
 		lo := uint64(0)
-		hi := res.Best[i]
+		hi = res.Best[i]
 		for hi-lo > 1 && !*budgetHit {
 			mid := lo + (hi-lo)/2
 			if i >= len(res.Best) {

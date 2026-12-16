@@ -84,6 +84,44 @@ func TestNewShrinkPasses(t *testing.T) {
 		if !slices.Equal(res.Best, want) {
 			t.Fatalf("got %v, want %v", res.Best, want)
 		}
+
+		// Nested minLen>=1 sequences where each inner element 0 had its ignored continue bit
+		// shrunk to 0: splicing B into A must normalize B's first inner continue bit to 1.
+		evalMin1 := evalWithSource(func(s *Source) bool {
+			seen := map[uint64]bool{}
+			for i := range 20 {
+				spOuter := s.BeginSpan(SpanElement, "")
+				bOuter := s.DrawBool(0.5)
+				if i >= 1 && !bOuter {
+					s.CancelSpan(spOuter)
+					break
+				}
+				for j := range 20 {
+					spInner := s.BeginSpan(SpanElement, "")
+					bInner := s.DrawBool(0.5)
+					if j >= 1 && !bInner {
+						s.CancelSpan(spInner)
+						break
+					}
+					seen[s.Draw(100)] = true
+					s.EndSpan(spInner)
+				}
+				s.EndSpan(spOuter)
+			}
+			return len(seen) >= 3
+		})
+		// Outer 0: [0 (minLen=1), 0 (inner minLen=1), 0, 0 (stop)]
+		// Outer 1: [1 (cont),     0 (inner minLen=1), 1, 1, 2, 0 (stop)]
+		// Outer stop: 0
+		initMin1 := evalMin1([]uint64{0, 0, 0, 0, 1, 0, 1, 1, 2, 0, 0})
+		resMin1 := Shrink(initMin1, ShrinkConfig{MaxRuns: 200}, evalMin1)
+		if resMin1.Status != ShrinkConverged {
+			t.Fatalf("minLen=1 merge expected converged, got %s", resMin1.Status)
+		}
+		wantMin1 := []uint64{0, 0, 0, 1, 1, 1, 2, 0, 0}
+		if !slices.Equal(resMin1.Best, wantMin1) {
+			t.Fatalf("minLen=1 merge got %v, want %v", resMin1.Best, wantMin1)
+		}
 	})
 
 	t.Run("LengthElemShrink_shrinks_FlatMap_fixed_slice", func(t *testing.T) {
@@ -196,6 +234,53 @@ func TestNewShrinkPasses(t *testing.T) {
 		}
 		if !slices.Equal(resSum.Best, []uint64{0, 1000}) {
 			t.Fatalf("sum got %v, want [0 1000]", resSum.Best)
+		}
+
+		// 3. Zigzag zero-crossing lowering: x0 + 3 == x1 in [-10, 10] (zigzag ranks 0->0, 1->+1, 2->-1, ...).
+		// Both (-3, 0) [6, 0] and (+1, +4) [1, 7] must reach (0, +3) [0, 5].
+		decodeZZ := func(r uint64) int {
+			if r == 0 {
+				return 0
+			}
+			if r%2 == 1 {
+				return int((r + 1) / 2)
+			}
+			return -int(r / 2)
+		}
+		evalZZ := evalWithSource(func(s *Source) bool {
+			a := decodeZZ(s.Draw(20))
+			b := decodeZZ(s.Draw(20))
+			return a+3 == b
+		})
+		for _, start := range [][]uint64{{6, 0}, {1, 7}} {
+			r := Shrink(evalZZ(start), ShrinkConfig{MaxRuns: 200}, evalZZ)
+			if r.Status != ShrinkConverged || !slices.Equal(r.Best, []uint64{0, 5}) {
+				t.Fatalf("zigzag start=%v got status=%s best=%v, want converged [0 5]", start, r.Status, r.Best)
+			}
+		}
+
+		// 4. Exponential upper-bound probes collapse 20 huge 63-bit values with x[i] >= i well under 500 runs.
+		const big63 uint64 = (1 << 63) - 1
+		eval20 := evalWithSource(func(s *Source) bool {
+			for i := range 20 {
+				if s.Draw(big63) < uint64(i) {
+					return false
+				}
+			}
+			return true
+		})
+		raw20 := make([]uint64, 20)
+		for i := range raw20 {
+			raw20[i] = big63 - uint64(i*997)
+		}
+		res20 := Shrink(eval20(raw20), ShrinkConfig{MaxRuns: 1000}, eval20)
+		if res20.Status != ShrinkConverged || res20.Runs > 500 {
+			t.Fatalf("20x63-bit threshold shrink got status=%s runs=%d (want converged, <= 500)", res20.Status, res20.Runs)
+		}
+		for i, v := range res20.Best {
+			if v != uint64(i) {
+				t.Fatalf("res20.Best[%d] = %d, want %d", i, v, i)
+			}
 		}
 	})
 
