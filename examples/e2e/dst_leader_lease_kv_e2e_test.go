@@ -1086,8 +1086,18 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 			if dstNodeRole(c, "n0") != roleLeader || dstNodeTerm(c, "n0") != 3 {
 				ht.Fatalf("expected n0 to win term 3 from n2, got role=%d term=%d", dstNodeRole(c, "n0"), dstNodeTerm(c, "n0"))
 			}
-			// Replicate n0's log [{term=1, val=11}, {term=3, NoOp}] to n2 (1 backoff RTT + 1 success RTT).
-			for range 3 {
+			// First RTT: n0 has nextIndex["n2"]=2 (PrevLogIndex=1) while n2 has empty log -> backoff (Success=false).
+			// Even though n0 receives a heartbeat ACK granting a lease, Raft §8 forbids serving leaseRead
+			// until n0 commits its current-term barrier entry (commitIndex >= termStartIndex).
+			dstDeliverKind(c, "n0", "n2", msgAppendEntries)
+			dstDeliverKind(c, "n2", "n0", msgAppendResp)
+			if got := c.leaseRead("n0"); got != "no_lease" {
+				ht.Fatalf("expected n0 leaseRead to return no_lease before barrier commit (§8), got %q", got)
+			}
+			c.net.Advance(100 * time.Millisecond)
+
+			// Second RTT replicates [{term=1, val=11}, {term=3, NoOp}] to n2 and commits through termStartIndex.
+			for range 2 {
 				dstDeliverKind(c, "n0", "n2", msgAppendEntries)
 				dstDeliverKind(c, "n2", "n0", msgAppendResp)
 				c.net.Advance(100 * time.Millisecond)
@@ -1130,10 +1140,9 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 		})
 	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
 
-	// 1d. Direct regression for out-of-order AppendEntries delivery (PrevLogIndex check):
-	//     n0 proposes idx=1 (val=11) and idx=2 (val=22); delivering the second AppendEntries
-	//     (PrevLogIndex=1) to n2 BEFORE idx=1 MUST return Success=false and MUST NOT advance
-	//     commitIndex on n0.
+	// 1d. Direct regression for Raft Figure 2 Rule 2 (PrevLogIndex gap & PrevLogTerm mismatch):
+	//     Delivering an AppendEntries with either a PrevLogIndex gap (> follower's lastLogIndex)
+	//     or a conflicting PrevLogTerm MUST return Success=false and leave n0.commitIndex unchanged.
 	homun.Check(t, func(ht *homun.T) {
 		homun.SyncTest(ht, func(ht *homun.T) {
 			c := newDSTCluster(false)
@@ -1144,32 +1153,17 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 			if res := c.submitWrite("n0", 11); res != "proposed(idx=1,val=11)" {
 				ht.Fatalf("expected idx=1, got %q", res)
 			}
-			// Advance n0's nextIndex["n2"] artificially only via normal delivery? Even without touching internals,
-			// submitWrite(22) carries Entries=[11,22] (PrevLogIndex=0); first drop idx=1's AE, then test gap:
-			// replicate idx=1 to n1 after healing, or verify out-of-order AE(PrevLogIndex=1) on fresh n2:
-			c.net.Settle()
-			pend := c.net.DeliverableOnLink("n0", "n2")
-			if len(pend) == 0 {
-				ht.Fatalf("expected AppendEntries on n0->n2")
+			if !dstDeliverKind(c, "n0", "n2", msgAppendEntries) || !dstDeliverKind(c, "n2", "n0", msgAppendResp) {
+				ht.Fatalf("expected idx=1 replication on n0<->n2")
 			}
-			// Deliver idx=1 to n2 (n2 now has log[1]=11, n0 advances nextIndex["n2"]=2).
-			if _, ok := c.net.Deliver(pend[0].ID); !ok {
-				ht.Fatalf("failed delivering idx=1 to n2")
-			}
-			if !dstDeliverKind(c, "n2", "n0", msgAppendResp) {
-				ht.Fatalf("expected AppendResp for idx=1")
-			}
-			// Now submit idx=2 and idx=3, deliver idx=3 (PrevLogIndex=2) to n1 after healing n1 (n1 has log len 0)!
 			if res := c.submitWrite("n0", 22); res != "proposed(idx=2,val=22)" {
 				ht.Fatalf("expected idx=2, got %q", res)
 			}
-			// n2 still has only idx=1; deliver idx=2 to n2 and get ACK so nextIndex["n2"]=3.
-			dstDeliverKind(c, "n0", "n2", msgAppendEntries)
-			dstDeliverKind(c, "n2", "n0", msgAppendResp)
-			// Now crash n2 (durable log has 1,2), submit idx=3 and idx=4 on n0.
-			// Heal n1 (log len 0!), submit idx=3 on n0 -> n0's nextIndex["n1"] is 1, while n0's nextIndex["n2"] is 3.
-			// Instead directly craft an out-of-order PrevLogIndex gap: n0 sends AE(PrevLogIndex=2, idx=3),
-			// then on n2 drop AE(idx=3), advance? Better: inject AE(PrevLogIndex=3, idx=4) directly to n2 (whose lastLogIndex=2).
+			if !dstDeliverKind(c, "n0", "n2", msgAppendEntries) || !dstDeliverKind(c, "n2", "n0", msgAppendResp) {
+				ht.Fatalf("expected idx=2 replication on n0<->n2")
+			}
+
+			// Case A: PrevLogIndex=3 exceeds n2's lastLogIndex=2 (gap rejection).
 			c.net.Send("n0", "n2", dstMsg{
 				Kind:         msgAppendEntries,
 				Term:         1,
@@ -1178,7 +1172,6 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 				Entries:      []dstLogEntry{{Term: 1, Val: 44}},
 			})
 			c.net.Settle()
-			var gapResp *sim.Envelope[dstMsg]
 			for _, env := range c.net.DeliverableOnLink("n0", "n2") {
 				if env.Payload.Kind == msgAppendEntries && env.Payload.PrevLogIndex == 3 {
 					c.net.Deliver(env.ID)
@@ -1186,15 +1179,53 @@ func TestE2EDSTLeaderLeaseKVPasses(t *testing.T) {
 				}
 			}
 			c.net.Settle()
+			var gapResp *sim.Envelope[dstMsg]
 			for _, env := range c.net.DeliverableOnLink("n2", "n0") {
 				if env.Payload.Kind == msgAppendResp && env.Payload.PrevLogIndex == 3 {
 					e := env
 					gapResp = &e
+					c.net.Deliver(env.ID)
 					break
 				}
 			}
 			if gapResp == nil || gapResp.Payload.Success {
 				ht.Fatalf("expected follower n2 to reject gap AppendEntries(PrevLogIndex=3) with Success=false, got %+v", gapResp)
+			}
+
+			// Case B: PrevLogIndex=2 matches length but PrevLogTerm=99 conflicts with n2.log[2].Term=1.
+			c.net.Send("n0", "n2", dstMsg{
+				Kind:         msgAppendEntries,
+				Term:         1,
+				PrevLogIndex: 2,
+				PrevLogTerm:  99,
+				Entries:      []dstLogEntry{{Term: 1, Val: 55}},
+			})
+			c.net.Settle()
+			for _, env := range c.net.DeliverableOnLink("n0", "n2") {
+				if env.Payload.Kind == msgAppendEntries && env.Payload.PrevLogTerm == 99 {
+					c.net.Deliver(env.ID)
+					break
+				}
+			}
+			c.net.Settle()
+			var termResp *sim.Envelope[dstMsg]
+			for _, env := range c.net.DeliverableOnLink("n2", "n0") {
+				if env.Payload.Kind == msgAppendResp && env.Payload.PrevLogIndex == 2 {
+					e := env
+					termResp = &e
+					c.net.Deliver(env.ID)
+					break
+				}
+			}
+			if termResp == nil || termResp.Payload.Success {
+				ht.Fatalf("expected follower n2 to reject PrevLogTerm mismatch with Success=false, got %+v", termResp)
+			}
+
+			c.nodes["n0"].mu.Lock()
+			gotCommit := c.nodes["n0"].commitIndex
+			c.nodes["n0"].mu.Unlock()
+			if gotCommit != 2 {
+				ht.Fatalf("expected n0.commitIndex to remain 2 after rejected AppendEntries, got %d", gotCommit)
 			}
 			if err := c.checkSafety(); err != nil {
 				ht.Fatalf("unexpected safety error: %v", err)

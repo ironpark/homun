@@ -257,6 +257,28 @@ func TestFormatCyclicContainersNoStackOverflow(t *testing.T) {
 	if len(gotDAG) > 16384 || !strings.Contains(gotDAG, "...") {
 		t.Fatalf("exponential DAG was not budget-capped: len=%d", len(gotDAG))
 	}
+
+	// Self-referential map with colliding formatted keys (*int pointing to equal values) must
+	// preserve active-path cycle tracking during tie-break sorting and terminate with <cycle>.
+	a, b := 1, 1
+	cm := map[*int]any{}
+	cm[&a] = cm
+	cm[&b] = cm
+	first := valfmt.Format(cm)
+	if !strings.Contains(first, "<cycle>") || strings.Contains(first, "0x") {
+		t.Fatalf("expected deterministic address-free <cycle> for colliding cyclic map, got %q", first)
+	}
+	for range 20 {
+		if got := valfmt.Format(cm); got != first {
+			t.Fatalf("colliding cyclic map formatting was nondeterministic:\n  first=%q\n  got  =%q", first, got)
+		}
+	}
+	cm2 := map[*int]any{}
+	cm2[&a] = cm2
+	cm2[&b] = 99
+	if d := valfmt.Diff(cm, cm2); strings.Contains(d, "0x") {
+		t.Fatalf("Diff on colliding cyclic maps leaked heap address: %q", d)
+	}
 }
 
 func TestFormatNestedErrorsPointersAndPanics(t *testing.T) {

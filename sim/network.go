@@ -81,6 +81,8 @@ type Config[M any] struct {
 	MaxPending int
 
 	// MaxTraceEvents caps retained chronological trace events (default 512).
+	// Before Settle(), each active directional link buffers at most MaxTraceEvents
+	// immediate drop events in a per-link tail ring (O(active_links * MaxTraceEvents)).
 	MaxTraceEvents int
 }
 

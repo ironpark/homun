@@ -318,6 +318,7 @@ func (st *fmtState) formatSequence(rv reflect.Value, depth int) string {
 type mapKeyEntry struct {
 	keyStr string
 	valStr string
+	hasVal bool
 	keyVal reflect.Value
 }
 
@@ -349,7 +350,12 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 	}
 	for i := range keys {
 		if keyCounts[keys[i].keyStr] > 1 {
-			keys[i].valStr = formatValue(rv.MapIndex(keys[i].keyVal))
+			if st.budgetExceeded() {
+				extra = true
+				break
+			}
+			keys[i].valStr = st.format(rv.MapIndex(keys[i].keyVal), depth+1)
+			keys[i].hasVal = true
 		}
 	}
 	slices.SortFunc(keys, func(a, b mapKeyEntry) int {
@@ -378,7 +384,11 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 		b.WriteString(keys[i].keyStr)
 		b.WriteByte(':')
 		st.bytes++
-		b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1))
+		if keys[i].hasVal {
+			b.WriteString(keys[i].valStr)
+		} else {
+			b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1))
+		}
 		wroteAny = true
 	}
 	if truncated {

@@ -446,6 +446,22 @@ func TestTraceRingCapAndValidationPanics(t *testing.T) {
 			t.Fatalf("expected 8 omitted trace events in burst header, got:\n%s", bFmt)
 		}
 
+		// Same-timestamp LinkSeq=0 DROP_CUT events must preserve insertion order ("9" before "10"),
+		// not lexicographic Detail order ("10" before "9").
+		cutOrd := sim.New(sim.Config[string]{
+			Nodes:          []sim.NodeID{"a", "b"},
+			Deliver:        func(sim.Envelope[string]) {},
+			MaxTraceEvents: 8,
+		})
+		cutOrd.Cut("a", "b")
+		cutOrd.Send("a", "b", "9")
+		cutOrd.Send("a", "b", "10")
+		cutOrd.Settle()
+		trCut := cutOrd.Trace()
+		if len(trCut) != 3 || trCut[1].Detail != `"9"` || trCut[2].Detail != `"10"` {
+			t.Fatalf("expected same-timestamp DROP_CUT insertion order \"9\" then \"10\", got %+v", trCut)
+		}
+
 		// DeliverDue(0) must panic.
 		mustPanic(t, "DeliverDue(0)", func() { _, _ = net.DeliverDue(0) })
 		// Negative delay must panic.
