@@ -1,0 +1,97 @@
+package homun
+
+import "testing"
+
+// DiffSpec configures differential testing between a Reference oracle and a Candidate
+// implementation under test.
+type DiffSpec[In any, Out any] struct {
+	// Gen generates test inputs (required; panics if zero).
+	Gen Gen[In]
+
+	// Clone optionally deep-copies In before invoking implementations.
+	// When non-nil, Clone is called TWICE before invoking either Reference or Candidate
+	// so neither implementation can mutate the other's input or corrupt the drawn value
+	// printed in failure reports. When nil, both implementations must treat In as read-only.
+	Clone func(In) In
+
+	// Reference is the oracle implementation (required; panics if nil).
+	Reference func(In) (Out, error)
+
+	// Candidate is the implementation under test (required; panics if nil).
+	Candidate func(In) (Out, error)
+
+	// Equal compares non-error outputs (required; panics if nil).
+	Equal func(ref, cand Out) bool
+
+	// EqualErr optionally compares errors when both Reference and Candidate return
+	// non-nil errors. When nil, any non-nil error matches any non-nil error (parity only).
+	EqualErr func(refErr, candErr error) bool
+}
+
+// DiffProperty builds a property callback comparing spec.Reference against spec.Candidate
+// on inputs drawn from spec.Gen.
+//
+// It panics immediately if spec.Gen is zero or any of spec.Reference, spec.Candidate, or
+// spec.Equal is nil. Panics occurring inside Reference, Candidate, Clone, Equal, or EqualErr
+// during execution propagate normally without masking.
+func DiffProperty[In any, Out any](spec DiffSpec[In, Out]) func(t *T) {
+	if spec.Gen.draw == nil {
+		panic("homun.DiffProperty: Gen must be non-zero")
+	}
+	if spec.Reference == nil {
+		panic("homun.DiffProperty: Reference must be non-nil")
+	}
+	if spec.Candidate == nil {
+		panic("homun.DiffProperty: Candidate must be non-nil")
+	}
+	if spec.Equal == nil {
+		panic("homun.DiffProperty: Equal must be non-nil")
+	}
+
+	return func(t *T) {
+		t.Helper()
+		in := t.Draw("in", spec.Gen)
+
+		refIn := in
+		candIn := in
+		if spec.Clone != nil {
+			refIn = spec.Clone(in)
+			candIn = spec.Clone(in)
+		}
+
+		refOut, refErr := spec.Reference(refIn)
+		candOut, candErr := spec.Candidate(candIn)
+
+		t.Classify("diff:ok", refErr == nil && candErr == nil)
+		t.Classify("diff:both_err", refErr != nil && candErr != nil)
+
+		switch {
+		case refErr != nil && candErr == nil:
+			t.FailureID("diff:ref_err_only")
+			t.Fatalf("differential mismatch: reference returned error, candidate succeeded\n  reference error: %v\n  candidate value: %s",
+				refErr, formatDrawnValue(candOut))
+		case refErr == nil && candErr != nil:
+			t.FailureID("diff:cand_err_only")
+			t.Fatalf("differential mismatch: reference succeeded, candidate returned error\n  reference value: %s\n  candidate error: %v",
+				formatDrawnValue(refOut), candErr)
+		case refErr != nil && candErr != nil:
+			if spec.EqualErr != nil && !spec.EqualErr(refErr, candErr) {
+				t.FailureID("diff:err_mismatch")
+				t.Fatalf("differential error mismatch\n  reference error: %v\n  candidate error: %v",
+					refErr, candErr)
+			}
+		default:
+			if !spec.Equal(refOut, candOut) {
+				t.FailureID("diff:value_mismatch")
+				t.Fatalf("differential value mismatch\n  reference: %s\n  candidate: %s",
+					formatDrawnValue(refOut), formatDrawnValue(candOut))
+			}
+		}
+	}
+}
+
+// CheckDiff runs differential testing for spec via Check(t, DiffProperty(spec), opts...).
+func CheckDiff[In any, Out any](t *testing.T, spec DiffSpec[In, Out], opts ...Option) {
+	t.Helper()
+	Check(t, DiffProperty(spec), opts...)
+}

@@ -1,0 +1,408 @@
+package homun_test
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/internal/tape"
+)
+
+func TestCheckDiffHappyPathAndLabels(t *testing.T) {
+	errNeg := errors.New("negative input")
+	errNegAlt := errors.New("different negative error text")
+
+	// CheckDiff happy path with both ok and both_err (EqualErr == nil => parity only).
+	spec := homun.DiffSpec[int, int]{
+		Gen: gen.IntRange(-20, 20),
+		Reference: func(x int) (int, error) {
+			if x < 0 {
+				return 0, errNeg
+			}
+			return x * 2, nil
+		},
+		Candidate: func(x int) (int, error) {
+			if x < 0 {
+				return 0, errNegAlt
+			}
+			return x + x, nil
+		},
+		Equal: func(a, b int) bool { return a == b },
+	}
+	homun.CheckDiff(t, spec, homun.WithChecks(100), homun.WithSeed(1), homun.WithNoCache())
+
+	// Verify automatic diff:ok and diff:both_err label counts via homun.Run.
+	res := homun.Run("diff_labels", homun.DiffProperty(spec), homun.WithChecks(120), homun.WithSeed(7))
+	if !res.Passed {
+		t.Fatalf("expected DiffProperty to pass, got:\n%s", res.FailureReport)
+	}
+	okCount := res.LabelCounts["diff:ok"]
+	errCount := res.LabelCounts["diff:both_err"]
+	if okCount == 0 || errCount == 0 {
+		t.Fatalf("expected both diff:ok and diff:both_err > 0, got ok=%d both_err=%d", okCount, errCount)
+	}
+	if okCount+errCount != res.Checks {
+		t.Fatalf("expected diff:ok (%d) + diff:both_err (%d) == Checks (%d)", okCount, errCount, res.Checks)
+	}
+}
+
+func TestDiffValueMismatchShrinkingAndReplay(t *testing.T) {
+	buggySpec := homun.DiffSpec[[]byte, []byte]{
+		Gen: gen.Bytes(0, 32),
+		Reference: func(in []byte) ([]byte, error) {
+			out := slices.Clone(in)
+			slices.Sort(out)
+			return out, nil
+		},
+		Candidate: func(in []byte) ([]byte, error) {
+			out := slices.Clone(in)
+			slices.Sort(out)
+			// Introduce bug when len >= 3 and contains a byte >= 10.
+			if len(out) >= 3 && out[len(out)-1] >= 10 {
+				out[0] ^= 0xff
+			}
+			return out, nil
+		},
+		Equal: slices.Equal[[]byte],
+	}
+
+	res := homun.Run("diff_value_mismatch", homun.DiffProperty(buggySpec), homun.WithChecks(300), homun.WithSeed(42))
+	if res.Passed {
+		t.Fatalf("expected buggySpec to fail")
+	}
+	if res.FailureSig != "id=diff:value_mismatch" {
+		t.Fatalf("expected FailureSig id=diff:value_mismatch, got %q", res.FailureSig)
+	}
+	if !strings.Contains(res.FailureReport, "reference:") || !strings.Contains(res.FailureReport, "candidate:") {
+		t.Fatalf("expected side-by-side reference/candidate in failure report, got:\n%s", res.FailureReport)
+	}
+	// Verify shrinking minimized the input well below the raw upper bound.
+	if res.MinChoices > res.OrigChoices {
+		t.Fatalf("expected shrinking to reduce or maintain choices: %d -> %d", res.OrigChoices, res.MinChoices)
+	}
+
+	// Verify strict Replay reproduces the failure with exact schema match.
+	out, schemaOut, err := homun.ReplayRawForTest(t, res.Replay, homun.DiffProperty(buggySpec))
+	if err != nil {
+		t.Fatalf("ReplayRawForTest decode error: %v", err)
+	}
+	if out != tape.OutcomeFail || schemaOut != tape.OutcomePass {
+		t.Fatalf("expected strict Replay (Fail, Pass), got (%s, %s)", out, schemaOut)
+	}
+
+	// Verify strict Replay PASSES against the fixed Candidate using the same PropID.
+	fixedSpec := buggySpec
+	fixedSpec.Candidate = buggySpec.Reference
+	homun.Replay(t, res.Replay, homun.DiffProperty(fixedSpec), homun.WithPropID("diff_value_mismatch"))
+}
+
+func TestDiffErrorParityAndCustomEqualErr(t *testing.T) {
+	errA := errors.New("err A")
+	errB := errors.New("err B")
+
+	// 1. diff:ref_err_only
+	refErrOnly := homun.Run("diff_ref_err_only", homun.DiffProperty(homun.DiffSpec[int, int]{
+		Gen: gen.IntRange(0, 100),
+		Reference: func(x int) (int, error) {
+			if x >= 15 {
+				return 0, errA
+			}
+			return x, nil
+		},
+		Candidate: func(x int) (int, error) {
+			return x, nil
+		},
+		Equal: func(a, b int) bool { return a == b },
+	}), homun.WithChecks(200), homun.WithSeed(3))
+	if refErrOnly.Passed {
+		t.Fatalf("expected diff:ref_err_only failure")
+	}
+	if refErrOnly.FailureSig != "id=diff:ref_err_only" {
+		t.Fatalf("expected id=diff:ref_err_only, got %q", refErrOnly.FailureSig)
+	}
+	if !strings.Contains(refErrOnly.FailureReport, "in = 15") ||
+		!strings.Contains(refErrOnly.FailureReport, "reference error: err A") ||
+		!strings.Contains(refErrOnly.FailureReport, "candidate value: 15") {
+		t.Fatalf("unexpected ref_err_only report:\n%s", refErrOnly.FailureReport)
+	}
+
+	// 2. diff:cand_err_only
+	candErrOnly := homun.Run("diff_cand_err_only", homun.DiffProperty(homun.DiffSpec[int, int]{
+		Gen: gen.IntRange(0, 100),
+		Reference: func(x int) (int, error) {
+			return x, nil
+		},
+		Candidate: func(x int) (int, error) {
+			if x >= 12 {
+				return 0, errB
+			}
+			return x, nil
+		},
+		Equal: func(a, b int) bool { return a == b },
+	}), homun.WithChecks(200), homun.WithSeed(5))
+	if candErrOnly.Passed {
+		t.Fatalf("expected diff:cand_err_only failure")
+	}
+	if candErrOnly.FailureSig != "id=diff:cand_err_only" {
+		t.Fatalf("expected id=diff:cand_err_only, got %q", candErrOnly.FailureSig)
+	}
+	if !strings.Contains(candErrOnly.FailureReport, "in = 12") ||
+		!strings.Contains(candErrOnly.FailureReport, "reference value: 12") ||
+		!strings.Contains(candErrOnly.FailureReport, "candidate error: err B") {
+		t.Fatalf("unexpected cand_err_only report:\n%s", candErrOnly.FailureReport)
+	}
+
+	// 3. Custom EqualErr: matching passes, mismatched fails with diff:err_mismatch.
+	equalErrPass := homun.Run("diff_err_match", homun.DiffProperty(homun.DiffSpec[int, int]{
+		Gen: gen.IntRange(0, 50),
+		Reference: func(x int) (int, error) {
+			if x%2 == 0 {
+				return 0, errA
+			}
+			return x, nil
+		},
+		Candidate: func(x int) (int, error) {
+			if x%2 == 0 {
+				return 0, errA
+			}
+			return x, nil
+		},
+		Equal:    func(a, b int) bool { return a == b },
+		EqualErr: errors.Is,
+	}), homun.WithChecks(50), homun.WithSeed(1))
+	if !equalErrPass.Passed {
+		t.Fatalf("expected EqualErr pass, got:\n%s", equalErrPass.FailureReport)
+	}
+
+	errMismatch := homun.Run("diff_err_mismatch", homun.DiffProperty(homun.DiffSpec[int, int]{
+		Gen: gen.IntRange(0, 100),
+		Reference: func(x int) (int, error) {
+			if x >= 20 {
+				return 0, errA
+			}
+			return x, nil
+		},
+		Candidate: func(x int) (int, error) {
+			if x >= 20 {
+				return 0, errB
+			}
+			return x, nil
+		},
+		Equal:    func(a, b int) bool { return a == b },
+		EqualErr: errors.Is,
+	}), homun.WithChecks(200), homun.WithSeed(11))
+	if errMismatch.Passed {
+		t.Fatalf("expected diff:err_mismatch failure")
+	}
+	if errMismatch.FailureSig != "id=diff:err_mismatch" {
+		t.Fatalf("expected id=diff:err_mismatch, got %q", errMismatch.FailureSig)
+	}
+	if !strings.Contains(errMismatch.FailureReport, "in = 20") ||
+		!strings.Contains(errMismatch.FailureReport, "reference error: err A") ||
+		!strings.Contains(errMismatch.FailureReport, "candidate error: err B") {
+		t.Fatalf("unexpected err_mismatch report:\n%s", errMismatch.FailureReport)
+	}
+}
+
+func TestDiffDoubleCloneIsolation(t *testing.T) {
+	// 1. Verify Clone is called TWICE BEFORE either Reference or Candidate runs,
+	//    and in-place mutations by both implementations cause zero cross-contamination.
+	var lastEvents []string
+	passRes := homun.Run("diff_double_clone_pass", homun.DiffProperty(homun.DiffSpec[[]int, int]{
+		Gen: gen.SliceOf(gen.IntRange(1, 50), 1, 8),
+		Clone: func(in []int) []int {
+			lastEvents = append(lastEvents, "clone")
+			return slices.Clone(in)
+		},
+		Reference: func(in []int) (int, error) {
+			lastEvents = append(lastEvents, "ref")
+			sum := 0
+			for i, v := range in {
+				sum += v
+				in[i] = -999 // clobber input in-place
+			}
+			return sum, nil
+		},
+		Candidate: func(in []int) (int, error) {
+			lastEvents = append(lastEvents, "cand")
+			sum := 0
+			for i, v := range in {
+				if v < 0 {
+					t.Errorf("cross-contamination: Candidate saw Reference's mutation %v", in)
+				}
+				sum += v
+				in[i] = -888 // clobber input in-place
+			}
+			return sum, nil
+		},
+		Equal: func(a, b int) bool { return a == b },
+	}), homun.WithChecks(50), homun.WithSeed(9))
+	if !passRes.Passed {
+		t.Fatalf("expected double-clone passing spec to pass, got:\n%s", passRes.FailureReport)
+	}
+	if len(lastEvents) < 4 {
+		t.Fatalf("expected recorded events, got %v", lastEvents)
+	}
+	// Every 4-event group must be [clone, clone, ref, cand].
+	for i := 0; i+3 < len(lastEvents); i += 4 {
+		got := lastEvents[i : i+4]
+		want := []string{"clone", "clone", "ref", "cand"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("expected event order %v at %d, got %v", want, i, got)
+		}
+	}
+
+	// 2. Verify drawn value `in` in failure report remains UNTOUCHED even when BOTH
+	//    Reference and Candidate clobber their input slices in place before failing.
+	failRes := homun.Run("diff_double_clone_report", homun.DiffProperty(homun.DiffSpec[[]byte, int]{
+		Gen:   gen.Bytes(1, 8),
+		Clone: slices.Clone[[]byte],
+		Reference: func(in []byte) (int, error) {
+			origFirst := int(in[0])
+			for i := range in {
+				in[i] = 'R'
+			}
+			return origFirst, nil
+		},
+		Candidate: func(in []byte) (int, error) {
+			origFirst := int(in[0])
+			for i := range in {
+				in[i] = 'C'
+			}
+			if origFirst >= 10 {
+				return origFirst + 1, nil
+			}
+			return origFirst, nil
+		},
+		Equal: func(a, b int) bool { return a == b },
+	}), homun.WithChecks(200), homun.WithSeed(17))
+	if failRes.Passed {
+		t.Fatalf("expected failure")
+	}
+	// Minimal failing input is a 1-byte slice []byte{10} ("\n"), NOT "R" or "C".
+	if !strings.Contains(failRes.FailureReport, `in = []byte("\n")`) {
+		t.Fatalf("expected untouched drawn input []byte(\"\\n\") in report, got:\n%s", failRes.FailureReport)
+	}
+	if strings.Contains(failRes.FailureReport, `in = []byte("R")`) || strings.Contains(failRes.FailureReport, `in = []byte("C")`) {
+		t.Fatalf("drawn input was corrupted by in-place mutation:\n%s", failRes.FailureReport)
+	}
+}
+
+func TestDiffPanicPropagation(t *testing.T) {
+	// Panics inside Reference, Candidate, Clone, or Equal must propagate as FailurePanic
+	// without being masked or overwritten by a diff:* FailureID.
+	cases := []struct {
+		name string
+		spec homun.DiffSpec[int, int]
+		want string
+	}{
+		{
+			name: "clone_panic",
+			spec: homun.DiffSpec[int, int]{
+				Gen:       gen.IntRange(0, 10),
+				Clone:     func(int) int { panic("clone boom") },
+				Reference: func(x int) (int, error) { return x, nil },
+				Candidate: func(x int) (int, error) { return x, nil },
+				Equal:     func(a, b int) bool { return a == b },
+			},
+			want: "clone boom",
+		},
+		{
+			name: "reference_panic",
+			spec: homun.DiffSpec[int, int]{
+				Gen:       gen.IntRange(0, 10),
+				Reference: func(int) (int, error) { panic("ref boom") },
+				Candidate: func(x int) (int, error) { return x, nil },
+				Equal:     func(a, b int) bool { return a == b },
+			},
+			want: "ref boom",
+		},
+		{
+			name: "candidate_panic",
+			spec: homun.DiffSpec[int, int]{
+				Gen:       gen.IntRange(0, 10),
+				Reference: func(x int) (int, error) { return x, nil },
+				Candidate: func(int) (int, error) { panic("cand boom") },
+				Equal:     func(a, b int) bool { return a == b },
+			},
+			want: "cand boom",
+		},
+		{
+			name: "equal_panic",
+			spec: homun.DiffSpec[int, int]{
+				Gen:       gen.IntRange(0, 10),
+				Reference: func(x int) (int, error) { return x, nil },
+				Candidate: func(x int) (int, error) { return x, nil },
+				Equal:     func(int, int) bool { panic("equal boom") },
+			},
+			want: "equal boom",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := homun.Run(tc.name, homun.DiffProperty(tc.spec), homun.WithChecks(5), homun.WithSeed(1))
+			if res.Passed {
+				t.Fatalf("expected panic failure")
+			}
+			if !strings.HasPrefix(res.FailureSig, "panic(") {
+				t.Fatalf("expected panic FailureSig (not diff:* ID), got %q", res.FailureSig)
+			}
+			if !strings.Contains(res.FailureReport, tc.want) {
+				t.Fatalf("expected panic message %q in report, got:\n%s", tc.want, res.FailureReport)
+			}
+		})
+	}
+}
+
+func TestDiffPropertyConstructionPanics(t *testing.T) {
+	validGen := gen.IntRange(0, 10)
+	validFn := func(x int) (int, error) { return x, nil }
+	validEq := func(a, b int) bool { return a == b }
+
+	cases := []struct {
+		name string
+		spec homun.DiffSpec[int, int]
+		want string
+	}{
+		{
+			name: "zero_gen",
+			spec: homun.DiffSpec[int, int]{Reference: validFn, Candidate: validFn, Equal: validEq},
+			want: "homun.DiffProperty:",
+		},
+		{
+			name: "nil_reference",
+			spec: homun.DiffSpec[int, int]{Gen: validGen, Candidate: validFn, Equal: validEq},
+			want: "homun.DiffProperty:",
+		},
+		{
+			name: "nil_candidate",
+			spec: homun.DiffSpec[int, int]{Gen: validGen, Reference: validFn, Equal: validEq},
+			want: "homun.DiffProperty:",
+		},
+		{
+			name: "nil_equal",
+			spec: homun.DiffSpec[int, int]{Gen: validGen, Reference: validFn, Candidate: validFn},
+			want: "homun.DiffProperty:",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("expected panic for %s", tc.name)
+				}
+				msg, ok := r.(string)
+				if !ok || !strings.Contains(msg, tc.want) {
+					t.Fatalf("expected panic containing %q, got %#v", tc.want, r)
+				}
+			}()
+			_ = homun.DiffProperty(tc.spec)
+		})
+	}
+}
