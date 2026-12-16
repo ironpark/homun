@@ -8,7 +8,7 @@ This document describes the core architecture, invariants, and execution model o
 | --- | --- |
 | **[DESIGN.md](DESIGN.md)** (this document) | Core principles, Go 1.27 API rules, module layout, Choice-Tape engine, two-stage shortlex shrinker, corpus/cache & `HOMUN_*` contracts |
 | **[GENERATORS.md](GENERATORS.md)** | Standard generators (`homun/gen`), float/integer/recursive/regex/edge distributions, and Targeted PBT (`t.Target`, `ModeMutate`, `Cover`) |
-| **[STATEFUL.md](STATEFUL.md)** | Sequential model-based testing (`stateful.Run`), dynamic resource pools (`stateful.Bundle[T]`), and concurrent linearizability (`stateful.RunParallel`, `testing/synctest`, `internal/linearize`) |
+| **[STATEFUL.md](STATEFUL.md)** | Sequential model-based testing (`stateful.Run`), Call/Step rules (`Rule`/`StaticRule`/`BundleRule`), dynamic resource pools (`stateful.Bundle[T]`), concurrent linearizability (`stateful.RunParallel`, `testing/synctest`, `internal/linearize`), and concurrency/fault/crash-recovery recipes |
 | **[CODEGEN.md](CODEGEN.md)** | Static codegen CLI (`homun gen`), replay diagnostics (`homun replay`), corpus maintenance (`homun corpus`), and `homun version` |
 | **[TUTORIAL.md](TUTORIAL.md)** ([한국어](TUTORIAL.ko.md)) | Step-by-step hands-on guide |
 
@@ -45,13 +45,14 @@ Because Go does not allow type-parameterized methods on interfaces and requires 
 
 ```text
 github.com/ironpark/homun (root module — Go stdlib only)
-├── homun.go, gen.go, t.go, corpus.go    # Check, Run, Fuzz, Replay, Gen[T], *homun.T, corpus/cache
+├── homun.go, gen.go, t.go, corpus.go, diff.go # Check, Run, Fuzz, Replay, CheckDiff, Gen[T], *homun.T, corpus/cache
 ├── gen/                                 # Zero-reflection standard generators
-├── stateful/                            # Sequential Run, Bundle[T], concurrent RunParallel
+├── stateful/                            # Sequential Run, Call/Step Rules, Bundle[T], concurrent RunParallel
 └── internal/
     ├── tape/                            # Choice-Tape Source, codec, two-stage shrinker, target engine, internal bridge
     ├── linearize/                       # Backtracking linearizability checker, incomplete ops, ASCII & HTML timelines
     ├── regexgen/                        # regexp/syntax-driven sound string generator
+    ├── valfmt/                          # Safe depth-bounded value formatting shared by root and stateful rules
     └── testhook/                        # Internal-only evaluation hooks for meta-tests
 
 Isolated nested modules (never imported by root):
@@ -115,6 +116,15 @@ Each property evaluation runs in a fresh `*homun.T` on the caller's goroutine wi
 - Previously recorded `t.Error` assertions take precedence over subsequent `OverrunSignal` (tape EOF), preventing schema extensions after an existing regression from masking or pruning the failure.
 - Accidental `runtime.Goexit` (e.g., calling outer `*testing.T.Fatal` inside a property) is detected via defer and surfaces a diagnostic hint with the replay command.
 
+### 4.6 Differential Testing (`DiffSpec`, `DiffProperty`, `CheckDiff`)
+
+`diff.go` provides a minimal differential testing helper layered directly on top of `homun.Check`, `homun.Fuzz`, and `homun.Replay`:
+
+- **`DiffSpec[In, Out]`**: 6 fields — `Gen` (required), optional `Clone func(In) In`, `Reference func(In) (Out, error)` (required), `Candidate func(In) (Out, error)` (required), `Equal func(ref, cand Out) bool` (required), and optional `EqualErr func(refErr, candErr error) bool` (defaults to error-presence parity when `nil`).
+- **`DiffProperty(spec)`** validates required fields eagerly and returns a standard `func(*homun.T)` property; **`CheckDiff(t, spec, opts...)`** is a thin `t.Helper()` wrapper around `Check(t, DiffProperty(spec), opts...)`.
+- **Double-clone isolation**: When `Clone != nil`, `Clone(in)` is called twice *before* invoking either `Reference` or `Candidate`, preventing cross-contamination between implementations and keeping the original drawn `in` untouched for failure reports.
+- **Directional `FailureID` & classification**: Emits `t.Classify("diff:ok", ...)` and `t.Classify("diff:both_err", ...)`, and sets `t.FailureID` only after a mismatch is confirmed (`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, or `diff:err_mismatch`) so shrinking preserves the exact divergence category. Panics in `Reference`, `Candidate`, `Clone`, or `Equal` propagate normally.
+
 ---
 
 ## 5. Two-Stage Shortlex Shrinker (`internal/tape/shrink.go`)
@@ -164,6 +174,15 @@ Skipped when `MaxRuns < 100`. Otherwise capped at **`MaxRuns / 4`** total runs (
 3. **Local out-of-tree failure cache (`os.UserCacheDir()/homun/`)**: Replayed outside CI when no corpus entry failed; never dirties the git working tree.
 4. **Random / Targeted exploration** up to `WithChecks(N)` (default `100`).
 
+### `homun.Fuzz` & `HOMUN_SAVE_CORPUS=1`
+
+During **non-fuzzing** `go test` seed execution (outside active `-fuzz` workers and when `CI != true`), `homun.Fuzz` supports `HOMUN_SAVE_CORPUS=1`:
+
+1. After shrinking a failing seed (`sRes.Status != tape.ShrinkFlaky`), `homun.Fuzz` runs a **strict `ModeReplay` pre-save verification** against `sRes.Best` checking `OutcomeFail`, exact choice count + `SchemaHash` (`ValidateReplay`), and matching `FailureSig` (unless `WithShrinkAny`).
+2. Only verified tapes are encoded as `v1:` and written to `testdata/homun/` via `saveCorpusEntry`; if strict replay diverges (for example, a property that branches on `t.Replaying()`), saving is skipped cleanly with a log note without masking the failure.
+3. Active `-fuzz` workers never shrink or write corpus files.
+4. **Cross-mode sharing via `WithPropID`**: Passing the same `homun.WithPropID("...")` to both `homun.Fuzz` and `homun.Check` lets `homun.Check` automatically load and replay `.replay` regressions saved from `homun.Fuzz`.
+
 ### Environment Variable Reference
 
 | Variable | Effect |
@@ -174,7 +193,7 @@ Skipped when `MaxRuns < 100`. Otherwise capped at **`MaxRuns / 4`** total runs (
 | `HOMUN_MAX_DRAWS=<n>` | Override maximum choices/steps per run (default `100000`) |
 | `HOMUN_REPLAY=<token>` | Strictly replay a single `v1:` token |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures |
-| `HOMUN_SAVE_CORPUS=1` | Persist shrunk failure tapes to `testdata/homun/` (ignored when `CI=true`) |
+| `HOMUN_SAVE_CORPUS=1` | Persist shrunk failure tapes to `testdata/homun/` in `Check` and non-fuzzing `Fuzz` (strict `ModeReplay`-verified; ignored when `CI=true`) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune or preview confirmed schema-stale corpus entries (ignored when `CI=true`) |
 | `HOMUN_CORPUS_STRICT=1` | Fail on corrupt, unverifiable, mismatched, or stale corpus entries |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |

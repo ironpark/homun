@@ -3,10 +3,10 @@
 `cmd/homun` is an isolated nested Go module (`github.com/ironpark/homun/cmd/homun`) providing static code generation (`homun gen`), replay diagnostics (`homun replay`), corpus maintenance (`homun corpus`), and version reporting (`homun version`). Because it is a separate module, `golang.org/x/tools` never enters user application `go.mod` files.
 
 ```bash
-go install github.com/ironpark/homun/cmd/homun@v0.4.0
+go install github.com/ironpark/homun/cmd/homun@latest
 ```
 
-(Release automation tags both `v0.4.0` and `cmd/homun/v0.4.0` on the same commit.)
+(Release automation tags both `vX.Y.Z` and `cmd/homun/vX.Y.Z` on the same commit.)
 
 ---
 
@@ -19,7 +19,8 @@ Generates `*_homun_test.go` files directly from production Go structs and interf
 | Flag | Description |
 | --- | --- |
 | `-type=A,B` | Generate `<Type>Gens`, `Default<Type>Gens(...)`, and `.Gen()` for structs (including Go generics and sibling type alias chains) |
-| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, `<Iface><Method>Args/Action`, and `New<Iface>Suite(...)` builder (including generic interfaces) |
+| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, and `New<Iface>Suite(...)` builder (including generic interfaces) |
+| `-bundle=Pool:Method.param,...` | Bind stateful method parameters to a `stateful.Bundle[T]` resource pool on `<Iface>Model` (repeatable or `;`-separated for multiple pools) |
 | `-skip-methods=M1,I.M2` | Exclude specific interface methods from generated stateful suites |
 | `-custom-args=M1,I.M2` | Allow non-primitive/single-use parameters (e.g., `io.Reader`, `func(...)`) by requiring a user-supplied arg generator and exposing optional `Prepare<Method>` per-retry hooks |
 | `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
@@ -48,6 +49,40 @@ Each `<Iface>SuiteBuilder` provides:
 - Per-method `With<M>Args`, `Pre<M>`, `Weight<M>`, and (for `-custom-args`) `Prepare<M>`
 - Deep argument cloning for mutable slice/map/pointer/struct parameters (bounded recursion depth `<= 8`, rejecting deeper mutable nesting explicitly), plus `WithClone<T>` / `NoClone<T>` guards and runtime `reflect.TypeFor[T]()` immutability verification for generic type parameters (`time.Time`, `netip.Addr`, `netip.Prefix`, `netip.AddrPort` recognized as immutable; `sync`/`sync/atomic` and `Lock`/`Unlock` no-copy structs rejected).
 - `Config()` for `stateful.Run` and `ParallelConfig(clone)` for `stateful.RunParallel`.
+
+#### Per-Method `ArgsGens` Customization (Zero Schema Drift)
+
+For every generated stateful method with at least one non-`context.Context` parameter (excluding `-skip-methods` and `-custom-args`), `homun gen` unconditionally emits:
+- `type <Iface><Method>ArgsGens struct { ... }` with one `homun.Gen[<ParamType>]` field per parameter
+- `Default<Iface><Method>ArgsGens(...) <Iface><Method>ArgsGens` (for generic interfaces, accepting the same `gen<TP> homun.Gen[<TP>]` parameters in declaration order as `New<Iface>Suite`)
+- `(<Iface><Method>ArgsGens).Gen() homun.Gen[<Iface><Method>Args]` drawing fields in exact parameter declaration order
+
+`New<Iface>Suite` uses `Default<Iface><Method>ArgsGens(...).Gen()` for default method argument generation, preserving identical choice order, bounds, and spans (zero schema drift). Inside `With<Method>Args`, you can override a single parameter — or mix live `Bundle.GenOr(...)` handles with synthetic IDs — while keeping defaults for every other parameter:
+
+```go
+suite.WithTouchArgs(func(m sessionModel) homun.Gen[SessionStoreTouchArgs] {
+	g := DefaultSessionStoreTouchArgsGens()
+	g.Id = m.sessions.GenOr(0.8, gen.StringAlphaNum(4, 12).Map(func(s string) SessionID { return SessionID(s) }))
+	return g.Gen()
+})
+```
+
+#### Explicit Strict Resource Bundles (`-bundle`)
+
+Pass `-bundle=<Pool>:<sel1>,<sel2>,...` alongside `-stateful` to wire dynamic `stateful.Bundle[T]` resource pools directly into generated suites (see [`examples/codegen/`](../examples/codegen/) for the `SessionStore` example):
+
+```bash
+homun gen -stateful=SessionStore \
+  -bundle=Sessions:Get.id,Touch.id,Revoke.id \
+  -out=session_homun_test.go
+```
+
+- **Multiple pools**: Repeat `-bundle` (`-bundle=A:M1.x -bundle=B:M2.y`) or separate pools with `;` (`-bundle='A:M1.x;B:M2.y'`). Commas `,` separate `Method.param` selectors inside a single pool.
+- **Selector syntax**: With one `-stateful` target, `<Method>.<param>` and `<Iface>.<Method>.<param>` are both accepted; with multiple `-stateful` targets, `<Iface>.<Method>.<param>` is required. All selectors in a pool must target the same interface. Unnamed parameters use `arg0`, `arg1`, ... (`_` is rejected explicitly).
+- **Compile-time model wiring**: Emits `Bundle<ExportedPool>(m M) stateful.Bundle[T]` on `<Iface>Model`, turning missing pool wiring into a compile error.
+- **All-or-nothing empty-pool sentinel**: For methods with one or more bound parameters (including multi-parameter methods such as `Transfer(from, to, amount)`), if *any* bound pool is `.Empty()`, the generated generator consumes a single `DrawUint64(0)` sentinel, skips drawing all remaining parameters, formats as `"<empty bundle>"`, and returns `Pre(m) == false`. When non-empty, parameters are drawn in declaration order (with replacement when two parameters share a pool) and `Pre(m)` verifies `Bundle<Pool>(m).Contains(...)` for every bound parameter before running any custom `Pre<Method>`.
+- **Safe value-comparable ID constraint**: All parameters bound to a pool must have identical underlying types (`types.Unalias`). Because Go's `comparable` allows interfaces (`any`, `struct{ V any }`) and floats (`float64` / `NaN`) that can panic on runtime `==` in `Bundle.Add`/`Contains`, `homun gen` rejects interfaces, floats, complex numbers, slices, maps, funcs, and structs/arrays recursively containing them — statically at generation time for concrete types, and both statically (`types.Comparable`) and at `SuiteBuilder.Validate()` runtime (`reflect.TypeFor[P]()`) for generic type parameters.
+- **Strict conflict checks**: Rejects `-bundle` without `-stateful`, invalid pool identifiers, duplicate pool names or `<Iface>Model` method collisions, variadic methods, leading `context.Context` params, duplicate `(Iface, Method, param)` bindings, and methods already listed in `-skip-methods` or `-custom-args`. Calling `With<Method>Args` on a `-bundle`-bound method fails `Validate()` with an actionable error advising you to remove that method from `-bundle` and customize it via `Default<Iface><Method>ArgsGens(...)` inside `With<Method>Args` instead.
 
 ### 1.4 Pre-Write Safety & Overwrite Guards
 

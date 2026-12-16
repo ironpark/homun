@@ -73,6 +73,22 @@ reproduce:
 
 `homun` also caches the last failing tape outside your repo (`os.UserCacheDir()/homun/`), so after fixing your bug, simply running `go test` immediately replays that minimal counterexample first!
 
+### Differential Testing (`homun.CheckDiff`)
+
+When you have a slow/simple reference implementation and an optimized candidate, use `homun.CheckDiff` (or `homun.DiffProperty` for `Fuzz`/`Replay`) to compare outputs and error parity automatically:
+
+```go
+homun.CheckDiff(t, homun.DiffSpec[[]byte, Parsed]{
+	Gen:       gen.Bytes(0, 64),
+	Clone:     slices.Clone[[]byte], // called twice before Reference/Candidate to prevent mutation leaks
+	Reference: parseReference,
+	Candidate: parseOptimized,
+	Equal:     func(ref, cand Parsed) bool { return ref == cand },
+})
+```
+
+Mismatches automatically receive directional failure IDs (`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, or `diff:err_mismatch` when `EqualErr` is set) and classify `diff:ok` / `diff:both_err` under `HOMUN_STATS=1`.
+
 ---
 
 ## Part 2: Building Domain Generators
@@ -195,12 +211,12 @@ func FuzzDecode(f *testing.F) {
 	homun.Fuzz(f, func(t *homun.T) {
 		doc := t.Draw("doc", gen.JSONValue(3))
 		// test your parser/decoder...
-	})
+	}, homun.WithPropID("decode_json"))
 }
 ```
 
-- During `go test -fuzz=FuzzDecode`, `homun` skips its own shrinker so Go's native fuzzer runs at full speed.
-- During regular `go test`, failing seeds are automatically shrunk by `homun`.
+- During `go test -fuzz=FuzzDecode`, `homun` skips its own shrinker (and never writes corpus files) so Go's native fuzzer runs at full speed.
+- During regular `go test`, failing seeds are automatically shrunk by `homun`. Running with `HOMUN_SAVE_CORPUS=1` (outside `CI=true`) verifies the shrunk tape via strict `ModeReplay` and persists it under `testdata/homun/`. If a companion `homun.Check` test passes the same `homun.WithPropID("decode_json")`, it automatically replays every regression saved by `homun.Fuzz`.
 
 ### Permanent Regression Corpora
 
@@ -229,31 +245,28 @@ homun corpus prune -stale
 
 Model-based testing compares your real **System Under Test (SUT)** against a tiny in-memory **reference model** across random sequences of operations.
 
-Each action implements `stateful.Action[S, M]`:
-- `Pre(m M) bool`: precondition against the current model (embed `stateful.AlwaysPre[M]` if always enabled).
-- `Invoke(sut S) stateful.Observation[M]`: executes the real operation on `sut` and captures an immutable `Observation` whose `Step(m *M) error` validates the result and advances the model.
+For the common case, define actions concisely with Call/Step rules (`stateful.StaticRule`, `stateful.Rule`, and `stateful.BundleRule`) — Go 1.27 infers all type parameters automatically:
 
 ```go
-type getAction struct {
-	stateful.AlwaysPre[kvModel]
-	key string
-}
-
-func (a getAction) String() string { return fmt.Sprintf("Get(%q)", a.key) }
-func (a getAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
-	gotVal, gotOK := sut.Get(a.key)
-	desc := fmt.Sprintf("Get(%q) -> (%d, %v)", a.key, gotVal, gotOK)
-	return stateful.Observe(desc, func(m *kvModel) error {
-		wantVal, wantOK := m.data[a.key]
-		if gotOK != wantOK || gotVal != wantVal {
-			return fmt.Errorf("got (%d, %v), want (%d, %v)", gotVal, gotOK, wantVal, wantOK)
+getSpec := stateful.StaticRule(
+	"Get", 2, keyGen,
+	func(sut *KVStore, key string) getResult {
+		val, ok := sut.Get(key)
+		return getResult{val: val, ok: ok}
+	},
+	func(m *kvModel, key string, got getResult) error {
+		wantVal, wantOK := m.data[key]
+		if got.ok != wantOK || got.val != wantVal {
+			return fmt.Errorf("got (%d, %v), want (%d, %v)", got.val, got.ok, wantVal, wantOK)
 		}
 		return nil
-	})
-}
+	},
+)
 ```
 
-Wire actions into `stateful.Run`:
+Use `gen.Const(struct{}{})` for 0-arg rules, pass `stateful.RuleOpts[M, A]{Pre: ..., CloneArgs: ...}` when you need preconditions or double-clone isolation for mutable arguments, or implement `stateful.Action[S, M]` directly when you need `stateful.ObserveIndeterminate`.
+
+Wire rules into `stateful.Run`:
 
 ```go
 stateful.Run(t, stateful.Config[*KVStore, kvModel]{
@@ -261,9 +274,9 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 	NewSUT:   NewKVStore,
 	NewModel: newKVModel,
 	Actions: []stateful.ActionSpec[*KVStore, kvModel]{
-		stateful.StaticSpec[*KVStore, kvModel]("Put", 3, putGen),
-		stateful.StaticSpec[*KVStore, kvModel]("Get", 2, getGen),
-		stateful.StaticSpec[*KVStore, kvModel]("Delete", 1, delGen),
+		putSpec,
+		getSpec,
+		delSpec,
 	},
 	CheckInvariant: func(sut *KVStore, m kvModel) error {
 		if !maps.Equal(sut.Snapshot(), m.data) {
@@ -274,11 +287,11 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 })
 ```
 
-Because `stateful.Run` executes on top of `homun`'s unified Choice-Tape engine, a 35-step failing sequence automatically shrinks to the minimal 2–4 step trigger and gets `HOMUN_REPLAY`, corpus saving, and `Fuzz` support for free.
+Because `stateful.Run` executes on top of `homun`'s unified Choice-Tape engine, a 35-step failing sequence automatically shrinks to the minimal 2–4 step trigger and gets `HOMUN_REPLAY`, corpus saving, and `Fuzz` support for free. Passing runs also emit automatic `action:<name>` (plus `stateful:empty_plan` / `stateful:all_pre_skipped`) labels visible under `HOMUN_STATS=1`.
 
 ### Dynamic Resource Pools (`stateful.Bundle[T]`)
 
-When your SUT mints opaque handles at runtime (session tokens, row IDs, file descriptors), store them in a `stateful.Bundle[ID]` inside your model and wire dependent actions with `stateful.BundleSpec`:
+When your SUT mints opaque handles at runtime (session tokens, row IDs, file descriptors), store them in a `stateful.Bundle[ID]` inside your model and wire dependent actions with `stateful.BundleRule` (or `BundleSpec`):
 
 ```go
 type sessionModel struct {
@@ -286,16 +299,19 @@ type sessionModel struct {
 	active   map[string]bool
 }
 
-// Inside CreateAction.Invoke -> Observation.Step(m):
-//   m.sessions = m.sessions.Add(id)
-// Inside CloseAction.Invoke -> Observation.Step(m):
-//   m.sessions = m.sessions.Remove(a.id)
+// Inside Create step: m.sessions.Add(id)
+// Inside Close step:  m.sessions.Remove(id)
 
-readSpec := stateful.BundleSpec[*SessionMgr, sessionModel, string](
+readSpec := stateful.BundleRule(
 	"Read", 3,
 	func(m sessionModel) stateful.Bundle[string] { return m.sessions },
-	func(id string) homun.Gen[stateful.Action[*SessionMgr, sessionModel]] {
-		return gen.Const[stateful.Action[*SessionMgr, sessionModel]](readAction{id: id})
+	nil, // 0 extra args beyond the handle
+	func(sut *SessionMgr, id string, _ struct{}) bool { return sut.IsActive(id) },
+	func(m *sessionModel, id string, _ struct{}, got bool) error {
+		if got != m.active[id] {
+			return fmt.Errorf("session %q active=%v, want %v", id, got, m.active[id])
+		}
+		return nil
 	},
 )
 ```
@@ -340,6 +356,7 @@ Key tips for `RunParallel`:
 - **Ambiguous timeouts (`stateful.ObserveIndeterminate`)**: If a concurrent RPC times out and may or may not have taken effect on the server, return `stateful.ObserveIndeterminate("timeout", step)` so the checker explores both outcomes.
 - **Visual HTML timeline**: Run with `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/tmp/out`) to save a single self-contained HTML swimlane report for the final shrunk counterexample.
 - **Virtual-time TTLs with `UseSyncTest: true`**: a `time.Sleep(2 * time.Hour)` inside an action finishes in microseconds inside a Go 1.27 `synctest` bubble! (Remember `CloseSUT` must stop/join any background goroutines before returning.)
+- **Concurrency, fault-injection & crash-recovery recipes**: See [`examples/stateful/recipes_test.go`](../examples/stateful/recipes_test.go) (and [`docs/STATEFUL.md`](STATEFUL.md)) for cooperative `runtime.Gosched()` yield gaps, per-action fault enums (`0 = FaultNone` for clean shortlex shrinking), and quiescent crash-recovery via `FinalSnapshot` (cloning `finalM` before `onModelCrash(&m)` so DFS branches are never mutated in place).
 
 ---
 
@@ -367,15 +384,18 @@ type Order struct {
 
 Run `go generate ./...` to emit `order_homun_test.go` and `cache_homun_test.go`, validated via `go/types` before writing to disk.
 
-### Generics, `-skip-methods`, and `-custom-args`
+### Generics, `ArgsGens`, `-bundle`, `-skip-methods`, and `-custom-args`
 
-`homun gen` also supports generic structs (`type Page[T any] struct`), generic interfaces (`type Repo[K comparable, V any] interface`), skipping methods (`-skip-methods=Close`), and methods with arbitrary non-primitive parameters like `io.Reader` or callbacks (`-custom-args=Upload`):
+`homun gen` also supports generic structs (`type Page[T any] struct`), generic interfaces (`type Repo[K comparable, V any] interface`), per-method `ArgsGens` builders, explicit strict `-bundle=Pool:Method.param` resource pools, skipping methods (`-skip-methods=Close`), and methods with arbitrary non-primitive parameters like `io.Reader` or callbacks (`-custom-args=Put`):
 
 ```bash
 homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
 homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
+homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go
 ```
 
+- **Single-field / `Bundle.GenOr` overrides via `ArgsGens`**: Every non-custom stateful method with parameters emits `Default<Iface><Method>ArgsGens(...)` and `.Gen()`, so inside `With<Method>Args` you can override a single parameter (e.g., mixing live `m.sessions.GenOr(...)` handles with synthetic IDs) while keeping defaults for every other parameter with zero schema drift.
+- **Explicit strict `-bundle` pools**: Adds compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` to `<Iface>Model`, handles multi-parameter empty-pool sentinels automatically, enforces safe value-comparable ID types (rejecting interfaces/floats), and flags `With<Method>Args` conflicts in `Validate()`. See `SessionStore` in [`examples/codegen/`](../examples/codegen/).
 - For generic interfaces, `SuiteBuilder` guards mutable type parameters (like `[]byte`) via `WithClone<T>(slices.Clone)` or explicit `NoClone<T>()` opt-out; immutable types (`string`, `int`, value structs) require zero boilerplate.
 - For `-custom-args` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
 - Pass `-tags=integration` to load build-tagged packages and emit matching `//go:build` headers, and wire `.AfterStep(fn)` on generated suite builders to call `t.Target(...)` after every executed step.

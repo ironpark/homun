@@ -16,8 +16,8 @@
 | --- | --- |
 | **[단계별 튜토리얼](docs/TUTORIAL.ko.md)** ([EN](docs/TUTORIAL.md)) | 7장 구성 실전 가이드: PBT → 생성기 조합 → `Cover`/통계 → 퍼징·코퍼스 → Stateful → 병렬 선형화 & `synctest` → `homun gen` |
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
-| **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, lost-update 경합 탐지 |
-| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `-skip-methods`/`-custom-args`/`Prepare` 적용 `BlobStore`) |
+| **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step `StaticRule`/`BundleRule`, `FinalSnapshot`·`AttemptTimeout` 적용 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL, 동시성·장애 주입·크래시 복구 [레시피](examples/stateful/recipes_test.go) |
+| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` 범위, `Page[T]`) 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`) |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | 주제별 설계 명세: [코어 & Choice-Tape](docs/DESIGN.md), [생성기 & Targeted PBT](docs/GENERATORS.md), [Stateful & 선형화](docs/STATEFUL.md), [CLI & 코드 생성](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비 [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(`99.5%`) 및 [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(`100.0%`) 실측 비교 |
 | **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 주요 변경 사항 및 스키마 변경 안내 |
@@ -28,9 +28,9 @@
 
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`은 Go 표준 라이브러리만 사용합니다. 코드 생성 CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`가 애플리케이션 `go.mod`에 유입되지 않습니다.
 - **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
-- **통합 Choice-Tape 엔진 & Targeted PBT**: 하나의 선택 테이프 표현으로 `Check`, `Fuzz`, 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, 그리고 순수 무작위 탐색으로 도달하기 어려운 극단 입력을 찾아내는 Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)까지 모두 구동합니다. 2단계 shortlex 축소기(`ddmin`, `SpanNode` 재귀 서브트리 unwrap, 십진 실수 축소, 이진 값 축소, 스팬 병합/재인덱싱/정렬, 결합 델타 동시 감소, 값 재분배)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 상태 기반 테스트 전체에 일관되게 동작합니다.
-- **순차 & 병렬 선형화 테스트**: `Action` / `Observation` 명세를 한 번만 작성하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `stateful.Bundle[T]` 동적 리소스 풀 및 재시도 핸들 재바인딩, `ObserveIndeterminate` 미완료/불확정 연산 탐색, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
-- **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
+- **통합 Choice-Tape 엔진, Targeted PBT & 차등 테스트**: 하나의 선택 테이프 표현으로 `Check`, `CheckDiff`(`DiffSpec` / `DiffProperty` 오라클 비교), `Fuzz`(비퍼징 모드 `HOMUN_SAVE_CORPUS=1` 및 `WithPropID` 코퍼스 공유 포함), 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)을 모두 구동합니다. 2단계 shortlex 축소기(`ddmin`, `SpanNode` 재귀 서브트리 unwrap, 십진 실수 축소, 이진 값 축소, 스팬 병합/재인덱싱/정렬, 결합 델타 동시 감소, 값 재분배)가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 차등 테스트, 상태 기반 테스트 전체에 일관되게 동작합니다.
+- **순차 & 병렬 선형화 테스트**: `stateful.StaticRule` / `Rule` / `BundleRule`(일반 경로에서 명시적 타입 파라미터 불필요) 또는 커스텀 `Action` / `Observation`으로 한 번만 명세하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `stateful.Bundle[T]` 동적 리소스 풀 및 재시도 핸들 재바인딩, `ObserveIndeterminate` 미완료 연산 탐색, `HOMUN_STATS=1` 자동 `action:<name>` 실행 라벨, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` 독립 HTML 타임라인 출력 지원)을 모두 실행할 수 있습니다.
+- **Production Zero-Leak 코드 생성**: `homun gen`은 도메인 구조체(제네릭 구조체 포함), 인터페이스(제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 안전 가드 포함), 단일 필드 커스터마이징용 메서드별 `ArgsGens`, 엄격한 `-bundle=Pool:Method.param` 리소스 풀, 부분 오버라이드(`-skip-methods`, `-custom-args`, `Prepare<Method>`)로부터 `*_homun_test.go`만 생성합니다. 프로덕션 소스 파일은 `homun`을 전혀 import하지 않습니다.
 
 ---
 
@@ -123,9 +123,21 @@ homun.Check(t, func(t *homun.T) {
 
 상태 기반 테스트에서는 `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) 훅에서 `t.Target(float64(len(m)))`를 호출해 깊은 상태를 유도할 수 있습니다. `homun.WithNoTargeting()` 또는 `HOMUN_NO_TARGET=1`로 언제든 비활성화할 수 있습니다.
 
-### 4. 네이티브 Go 퍼징 연동
+### 4. 차등 테스트 (`homun.CheckDiff`) & 네이티브 Go 퍼징
 
-어떤 `homun` 속성이든 Go 내장 커버리지 기반 `testing.F` 퍼저에 바로 연결할 수 있습니다. `go test -fuzz=...` 실행 중에는 처리량을 위해 축소를 생략하고, 일반 `go test`에서 실패 시드를 재실행할 때는 자동으로 축소합니다.
+`Candidate` 구현을 `Reference` 오라클과 비교할 때 이중 복제(`Clone`) 입력 격리와 방향성 실패 ID(`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, `diff:err_mismatch`)를 기본 제공합니다.
+
+```go
+homun.CheckDiff(t, homun.DiffSpec[[]byte, Parsed]{
+	Gen:       gen.Bytes(0, 64),
+	Clone:     slices.Clone[[]byte],
+	Reference: parseSlow,
+	Candidate: parseFast,
+	Equal:     func(ref, cand Parsed) bool { return ref == cand },
+})
+```
+
+어떤 `homun` 속성(`homun.DiffProperty(spec)` 포함)이든 Go 내장 커버리지 기반 `testing.F` 퍼저에 바로 연결할 수 있습니다. `go test -fuzz=...` 실행 중에는 처리량을 위해 축소를 생략하고, 일반 `go test`에서 실패 시드를 재실행할 때는 자동으로 축소하며, 로컬에서 `HOMUN_SAVE_CORPUS=1`을 지정하면 엄격한 `ModeReplay` 사전 검증을 통과한 테이프를 `testdata/homun/`에 저장합니다. `homun.Fuzz`와 `homun.Check`에 동일한 `homun.WithPropID("...")`를 지정하면 회귀 코퍼스를 자동으로 공유합니다.
 
 ```go
 func FuzzReverseRoundTrip(f *testing.F) {
@@ -137,29 +149,26 @@ func FuzzReverseRoundTrip(f *testing.F) {
 		if !slices.Equal(xs, cp) {
 			t.Fatalf("mismatch: %v != %v", cp, xs)
 		}
-	})
+	}, homun.WithPropID("reverse_roundtrip"))
 }
 ```
 
 ### 5. 상태 기반 & 병렬 선형화 테스트
 
-부작용이 있는 SUT 호출(`Action.Invoke`)과 순수 참조 모델 검증(`Observation.Step`)을 분리합니다. 동일한 액션 정의로 순차 테스트와 병렬 테스트를 모두 실행할 수 있습니다.
+`stateful.StaticRule`, `stateful.Rule`, `stateful.BundleRule`(일반 경로에서 명시적 타입 파라미터 불필요)을 사용해 부작용이 있는 SUT 호출과 순수 참조 모델 전이를 간결하게 분리할 수 있습니다. 동일한 규칙으로 순차 테스트와 병렬 테스트를 모두 실행합니다.
 
 ```go
-type putAction struct {
-	stateful.AlwaysPre[kvModel]
-	key string
-	val int
-}
-
-func (a putAction) String() string { return fmt.Sprintf("Put(%q, %d)", a.key, a.val) }
-func (a putAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
-	sut.Put(a.key, a.val)
-	return stateful.Observe(a.String(), func(m *kvModel) error {
-		m.data[a.key] = a.val
+putSpec := stateful.StaticRule(
+	"Put", 3, putArgsGen,
+	func(sut *KVStore, args putArgs) struct{} {
+		sut.Put(args.key, args.val)
+		return struct{}{}
+	},
+	func(m *kvModel, args putArgs, _ struct{}) error {
+		m.data[args.key] = args.val
 		return nil
-	})
-}
+	},
+)
 ```
 
 순차(`stateful.Run`) 및 병렬 선형화 검증(`stateful.RunParallel`) 실행 예시:
@@ -182,7 +191,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 `stateful.ObserveIndeterminate(desc, step)`으로 반환하면 선형화 검사기가 "반영됨"과 "미반영" 경로를 모두 탐색합니다. 세션 ID·파일 디스크립터·행 ID처럼 동적으로 발급되는 핸들을 다루는 SUT는 모델에 `stateful.Bundle[ID]`를 넣고 `stateful.BundleSpec`으로 후속 액션을 연결하면 `RunParallel`이 매 재시도마다 새 SUT 핸들을 자동으로 재바인딩합니다.
+동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. 통과한 반복은 `HOMUN_STATS=1`에서 확인할 수 있는 `action:<name>`(및 `stateful:empty_plan` / `stateful:all_pre_skipped`) 실행 라벨을 자동 기록합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 커스텀 `Action`에서 `stateful.ObserveIndeterminate(desc, step)`을 반환합니다. 세션 ID·파일 디스크립터·행 ID처럼 동적으로 발급되는 핸들을 다루는 SUT는 모델에 `stateful.Bundle[ID]`를 넣고 `stateful.BundleRule`(또는 `BundleSpec`)로 후속 액션을 연결하면 `RunParallel`이 매 재시도마다 새 SUT 핸들을 자동으로 재바인딩합니다. 협력적 yield gap, 장애 주입, 크래시 복구 레시피는 [`examples/stateful/recipes_test.go`](examples/stateful/recipes_test.go)를 참고하세요.
 
 ### 6. 정적 코드 생성 (`homun gen`)
 
@@ -218,7 +227,8 @@ homun.Check(t, func(t *homun.T) {
 | 플래그 | 설명 |
 | --- | --- |
 | `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens(...)` 생성 (`Page[T]` 등 제네릭 구조체 지원) |
-| `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, 액션, `New<Iface>Suite` 빌더 생성 (`Repo[K, V]` 등 제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 가드 지원) |
+| `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, `New<Iface>Suite` 빌더 생성 (`Repo[K, V]` 등 제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 가드 지원) |
+| `-bundle=Pool:Method.param,...` | 상태 메서드 파라미터를 `<Iface>Model`의 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]` 메서드에 바인딩 (다중 풀은 반복 지정 또는 `;` 구분) |
 | `-skip-methods=M1,I.M2` | 특정 상태 인터페이스 메서드 제외 (단일 `-stateful` 대상일 때만 무접두사 허용) |
 | `-custom-args=M1,I.M2` | `io.Reader`·`func(...)` 등 임의 파라미터 메서드를 커스텀 인자 생성기 필수 + 선택적 `Prepare<M>` 재시도 훅으로 지원 |
 | `-out=<file>` | 출력 파일 경로 (기본값: `<첫번째타입>_homun_test.go`) |
@@ -280,15 +290,15 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_CHECKS=<n>` | `homun.Check` 반복 횟수 재정의 (기본값 `100`) |
 | `HOMUN_SEED=<uint64>` | 결정론적 탐색을 위한 PRNG 시드 고정 |
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
-| `HOMUN_SAVE_CORPUS=1` | 실패 테이프를 `testdata/homun/`에 저장 (`CI=true`에서는 무시) |
+| `HOMUN_SAVE_CORPUS=1` | `Check` 및 비퍼징 `Fuzz`의 축소된 실패 테이프를 `testdata/homun/`에 저장 (엄격 `ModeReplay` 사전 검증, `CI=true`에서는 무시) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | 테스트 실행 중 확인된 스키마 만료(stale) 코퍼스 정리 또는 미리보기 (`CI=true`에서는 무시; 다중 `Check` 테스트는 `homun.WithPropID` 권장) |
 | `HOMUN_CORPUS_STRICT=1` | 실행된 속성의 `testdata/homun/` 디렉터리 항목 중 검증 불가·손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |
-| `HOMUN_STATS=1` | `Label` / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
+| `HOMUN_STATS=1` | `Label`(상태 테스트 자동 `action:<name>` 라벨 포함) / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
-| `HOMUN_MAX_DRAWS=<n>` | 단일 반복당 최대 choice draw 수 재정의 (기본값 `10000`) |
+| `HOMUN_MAX_DRAWS=<n>` | 단일 반복당 최대 choice draw 수 재정의 (기본값 `100000`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 
 ---
@@ -298,8 +308,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 모든 예제는 `examples/` 아래에 있으며 `go test -race ./examples/...`로 바로 실행할 수 있습니다.
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — 기본 PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` 의존 생성, 축소 시연, `homun.Fuzz` 연동
-- [`examples/stateful/`](examples/stateful/) — 순차 `stateful.Run`, 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL 테스트, lost-update 동시성 버그 탐지
-- [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 도메인 구조체 및 `Cache` 인터페이스 + 생성된 `order_homun_test.go`, `cache_homun_test.go`
+- [`examples/stateful/`](examples/stateful/) — 순차 `stateful.Run`, 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL 테스트, lost-update 동시성 버그 탐지, [`recipes_test.go`](examples/stateful/recipes_test.go)(협력적 yield gap, 액션별 장애 주입, `FinalSnapshot` 크래시 복구)
+- [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 도메인 구조체 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`)
 
 ---
 
@@ -307,13 +317,14 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 
 ```text
 .
-├── homun.go, gen.go, t.go, corpus.go   # 코어 PBT 러너, Gen[T], *homun.T, 코퍼스/캐시
+├── homun.go, gen.go, t.go, corpus.go, diff.go # 코어 PBT/Diff 러너, Gen[T], *homun.T, 코퍼스/캐시
 ├── gen/                                # 무리플렉션 표준 생성기
-├── stateful/                           # 순차 & 병렬 선형화 러너
+├── stateful/                           # 순차 & 병렬 선형화 러너, Call/Step Rules, Bundle[T]
 ├── internal/
 │   ├── tape/                           # Choice-Tape 코덱, 2단계 shortlex 축소기 & Targeted PBT 변이기
 │   ├── linearize/                      # 백트래킹 선형화 검사기 + ASCII/HTML 타임라인
 │   ├── regexgen/                       # regexp/syntax 기반 건전 정규식 생성기
+│   ├── valfmt/                         # 안전 깊이 제한 값 포맷터
 │   └── difftest/                       # 격리 서브모듈: porcupine 차등 검증 테스트
 ├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # 격리 서브모듈: rapid 대비 축소 품질 벤치마크

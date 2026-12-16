@@ -73,6 +73,22 @@ reproduce:
 
 또한 로컬 환경에서는 마지막 실패 테이프가 리포지토리 밖(`os.UserCacheDir()/homun/`)에 자동 캐시되므로, 버그를 고치고 `go test`만 다시 돌려도 방금 찾은 최소 반례부터 즉시 재검증합니다.
 
+### 차등 테스트 (`homun.CheckDiff`)
+
+느리지만 단순한 참조 구현(`Reference`)과 최적화된 후보 구현(`Candidate`)을 비교할 때는 `homun.CheckDiff`(또는 `Fuzz`/`Replay`용 `homun.DiffProperty`)로 출력과 에러 일치 여부를 간결하게 검증할 수 있습니다.
+
+```go
+homun.CheckDiff(t, homun.DiffSpec[[]byte, Parsed]{
+	Gen:       gen.Bytes(0, 64),
+	Clone:     slices.Clone[[]byte], // Reference/Candidate 호출 전 2회 복제해 변이 오염 차단
+	Reference: parseReference,
+	Candidate: parseOptimized,
+	Equal:     func(ref, cand Parsed) bool { return ref == cand },
+})
+```
+
+불일치가 발생하면 방향성 실패 ID(`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, 또는 `EqualErr` 지정 시 `diff:err_mismatch`)가 자동 부여되며 `HOMUN_STATS=1`에서 `diff:ok` / `diff:both_err` 분포를 확인할 수 있습니다.
+
 ---
 
 ## 2장: 도메인 생성기 만들기
@@ -195,12 +211,12 @@ func FuzzDecode(f *testing.F) {
 	homun.Fuzz(f, func(t *homun.T) {
 		doc := t.Draw("doc", gen.JSONValue(3))
 		// 파서/디코더 검증...
-	})
+	}, homun.WithPropID("decode_json"))
 }
 ```
 
-- `go test -fuzz=FuzzDecode` 실행 중에는 처리량을 위해 `homun` 축소를 생략합니다.
-- 일반 `go test`에서 실패 시드를 재실행할 때는 `homun`이 최소 반례로 자동 축소합니다.
+- `go test -fuzz=FuzzDecode` 실행 중에는 처리량을 위해 `homun` 축소(및 코퍼스 저장)를 생략합니다.
+- 일반 `go test`에서 실패 시드를 재실행할 때는 `homun`이 최소 반례로 자동 축소하며, 로컬에서 `HOMUN_SAVE_CORPUS=1`을 지정하면(`CI=true` 제외) 엄격한 `ModeReplay` 사전 검증을 통과한 테이프를 `testdata/homun/`에 저장합니다. `homun.Check` 테스트에 같은 `homun.WithPropID("decode_json")`를 지정하면 `homun.Fuzz`가 저장한 회귀 케이스를 자동으로 함께 재실행합니다.
 
 ### 영구 회귀 코퍼스 저장 및 관리
 
@@ -229,29 +245,26 @@ homun corpus prune -stale
 
 모델 기반 테스트는 실제 **SUT(System Under Test)**와 단순한 인메모리 **참조 모델(Reference Model)**을 무작위 연산 시퀀스 위에서 대조합니다.
 
-각 액션은 `stateful.Action[S, M]`을 구현합니다.
-- `Pre(m M) bool`: 현재 모델 상태에서의 전제 조건 (항상 가능하면 `stateful.AlwaysPre[M]` 임베딩).
-- `Invoke(sut S) stateful.Observation[M]`: SUT 메서드를 실행하고 결과를 불변 `Observation`에 담아 반환. `Observation.Step(m *M) error`가 모델 전이와 결과 일치 여부를 검증합니다.
+일반적인 경우에는 Call/Step 규칙 빌더(`stateful.StaticRule`, `stateful.Rule`, `stateful.BundleRule`)로 보일러플레이트 없이 액션을 정의할 수 있으며, Go 1.27이 모든 타입 파라미터를 자동 추론합니다.
 
 ```go
-type getAction struct {
-	stateful.AlwaysPre[kvModel]
-	key string
-}
-
-func (a getAction) String() string { return fmt.Sprintf("Get(%q)", a.key) }
-func (a getAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
-	gotVal, gotOK := sut.Get(a.key)
-	desc := fmt.Sprintf("Get(%q) -> (%d, %v)", a.key, gotVal, gotOK)
-	return stateful.Observe(desc, func(m *kvModel) error {
-		wantVal, wantOK := m.data[a.key]
-		if gotOK != wantOK || gotVal != wantVal {
-			return fmt.Errorf("got (%d, %v), want (%d, %v)", gotVal, gotOK, wantVal, wantOK)
+getSpec := stateful.StaticRule(
+	"Get", 2, keyGen,
+	func(sut *KVStore, key string) getResult {
+		val, ok := sut.Get(key)
+		return getResult{val: val, ok: ok}
+	},
+	func(m *kvModel, key string, got getResult) error {
+		wantVal, wantOK := m.data[key]
+		if got.ok != wantOK || got.val != wantVal {
+			return fmt.Errorf("got (%d, %v), want (%d, %v)", got.val, got.ok, wantVal, wantOK)
 		}
 		return nil
-	})
-}
+	},
+)
 ```
+
+무인자 규칙에는 `gen.Const(struct{}{})`를 사용하고, 전제 조건이나 가변 인자의 이중 복제 격리가 필요하면 `stateful.RuleOpts[M, A]{Pre: ..., CloneArgs: ...}`를 전달합니다. `stateful.ObserveIndeterminate`가 필요한 경우에만 `stateful.Action[S, M]`을 직접 구현하세요.
 
 `stateful.Run`으로 실행합니다.
 
@@ -261,9 +274,9 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 	NewSUT:   NewKVStore,
 	NewModel: newKVModel,
 	Actions: []stateful.ActionSpec[*KVStore, kvModel]{
-		stateful.StaticSpec[*KVStore, kvModel]("Put", 3, putGen),
-		stateful.StaticSpec[*KVStore, kvModel]("Get", 2, getGen),
-		stateful.StaticSpec[*KVStore, kvModel]("Delete", 1, delGen),
+		putSpec,
+		getSpec,
+		delSpec,
 	},
 	CheckInvariant: func(sut *KVStore, m kvModel) error {
 		if !maps.Equal(sut.Snapshot(), m.data) {
@@ -274,11 +287,11 @@ stateful.Run(t, stateful.Config[*KVStore, kvModel]{
 })
 ```
 
-`stateful.Run`은 `homun`의 단일 Choice-Tape 위에서 실행되므로, 35단계 실패 시퀀스도 2~4단계 최소 반례로 자동 축소되며 `HOMUN_REPLAY`, 회귀 코퍼스, `Fuzz`가 모두 동일하게 동작합니다.
+`stateful.Run`은 `homun`의 단일 Choice-Tape 위에서 실행되므로, 35단계 실패 시퀀스도 2~4단계 최소 반례로 자동 축소되며 `HOMUN_REPLAY`, 회귀 코퍼스, `Fuzz`가 모두 동일하게 동작합니다. 통과한 반복은 `HOMUN_STATS=1`에서 확인할 수 있는 `action:<name>`(및 `stateful:empty_plan` / `stateful:all_pre_skipped`) 라벨을 자동 기록합니다.
 
 ### 동적 리소스 풀 (`stateful.Bundle[T]`)
 
-세션 토큰·행 ID·파일 디스크립터처럼 SUT가 실행 시점에 동적으로 핸들을 발급할 때는 모델 안에 `stateful.Bundle[ID]`를 두고 `stateful.BundleSpec`으로 후속 액션을 연결합니다.
+세션 토큰·행 ID·파일 디스크립터처럼 SUT가 실행 시점에 동적으로 핸들을 발급할 때는 모델 안에 `stateful.Bundle[ID]`를 두고 `stateful.BundleRule`(또는 `BundleSpec`)로 후속 액션을 연결합니다.
 
 ```go
 type sessionModel struct {
@@ -286,16 +299,19 @@ type sessionModel struct {
 	active   map[string]bool
 }
 
-// CreateAction.Invoke -> Observation.Step(m):
-//   m.sessions = m.sessions.Add(id)
-// CloseAction.Invoke -> Observation.Step(m):
-//   m.sessions = m.sessions.Remove(a.id)
+// Create step 내부: m.sessions.Add(id)
+// Close step 내부:  m.sessions.Remove(id)
 
-readSpec := stateful.BundleSpec[*SessionMgr, sessionModel, string](
+readSpec := stateful.BundleRule(
 	"Read", 3,
 	func(m sessionModel) stateful.Bundle[string] { return m.sessions },
-	func(id string) homun.Gen[stateful.Action[*SessionMgr, sessionModel]] {
-		return gen.Const[stateful.Action[*SessionMgr, sessionModel]](readAction{id: id})
+	nil, // 핸들 외 추가 인자 없음
+	func(sut *SessionMgr, id string, _ struct{}) bool { return sut.IsActive(id) },
+	func(m *sessionModel, id string, _ struct{}, got bool) error {
+		if got != m.active[id] {
+			return fmt.Errorf("session %q active=%v, want %v", id, got, m.active[id])
+		}
+		return nil
 	},
 )
 ```
@@ -340,6 +356,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 - **불확정/타임아웃 연산 (`stateful.ObserveIndeterminate`)**: 병렬 RPC가 타임아웃되어 서버 반영 여부가 불확실할 때 `stateful.ObserveIndeterminate("timeout", step)`을 반환하면 검사기가 반영/미반영 경로를 모두 탐색합니다.
 - **HTML 타임라인 시각화**: `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/tmp/out`)으로 실행하면 최종 축소 실패에 대해 독립 HTML 스윔레인 리포트를 1회 저장합니다.
 - **가상 시간 TTL 테스트 (`UseSyncTest: true`)**: 액션 안의 `time.Sleep(2 * time.Hour)`도 `synctest` 버블 안에서 마이크로초 만에 완료됩니다. (`CloseSUT`가 백그라운드 고루틴을 종료·join하고 반환해야 합니다.)
+- **동시성·장애 주입·크래시 복구 레시피**: 협력적 `runtime.Gosched()` yield gap, 액션별 장애 enum(`0 = FaultNone`으로 불필요한 장애 자동 축소), `FinalSnapshot` 기반 크래시 복구(`onModelCrash(&m)` 호출 전 반드시 `finalM` 복제) 예제는 [`examples/stateful/recipes_test.go`](../examples/stateful/recipes_test.go)와 [`docs/STATEFUL.md`](STATEFUL.md)를 참고하세요.
 
 ---
 
@@ -367,15 +384,18 @@ type Order struct {
 
 `go generate ./...`를 실행하면 `go/types` 검증을 통과한 `order_homun_test.go`와 `cache_homun_test.go`가 생성됩니다.
 
-### 제네릭, `-skip-methods`, `-custom-args` 지원
+### 제네릭, `ArgsGens`, `-bundle`, `-skip-methods`, `-custom-args` 지원
 
-`homun gen`은 제네릭 구조체(`type Page[T any] struct`), 제네릭 인터페이스(`type Repo[K comparable, V any] interface`), 메서드 제외(`-skip-methods=Close`), `io.Reader`·콜백 등 임의 파라미터 메서드(`-custom-args=Put`)를 모두 지원합니다.
+`homun gen`은 제네릭 구조체(`type Page[T any] struct`), 제네릭 인터페이스(`type Repo[K comparable, V any] interface`), 메서드별 `ArgsGens` 빌더, 엄격한 `-bundle=Pool:Method.param` 리소스 풀, 메서드 제외(`-skip-methods=Close`), `io.Reader`·콜백 등 임의 파라미터 메서드(`-custom-args=Put`)를 모두 지원합니다.
 
 ```bash
 homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
 homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
+homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go
 ```
 
+- **`ArgsGens` 단일 필드·`Bundle.GenOr` 오버라이드**: 파라미터가 있는 모든 일반 상태 메서드에 `Default<Iface><Method>ArgsGens(...)`와 `.Gen()`이 자동 생성되므로, `With<Method>Args` 안에서 원하는 필드만 교체(예: `m.sessions.GenOr(...)` 혼합 생성)하면서 스키마 드리프트 없이 나머지 기본값을 그대로 유지할 수 있습니다.
+- **엄격한 `-bundle` 리소스 풀**: `<Iface>Model`에 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]`를 추가하고, 다중 파라미터 빈 풀 센티넬과 안전한 값 비교 가능 ID 제약(인터페이스/실수 거부)을 강제하며, `With<Method>Args` 충돌 시 `Validate()` 에러를 반환합니다. [`examples/codegen/`](../examples/codegen/)의 `SessionStore` 예제를 참고하세요.
 - 제네릭 인터페이스의 가변 타입 파라미터(`[]byte` 등)는 `WithClone<T>(slices.Clone)` 또는 `NoClone<T>()`로 안전 가드가 동작하며, 불변 타입(`string`, `int`, 값 구조체)은 별도 설정 없이 바로 동작합니다.
 - `io.Reader`처럼 한 번 읽으면 소진되는 인자는 `.Prepare<Method>(func(args Args) Args { ... })`로 매 재시도 직전 새 reader를 공급할 수 있으며, 다른 필드의 deep-clone 보호는 그대로 유지됩니다.
 - `-tags=integration`으로 빌드 태그가 붙은 패키지를 로드하고 동일한 `//go:build` 헤더를 생성할 수 있으며, 생성된 suite 빌더의 `.AfterStep(fn)`으로 매 스텝마다 `t.Target(...)`를 연결할 수 있습니다.

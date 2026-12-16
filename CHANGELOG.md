@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Call/Step Stateful Rule API (`stateful`)**:
+  - `stateful.Rule`, `stateful.StaticRule`, and `stateful.BundleRule` with optional `RuleOpts[M, A]` / `BundleRuleOpts[M, T, A]` (`Pre`, `Format`, `CloneArgs`), enabling zero-explicit-type-parameter rule definitions on the common path, double-clone `CloneArgs` isolation (at draw/rebind and immediately pre-call), immediate observation description capture, `gen.Const(struct{}{})` 0-arg formatting, and `BundleRule` empty-bundle sentinel handling.
+  - Shared depth-bounded value formatter (`internal/valfmt`) for clean action/observation formatting across `Rule`, `StaticRule`, and `BundleRule`.
+- **Stateful Concurrency, Fault Injection & Crash-Recovery Recipes**:
+  - Added runnable `-race`-clean recipes in `examples/stateful/recipes_test.go` covering cooperative `runtime.Gosched()` yield gaps, per-action fault enums (`0 = FaultNone`) with shortlex fault shrinking and partial-write modeling, and quiescent crash-recovery via `FinalSnapshot` (cloning `finalM` before `onModelCrash(&m)` to preserve linearizer DFS branches).
+- **`homun gen` Per-Method `ArgsGens` & Strict `-bundle` Flag (`cmd/homun`)**:
+  - Unconditional `<Iface><Method>ArgsGens`, `Default<Iface><Method>ArgsGens(...)`, and `.Gen()` generation for stateful methods with non-context parameters (zero schema drift), enabling single-field overrides and mixed `Bundle.GenOr` customization inside `With<Method>Args`.
+  - Explicit strict `-bundle=Pool:Method.param` flag (repeatable or `;`-separated for multiple pools) emitting compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` methods on `<Iface>Model`, all-or-nothing empty-pool sentinels for multi-parameter methods, safe value-comparable ID validation (rejecting interfaces, floats, complex numbers, slices, maps, and funcs statically and at `Validate()` runtime for generics), and `With<Method>Args` conflict checks in `Validate()`.
+  - Added `SessionStore` `-bundle` & `ArgsGens` example under `examples/codegen/` with `make codegen-check` coverage.
+- **Minimal Differential Testing (`homun`)**:
+  - `homun.DiffSpec[In, Out]`, `homun.DiffProperty`, and `homun.CheckDiff` comparing `Reference` vs `Candidate` with double-clone `Clone` isolation, directional `FailureID` tagging (`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, `diff:err_mismatch`), and `diff:ok` / `diff:both_err` classification labels.
+- **`homun.Fuzz` Regression Corpus Saving (`HOMUN_SAVE_CORPUS=1`)**:
+  - Non-fuzzing `go test` runs of `homun.Fuzz` now support `HOMUN_SAVE_CORPUS=1` (outside `CI=true`, never during active `-fuzz` workers), validating shrunk tapes via strict `ModeReplay` pre-save verification before persisting `v1:` `.replay` files to `testdata/homun/` (and sharing corpora with `homun.Check` via matching `WithPropID`).
+
+### Changed
+- **Automatic Stateful Execution Labels in `HOMUN_STATS=1`**: `stateful.Property` and `stateful.ParallelProperty` now emit `[INFO]` execution labels on every passing run — `action:<name>` for each executed action spec, `stateful:empty_plan` when 0 steps were planned, and `stateful:all_pre_skipped` when all planned steps were skipped by `Pre` — visible under `HOMUN_STATS=1` / `WithStats()` and `Result.LabelCounts`.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

@@ -16,8 +16,8 @@ English | [한국어](README.ko.md)
 | --- | --- |
 | **[Tutorial](docs/TUTORIAL.md)** ([KO](docs/TUTORIAL.ko.md)) | 7-part hands-on guide: PBT → Generators → `Cover`/Stats → Fuzzing & Corpus → Stateful → Parallel & `synctest` → `homun gen` |
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, `gen.StringRegex`/`Recursive`/`IPAddr`/`URL`/`JSONValue`, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
-| **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, lost-update race detection |
-| **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore` with `-skip-methods`/`-custom-args`/`Prepare`) |
+| **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, Call/Step `StaticRule`/`BundleRule`, concurrent `stateful.RunParallel` with `FinalSnapshot` & `AttemptTimeout`, `UseSyncTest` virtual-time TTL, and concurrency/fault/crash-recovery [recipes](examples/stateful/recipes_test.go) |
+| **[Codegen Examples](examples/codegen/)** | Production zero-leak structs (`regex=`, `oneof=`, `netip.Addr`, `[N]T`, `time.Time` bounds, `Page[T]`) & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` with `ArgsGens` & `-bundle`) |
 | **[Architecture & Design](docs/DESIGN.md)** | Modular specs: [Core & Choice-Tape](docs/DESIGN.md), [Generators & Targeted PBT](docs/GENERATORS.md), [Stateful & Linearizability](docs/STATEFUL.md), [CLI & Codegen](docs/CODEGEN.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | Head-to-head results vs `rapid v1.3.0` on [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (`99.5%`) and [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (`100.0%`) |
 | **[Changelog](CHANGELOG.md)** | Release notes and schema evolution notes across versions |
@@ -28,9 +28,9 @@ English | [한국어](README.ko.md)
 
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` depends exclusively on the Go standard library. The codegen CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` never enters your application's `go.mod`.
 - **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
-- **Unified Choice-Tape Engine & Targeted PBT**: One representation drives `Check`, `Fuzz`, strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`) to reach deep/extreme inputs that pure random sampling misses. A two-stage shortlex shrinker (`ddmin`, `SpanNode` subtree unwrap, clean decimal float shrinking, binary value reduction, span merge/reindex/reorder, coupled delta lowering, and value redistribution) works uniformly across scalar, recursive tree/JSON, nested struct, targeted, and stateful tests.
-- **Sequential & Concurrent Stateful Testing**: Write your `Action` / `Observation` specification once and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `stateful.Bundle[T]` dynamic resource pools & retry handle re-binding, `ObserveIndeterminate` in-flight op exploration, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
-- **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
+- **Unified Choice-Tape Engine, Targeted PBT & Differential Testing**: One representation drives `Check`, `CheckDiff` (`DiffSpec` / `DiffProperty` oracle comparison), `Fuzz` (including `HOMUN_SAVE_CORPUS=1` in non-fuzzing mode with `WithPropID` corpus sharing), strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`). A two-stage shortlex shrinker (`ddmin`, `SpanNode` subtree unwrap, clean decimal float shrinking, binary value reduction, span merge/reindex/reorder, coupled delta lowering, and value redistribution) works uniformly across scalar, recursive tree/JSON, nested struct, targeted, differential, and stateful tests.
+- **Sequential & Concurrent Stateful Testing**: Write Call/Step rules once with `stateful.StaticRule` / `Rule` / `BundleRule` (zero explicit type parameters on the common path) or custom `Action` / `Observation` types, and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `stateful.Bundle[T]` dynamic resource pools & retry handle re-binding, `ObserveIndeterminate` in-flight op exploration, automatic `action:<name>` execution labels under `HOMUN_STATS=1`, Go 1.27 `testing/synctest` virtual-time bubbles, and self-contained HTML timeline export via `HOMUN_HTML_TIMELINE`).
+- **Production Zero-Leak Codegen**: `homun gen` generates `*_homun_test.go` files from domain structs (including Go generics!), Go interfaces (including generic interfaces with `WithClone<T>`/`NoClone<T>` guards), per-method `ArgsGens` builders for single-field customization, explicit strict `-bundle=Pool:Method.param` resource pools, and partial overrides (`-skip-methods`, `-custom-args`, `Prepare<Method>`). Production files never import `homun`.
 
 ---
 
@@ -123,9 +123,21 @@ homun.Check(t, func(t *homun.T) {
 
 In stateful tests, use `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) to call `t.Target(float64(len(m)))` after each executed step. Disable targeting at any time via `homun.WithNoTargeting()` or `HOMUN_NO_TARGET=1`.
 
-### 4. Native Go Fuzzing Bridge
+### 4. Differential Testing (`homun.CheckDiff`) & Native Go Fuzzing
 
-Bridge any `homun` property directly into Go's coverage-guided `testing.F` fuzzer. During `go test -fuzz=...`, shrinking is skipped for maximum throughput; during normal `go test`, failing seeds are automatically shrunk:
+Compare a `Candidate` implementation against a `Reference` oracle with double-clone input isolation and directional failure signatures (`diff:value_mismatch`, `diff:ref_err_only`, `diff:cand_err_only`, `diff:err_mismatch`):
+
+```go
+homun.CheckDiff(t, homun.DiffSpec[[]byte, Parsed]{
+	Gen:       gen.Bytes(0, 64),
+	Clone:     slices.Clone[[]byte],
+	Reference: parseSlow,
+	Candidate: parseFast,
+	Equal:     func(ref, cand Parsed) bool { return ref == cand },
+})
+```
+
+Any `homun` property (including `homun.DiffProperty(spec)`) also plugs directly into Go's coverage-guided `testing.F` fuzzer. During `go test -fuzz=...`, shrinking is skipped for maximum throughput; during normal `go test`, failing seeds are automatically shrunk — and with `HOMUN_SAVE_CORPUS=1` (outside CI), verified via strict `ModeReplay` and saved under `testdata/homun/`. Pass the same `homun.WithPropID("...")` to both `homun.Fuzz` and `homun.Check` to share regression corpora across both:
 
 ```go
 func FuzzReverseRoundTrip(f *testing.F) {
@@ -137,29 +149,26 @@ func FuzzReverseRoundTrip(f *testing.F) {
 		if !slices.Equal(xs, cp) {
 			t.Fatalf("mismatch: %v != %v", cp, xs)
 		}
-	})
+	}, homun.WithPropID("reverse_roundtrip"))
 }
 ```
 
 ### 5. Stateful & Concurrent Linearizability Testing
 
-Separate side-effecting SUT calls (`Action.Invoke`) from pure reference model verification (`Observation.Step`). The exact same action definitions run both sequentially and concurrently:
+Separate side-effecting SUT calls from pure reference model transitions using concise Call/Step rules (`stateful.StaticRule`, `stateful.Rule`, `stateful.BundleRule` — zero explicit type parameters on the common path). The exact same rules run both sequentially and concurrently:
 
 ```go
-type putAction struct {
-	stateful.AlwaysPre[kvModel]
-	key string
-	val int
-}
-
-func (a putAction) String() string { return fmt.Sprintf("Put(%q, %d)", a.key, a.val) }
-func (a putAction) Invoke(sut *KVStore) stateful.Observation[kvModel] {
-	sut.Put(a.key, a.val)
-	return stateful.Observe(a.String(), func(m *kvModel) error {
-		m.data[a.key] = a.val
+putSpec := stateful.StaticRule(
+	"Put", 3, putArgsGen,
+	func(sut *KVStore, args putArgs) struct{} {
+		sut.Put(args.key, args.val)
+		return struct{}{}
+	},
+	func(m *kvModel, args putArgs, _ struct{}) error {
+		m.data[args.key] = args.val
 		return nil
-	})
-}
+	},
+)
 ```
 
 Run sequentially (`stateful.Run`) or concurrently with linearizability verification (`stateful.RunParallel`):
@@ -182,7 +191,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 })
 ```
 
-When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` so the linearizability checker explores both "took effect" and "did not take effect". For SUTs that allocate dynamic handles (session IDs, file descriptors, rows), embed `stateful.Bundle[ID]` in your model and wire dependent actions with `stateful.BundleSpec` — `RunParallel` automatically re-binds fresh handles across every retry attempt.
+When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. Passing runs automatically emit `action:<name>` (plus `stateful:empty_plan` / `stateful:all_pre_skipped`) execution labels visible under `HOMUN_STATS=1`. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` from a custom `Action`. For SUTs that allocate dynamic handles (session IDs, file descriptors, rows), embed `stateful.Bundle[ID]` in your model and wire dependent actions with `stateful.BundleRule` (or `BundleSpec`) — `RunParallel` automatically re-binds fresh handles across every retry attempt. See [`examples/stateful/recipes_test.go`](examples/stateful/recipes_test.go) for runnable concurrency yield-gap, fault-injection, and crash-recovery recipes.
 
 ### 6. Static Code Generation (`homun gen`)
 
@@ -218,7 +227,8 @@ homun.Check(t, func(t *homun.T) {
 | Flag | Description |
 | --- | --- |
 | `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens(...)` for structs (including generic structs like `Page[T]`) |
-| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, actions, and `New<Iface>Suite` builder (including generic interfaces like `Repo[K, V]` with `WithClone<T>`/`NoClone<T>` safety guards) |
+| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, and `New<Iface>Suite` builder (including generic interfaces like `Repo[K, V]` with `WithClone<T>`/`NoClone<T>` safety guards) |
+| `-bundle=Pool:Method.param,...` | Bind stateful method parameters to a compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` method on `<Iface>Model` (repeatable or `;`-separated for multiple pools) |
 | `-skip-methods=M1,I.M2` | Skip specific stateful interface methods (unqualified only when one `-stateful` target is given) |
 | `-custom-args=M1,I.M2` | Allow arbitrary parameter types (e.g. `io.Reader`, `func(...)`) by requiring a custom arg generator and providing an optional `Prepare<M>` per-retry hook |
 | `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
@@ -280,15 +290,15 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_CHECKS=<n>` | Override number of checks per `homun.Check` (default `100`) |
 | `HOMUN_SEED=<uint64>` | Pin the PRNG seed for deterministic exploration |
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
-| `HOMUN_SAVE_CORPUS=1` | Save failing tapes into `testdata/homun/` (ignored when `CI=true`) |
+| `HOMUN_SAVE_CORPUS=1` | Save shrunk failing tapes into `testdata/homun/` in `Check` and non-fuzzing `Fuzz` (strict `ModeReplay`-verified; ignored when `CI=true`) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune (or preview) confirmed schema-stale corpus entries during `go test` (ignored when `CI=true`; use `homun.WithPropID` in multi-`Check` tests) |
 | `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any entry in an executed property's `testdata/homun/` directory is unverifiable, corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
 | `HOMUN_NO_TARGET=1` | Disable targeted hill-climbing (`t.Target`/`t.TargetNamed`) while keeping score validation and passive `Result.TargetBest` recording |
-| `HOMUN_STATS=1` | Log sorted `Label` / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
+| `HOMUN_STATS=1` | Log sorted `Label` (including automatic stateful `action:<name>` labels) / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
-| `HOMUN_MAX_DRAWS=<n>` | Override maximum choice draws per property iteration (default `10000`) |
+| `HOMUN_MAX_DRAWS=<n>` | Override maximum choice draws per property iteration (default `100000`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 
 ---
@@ -298,8 +308,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 All examples live under `examples/` and are verified continuously with `go test -race ./examples/...`:
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — Core PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` dependent generation, shrinking demo, and `homun.Fuzz`.
-- [`examples/stateful/`](examples/stateful/) — Sequential `stateful.Run`, concurrent `stateful.RunParallel`, `UseSyncTest` virtual-time TTL testing, and catching a lost-update concurrency race.
-- [`examples/codegen/`](examples/codegen/) — Production zero-leak structs & `Cache` interface with generated `order_homun_test.go` and `cache_homun_test.go`.
+- [`examples/stateful/`](examples/stateful/) — Sequential `stateful.Run`, concurrent `stateful.RunParallel`, `UseSyncTest` virtual-time TTL testing, lost-update race detection, and [`recipes_test.go`](examples/stateful/recipes_test.go) (cooperative yield gaps, per-action fault injection, and `FinalSnapshot` crash recovery).
+- [`examples/codegen/`](examples/codegen/) — Production zero-leak structs & stateful interfaces (`Cache`, `Repository[K, V]`, `BlobStore`, and `SessionStore` using `ArgsGens` & `-bundle`).
 
 ---
 
@@ -307,13 +317,14 @@ All examples live under `examples/` and are verified continuously with `go test 
 
 ```text
 .
-├── homun.go, gen.go, t.go, corpus.go   # Core PBT runner, Gen[T], *homun.T, corpus/cache
+├── homun.go, gen.go, t.go, corpus.go, diff.go # Core PBT/Diff runner, Gen[T], *homun.T, corpus/cache
 ├── gen/                                # Zero-reflection standard generators
-├── stateful/                           # Sequential & parallel linearizability runner
+├── stateful/                           # Sequential & parallel linearizability runner, Call/Step Rules, Bundle[T]
 ├── internal/
 │   ├── tape/                           # Choice-Tape codec, two-stage shortlex shrinker & Targeted PBT mutator
 │   ├── linearize/                      # Backtracking linearizability checker + ASCII/HTML timelines
 │   ├── regexgen/                       # Sound regexp/syntax-driven string generator
+│   ├── valfmt/                         # Safe depth-bounded value formatting
 │   └── difftest/                       # Isolated nested module: differential tests vs porcupine
 ├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, version)
 ├── bench/shrinking/                    # Isolated nested module: shrinking quality benchmarks vs rapid
