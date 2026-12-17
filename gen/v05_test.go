@@ -38,7 +38,7 @@ func TestPermutationInvariantsAndShrinking(t *testing.T) {
 		}, ""), " ", ""), "")] = true
 		// Mutating returned slice must not corrupt next draw.
 		p[0] = -1
-	}, homun.WithChecks(60), homun.WithSeed(1), homun.WithNoCache())
+	}, homun.WithChecks(60), homun.WithSeed(1), homun.WithNoCache(), homun.WithWorkers(1))
 	if len(seenOrders) < 10 {
 		t.Fatalf("expected diverse permutations, got only %d distinct orders", len(seenOrders))
 	}

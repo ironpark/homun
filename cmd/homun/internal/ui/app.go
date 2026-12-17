@@ -461,6 +461,15 @@ func buildLinearizeTab(m *model) ggui.Widget {
 		reproCmd = fmt.Sprintf("HOMUN_REPLAY=%s go test ./...", shellToken(lin.ReplayToken))
 	}
 
+	linSummary := lin.Reason
+	if lin.Failure != "" && lin.Failure != lin.Reason {
+		if linSummary != "" {
+			linSummary = lin.Failure + " — " + linSummary
+		} else {
+			linSummary = lin.Failure
+		}
+	}
+
 	inspectorBody := widget.Column(
 		widget.Row(
 			ui.Heading("Operation Inspector"),
@@ -473,7 +482,7 @@ func buildLinearizeTab(m *model) ggui.Widget {
 		ui.Caption("Call & Observation"),
 		ui.CodeBlockOf(opLabelCode).Small().Wrap(true).Height(62),
 		ui.Divider(),
-		ui.Heading(frontier), widget.Wrap(jumps...).Gap(8).RunGap(8), ui.Caption(lin.Reason),
+		ui.Heading(frontier), widget.Wrap(jumps...).Gap(8).RunGap(8), ui.Caption(linSummary),
 		ggui.If(ggui.Map(opBlockedErr, func(s string) bool { return s != "" }), func() ggui.Widget { return ui.CodeBlockOf(opBlockedErr).Destructive().Small().Wrap(true).Height(114) }),
 		ui.Divider(),
 		ui.CodeBlock(reproCmd).Header("Reproduce").Language("sh").Small().Wrap(true).Height(108),

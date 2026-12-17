@@ -53,7 +53,7 @@ func TestRegexGenMatchSoundnessAndEdgeClasses(t *testing.T) {
 		if len(s) > maxLen {
 			maxLen = len(s)
 		}
-	}, homun.WithChecks(100), homun.WithSeed(7), homun.WithNoCache())
+	}, homun.WithChecks(100), homun.WithSeed(7), homun.WithNoCache(), homun.WithWorkers(1))
 	if maxLen < 25 {
 		t.Fatalf("[a-z]{0,50} max length was only %d (want >= 25 after removing Simplify)", maxLen)
 	}

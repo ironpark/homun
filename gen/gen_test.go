@@ -120,7 +120,7 @@ func TestInt64DomainEdgesHit(t *testing.T) {
 		if _, ok := want[v]; ok {
 			want[v] = true
 		}
-	}, homun.WithChecks(1000), homun.WithSeed(42))
+	}, homun.WithChecks(1000), homun.WithSeed(42), homun.WithWorkers(1))
 
 	for k, hit := range want {
 		if !hit {
@@ -138,7 +138,7 @@ func TestSliceLengthDistribution(t *testing.T) {
 		if len(xs) > maxSeen {
 			maxSeen = len(xs)
 		}
-	}, homun.WithChecks(100), homun.WithSeed(77))
+	}, homun.WithChecks(100), homun.WithSeed(77), homun.WithWorkers(1))
 
 	if maxSeen < 30 {
 		t.Fatalf("SliceOf(Bool(), 0, 100) max length in 100 checks was only %d (want >= 30)", maxSeen)
@@ -248,7 +248,7 @@ func TestPhase4ExtendedGenerators(t *testing.T) {
 		if d < -time.Minute || d > 5*time.Minute {
 			t.Fatalf("Duration out of range: %s", d)
 		}
-	}, homun.WithChecks(100), homun.WithSeed(13), homun.WithNoCache())
+	}, homun.WithChecks(100), homun.WithSeed(13), homun.WithNoCache(), homun.WithWorkers(1))
 	// Regression for Fable S5: uniform seconds must spread across the decade (not clumped at tMin).
 	if after2025 < 25 {
 		t.Fatalf("gen.Time clumped too tightly near tMin: only %d/100 samples >= 2025", after2025)

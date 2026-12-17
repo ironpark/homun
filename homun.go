@@ -952,20 +952,26 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			}()
 		}
 
-		completed := make(map[int]runOutcome, maxWindow)
+		type completedEntry struct {
+			out      runOutcome
+			goexited bool
+		}
+		completed := make(map[int]completedEntry, maxWindow)
 		nextDispatch := 0
 		nextCommit := 0
 		inFlight := 0
 		activeWorkers := numWorkers
 		stopDispatch := false
+		doneCommit := false
 		jobsClosed := false
 
 		var (
-			failOut       *runOutcome
-			otherOut      *runOutcome
-			gaveUp        bool
-			goexited      bool
-			handoffTarget bool
+			failOut           *runOutcome
+			otherOut          *runOutcome
+			gaveUp            bool
+			goexitedCommitted bool
+			anyGoexit         bool
+			handoffTarget     bool
 		)
 
 		dispatchMore := func() {
@@ -985,25 +991,32 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			}
 			if wr.goexited {
 				activeWorkers--
-				goexited = true
+				anyGoexit = true
 				stopDispatch = true
 				stopped.Store(true)
 				if !jobsClosed {
 					close(jobsCh)
 					jobsClosed = true
 				}
-				continue
 			}
-			if !stopDispatch {
-				completed[wr.idx] = wr.out
+			if !doneCommit {
+				completed[wr.idx] = completedEntry{out: wr.out, goexited: wr.goexited}
 				for {
-					out, ok := completed[nextCommit]
+					entry, ok := completed[nextCommit]
 					if !ok {
 						break
 					}
 					delete(completed, nextCommit)
 					nextCommit++
 
+					if entry.goexited {
+						goexitedCommitted = true
+						doneCommit = true
+						stopDispatch = true
+						stopped.Store(true)
+						break
+					}
+					out := entry.out
 					switch out.outcome {
 					case tape.OutcomePass:
 						passed++
@@ -1047,10 +1060,12 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 								te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
 								te.observeRandom(out)
 								handoffTarget = true
+								doneCommit = true
 								stopDispatch = true
 							}
 						}
 						if passed >= cfg.checks {
+							doneCommit = true
 							stopDispatch = true
 						}
 					case tape.OutcomeDiscard:
@@ -1058,18 +1073,21 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 						consecDiscards++
 						if discards > cfg.maxDiscards {
 							gaveUp = true
+							doneCommit = true
 							stopDispatch = true
 						}
 					case tape.OutcomeFail:
 						o := out
 						failOut = &o
+						doneCommit = true
 						stopDispatch = true
 					default:
 						o := out
 						otherOut = &o
+						doneCommit = true
 						stopDispatch = true
 					}
-					if stopDispatch {
+					if doneCommit {
 						stopped.Store(true)
 						break
 					}
@@ -1092,21 +1110,6 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		}
 		wg.Wait()
 
-		if goexited {
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				goexited:    true,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
-		}
 		if failOut != nil {
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, *failOut, prop)
 			_, cHits, cDenom, _ := effectiveCoverStats()
@@ -1117,6 +1120,21 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				discards:    discards,
 				origOut:     *failOut,
 				shrinkRes:   sRes,
+				labelCounts: labelHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
+			}
+		}
+		if goexitedCommitted || (anyGoexit && (!doneCommit || (outer != nil && outer.Failed()))) {
+			_, cHits, cDenom, _ := effectiveCoverStats()
+			return checkExecution{
+				passed:      false,
+				goexited:    true,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
 				labelCounts: labelHits,
 				coverCounts: cHits,
 				coverChecks: cDenom,

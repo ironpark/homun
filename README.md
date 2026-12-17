@@ -278,7 +278,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
-homun ui [-dir=testdata/homun] [trace.json]                   # Launch GPU interactive DST / Linearize / Corpus inspector
+homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus inspector
 ```
 
 ---
@@ -310,7 +310,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | Variable | Effect |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` | Override number of checks per `homun.Check` (default `100`) |
-| `HOMUN_WORKERS=<n>` | Deterministic multi-core `ModeCheck` worker count (`homun.WithWorkers(n)`, identical results across all parallel `n >= 2` with bounded `<= 2*n` window; explicit `WithWorkers(1)` pins sequential execution) |
+| `HOMUN_WORKERS=<n>` | Deterministic multi-core `ModeCheck` worker count (`homun.WithWorkers(n)`, identical across parallel `n >= 2` with bounded `<= 2*n` window; properties must be concurrency-safe, or pin `WithWorkers(1)`) |
 | `HOMUN_SEED=<uint64>` | Pin the PRNG seed for deterministic exploration |
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save shrunk failing tapes into `testdata/homun/` in `Check` and non-fuzzing `Fuzz` (strict `ModeReplay`-verified; ignored when `CI=true`) |

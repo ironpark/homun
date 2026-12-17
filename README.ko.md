@@ -278,7 +278,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
-homun ui [-dir=testdata/homun] [trace.json]                   # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 인스펙터 실행
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 인스펙터 실행
 ```
 
 ---
@@ -310,7 +310,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | 환경변수 | 동작 |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` | `homun.Check` 반복 횟수 재정의 (기본값 `100`) |
-| `HOMUN_WORKERS=<n>` | 결정론적 멀티코어 `ModeCheck` 워커 수 (`homun.WithWorkers(n)`, 병렬 `n >= 2` 간 동일 결과·`<= 2*n` 상한 윈도우; 명시적 `WithWorkers(1)`은 순차 실행 고정) |
+| `HOMUN_WORKERS=<n>` | 결정론적 멀티코어 `ModeCheck` 워커 수 (`homun.WithWorkers(n)`, 병렬 `n >= 2` 간 동일 결과·`<= 2*n` 상한 윈도우; 동시 실행 안전한 속성에 사용, 비안전 속성은 `WithWorkers(1)` 고정) |
 | `HOMUN_SEED=<uint64>` | 결정론적 탐색을 위한 PRNG 시드 고정 |
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | `Check` 및 비퍼징 `Fuzz`의 축소된 실패 테이프를 `testdata/homun/`에 저장 (엄격 `ModeReplay` 사전 검증, `CI=true`에서는 무시) |

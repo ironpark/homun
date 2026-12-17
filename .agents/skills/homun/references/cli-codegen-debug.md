@@ -71,13 +71,13 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay entries
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
-homun ui [-dir=testdata/homun] [trace.json]                   # Launch GPU interactive DST / Linearize / Corpus inspector
+homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus inspector
 ```
 
 | Env Var / Option | Effect |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` / `WithChecks(n)` | Passing checks per property (default `100`) |
-| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` workers (identical across parallel `n >= 2`, bounded `<= 2*n` window; `WithWorkers(1)` pins sequential execution) |
+| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` workers (identical across parallel `n >= 2`, bounded `<= 2*n` window; properties must be concurrency-safe, or pin `WithWorkers(1)`) |
 | `HOMUN_SEED=<u64>` / `WithSeed(s)` | Pin PRNG seed |
 | `HOMUN_REPLAY=<token>` | Strictly replay one `v1:` token |
 | `HOMUN_SAVE_CORPUS=1` / `WithSaveCorpus(true)` | Save shrunk tapes under `testdata/homun/` (ignored in `CI=true`) |

@@ -187,6 +187,26 @@ func TestWithWorkersGoexitDoesNotHang(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("WithWorkers deadlocked when worker called runtime.Goexit()")
 	}
+
+	// Lower-index Fail must win over a higher-index speculative Goexit.
+	// At attemptSize=0.0 (idx=0), gen.IntRange(0, 1000) is biased small (<= 50),
+	// whereas later attempts draw larger values (> 50) and trigger Goexit immediately.
+	// Using x <= 50 also ensures shrinking toward 0 stays on the Fail path.
+	res := homun.Run("fail_before_goexit", func(t *homun.T) {
+		x := t.Draw("x", gen.IntRange(0, 1000))
+		if x <= 50 {
+			// Delay slightly so a later worker can hit Goexit first.
+			time.Sleep(15 * time.Millisecond)
+			t.Fatalf("primary fail x=%d", x)
+		}
+		runtime.Goexit()
+	}, homun.WithChecks(8), homun.WithSeed(1), homun.WithWorkers(4))
+	if res.Passed {
+		t.Fatalf("expected failure, got Passed=true")
+	}
+	if res.FailureSig == "goexit" || !strings.Contains(res.FailureReport, "primary fail") {
+		t.Fatalf("expected lower-index Fail to beat higher-index Goexit, got sig=%q report=%s", res.FailureSig, res.FailureReport)
+	}
 }
 
 func TestWithWorkersExplicitOneOverridesEnv(t *testing.T) {
