@@ -17,6 +17,7 @@ package sim
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -1479,6 +1480,43 @@ func sanitizeTraceToken(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// TraceSnapshot is a serializable snapshot of a sealed Network trace (homun.trace.v1)
+// consumable by external visualizers such as `homun ui`.
+type TraceSnapshot struct {
+	SchemaVersion int          `json:"schema_version"`
+	Kind          string       `json:"kind"`
+	Title         string       `json:"title,omitempty"`
+	Failure       string       `json:"failure,omitempty"`
+	ReplayToken   string       `json:"replay_token,omitempty"`
+	Nodes         []NodeID     `json:"nodes"`
+	Stats         Stats        `json:"stats"`
+	Events        []TraceEvent `json:"events"`
+	OmittedEvents int          `json:"omitted_events,omitempty"`
+}
+
+// TraceSnapshot returns a defensive, serializable snapshot of the sealed trace and stats.
+// Call Settle() first to flush newly emitted messages.
+func (n *Network[M]) TraceSnapshot() TraceSnapshot {
+	n.mu.Lock()
+	events := n.snapshotTraceLocked()
+	dropped := n.droppedTrace
+	stats := n.stats
+	n.mu.Unlock()
+	return TraceSnapshot{
+		SchemaVersion: 1,
+		Kind:          "dst",
+		Nodes:         slices.Clone(n.nodes),
+		Stats:         stats,
+		Events:        events,
+		OmittedEvents: dropped,
+	}
+}
+
+// MarshalTraceJSON encodes TraceSnapshot as indented UTF-8 JSON (homun.trace.v1).
+func (n *Network[M]) MarshalTraceJSON() ([]byte, error) {
+	return json.MarshalIndent(n.TraceSnapshot(), "", "  ")
 }
 
 // FormatTrace renders a concise, deterministic, address-free chronological trace suitable

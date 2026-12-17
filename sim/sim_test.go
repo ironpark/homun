@@ -461,6 +461,13 @@ func TestTraceRingCapAndValidationPanics(t *testing.T) {
 		if len(trCut) != 3 || trCut[1].Detail != `"9"` || trCut[2].Detail != `"10"` {
 			t.Fatalf("expected same-timestamp DROP_CUT insertion order \"9\" then \"10\", got %+v", trCut)
 		}
+		rawJSON, err := cutOrd.MarshalTraceJSON()
+		if err != nil {
+			t.Fatalf("MarshalTraceJSON failed: %v", err)
+		}
+		if !strings.Contains(string(rawJSON), `"kind": "dst"`) || !strings.Contains(string(rawJSON), `"DROP_CUT"`) {
+			t.Fatalf("unexpected MarshalTraceJSON output:\n%s", rawJSON)
+		}
 
 		// DeliverDue(0) must panic.
 		mustPanic(t, "DeliverDue(0)", func() { _, _ = net.DeliverDue(0) })

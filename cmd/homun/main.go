@@ -43,6 +43,8 @@ func run(args []string) error {
 		return runCorpus(args[1:], os.Stdout)
 	case "replay":
 		return runReplay(args[1:], os.Stdout)
+	case "ui":
+		return runUI(args[1:])
 	case "version", "-v", "--version":
 		fmt.Printf("homun %s\n", resolvedVersion())
 		return nil
@@ -50,7 +52,7 @@ func run(args []string) error {
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", or \"version\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", or \"version\")", args[0])
 	}
 }
 
@@ -134,6 +136,7 @@ Usage:
   homun gen [flags]
   homun corpus <list|prune> [flags]
   homun replay [flags] <token-or-file>
+  homun ui [flags] [trace.json]
   homun version
 
 gen Flags:
@@ -158,5 +161,10 @@ replay Flags:
   -snippet=<TestName>        Print a copy-pasteable Go regression test function calling homun.Replay
   -run=<pattern>             Execute go test -count=1 -v -run=<pattern> with HOMUN_REPLAY set
   -pkg=<pattern>             Package pattern for -run (default: "./...")
-  -limit=<n>                 Max choice values to preview (default: 16)`)
+  -limit=<n>                 Max choice values to preview (default: 16)
+
+ui Flags:
+  -demo                      Launch with built-in DST, linearizability, and corpus demo data
+  -corpus=<dir>              Corpus directory to scan for *.replay files (default: "testdata/homun")
+  -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit`)
 }
