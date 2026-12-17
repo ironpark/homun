@@ -170,7 +170,7 @@ func (b Bundle[T]) GenOr(pickProb float64, fallback homun.Gen[T]) homun.Gen[T]
 - **Deadlock watchdog (`AttemptTimeout`)**: Cancels step barriers and sets a mutex-guarded `cancelled` flag before each worker registers `inFlight` so zero new `Invoke` calls start after timeout. When `AbortSUT` is provided, `AbortSUT` and worker join share a unified grace window; if workers or `AbortSUT` fail to exit in time, `CloseSUT` is skipped to avoid blocking on a leaked lock or racing with a live worker.
 - **Quiescent `FinalSnapshot`**: Captures SUT state once all workers finish (inside the bubble when `UseSyncTest` is enabled) and validates it against every candidate linearization's final model state inside `linearize.Check` without touching the live SUT during DFS backtracking.
 - **Virtual-time testing (`UseSyncTest: true`)**: Executes each attempt inside Go 1.27 `testing/synctest.Test` (deterministic virtual clock for TTLs/timers; `linearize.Check` runs outside the bubble so wall-clock `LinearizeTimeout` works normally).
-- **HTML timeline export (`HOMUN_HTML_TIMELINE=1|<dir>`)**: Writes a self-contained, XSS-escaped swimlane HTML timeline once for the final shrunk parallel failure.
+- **HTML & JSON trace export (`HOMUN_HTML_TIMELINE=1|<dir>`, `HOMUN_TRACE_JSON=1|<dir>|<file.json>`)**: Writes a self-contained, XSS-escaped swimlane HTML timeline and/or a `homun.trace.v1` JSON trace (open directly in `homun ui <trace.json>`) once for the final shrunk parallel failure.
 
 ---
 

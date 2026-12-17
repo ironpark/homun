@@ -29,6 +29,7 @@ type paramIR struct {
 	isError       bool
 	cloneable     bool
 	bundlePool    *bundlePoolIR
+	bundleMixed   bool
 }
 
 type methodIR struct {
@@ -46,6 +47,24 @@ func (m methodIR) hasBundles() bool {
 	return len(m.boundPools) > 0
 }
 
+func (m methodIR) hasStrictBundles() bool {
+	for _, p := range m.params {
+		if p.bundlePool != nil && !p.bundleMixed {
+			return true
+		}
+	}
+	return false
+}
+
+func (m methodIR) hasMixedBundles() bool {
+	for _, p := range m.params {
+		if p.bundlePool != nil && p.bundleMixed {
+			return true
+		}
+	}
+	return false
+}
+
 func (m methodIR) hasUnboundParams() bool {
 	for _, p := range m.params {
 		if p.bundlePool == nil {
@@ -53,6 +72,10 @@ func (m methodIR) hasUnboundParams() bool {
 		}
 	}
 	return false
+}
+
+func (m methodIR) hasFallbackArgsGens() bool {
+	return m.hasUnboundParams() || m.hasMixedBundles()
 }
 
 func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
@@ -318,8 +341,9 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		modelMethodNames[methodName] = true
 
 		type boundRef struct {
-			mi int
-			pi int
+			mi    int
+			pi    int
+			mixed bool
 		}
 		refs := make([]boundRef, 0, len(poolSpec.selectors))
 		var firstType types.Type
@@ -369,7 +393,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				return fmt.Errorf("homun gen: -bundle pool %q: mismatched parameter types: %s.%s.%s has type %s, %s.%s.%s has type %s",
 					poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, g.typeString(firstType), ifaceName, sel.method, sel.param, g.typeString(pType))
 			}
-			refs = append(refs, boundRef{mi: mi, pi: pi})
+			refs = append(refs, boundRef{mi: mi, pi: pi, mixed: sel.mixed})
 		}
 
 		hasTP, err := g.validateBundleHandleType(firstType, map[string]bool{}, 0)
@@ -391,6 +415,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		bundlePools = append(bundlePools, poolIR)
 		for _, ref := range refs {
 			methods[ref.mi].params[ref.pi].bundlePool = poolIR
+			methods[ref.mi].params[ref.pi].bundleMixed = ref.mixed
 		}
 	}
 
@@ -471,6 +496,14 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	var fmtAlias string
 	if needsFmt {
 		fmtAlias = g.imports.add("fmt", "fmt")
+	}
+
+	var mathAlias string
+	for _, m := range methods {
+		if m.hasMixedBundles() {
+			mathAlias = g.imports.add("math", "math")
+			break
+		}
 	}
 
 	var mutableHelperName string
@@ -584,7 +617,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			fmt.Fprintf(b, "\t%s func(%s) %s\n", tpCloneFields[tp.name], tp.name, tp.name)
 		}
 		fmt.Fprintf(b, "\targs %s\n", argsExpr)
-		if m.hasBundles() {
+		if m.hasStrictBundles() {
 			fmt.Fprintf(b, "\temptyBundle bool\n")
 		}
 		fmt.Fprintf(b, "}\n\n")
@@ -602,7 +635,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				placeholders = append(placeholders, "%#v")
 				vals = append(vals, actRecv+".args."+p.fieldName)
 			}
-			if m.hasBundles() {
+			if m.hasStrictBundles() {
 				fmt.Fprintf(b, "func (%s %s%s) String() string {\n", actRecv, actType, allArgs)
 				fmt.Fprintf(b, "\tif %s.emptyBundle {\n\t\treturn \"<empty bundle>\"\n\t}\n", actRecv)
 				if len(vals) == 0 {
@@ -621,10 +654,10 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 
 		fmt.Fprintf(b, "func (%s %s%s) Pre(%s %s) bool {\n", actRecv, actType, allArgs, mVar, modelTP)
-		if m.hasBundles() {
+		if m.hasStrictBundles() {
 			fmt.Fprintf(b, "\tif %s.emptyBundle {\n\t\treturn false\n\t}\n", actRecv)
 			for _, p := range m.params {
-				if p.bundlePool != nil {
+				if p.bundlePool != nil && !p.bundleMixed {
 					fmt.Fprintf(b, "\tif !%s.spec.%s(%s).Contains(%s.args.%s) {\n\t\treturn false\n\t}\n",
 						actRecv, p.bundlePool.methodName, mVar, actRecv, p.fieldName)
 				}
@@ -691,7 +724,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	// 4. Emit <Iface>SuiteBuilder[..., M any] with compile-time typo-safe hooks.
 	hasBundledUnbound := false
 	for _, m := range methods {
-		if m.hasBundles() && m.hasUnboundParams() {
+		if m.hasBundles() && m.hasFallbackArgsGens() {
 			hasBundledUnbound = true
 			break
 		}
@@ -710,6 +743,8 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			usedBuilderFields["pre"+m.name] = true
 			usedBuilderFields["prepare"+m.name] = true
 			usedBuilderFields["customGenSet"+m.name] = true
+			usedBuilderFields["unbound"+m.name] = true
+			usedBuilderFields["mixedProb"+m.name] = true
 			usedBuilderFields["weight"+m.name] = true
 		}
 		for _, tp := range tps {
@@ -737,9 +772,12 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		fmt.Fprintf(b, "\tgen%s    func(%s) %s.Gen[%s]\n", m.name, modelTP, g.homunAlias, argsExpr)
 		if m.hasBundles() {
 			fmt.Fprintf(b, "\tcustomGenSet%s bool\n", m.name)
-			if m.hasUnboundParams() {
+			if m.hasFallbackArgsGens() {
 				argsGensExpr := ifaceName + m.name + "ArgsGens" + tpArgs
 				fmt.Fprintf(b, "\tunbound%s func(%s, *%s)\n", m.name, modelTP, argsGensExpr)
+			}
+			if m.hasMixedBundles() {
+				fmt.Fprintf(b, "\tmixedProb%s float64\n", m.name)
 			}
 		}
 		fmt.Fprintf(b, "\tpre%s    func(%s, %s) bool\n", m.name, modelTP, argsExpr)
@@ -783,6 +821,9 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	for _, m := range methods {
 		argsExpr := ifaceName + m.name + "Args" + tpArgs
 		fmt.Fprintf(b, "\t\tweight%s: 1,\n", m.name)
+		if m.hasMixedBundles() {
+			fmt.Fprintf(b, "\t\tmixedProb%s: 0.75,\n", m.name)
+		}
 		if m.customArgs {
 			fmt.Fprintf(b, "\t\tgen%s: %s,\n", m.name, customParamVar[m.name])
 		} else if len(m.params) == 0 {
@@ -834,9 +875,13 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 	}
 	unboundMethodName := make(map[string]string)
+	mixedProbMethodName := make(map[string]string)
 	for _, m := range methods {
-		if m.hasBundles() && m.hasUnboundParams() {
+		if m.hasBundles() && m.hasFallbackArgsGens() {
 			unboundMethodName[m.name] = uniqueIdent("With"+m.name+"UnboundArgs", usedBuilderMethods)
+		}
+		if m.hasMixedBundles() {
+			mixedProbMethodName[m.name] = uniqueIdent("With"+m.name+"MixedProb", usedBuilderMethods)
 		}
 	}
 
@@ -845,12 +890,22 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		if m.hasBundles() {
 			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; %s.customGenSet%s = true; return %s }\n",
 				bRecv, builderType, allArgs, m.name, modelTP, g.homunAlias, argsExpr, builderType, allArgs, bRecv, m.name, bRecv, m.name, bRecv)
-			if m.hasUnboundParams() {
+			if m.hasFallbackArgsGens() {
 				argsGensExpr := ifaceName + m.name + "ArgsGens" + tpArgs
 				uName := unboundMethodName[m.name]
-				fmt.Fprintf(b, "// %s customizes the unbound argument generators for %s while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).\n", uName, m.name)
+				if m.hasMixedBundles() {
+					fmt.Fprintf(b, "// %s customizes unbound parameter generators and fallback synthetic generators for mixed (`?`) -bundle parameters on %s (edits to strict bound fields on gens are ignored).\n", uName, m.name)
+				} else {
+					fmt.Fprintf(b, "// %s customizes the unbound argument generators for %s while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).\n", uName, m.name)
+				}
 				fmt.Fprintf(b, "func (%s *%s%s) %s(fn func(%s, *%s)) *%s%s { %s.unbound%s = fn; return %s }\n",
 					bRecv, builderType, allArgs, uName, modelTP, argsGensExpr, builderType, allArgs, bRecv, m.name, bRecv)
+			}
+			if m.hasMixedBundles() {
+				pName := mixedProbMethodName[m.name]
+				fmt.Fprintf(b, "// %s sets the probability (in [0, 1], default 0.75) of drawing a live handle from the bundle vs. a synthetic fallback value for mixed (`?`) -bundle parameters on %s.\n", pName, m.name)
+				fmt.Fprintf(b, "func (%s *%s%s) %s(p float64) *%s%s { %s.mixedProb%s = p; return %s }\n",
+					bRecv, builderType, allArgs, pName, builderType, allArgs, bRecv, m.name, bRecv)
 			}
 		} else {
 			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; return %s }\n",
@@ -878,13 +933,17 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 		for _, m := range methods {
 			if m.hasBundles() {
-				if m.hasUnboundParams() {
+				if m.hasFallbackArgsGens() {
 					fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead, or use %s to customize unbound params\")\n\t}\n",
 						bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name, unboundMethodName[m.name])
 				} else {
 					fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead\")\n\t}\n",
 						bRecv, m.name, fmtAlias, builderType, m.name, ifaceName, m.name, ifaceName, m.name, m.name)
 				}
+			}
+			if m.hasMixedBundles() {
+				fmt.Fprintf(b, "\tif %s.IsNaN(%s.mixedProb%s) || %s.mixedProb%s < 0 || %s.mixedProb%s > 1 {\n\t\treturn %s.Errorf(\"homun: %s: %s (%%g) must be in [0, 1]\", %s.mixedProb%s)\n\t}\n",
+					mathAlias, bRecv, m.name, bRecv, m.name, bRecv, m.name, fmtAlias, builderType, mixedProbMethodName[m.name], bRecv, m.name)
 			}
 		}
 		for _, pool := range bundlePools {
@@ -938,20 +997,30 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			for tp := range tpSet {
 				usedLocals[tp] = true
 			}
+			strictPoolSet := make(map[*bundlePoolIR]bool)
+			for _, p := range m.params {
+				if p.bundlePool != nil && !p.bundleMixed {
+					strictPoolSet[p.bundlePool] = true
+				}
+			}
 			poolVars := make(map[string]string, len(m.boundPools))
 			var emptyChecks []string
 			for _, pool := range m.boundPools {
 				pv := uniqueIdent("pool"+pool.exportedName, usedLocals)
 				poolVars[pool.exportedName] = pv
 				fmt.Fprintf(b, "\t\t\t\t%s := %s.spec.%s(%s)\n", pv, bRecv, pool.methodName, mVar)
-				emptyChecks = append(emptyChecks, pv+".Empty()")
+				if strictPoolSet[pool] {
+					emptyChecks = append(emptyChecks, pv+".Empty()")
+				}
 			}
-			fmt.Fprintf(b, "\t\t\t\tif %s {\n", strings.Join(emptyChecks, " || "))
-			fmt.Fprintf(b, "\t\t\t\t\treturn %s.Custom(func(%s *%s.Source) %s%s {\n", g.homunAlias, sVar, g.homunAlias, actType, allArgs)
-			fmt.Fprintf(b, "\t\t\t\t\t\t_ = %s.DrawUint64(0)\n", sVar)
-			fmt.Fprintf(b, "\t\t\t\t\t\treturn %s%s{emptyBundle: true}\n", actType, allArgs)
-			fmt.Fprintf(b, "\t\t\t\t\t})\n\t\t\t\t}\n")
-			if m.hasUnboundParams() {
+			if len(emptyChecks) > 0 {
+				fmt.Fprintf(b, "\t\t\t\tif %s {\n", strings.Join(emptyChecks, " || "))
+				fmt.Fprintf(b, "\t\t\t\t\treturn %s.Custom(func(%s *%s.Source) %s%s {\n", g.homunAlias, sVar, g.homunAlias, actType, allArgs)
+				fmt.Fprintf(b, "\t\t\t\t\t\t_ = %s.DrawUint64(0)\n", sVar)
+				fmt.Fprintf(b, "\t\t\t\t\t\treturn %s%s{emptyBundle: true}\n", actType, allArgs)
+				fmt.Fprintf(b, "\t\t\t\t\t})\n\t\t\t\t}\n")
+			}
+			if m.hasFallbackArgsGens() {
 				var bTPGenArgs []string
 				for _, tp := range tps {
 					bTPGenArgs = append(bTPGenArgs, bRecv+"."+tpGenFields[tp.name])
@@ -964,7 +1033,11 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 			for _, p := range m.params {
 				if p.bundlePool != nil {
 					pv := poolVars[p.bundlePool.exportedName]
-					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.Gen()),\n", p.fieldName, sVar, pv)
+					if p.bundleMixed {
+						fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.GenOr(%s.mixedProb%s, %s.%s)),\n", p.fieldName, sVar, pv, bRecv, m.name, gensVar, p.gensFieldName)
+					} else {
+						fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.Gen()),\n", p.fieldName, sVar, pv)
+					}
 				} else {
 					fmt.Fprintf(b, "\t\t\t\t\t\t%s: %s.Draw(%s.%s),\n", p.fieldName, sVar, gensVar, p.gensFieldName)
 				}

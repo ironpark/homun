@@ -860,6 +860,7 @@ func buildDSTClusterConfig(bugAckTimeLease bool) stateful.Config[*dstCluster, st
 			return c.checkSafety()
 		},
 		AfterStep: func(t *homun.T, c *dstCluster, _ struct{}) {
+			c.net.AttachTrace(t, "Mini-Raft Leader-Lease KV")
 			st := c.net.Stats()
 			c.histMu.Lock()
 			clientCommits := c.clientCommits
@@ -1282,12 +1283,25 @@ func TestE2EDSTLeaderLeaseKVCatchesAckTimeBug(t *testing.T) {
 	}
 
 	// 1. Run randomized DST against the buggy cluster in a sanitized subprocess and capture the shrunk report.
+	//    Also verify HOMUN_TRACE_JSON + HOMUN_HTML_TIMELINE export valid artifacts once on final shrunk failure.
+	traceDir := t.TempDir()
+	traceJSONPath := traceDir + "/dst_buggy.json"
 	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestE2EDSTLeaderLeaseKVCatchesAckTimeBug$")
-	cmd.Env = sanitizedDSTSubprocessEnv("HOMUN_E2E_DST_BUGGY_SUBPROC=1", "CI=true")
+	cmd.Env = sanitizedDSTSubprocessEnv(
+		"HOMUN_E2E_DST_BUGGY_SUBPROC=1",
+		"HOMUN_TRACE_JSON="+traceJSONPath,
+		"HOMUN_HTML_TIMELINE="+traceDir,
+		"CI=true",
+	)
 	outBytes, err := cmd.CombinedOutput()
 	out := string(outBytes)
 	if err == nil {
 		t.Fatalf("expected randomized DST to catch buggy ack-time lease cluster, but subprocess passed:\n%s", out)
+	}
+	if rawJSON, jErr := os.ReadFile(traceJSONPath); jErr != nil {
+		t.Fatalf("expected HOMUN_TRACE_JSON file %s to be written: %v\noutput:\n%s", traceJSONPath, jErr, out)
+	} else if !strings.Contains(string(rawJSON), `"kind": "dst"`) || !strings.Contains(string(rawJSON), `"replay_token": "v1:`) || !strings.Contains(string(rawJSON), "split-brain") {
+		t.Fatalf("unexpected HOMUN_TRACE_JSON payload:\n%s", string(rawJSON))
 	}
 	wantKind := ""
 	switch {

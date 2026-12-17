@@ -160,17 +160,19 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	}
 
 	g := &generator{
-		srcPkg:      pkg.Types,
-		sizes:       pkg.TypesSizes,
-		outPkg:      outPkg,
-		samePkg:     samePkg,
-		imports:     newImportSet(reserved),
-		siblings:    make(map[string]bool, len(opts.Types)),
-		declared:    make(map[string]bool),
-		customFns:   make(map[string]bool),
-		skipMethods: make(map[string]map[string]bool),
-		customArgs:  make(map[string]map[string]bool),
-		bundles:     make(map[string][]bundlePoolSpec),
+		srcPkg:       pkg.Types,
+		sizes:        pkg.TypesSizes,
+		outPkg:       outPkg,
+		samePkg:      samePkg,
+		imports:      newImportSet(reserved),
+		siblings:     make(map[string]bool, len(opts.Types)),
+		declared:     make(map[string]bool),
+		customFns:    make(map[string]bool),
+		skipMethods:  make(map[string]map[string]bool),
+		customArgs:   make(map[string]map[string]bool),
+		bundles:      make(map[string][]bundlePoolSpec),
+		mutualSCC:    make(map[string]map[string]bool),
+		mutualHelper: make(map[string]string),
 	}
 	for _, tname := range opts.Types {
 		if g.siblings[tname] {
@@ -196,8 +198,9 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 	// Always import homun for homun.CodegenV1 guard and homun.Gen/Source.
 	g.homunAlias = g.imports.add("github.com/ironpark/homun", "homun")
 
-	// Pre-check sibling struct dependency cycles (e.g., A -> *B -> *A) before emitting code.
-	if err := g.checkSiblingCycles(opts.Types); err != nil {
+	// Analyze sibling struct dependency SCCs to detect guarded mutual recursion (A <-> B)
+	// and reject unsupported generic mutual recursion cycles before emitting code.
+	if err := g.analyzeSiblingSCCs(opts.Types); err != nil {
 		return "", nil, err
 	}
 
@@ -511,6 +514,8 @@ type generator struct {
 	skipMethods                    map[string]map[string]bool
 	customArgs                     map[string]map[string]bool
 	bundles                        map[string][]bundlePoolSpec
+	mutualSCC                      map[string]map[string]bool
+	mutualHelper                   map[string]string
 	typeParamGenVars               map[string]string
 	needsMutableReflectHelper      bool
 	mutableReflectHelperName       string
@@ -522,6 +527,7 @@ type bundleSelectorSpec struct {
 	iface  string
 	method string
 	param  string
+	mixed  bool
 }
 
 type bundlePoolSpec struct {
@@ -620,8 +626,13 @@ func (g *generator) parseBundleFlags(stateful []string, seenStateful map[string]
 		}
 	}
 
+	type bundleParamKey struct {
+		iface  string
+		method string
+		param  string
+	}
 	seenPoolByIface := make(map[string]map[string]string)
-	seenParam := make(map[bundleSelectorSpec]string)
+	seenParam := make(map[bundleParamKey]string)
 
 	for _, entry := range entries {
 		poolRaw, selListRaw, hasColon := strings.Cut(entry, ":")
@@ -665,8 +676,10 @@ func (g *generator) parseBundleFlags(stateful []string, seenStateful map[string]
 			default:
 				return fmt.Errorf("homun gen: invalid -bundle selector %q (expected Method.param or Iface.Method.param)", selStr)
 			}
-			if iface == "" || method == "" || param == "" {
-				return fmt.Errorf("homun gen: invalid -bundle selector %q (expected Method.param or Iface.Method.param)", selStr)
+			param, mixed := strings.CutSuffix(param, "?")
+			param = strings.TrimSpace(param)
+			if iface == "" || method == "" || param == "" || strings.Contains(param, "?") {
+				return fmt.Errorf("homun gen: invalid -bundle selector %q (expected Method.param[?] or Iface.Method.param[?])", selStr)
 			}
 			if param == "_" {
 				return fmt.Errorf("homun gen: -bundle selector %q cannot bind blank parameter \"_\"; use positional names arg0, arg1, ... for unnamed parameters", selStr)
@@ -682,12 +695,12 @@ func (g *generator) parseBundleFlags(stateful []string, seenStateful map[string]
 			if g.customArgs[iface][method] {
 				return fmt.Errorf("homun gen: -bundle cannot be combined with -custom-args on %s.%s", iface, method)
 			}
-			sel := bundleSelectorSpec{iface: iface, method: method, param: param}
-			if prevPool, dup := seenParam[sel]; dup {
+			key := bundleParamKey{iface: iface, method: method, param: param}
+			if prevPool, dup := seenParam[key]; dup {
 				return fmt.Errorf("homun gen: -bundle duplicate binding for %s.%s.%s (already bound to pool %q)", iface, method, param, prevPool)
 			}
-			seenParam[sel] = poolName
-			selectors = append(selectors, sel)
+			seenParam[key] = poolName
+			selectors = append(selectors, bundleSelectorSpec{iface: iface, method: method, param: param, mixed: mixed})
 		}
 
 		if seenPoolByIface[poolIface] == nil {
@@ -738,7 +751,11 @@ func (g *generator) auditFlagHeader() string {
 		for _, pool := range g.bundles[iface] {
 			var sels []string
 			for _, sel := range pool.selectors {
-				sels = append(sels, sel.iface+"."+sel.method+"."+sel.param)
+				s := sel.iface + "." + sel.method + "." + sel.param
+				if sel.mixed {
+					s += "?"
+				}
+				sels = append(sels, s)
 			}
 			parts = append(parts, "-bundle="+pool.rawName+":"+strings.Join(sels, ","))
 		}

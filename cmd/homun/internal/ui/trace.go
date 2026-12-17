@@ -73,6 +73,7 @@ type LinearizeTrace struct {
 	Title       string        `json:"title,omitempty"`
 	Verdict     string        `json:"verdict"`
 	Reason      string        `json:"reason,omitempty"`
+	Failure     string        `json:"failure,omitempty"`
 	ReplayToken string        `json:"replay_token,omitempty"`
 	Workers     int           `json:"workers"`
 	Operations  []LinearizeOp `json:"operations"`

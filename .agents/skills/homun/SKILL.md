@@ -26,7 +26,8 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Guard against vacuous passes | `t.Classify(name, cond)` + `t.Cover(name, minPct, cond)` + `HOMUN_STATS=1` | [references/generators.md](references/generators.md) |
 | Virtual-time property (TTL, timers, deadlines) | `homun.SyncTest(t, func(t *homun.T) { ... })` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Sequential / concurrent stateful & linearizability | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | [references/stateful-parallel.md](references/stateful-parallel.md) |
-| Deterministic network/fault simulation (DST) | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.Actions` | [references/stateful-parallel.md](references/stateful-parallel.md) |
+| Deterministic network/fault simulation (DST) | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.Actions` / `net.AttachTrace` | [references/stateful-parallel.md](references/stateful-parallel.md) |
+| Visual inspection of DST / Linearize / Corpus | `HOMUN_TRACE_JSON=1` + `homun ui [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Dynamic runtime handles (sessions, IDs, FDs) | `stateful.Bundle[T]` + `stateful.BundleRule` (or `homun gen -bundle`) | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Ambiguous RPC timeouts in parallel tests | Implement `stateful.IndeterminateResult` (`IsIndeterminate() bool`) or `ObserveIndeterminate` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Zero-leak struct & interface test generation | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
@@ -55,7 +56,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 ### Codegen, Replay & Corpus
 9. **Production zero-leak**: Never import `homun` in production `.go` files. Annotate structs with `homun:"..."` tags and emit generated code strictly into `*_homun_test.go`.
-10. **`-bundle` vs `With<Method>Args` / `With<Method>UnboundArgs`**: Methods bound via `-bundle=Pool:Method.param` reject `With<Method>Args` in `Validate()`. To customize unbound parameters while keeping `-bundle` strict, use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })`. To mix live handles and synthetic IDs (`Bundle.GenOr`), omit that method from `-bundle` and override a single field via `Default<Iface><Method>ArgsGens()` inside `With<Method>Args`.
+10. **`-bundle` vs `With<Method>Args` / `With<Method>UnboundArgs`**: Methods bound via `-bundle=Pool:Method.param` reject `With<Method>Args` in `Validate()`. Append `?` (`-bundle=Pool:Method.param?`) to opt into mixed live+synthetic handles via `Bundle.GenOr` (no `Pre` `Contains` gate, customizable with `With<Method>MixedProb(p)` and `With<Method>UnboundArgs`), or use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })` to customize unbound/fallback parameters.
 11. **Replay & corpus hygiene**: Never manually edit `.replay` tokens. Use `HOMUN_REPLAY='<token>' go test -run '^TestName$'` or `homun replay -run`. Assign `homun.WithPropID("stable_id")` whenever a test calls `homun.Check` multiple times or shares a corpus with `homun.Fuzz`.
 
 ## 3. References (Load Only What You Need)

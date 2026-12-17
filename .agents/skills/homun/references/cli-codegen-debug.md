@@ -18,10 +18,11 @@ Install CLI: `go install github.com/ironpark/homun/cmd/homun@latest` (isolated m
 - `custom=<fn>` local zero-arg `fn() homun.Gen[FieldType]`
 
 ### Key `homun gen` Flags
-- `-type=A,B` — generates `<Type>Gens` + `Default<Type>Gens(...)` (supports generic structs like `Page[T]`, guarded self-recursive structs like `*Node`/`[]Node`/`Tree[T]` via `gen.Recursive` + `MaxDepth`, `[N]T` arrays, `netip.Addr`/`Prefix`/`AddrPort`, type aliases).
+- `-type=A,B` — generates `<Type>Gens` + `Default<Type>Gens(...)` (supports generic structs like `Page[T]`, guarded self-recursive structs like `*Node`/`[]Node`/`Tree[T]` via `gen.Recursive` + `MaxDepth`, guarded non-generic mutually recursive structs like `Expr <-> CallExpr` via shared depth-bounded helpers, `[N]T` arrays, `netip.Addr`/`Prefix`/`AddrPort`, type aliases).
 - `-stateful=Iface` — generates `<Iface>Model`, `<Iface><Method>Args`, `<Iface><Method>ArgsGens`, `Default<Iface><Method>ArgsGens(...)`, and `New<Iface>Suite` (supports generic interfaces with `WithClone<T>`/`NoClone<T>`).
-- `-bundle=Pool:Method.param,...` — binds params to compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` on `<Iface>Model` (repeatable or `;`-separated for multiple pools). Rejects non-value-comparable handle types (interfaces, floats, complex, chans, slices, maps, funcs, and nested generics like `Box[Box[float64]]`). Preserves pointer handle `==` identity without deep-cloning.
-  - **Conflict rule**: `-bundle`-bound methods fail `Validate()` if `With<Method>Args` is also called. Use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })` (escaped to `With<Method>UnboundArgs2` on builder-name collision; edits to bound fields are ignored) to customize unbound parameters while keeping `-bundle` strict; for mixed `Bundle.GenOr` customization, omit the method from `-bundle` and customize one field via `Default<Iface><Method>ArgsGens()`.
+- `-bundle=Pool:Method.param[?],...` — binds params to compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` on `<Iface>Model` (repeatable or `;`-separated for multiple pools). Rejects non-value-comparable handle types (interfaces, floats, complex, chans, slices, maps, funcs, and nested generics like `Box[Box[float64]]`). Preserves pointer handle `==` identity without deep-cloning.
+  - **Mixed handles (`?`)**: Appending `?` (`-bundle=Sessions:Get.id?`) draws via `Bundle.GenOr(prob, fallback)` without empty-bundle or `Contains` `Pre` gating, and emits `With<Method>MixedProb(p float64)` (default `0.75`, validated in `[0, 1]`) plus `With<Method>UnboundArgs` for customizing the synthetic fallback generator.
+  - **Conflict rule**: `-bundle`-bound methods fail `Validate()` if `With<Method>Args` is also called. Use `With<Method>UnboundArgs(func(m M, gens *...ArgsGens) { ... })` (escaped to `With<Method>UnboundArgs2` on builder-name collision; edits to strict bound fields are ignored).
 - `-skip-methods=M1,I.M2`, `-custom-args=M1,I.M2` (adds `Prepare<M>` per-retry hook), `-tags=<tags>`, `-pkg=<name>`, `-dir=<dir>`, `-out=<file>`, `-check` (CI drift check).
 
 ## 2. Differential Testing, Fuzzing, `SyncTest` & `T` Helpers
@@ -70,18 +71,21 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay entries
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
+homun ui [-dir=testdata/homun] [trace.json]                   # Launch GPU interactive DST / Linearize / Corpus inspector
 ```
 
 | Env Var / Option | Effect |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` / `WithChecks(n)` | Passing checks per property (default `100`) |
+| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` workers (identical across parallel `n >= 2`, bounded `<= 2*n` window; `WithWorkers(1)` pins sequential execution) |
 | `HOMUN_SEED=<u64>` / `WithSeed(s)` | Pin PRNG seed |
 | `HOMUN_REPLAY=<token>` | Strictly replay one `v1:` token |
 | `HOMUN_SAVE_CORPUS=1` / `WithSaveCorpus(true)` | Save shrunk tapes under `testdata/homun/` (ignored in `CI=true`) |
 | `HOMUN_CORPUS_STRICT=1` / `WithStrictCorpus()` | Fail on corrupt, mismatched, or stale corpus entries (CI recommended) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune or preview confirmed stale entries (ignored in `CI=true`) |
 | `HOMUN_STATS=1` / `WithStats()` | Log `Label`/`Classify`/`Cover`/`Target` table (incl. `action:<name>`) |
-| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export HTML swimlane timeline once on final shrunk parallel failure |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export HTML timeline once on final shrunk parallel or DST (`sim.Network.AttachTrace`) failure |
+| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export `homun.trace.v1` JSON trace once on final shrunk parallel or DST failure (open in `homun ui`) |
 | `HOMUN_NO_CACHE=1` / `WithNoCache()` | Bypass local failure cache (`os.UserCacheDir()/homun/`) |
 | `HOMUN_NO_TARGET=1` / `WithNoTargeting()` | Disable targeted hill-climbing while keeping score validation |
 | `HOMUN_MAX_SHRINKS=<n>` / `WithMaxShrinks(n)` | Max shrink evaluations (default `1000`) |

@@ -53,6 +53,7 @@ Call `ep := net.Endpoint(id)` when booting or restarting a node. `Crash(id)` inc
 | `SetDelay(from, to, d)` | Applies propagation delay `d` to future sends on `from -> to`. |
 | `Crash(id)` / `Restart(id)` | Marks `id` crashed, invalidates old `Endpoint(id)`, drops pending envelopes `To == id` (keeping already-sent `From == id` in flight), runs `OnCrash` / `OnRestart`, and settles. |
 | `Stats()` / `Trace()` / `FormatTrace()` | Activity counters (for `t.Cover`/`t.Target`) and bounded, address-free chronological trace of sealed events (call `Settle()` first to flush newly sent messages). |
+| `AttachTrace(t, title)` / `FormatHTMLTrace(...)` / `MarshalTraceJSON(...)` | Lazily attaches DST HTML (`HOMUN_HTML_TIMELINE`) and `homun.trace.v1` JSON (`HOMUN_TRACE_JSON`, viewable in `homun ui`) exporters to `*homun.T` on final shrunk failure with zero overhead on passing iterations. |
 
 ### `sim.Actions[S, Model, Msg]`
 
@@ -81,4 +82,4 @@ To achieve deterministic shrinking and strict `homun.Replay` under `-race` (when
 See [`examples/e2e/dst_leader_lease_kv_e2e_test.go`](../examples/e2e/dst_leader_lease_kv_e2e_test.go) for a complete 3-node Mini-Raft Leader-Lease Replicated KV simulation (`[]dstLogEntry`, `PrevLogIndex`/`PrevLogTerm`, `nextIndex`/`matchIndex`, current-term no-op barrier & commit rule, and `sim.Config.Clone` deep-copying) that:
 - Runs heartbeats, staggered election timeouts, asymmetric partitions, link delays, and crash/restarts inside `homun.SyncTest(t, stateful.Property(cfg))` with `t.TargetNamed` and `HOMUN_STATS=1`.
 - Verifies the fixed cluster (lease anchored to heartbeat `SentAt`, follower durable lease promise, and Raft Figure 2 / §5.4.1 / §5.4.2 / §8 rules) passes directed regression schedules and randomized DST under `-race`.
-- Automatically discovers, shrinks (`status=converged` to a minimal fault sequence), prints a full `sim.FormatTrace()`, and strictly replays (`homun.Replay`) a split-brain dual-lease bug caused by extending leases on heartbeat ACK receipt time.
+- Automatically discovers, shrinks (`status=converged` to a minimal fault sequence), prints a full `sim.FormatTrace()`, exports HTML (`HOMUN_HTML_TIMELINE=1`) and JSON (`HOMUN_TRACE_JSON=1`, viewable in `homun ui`) traces via `net.AttachTrace(t, ...)`, and strictly replays (`homun.Replay`) a split-brain dual-lease bug caused by extending leases on heartbeat ACK receipt time.

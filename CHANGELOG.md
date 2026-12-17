@@ -4,6 +4,32 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Interactive GPU Visual Trace Inspector (`homun ui`, `cmd/homun`)**:
+  - New `homun ui [flags] [trace.json]` subcommand powered by `github.com/ironpark/ggui v0.32.0` (`CGO_ENABLED=0` across all 6 Linux/macOS/Windows amd64/arm64 release targets, isolated inside `cmd/homun` so the root module remains 100% Go stdlib-only).
+  - Three unified workspaces with Dark/Light mode toggle, resizable inspector pane, and keyboard navigation (`Ctrl+1/2/3`, arrows, `Home`/`End`):
+    - **DST Sequence**: causal `SEND`/`DELIVER`/`DROP`/`DUP` arcs, failure jump, omitted-event counter, and live GPU cluster topology view reflecting asymmetric cuts, delays, and node crash state at the selected step.
+    - **Linearize Timeline**: interactive worker swimlanes synchronized with `BestPrefix` playback, concurrent overlap bands, hover details, and clickable `Blocked` op quick-jumps.
+    - **Corpus Explorer**: live search over `testdata/homun/*.replay`, `v1:` token anatomy breakdown, and one-click replay command copy.
+- **Unified `HOMUN_TRACE_JSON` Export & `sim` HTML/JSON Trace Artifacts (`homun`, `sim`, `stateful`, `internal/linearize`)**:
+  - Added `HOMUN_TRACE_JSON=1|<dir>|<file.json>` environment variable and `(*homun.T).AttachTraceJSON(fn)` emitting `homun.trace.v1` JSON artifacts once on the final shrunk failure (consumed directly by `homun ui`).
+  - Wired `HOMUN_TRACE_JSON` automatically in `stateful.RunParallel` (`internal/linearize.MarshalTraceJSON`).
+  - Added `(*sim.Network[M]).TraceSnapshot()`, `(*sim.Network[M]).MarshalTraceJSON`, `(*sim.Network[M]).FormatHTMLTrace`, `sim.FormatHTMLTraceSnapshot`, and `(*sim.Network[M]).AttachTrace(t, title)` to defer HTML (`HOMUN_HTML_TIMELINE`) and `homun ui` JSON (`HOMUN_TRACE_JSON`) snapshot/formatting until final DST failures.
+- **Deterministic Multi-Core Property Exploration (`homun.WithWorkers`, `HOMUN_WORKERS`)**:
+  - Added `homun.WithWorkers(n int)` option and `HOMUN_WORKERS=<n>` environment variable for deterministic parallel `ModeCheck` exploration using per-attempt seeded PRNGs and a bounded (`<= 2*n`) sliding window committing strictly in logical index order (`0, 1, 2, ...`), so counterexamples, `LabelCounts`, `CoverCounts`, and `TargetBest` are identical across all parallel worker counts (`n >= 2`; `n <= 1` uses the standard sequential stream). Explicit `WithWorkers(1)` pins sequential execution even when `HOMUN_WORKERS` is set; properties run under `n > 1` must be concurrency-safe and avoid outer `*testing.T` calls (worker `runtime.Goexit()` exits cleanly without hanging).
+  - When targeting (`t.Target`/`t.TargetNamed`) is active, workers drain cleanly at the first committed targeted pass and hand off deterministically to the sequential targeted hill-climbing loop; shrinking remains sequential for deterministic convergence.
+- **`homun gen` Mutual Recursion & Mixed `-bundle` `GenOr` Handles (`cmd/homun`)**:
+  - Guarded non-generic mutually recursive struct cycles (`A <-> B`, `A -> B -> C -> A`, e.g., `Expr <-> CallExpr`) are now detected via Tarjan's SCC analysis and emitted automatically using shared depth-bounded helpers with `s.Node(...)` structural spans, configurable `MaxDepth` (default `4`), eager `nil` hook validation, and guaranteed all-zero tape termination (unguarded mutual cycles, `min_len > 0` cycles, and generic mutual cycles remain cleanly rejected).
+  - `-bundle` now supports opt-in mixed live+synthetic handles via trailing `?` (`-bundle=Sessions:Get.id?,Copy.from,Copy.to?`), drawing via `Bundle.GenOr(prob, fallback)` without empty-bundle or `Contains` `Pre` gating on `?` parameters, and emitting `With<Method>MixedProb(p float64)` (default `0.75`, validated in `[0, 1]`) plus `With<Method>UnboundArgs` for customizing synthetic fallback generators.
+
+### Changed
+- Parallelized `cmd/homun/internal/codegen` `-race` tests (`t.Parallel()`) to cut CI wall-clock time while maintaining full race coverage.
+
+### Schema Compatibility
+Existing `v0.6.0` Choice-Tape `v1:` replay tokens, non-recursive and direct self-recursive struct generators, and strict `-bundle` suites remain 100% schema-compatible with zero codegen drift.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

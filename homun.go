@@ -108,6 +108,8 @@ type config struct {
 	pruneEventsPath string
 	stats           bool
 	noTarget        bool
+	workers         int
+	workersSet      bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -168,6 +170,13 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	}
 	if isEnvTrue(os.Getenv("HOMUN_NO_TARGET")) {
 		cfg.noTarget = true
+	}
+	if !cfg.workersSet {
+		if v := strings.TrimSpace(os.Getenv("HOMUN_WORKERS")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.workers = n
+			}
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE")); v != "" {
 		switch {
@@ -333,6 +342,36 @@ func WithNoTargeting() Option {
 	}
 }
 
+// WithWorkers runs ModeCheck iterations concurrently across n worker goroutines while
+// committing results strictly in deterministic logical attempt order (0, 1, 2, ...).
+//
+// Determinism & targeting semantics:
+//   - Each logical attempt index derives an independent deterministic PRNG from the seed, so
+//     varying n (for any n > 1) with the same WithSeed always finds the same lowest-index
+//     counterexample and produces identical LabelCounts/CoverCounts.
+//   - If targeting is active (default) and the first committed passing iteration observes a
+//     t.Target/t.TargetNamed score, dispatch stops, in-flight workers are joined (discarding
+//     higher-index speculative results), and the remaining checks continue sequentially on the
+//     targeted hill-climbing engine.
+//   - Shrinking always runs sequentially after joining all workers.
+//   - The property function must be safe for concurrent execution when n > 1 (no unsynchronized
+//     shared mutable state and no direct calls to outer *testing.T methods).
+//   - Values n <= 1 explicitly pin the standard sequential loop (taking precedence over
+//     HOMUN_WORKERS so tests with non-thread-safe properties can opt out). When WithWorkers is
+//     not passed, HOMUN_WORKERS=n sets the worker count.
+//   - Speculative execution is bounded to a sliding window of at most 2*n attempts ahead of
+//     the next commit index.
+func WithWorkers(n int) Option {
+	return func(c *config) {
+		c.workersSet = true
+		if n > 1 {
+			c.workers = n
+		} else {
+			c.workers = 1
+		}
+	}
+}
+
 // per-testing.T Check invocation counter so multiple Check calls inside a single test
 // function receive distinct property IDs ("TestFoo", "TestFoo#2", ...) for cache & replay.
 var (
@@ -397,6 +436,7 @@ type runPayload struct {
 	panicStack   string
 	cleanupErrs  []any
 	htmlTimeline func(title string) string
+	traceJSON    func(title, replayToken, failure string) ([]byte, error)
 }
 
 type runOutcome struct {
@@ -437,7 +477,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 
 		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are handled properly.
 		cOut := h.runCleanups()
-		drawn, logs, failMsgs, failed, skipped, failID, failLoc, htmlTimeline := h.snapshot()
+		drawn, logs, failMsgs, failed, skipped, failID, failLoc, htmlTimeline, traceJSON := h.snapshot()
 		labels, covers, targets := h.snapshotStats()
 
 		res.choices = src.Choices()
@@ -451,6 +491,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		res.payload.covers = covers
 		res.payload.targets = targets
 		res.payload.htmlTimeline = htmlTimeline
+		res.payload.traceJSON = traceJSON
 		if overrunReason != "" {
 			res.payload.failMsgs = append(res.payload.failMsgs, overrunReason)
 		}
@@ -499,7 +540,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 				return
 			}
 			panicked = true
-			_, _, _, failed, _, failID, failLoc, _ := h.snapshot()
+			_, _, _, failed, _, failID, failLoc, _, _ := h.snapshot()
 			switch sig := r.(type) {
 			case tape.FailNowSignal:
 				res.outcome = tape.OutcomeFail
@@ -572,7 +613,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 	}()
 
 	if normalExit {
-		_, _, _, failed, skipped, failID, failLoc, _ := h.snapshot()
+		_, _, _, failed, skipped, failID, failLoc, _, _ := h.snapshot()
 		if failed {
 			res.outcome = tape.OutcomeFail
 			res.sig = tape.FailureSig{
@@ -648,6 +689,7 @@ func shrinkFailure(
 type checkExecution struct {
 	passed      bool
 	gaveUp      bool
+	goexited    bool
 	coverFailed bool
 	coverReport string
 	statsReport string
@@ -854,6 +896,267 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 	}
 
 	consecDiscards := 0
+	if cfg.workers > 1 && cfg.checks > 1 {
+		// Deterministic parallel ModeCheck phase:
+		// Each logical attempt index gets an independent deterministic PRNG and size, and
+		// results commit strictly in index order 0, 1, 2, ... so findings, LabelCounts,
+		// CoverCounts, and TargetBest are identical across all parallel worker counts (n >= 2).
+		numWorkers := min(cfg.workers, cfg.checks)
+		maxInFlight := numWorkers
+		maxWindow := min(numWorkers*2, max(cfg.checks, numWorkers))
+
+		type workerResult struct {
+			idx      int
+			out      runOutcome
+			skipped  bool
+			goexited bool
+		}
+		jobsCh := make(chan int, maxInFlight)
+		resultsCh := make(chan workerResult, maxInFlight)
+
+		var stopped atomic.Bool
+		var wg sync.WaitGroup
+		for range numWorkers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobsCh {
+					if stopped.Load() {
+						resultsCh <- workerResult{idx: idx, skipped: true}
+						continue
+					}
+					func(attemptIdx int) {
+						sent := false
+						defer func() {
+							if !sent {
+								stopped.Store(true)
+								resultsCh <- workerResult{idx: attemptIdx, goexited: true}
+							}
+						}()
+						var attemptSize float64
+						if attemptIdx < cfg.checks {
+							attemptSize = float64(attemptIdx) / float64(cfg.checks-1)
+						} else {
+							attemptSize = math.Mod(float64(attemptIdx-cfg.checks+1)*goldenRatioFrac, 1.0)
+						}
+						wRNG := rand.New(rand.NewPCG(
+							cfg.seed^0x9e3779b97f4a7c15,
+							uint64(attemptIdx+1)*0xbf58476d1ce4e5b9,
+						))
+						src := tape.NewCheckSource(wRNG, attemptSize, limits)
+						out := runSingle(outer, propID, src, prop, goexitCheckHint)
+						resultsCh <- workerResult{idx: attemptIdx, out: out}
+						sent = true
+					}(idx)
+				}
+			}()
+		}
+
+		completed := make(map[int]runOutcome, maxWindow)
+		nextDispatch := 0
+		nextCommit := 0
+		inFlight := 0
+		activeWorkers := numWorkers
+		stopDispatch := false
+		jobsClosed := false
+
+		var (
+			failOut       *runOutcome
+			otherOut      *runOutcome
+			gaveUp        bool
+			goexited      bool
+			handoffTarget bool
+		)
+
+		dispatchMore := func() {
+			for !stopDispatch && inFlight < maxInFlight && nextDispatch-nextCommit < maxWindow {
+				jobsCh <- nextDispatch
+				nextDispatch++
+				inFlight++
+			}
+		}
+
+		dispatchMore()
+		for inFlight > 0 && activeWorkers > 0 {
+			wr := <-resultsCh
+			inFlight--
+			if wr.skipped {
+				continue
+			}
+			if wr.goexited {
+				activeWorkers--
+				goexited = true
+				stopDispatch = true
+				stopped.Store(true)
+				if !jobsClosed {
+					close(jobsCh)
+					jobsClosed = true
+				}
+				continue
+			}
+			if !stopDispatch {
+				completed[wr.idx] = wr.out
+				for {
+					out, ok := completed[nextCommit]
+					if !ok {
+						break
+					}
+					delete(completed, nextCommit)
+					nextCommit++
+
+					switch out.outcome {
+					case tape.OutcomePass:
+						passed++
+						consecDiscards = 0
+						preTargetingPassed++
+						if len(out.payload.labels) > 0 {
+							if labelHits == nil {
+								labelHits = make(map[string]int)
+							}
+							for k, cnt := range out.payload.labels {
+								if cnt > 0 {
+									labelHits[k]++
+								}
+							}
+						}
+						if len(out.payload.covers) > 0 {
+							if coverReqs == nil {
+								coverReqs = make(map[string]float64)
+								coverHits = make(map[string]int)
+							}
+							for k, ce := range out.payload.covers {
+								if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
+									coverReqs[k] = ce.minPct
+								}
+								if ce.hit {
+									coverHits[k]++
+								}
+							}
+						}
+						if len(out.payload.targets) > 0 {
+							if cfg.noTarget {
+								if passiveTargetBest == nil {
+									passiveTargetBest = make(map[string]float64)
+								}
+								for k, sc := range out.payload.targets {
+									if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
+										passiveTargetBest[k] = sc
+									}
+								}
+							} else {
+								te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
+								te.observeRandom(out)
+								handoffTarget = true
+								stopDispatch = true
+							}
+						}
+						if passed >= cfg.checks {
+							stopDispatch = true
+						}
+					case tape.OutcomeDiscard:
+						discards++
+						consecDiscards++
+						if discards > cfg.maxDiscards {
+							gaveUp = true
+							stopDispatch = true
+						}
+					case tape.OutcomeFail:
+						o := out
+						failOut = &o
+						stopDispatch = true
+					default:
+						o := out
+						otherOut = &o
+						stopDispatch = true
+					}
+					if stopDispatch {
+						stopped.Store(true)
+						break
+					}
+				}
+			}
+			if stopDispatch {
+				stopped.Store(true)
+				if !jobsClosed {
+					close(jobsCh)
+					jobsClosed = true
+				}
+			} else {
+				dispatchMore()
+			}
+		}
+		stopped.Store(true)
+		if !jobsClosed {
+			close(jobsCh)
+			jobsClosed = true
+		}
+		wg.Wait()
+
+		if goexited {
+			_, cHits, cDenom, _ := effectiveCoverStats()
+			return checkExecution{
+				passed:      false,
+				goexited:    true,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				labelCounts: labelHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
+			}
+		}
+		if failOut != nil {
+			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, *failOut, prop)
+			_, cHits, cDenom, _ := effectiveCoverStats()
+			return checkExecution{
+				passed:      false,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				origOut:     *failOut,
+				shrinkRes:   sRes,
+				labelCounts: labelHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
+			}
+		}
+		if gaveUp {
+			_, cHits, cDenom, _ := effectiveCoverStats()
+			return checkExecution{
+				passed:      false,
+				gaveUp:      true,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				labelCounts: labelHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
+			}
+		}
+		if otherOut != nil {
+			_, cHits, cDenom, _ := effectiveCoverStats()
+			return checkExecution{
+				passed:      false,
+				seed:        cfg.seed,
+				checks:      passed,
+				discards:    discards,
+				origOut:     *otherOut,
+				labelCounts: labelHits,
+				coverCounts: cHits,
+				coverChecks: cDenom,
+				targetBest:  snapshotTargetBest(),
+				statsReport: buildStatsReport(),
+			}
+		}
+		_ = handoffTarget
+	}
+
 	for passed < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
@@ -1118,6 +1421,21 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			StatsReport:   execRes.statsReport,
 		}
 	}
+	if execRes.goexited {
+		return Result{
+			Passed:        false,
+			Seed:          execRes.seed,
+			Checks:        execRes.checks,
+			Discards:      execRes.discards,
+			FailureSig:    "goexit",
+			FailureReport: "homun: property exited via runtime.Goexit (likely called outer *testing.T.Fatal instead of *homun.T.Fatal; shrinking cannot resume after Goexit)",
+			LabelCounts:   execRes.labelCounts,
+			CoverCounts:   execRes.coverCounts,
+			CoverChecks:   execRes.coverChecks,
+			TargetBest:    execRes.targetBest,
+			StatsReport:   execRes.statsReport,
+		}
+	}
 	if execRes.gaveUp {
 		return Result{
 			Passed:        false,
@@ -1345,8 +1663,9 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 					saveNote = fmt.Sprintf("\nsaved corpus: %s", savedPath)
 				}
 				htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
-				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, freshReplay, t.Name())
+				jsonNote := maybeWriteTraceJSON(t, propID, cfg, freshReplay, cOut.payload)
+				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
+					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, jsonNote, freshReplay, t.Name())
 				return
 			case cOut.outcome == tape.OutcomePass && schemaOK:
 				removeCachedReplay(cachePath)
@@ -1371,15 +1690,22 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		t.Fatalf("%s", execRes.coverReport)
 		return
 	}
+	if execRes.goexited {
+		if !t.Failed() && !t.Skipped() {
+			t.Errorf("homun: property exited via runtime.Goexit (likely called outer *testing.T.Fatal instead of *homun.T.Fatal; shrinking cannot resume after Goexit)")
+		}
+		t.FailNow()
+		return
+	}
 	if execRes.gaveUp {
 		t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_NO_CACHE=1 HOMUN_SEED=%d)",
 			execRes.discards, execRes.checks, execRes.seed)
 		return
 	}
+	bestReplay := tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans)
 	if execRes.shrinkRes.Status != tape.ShrinkFlaky {
-		replayStr := tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans)
-		saveCachedReplay(cachePath, replayStr)
-		if savedPath, err := saveCorpusEntry(cfg, propID, replayStr); err != nil {
+		saveCachedReplay(cachePath, bestReplay)
+		if savedPath, err := saveCorpusEntry(cfg, propID, bestReplay); err != nil {
 			t.Logf("homun: failed to save regression corpus entry: %v", err)
 		} else if savedPath != "" {
 			t.Logf("homun: saved regression corpus entry to %s", savedPath)
@@ -1388,6 +1714,9 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	if bestPayload, ok := execRes.shrinkRes.BestPayload.(runPayload); ok {
 		if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
 			t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
+		}
+		if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
+			t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
 		}
 	}
 	t.Fatalf("%s", formatFailureReport(propID, t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
@@ -1438,6 +1767,72 @@ func maybeWriteHTMLTimeline(t *testing.T, propID string, cfg config, payload run
 		return ""
 	}
 	return fmt.Sprintf("\nhtml timeline: %s", path)
+}
+
+func payloadFailureSummary(p runPayload) string {
+	if len(p.failMsgs) > 0 {
+		return firstLineSummary(p.failMsgs[0])
+	}
+	if p.panicVal != nil {
+		return firstLineSummary(fmt.Sprintf("panic: %v", p.panicVal))
+	}
+	if len(p.cleanupErrs) > 0 {
+		return firstLineSummary(fmt.Sprintf("cleanup error: %v", p.cleanupErrs[0]))
+	}
+	return ""
+}
+
+func firstLineSummary(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+// maybeWriteTraceJSON writes a homun.trace.v1 JSON file ONCE for the final failure payload
+// when HOMUN_TRACE_JSON is set (and not in dry-run prune mode).
+// When HOMUN_TRACE_JSON=1:
+//   - If `go test -artifacts` is active, writes into Go 1.27's persistent t.ArtifactDir().
+//   - Otherwise writes into os.TempDir()/homun-traces so the file survives after `go test` exits.
+//
+// When HOMUN_TRACE_JSON ends with ".json", writes directly to that file path; otherwise treats
+// it as an output directory.
+func maybeWriteTraceJSON(t *testing.T, propID string, cfg config, replayToken string, payload runPayload) string {
+	if payload.traceJSON == nil || cfg.pruneMode == pruneDryRun {
+		return ""
+	}
+	env := strings.TrimSpace(os.Getenv("HOMUN_TRACE_JSON"))
+	if env == "" || env == "0" || strings.EqualFold(env, "false") {
+		return ""
+	}
+	var path string
+	if env == "1" || strings.EqualFold(env, "true") {
+		var dir string
+		if isArtifactsEnabled() {
+			dir = t.ArtifactDir()
+		} else {
+			dir = filepath.Join(os.TempDir(), "homun-traces")
+		}
+		path = filepath.Join(dir, traceJSONFilename(propID))
+	} else if strings.HasSuffix(strings.ToLower(env), ".json") {
+		path = env
+	} else {
+		path = filepath.Join(env, traceJSONFilename(propID))
+	}
+	if path == "" {
+		return ""
+	}
+	data, err := payload.traceJSON(propID, replayToken, payloadFailureSummary(payload))
+	if err != nil {
+		t.Logf("homun: failed to encode trace JSON for %s: %v", path, err)
+		return ""
+	}
+	if err := linearize.WriteFile(path, ".homun-trace-*.json", string(data)); err != nil {
+		t.Logf("homun: failed to write trace JSON to %s: %v", path, err)
+		return ""
+	}
+	return fmt.Sprintf("\ntrace json: %s\n  inspect: homun ui %s", path, path)
 }
 
 func isFuzzingWorker() bool {
@@ -1586,12 +1981,13 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 	}
 	if out.outcome == tape.OutcomeFail {
 		htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, out.payload)
+		jsonNote := maybeWriteTraceJSON(t, propID, cfg, encoded, out.payload)
 		if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {
 			gotHash := tape.SchemaHash(out.choices, out.spans)
-			t.Fatalf("homun: replay failed, but tape schema/consumption mismatched recorded trace (got %d choices, want %d; schema %016x != %016x)\n%s%s",
-				len(out.choices), rd.Count, gotHash, rd.SchemaHash, formatPayloadDetails(out.payload), htmlNote)
+			t.Fatalf("homun: replay failed, but tape schema/consumption mismatched recorded trace (got %d choices, want %d; schema %016x != %016x)\n%s%s%s",
+				len(out.choices), rd.Count, gotHash, rd.SchemaHash, formatPayloadDetails(out.payload), htmlNote, jsonNote)
 		}
-		t.Fatalf("homun: replay reproduced failure (%s)\n%s%s", out.sig, formatPayloadDetails(out.payload), htmlNote)
+		t.Fatalf("homun: replay reproduced failure (%s)\n%s%s%s", out.sig, formatPayloadDetails(out.payload), htmlNote, jsonNote)
 	}
 	if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {
 		gotHash := tape.SchemaHash(out.choices, out.spans)

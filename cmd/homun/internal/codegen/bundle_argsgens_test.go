@@ -8,6 +8,7 @@ import (
 )
 
 func TestStatefulArgsGensNonGenericAndGeneric(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"store.go": `package store
 
@@ -119,6 +120,7 @@ func TestArgsGensOverrideAndReceiverSafety(t *testing.T) {
 }
 
 func TestStatefulBundleMultiParamEmptySentinelConflictAndParallelRebind(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"bank.go": `package bank
 
@@ -511,6 +513,7 @@ func TestBankSequentialAndParallelHandleRebinding(t *testing.T) {
 }
 
 func TestStatefulBundleGenericRuntimeValidation(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"kv.go": `package kv
 
@@ -682,6 +685,7 @@ func TestGenericBundleValidateAcceptsSafeAndRejectsUnsafe(t *testing.T) {
 }
 
 func TestStatefulBundleValidationErrorsAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"bad.go": `package bad
 
@@ -1127,18 +1131,22 @@ type UncompGeneric[K any] interface {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.opts.Out = "out_homun_test.go"
-			_, _, err := codegen.Run(tc.opts)
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
-			}
-		})
-	}
+	t.Run("reject_cases", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				opts := tc.opts
+				opts.Out = tc.name + "_homun_test.go"
+				_, _, err := codegen.Run(opts)
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
 
 	// Positive edge cases:
 	// 1. Unnamed params bound via arg0, arg1 + alias identical type + same pool name across distinct interfaces.
@@ -1160,7 +1168,9 @@ type UncompGeneric[K any] interface {
 }
 
 func TestStatefulReviewRegressions(t *testing.T) {
+	t.Parallel()
 	t.Run("pointer_bundle_handle_preserves_identity", func(t *testing.T) {
+		t.Parallel()
 		dir := setupTempFixtureModule(t, map[string]string{
 			"ptrstore.go": `package ptrstore
 
@@ -1272,6 +1282,7 @@ func TestPtrBundleIdentitySequentialAndParallel(t *testing.T) {
 	})
 
 	t.Run("nested_generic_instantiation_rejects_float_and_any", func(t *testing.T) {
+		t.Parallel()
 		dir := setupTempFixtureModule(t, map[string]string{
 			"nested.go": `package nested
 
@@ -1312,6 +1323,7 @@ type AnyNested interface {
 	})
 
 	t.Run("generic_bundle_runtime_rejects_chan", func(t *testing.T) {
+		t.Parallel()
 		dir := setupTempFixtureModule(t, map[string]string{
 			"chanrepo.go": `package chanrepo
 
@@ -1361,6 +1373,7 @@ func TestGenericBundleRejectsChan(t *testing.T) {
 	})
 
 	t.Run("ambiguous_unnamed_and_explicit_arg0_rejected", func(t *testing.T) {
+		t.Parallel()
 		dir := setupTempFixtureModule(t, map[string]string{
 			"ambig.go": `package ambig
 
@@ -1381,6 +1394,7 @@ type Svc interface {
 	})
 
 	t.Run("param_named_gen_preserves_args_compat_and_escapes_argsgens", func(t *testing.T) {
+		t.Parallel()
 		dir := setupTempFixtureModule(t, map[string]string{
 			"genparam.go": `package genparam
 
@@ -1434,6 +1448,7 @@ func TestParamNamedGenCompilesAndRuns(t *testing.T) {
 }
 
 func TestBundleWithUnboundArgsCustomization(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"svc.go": `package svcfx
 
@@ -1612,4 +1627,243 @@ type Store interface {
 	if !strings.Contains(colCode, "WithTouchUnboundArgs2(fn func(M, *StoreTouchArgsGens))") {
 		t.Fatalf("expected Touch's unbound hook to escape to WithTouchUnboundArgs2:\n%s", colCode)
 	}
+}
+
+func TestStatefulBundleMixedGenOr(t *testing.T) {
+	t.Parallel()
+	dir := setupTempFixtureModule(t, map[string]string{
+		"store.go": `package mixedfx
+
+import (
+	"fmt"
+	"sync"
+)
+
+type Store interface {
+	Create(val int) string
+	Get(id string) (int, bool)
+	Copy(from string, to string) bool
+}
+
+type memStore struct {
+	mu   sync.Mutex
+	next int
+	data map[string]int
+}
+
+func newMemStore() *memStore {
+	return &memStore{data: make(map[string]int)}
+}
+
+func (s *memStore) Create(val int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next++
+	id := fmt.Sprintf("live-%d", s.next)
+	s.data[id] = val
+	return id
+}
+
+func (s *memStore) Get(id string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.data[id]
+	return v, ok
+}
+
+func (s *memStore) Copy(from string, to string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.data[from]
+	if !ok {
+		return false
+	}
+	s.data[to] = v
+	return true
+}
+`,
+		"store_test.go": `package mixedfx
+
+import (
+	"fmt"
+	"maps"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/stateful"
+)
+
+type storeModel struct {
+	data map[string]int
+	ids  stateful.Bundle[string]
+}
+
+func (m storeModel) clone() storeModel {
+	return storeModel{
+		data: maps.Clone(m.data),
+		ids:  m.ids.Clone(),
+	}
+}
+
+type storeSpec struct {
+	gotLiveGet  *int
+	gotMissGet  *int
+	gotLiveCopy *int
+	gotMissCopy *int
+}
+
+func (storeSpec) InitSUT() Store { return newMemStore() }
+func (storeSpec) InitModel() storeModel {
+	return storeModel{data: make(map[string]int)}
+}
+func (storeSpec) BundleIDs(m storeModel) stateful.Bundle[string] { return m.ids }
+
+func (storeSpec) ModelCreate(m *storeModel, args StoreCreateArgs, gotRes0 string) error {
+	m.data[gotRes0] = args.Val
+	m.ids.Add(gotRes0)
+	return nil
+}
+
+func (s storeSpec) ModelGet(m *storeModel, args StoreGetArgs, gotRes0 int, gotRes1 bool) error {
+	wantV, wantOK := m.data[args.Id]
+	if gotRes1 != wantOK || gotRes0 != wantV {
+		return fmt.Errorf("Get(%q) got=(%d,%v) want=(%d,%v)", args.Id, gotRes0, gotRes1, wantV, wantOK)
+	}
+	if wantOK {
+		if s.gotLiveGet != nil {
+			*s.gotLiveGet++
+		}
+	} else {
+		if s.gotMissGet != nil {
+			*s.gotMissGet++
+		}
+	}
+	return nil
+}
+
+func (s storeSpec) ModelCopy(m *storeModel, args StoreCopyArgs, gotRes0 bool) error {
+	v, ok := m.data[args.From]
+	if gotRes0 != ok {
+		return fmt.Errorf("Copy(%q,%q) got=%v want=%v", args.From, args.To, gotRes0, ok)
+	}
+	if ok {
+		if _, toExisted := m.data[args.To]; toExisted {
+			if s.gotLiveCopy != nil {
+				*s.gotLiveCopy++
+			}
+		} else {
+			if s.gotMissCopy != nil {
+				*s.gotMissCopy++
+			}
+		}
+		m.data[args.To] = v
+		m.ids.Add(args.To)
+	}
+	return nil
+}
+
+func TestMixedBundleSequentialAndParallel(t *testing.T) {
+	var liveGet, missGet, liveCopy, missCopy int
+	spec := storeSpec{
+		gotLiveGet:  &liveGet,
+		gotMissGet:  &missGet,
+		gotLiveCopy: &liveCopy,
+		gotMissCopy: &missCopy,
+	}
+
+	suite := NewStoreSuite(spec).
+		MaxSteps(25).
+		WithGetUnboundArgs(func(_ storeModel, gens *StoreGetArgsGens) {
+			gens.Id = gen.Const("missing-id")
+		}).
+		WithGetMixedProb(0.6).
+		WithCopyUnboundArgs(func(_ storeModel, gens *StoreCopyArgsGens) {
+			gens.To = gen.OneOf("synth-a", "synth-b")
+		}).
+		WithCopyMixedProb(0.5)
+
+	if err := suite.Validate(); err != nil {
+		t.Fatalf("expected valid mixed bundle suite, got %v", err)
+	}
+
+	homun.Check(t, stateful.Property(suite.Config()), homun.WithChecks(40), homun.WithSeed(42))
+	if liveGet == 0 || missGet == 0 {
+		t.Fatalf("expected mixed Get(id?) to hit both live and synthetic paths: live=%d miss=%d", liveGet, missGet)
+	}
+	if liveCopy == 0 || missCopy == 0 {
+		t.Fatalf("expected mixed Copy(from, to?) to hit both live and synthetic destinations: live=%d miss=%d", liveCopy, missCopy)
+	}
+
+	// Parallel linearizability check with mixed handles.
+	parSpec := storeSpec{}
+	parSuite := NewStoreSuite(parSpec).
+		MaxSteps(10).
+		WithGetUnboundArgs(func(_ storeModel, gens *StoreGetArgsGens) {
+			gens.Id = gen.Const("missing-id")
+		})
+	pCfg := parSuite.ParallelConfig(func(m storeModel) storeModel { return m.clone() })
+	pCfg.MaxPrefixSteps = 4
+	pCfg.Workers = 2
+	pCfg.MaxParallelSteps = 4
+	homun.Check(t, stateful.ParallelProperty(pCfg), homun.WithChecks(15), homun.WithSeed(99))
+
+	// Invalid probabilities must be rejected by Validate().
+	for _, badProb := range []float64{-0.1, 1.01, math.NaN()} {
+		bad := NewStoreSuite(parSpec).WithGetMixedProb(badProb)
+		err := bad.Validate()
+		if err == nil || !strings.Contains(err.Error(), "WithGetMixedProb") {
+			t.Fatalf("expected Validate error for prob=%v, got %v", badProb, err)
+		}
+	}
+}
+`,
+	})
+
+	// Negative syntax checks.
+	for _, bad := range []struct {
+		bundle string
+		want   string
+	}{
+		{"IDs:Get.id,Get.id?", "duplicate binding"},
+		{"IDs:Get.?", "invalid -bundle selector"},
+		{"IDs:Get.id??", "invalid -bundle selector"},
+	} {
+		_, _, err := codegen.Run(codegen.Options{
+			Dir:      dir,
+			Stateful: []string{"Store"},
+			Bundles:  []string{bad.bundle},
+			Out:      "bad_homun_test.go",
+		})
+		if err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Fatalf("bundle %q: expected error containing %q, got %v", bad.bundle, bad.want, err)
+		}
+	}
+
+	_, src, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Stateful: []string{"Store"},
+		Bundles:  []string{"IDs:Get.id?,Copy.from,Copy.to?"},
+		Out:      "store_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
+	}
+	code := string(src)
+	if !strings.Contains(code, "// Options: -bundle=IDs:Store.Get.id?,Store.Copy.from,Store.Copy.to?") {
+		t.Fatalf("expected audit header to preserve ? suffix:\n%s", code)
+	}
+	if !strings.Contains(code, "WithGetMixedProb(p float64)") || !strings.Contains(code, "WithCopyMixedProb(p float64)") {
+		t.Fatalf("expected With<Method>MixedProb methods:\n%s", code)
+	}
+	if !strings.Contains(code, "poolIDs.GenOr(b.mixedProbGet, gens.Id)") {
+		t.Fatalf("expected Bundle.GenOr call for Get.id?:\n%s", code)
+	}
+	if !strings.Contains(code, "poolIDs.GenOr(b.mixedProbCopy, gens.To)") {
+		t.Fatalf("expected Bundle.GenOr call for Copy.to?:\n%s", code)
+	}
+
+	runGo(t, dir, "test", "-count=1", "-race", "./...")
 }

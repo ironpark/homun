@@ -131,6 +131,14 @@ func sanitizePropDir(propID string) string {
 // by hashing (cwd, propID) so `go test ./...` with HOMUN_HTML_TIMELINE=<dir> never overwrites
 // identically-named tests from different packages.
 func timelineFilename(propID string) string {
+	return artifactFilename(propID, ".html")
+}
+
+func traceJSONFilename(propID string) string {
+	return artifactFilename(propID, ".json")
+}
+
+func artifactFilename(propID, ext string) string {
 	cwd, _ := os.Getwd()
 	var b strings.Builder
 	for _, r := range propID {
@@ -148,7 +156,7 @@ func timelineFilename(propID string) string {
 		prefix = "homun"
 	}
 	sum := sha256.Sum256([]byte(cwd + "\x00" + propID))
-	return prefix + "_" + hex.EncodeToString(sum[:6]) + ".html"
+	return prefix + "_" + hex.EncodeToString(sum[:6]) + ext
 }
 
 func resolveCorpusBaseAndSubdir(cfg config, propID string) (baseDir, propSubdir string) {

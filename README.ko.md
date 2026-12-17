@@ -247,9 +247,9 @@ homun.Check(t, func(t *homun.T) {
 
 | 플래그 | 설명 |
 | --- | --- |
-| `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens(...)` 생성 (`Page[T]` 등 제네릭 구조체 지원) |
+| `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens(...)` 생성 (제네릭, 가드된 자기 재귀 및 상호 재귀 `A <-> B` 지원) |
 | `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, `New<Iface>Suite` 빌더 생성 (`Repo[K, V]` 등 제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 가드 지원) |
-| `-bundle=Pool:Method.param,...` | 상태 메서드 파라미터를 `<Iface>Model`의 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]` 메서드에 바인딩 (다중 풀은 반복 지정 또는 `;` 구분) |
+| `-bundle=Pool:Method.param[?],...` | 상태 메서드 파라미터를 `<Iface>Model`의 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]` 메서드에 바인딩 (`?` 접미사로 `Bundle.GenOr` 혼합 핸들 및 `With<Method>MixedProb` 활성화; 다중 풀은 반복 지정 또는 `;` 구분) |
 | `-skip-methods=M1,I.M2` | 특정 상태 인터페이스 메서드 제외 (단일 `-stateful` 대상일 때만 무접두사 허용) |
 | `-custom-args=M1,I.M2` | `io.Reader`·`func(...)` 등 임의 파라미터 메서드를 커스텀 인자 생성기 필수 + 선택적 `Prepare<M>` 재시도 훅으로 지원 |
 | `-out=<file>` | 출력 파일 경로 (기본값: `<첫번째타입>_homun_test.go`) |
@@ -269,7 +269,7 @@ homun.Check(t, func(t *homun.T) {
 | `oneof=A\|B\|C` | `string`, 정수 (및 이름 있는 타입) | `gen.OneOf` 기반 이산 후보 집합 |
 | `custom=<fn>` | 모든 필드 | 로컬 무인자 함수 `fn() homun.Gen[FieldType]` 호출 |
 
-#### 리플레이 & 코퍼스 CLI (`homun replay`, `homun corpus`)
+#### 리플레이, 코퍼스 & 시각화 인스펙터 CLI (`homun replay`, `homun corpus`, `homun ui`)
 
 ```bash
 homun replay <token-or-file>                                  # 리플레이 토큰/파일 메타데이터 및 선택 값 조회
@@ -278,6 +278,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
+homun ui [-dir=testdata/homun] [trace.json]                   # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 인스펙터 실행
 ```
 
 ---
@@ -309,12 +310,14 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | 환경변수 | 동작 |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` | `homun.Check` 반복 횟수 재정의 (기본값 `100`) |
+| `HOMUN_WORKERS=<n>` | 결정론적 멀티코어 `ModeCheck` 워커 수 (`homun.WithWorkers(n)`, 병렬 `n >= 2` 간 동일 결과·`<= 2*n` 상한 윈도우; 명시적 `WithWorkers(1)`은 순차 실행 고정) |
 | `HOMUN_SEED=<uint64>` | 결정론적 탐색을 위한 PRNG 시드 고정 |
 | `HOMUN_REPLAY=<token>` | 인코딩된 Choice-Tape 토큰을 엄격 모드로 단일 재실행 |
 | `HOMUN_SAVE_CORPUS=1` | `Check` 및 비퍼징 `Fuzz`의 축소된 실패 테이프를 `testdata/homun/`에 저장 (엄격 `ModeReplay` 사전 검증, `CI=true`에서는 무시) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | 테스트 실행 중 확인된 스키마 만료(stale) 코퍼스 정리 또는 미리보기 (`CI=true`에서는 무시; 다중 `Check` 테스트는 `homun.WithPropID` 권장) |
 | `HOMUN_CORPUS_STRICT=1` | 실행된 속성의 `testdata/homun/` 디렉터리 항목 중 검증 불가·손상·`PropHash` 불일치·스키마 만료(stale) 항목이 있으면 테스트 실패 처리 (CI 권장) |
-| `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | 병렬 테스트 및 DST(`sim.Network.AttachTrace`) 최종 축소 실패 시 독립 HTML 타임라인 1회 저장 (`1`은 `-artifacts` 시 `t.ArtifactDir()`, 미지정 시 `os.TempDir()/homun-timelines`) |
+| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | 병렬 테스트 및 DST 최종 축소 실패 시 `homun.trace.v1` JSON 트레이스 저장 (`homun ui`로 바로 열람) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |
 | `HOMUN_STATS=1` | `Label`(상태 테스트 자동 `action:<name>` 라벨 포함) / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
@@ -349,7 +352,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 │   ├── regexgen/                       # regexp/syntax 기반 건전 정규식 생성기
 │   ├── valfmt/                         # 안전 순환/예산 제한 값 포맷터
 │   └── difftest/                       # 격리 서브모듈: porcupine 차등 검증 테스트
-├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, version)
+├── cmd/homun/                          # 격리 서브모듈: `homun` CLI (gen, replay, corpus, ui, version)
 ├── bench/shrinking/                    # 격리 서브모듈: rapid 대비 축소 품질 벤치마크
 ├── examples/                           # 실행 가능한 예제 (basic, stateful, e2e, codegen)
 └── docs/                               # 튜토리얼 및 주제별 설계 문서 (DESIGN, GENERATORS, STATEFUL, DST, CODEGEN)

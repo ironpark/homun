@@ -52,6 +52,7 @@ func runGo(t *testing.T, dir string, args ...string) string {
 }
 
 func TestGenerateStructOrderDomainEndToEnd(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"order.go": `package order
 
@@ -170,6 +171,7 @@ func TestGeneratedOrderInvariants(t *testing.T) {
 }
 
 func TestGenerateStatefulKVStoreEndToEnd(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"kv.go": `package kv
 
@@ -319,6 +321,7 @@ func TestGeneratedStatefulSequentialAndParallel(t *testing.T) {
 }
 
 func TestCodegenTagAndUnsupportedErrors(t *testing.T) {
+	t.Parallel()
 	// Tag parsing errors.
 	badTags := []string{
 		"unknown=1",
@@ -348,7 +351,7 @@ type BadTimeRange struct{ At time.Time ` + "`homun:\"min=2026-01-01,max=2025-01-
 type ChanStruct struct{ Ch chan int }
 type VariadicIface interface{ Log(args ...string) }
 type HandleIface interface{ Begin() VariadicIface }
-type A struct{ B *B }
+type A struct{ B B }
 type B struct{ A *A }
 type Tree []Tree
 type TreeWrap struct{ Root Tree }
@@ -398,6 +401,7 @@ type BadDur struct{ D time.Duration ` + "`homun:\"min=notadur\"`" + ` }
 //   - Interface named `M` (no shadowing of Model type parameter!)
 //   - Package-level var named `gen` (import aliasing!)
 func TestCodegenReviewRegressionsCompileAndRun(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"edge.go": `package edge
 
@@ -459,6 +463,7 @@ type M interface {
 //   - Deep snapshotting of nested mutable stateful params & results (`[][]byte`, `map[string][]byte`, `*int`, mutable struct)
 //   - Pre-write collision/visibility & `go/types` validation errors
 func TestCodegenRegexOneOfNetipDeepSnapshotAndTypeValidation(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"adv.go": `package adv
 
@@ -833,6 +838,7 @@ type ExtMutResultIface interface {
 //   - -skip-methods and -custom-args with Prepare<Method> rebuilding single-use io.Reader across ParallelRetries
 //   - Polymorphic recursion, unexported constraint, and flag validation errors
 func TestPillar2GenericsSkipMethodsAndCustomArgs(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"generic.go": `package genfx
 
@@ -1378,6 +1384,7 @@ type I2 interface{ C() }
 // TestItem3ArraysTimeTagsAndGenericAliases verifies fixed-length array fields/params ([N]T, [0]T, named arrays),
 // time.Time min/max RFC3339/date tags, and Go 1.24+ generic struct & interface type aliases.
 func TestItem3ArraysTimeTagsAndGenericAliases(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"item3.go": `package item3
 
@@ -1491,6 +1498,7 @@ func TestGenericInterfaceAliasWithArrayParam(t *testing.T) {
 }
 
 func TestOverwriteGuardRejectsUnreadableAndSymlink(t *testing.T) {
+	t.Parallel()
 	// Regression (Astra M3): existing unreadable manual file (chmod 000) or symlink at -out
 	// must NEVER be overwritten with generated output.
 	dir := setupTempFixtureModule(t, map[string]string{
@@ -1551,6 +1559,7 @@ type Sample struct {
 }
 
 func TestCodegenConcreteGenericAliasAndArrayOnlyGeneric(t *testing.T) {
+	t.Parallel()
 	// Regressions (Astra M2 + Subagent M1/M2):
 	//  - Non-generic alias to an instantiated generic type (`ConcretePair = Pair[int, string]`,
 	//    `StringIntRepo = Repo[string, int]`) must generate non-generic wrappers.
@@ -1602,6 +1611,7 @@ type StringIntRepo = Repo[string, int]
 }
 
 func TestCodegenV04BuildTagsAfterStepAliasNetipAndTagParser(t *testing.T) {
+	t.Parallel()
 	// Verifies all v0.4.0 Pillar 3 codegen features end-to-end:
 	//  1. -tags=customtag loads build-tagged files, emits //go:build customtag, passes -check & overwrite guard.
 	//  2. Generated <Iface>SuiteBuilder.AfterStep(...) compiles and runs after every step.
@@ -1809,6 +1819,7 @@ func TestV04CodegenFeatures(t *testing.T) {
 }
 
 func TestSelfRecursiveStructCodegen(t *testing.T) {
+	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"tree.go": `package treefx
 
@@ -2016,18 +2027,37 @@ type Weird[T any] struct {
 			want:  "non-uniform recursive type",
 		},
 		{
-			name: "mutual_cycle_still_rejected",
+			name: "unguarded_mutual_cycle_rejected",
 			src: `package badrec
-type A struct { B *B }
+type A struct { B B }
 type B struct { A *A }
 `,
 			types: []string{"A", "B"},
-			want:  "recursive struct cycle detected",
+			want:  "unguarded recursive type",
+		},
+		{
+			name: "min_len_mutual_cycle_rejected",
+			src: `package badrec
+type A struct { Bs []B ` + "`homun:\"min_len=1\"`" + ` }
+type B struct { A *A }
+`,
+			types: []string{"A", "B"},
+			want:  "min_len=1 > 0",
+		},
+		{
+			name: "generic_mutual_cycle_rejected",
+			src: `package badrec
+type GA[T any] struct { B *GB[T] }
+type GB[T any] struct { A *GA[T] }
+`,
+			types: []string{"GA", "GB"},
+			want:  "generic mutually recursive struct cycle detected",
 		},
 	}
 
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			badDir := setupTempFixtureModule(t, map[string]string{"bad.go": tc.src})
 			_, _, err := codegen.Run(codegen.Options{
 				Dir:   badDir,
@@ -2159,6 +2189,172 @@ func TestExternalBasePkgRecursiveCompiles(t *testing.T) {
 		Out:   "node_homun_test.go",
 	}); err != nil {
 		t.Fatalf("codegen.Run external base_test recursive failed: %v\n%s", err, string(src))
+	}
+	runGo(t, extDir, "test", "-count=1", "-race", "./...")
+}
+
+func TestMutualRecursionStructCodegen(t *testing.T) {
+	t.Parallel()
+	dir := setupTempFixtureModule(t, map[string]string{
+		"ast.go": `package astfx
+
+type Program struct {
+	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	Root Expr
+}
+
+type Expr struct {
+	Val  int ` + "`homun:\"min=0,max=20\"`" + `
+	Left *Expr
+	Call *CallExpr
+}
+
+type CallExpr struct {
+	Func string ` + "`homun:\"min_len=1,max_len=6\"`" + `
+	Args []Expr ` + "`homun:\"max_len=3\"`" + `
+}
+`,
+		"ast_test.go": `package astfx
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+)
+
+func FuzzMutualZeroTape(f *testing.F) {
+	f.Add(make([]byte, 128))
+	homun.Fuzz(f, func(ht *homun.T) {
+		zeroExpr := ht.Draw("e", DefaultExprGens().Gen())
+		if zeroExpr.Left != nil || zeroExpr.Call != nil || zeroExpr.Val != 0 {
+			ht.Fatalf("unexpected zero-tape Expr: %+v", zeroExpr)
+		}
+		zeroCall := ht.Draw("c", DefaultCallExprGens().Gen())
+		if len(zeroCall.Args) != 0 || len(zeroCall.Func) < 1 {
+			ht.Fatalf("unexpected zero-tape CallExpr: %+v", zeroCall)
+		}
+	})
+}
+
+func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
+	// 1. Normal generation produces real nested Expr -> CallExpr -> Expr trees.
+	sawNested := false
+	homun.Check(t, func(ht *homun.T) {
+		p := ht.Draw("prog", DefaultProgramGens().Gen())
+		if len(p.Name) < 1 || len(p.Name) > 8 {
+			ht.Fatalf("invalid program name: %q", p.Name)
+		}
+		if p.Root.Call != nil && len(p.Root.Call.Args) > 0 {
+			sawNested = true
+		}
+	}, homun.WithChecks(120), homun.WithSeed(7), homun.WithNoCache())
+	if !sawNested {
+		t.Fatal("expected mutual recursion to produce nested Expr -> CallExpr -> Expr trees")
+	}
+
+	// 3. MaxDepth = 0 produces strictly leaf nodes without recursive children.
+	leafGens := DefaultExprGens()
+	leafGens.MaxDepth = 0
+	homun.Check(t, func(ht *homun.T) {
+		e := ht.Draw("e", leafGens.Gen())
+		if e.Left != nil || e.Call != nil {
+			ht.Fatalf("expected leaf Expr at MaxDepth=0, got %+v", e)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(3), homun.WithNoCache())
+
+	// 4. Eager panic when a recursive hook is nil.
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil || !strings.Contains(r.(string), "ExprGens.Call must not be nil") {
+				t.Fatalf("expected eager nil-hook panic, got %v", r)
+			}
+		}()
+		bad := DefaultExprGens()
+		bad.Call = nil
+		_ = bad.Gen()
+	}()
+
+	// 5. Shrinking minimizes a failing Expr -> CallExpr -> Expr counterexample cleanly.
+	res := homun.Run("shrink_mutual", func(ht *homun.T) {
+		e := ht.Draw("e", DefaultExprGens().Gen())
+		if e.Call != nil && len(e.Call.Args) > 0 && e.Call.Args[0].Val >= 5 {
+			ht.Fatalf("nested call arg >= 5: %d", e.Call.Args[0].Val)
+		}
+	}, homun.WithChecks(400), homun.WithSeed(19))
+	if res.Passed {
+		t.Fatal("expected shrink_mutual property to fail")
+	}
+	if !strings.Contains(res.FailureReport, "nested call arg >= 5: 5") {
+		t.Fatalf("expected shrunk counterexample to minimize Val to 5, report:\n%s", res.FailureReport)
+	}
+}
+`,
+	})
+
+	_, src, err := codegen.Run(codegen.Options{
+		Dir:   dir,
+		Types: []string{"Program", "Expr", "CallExpr"},
+		Out:   "ast_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run mutual recursion failed: %v\n%s", err, string(src))
+	}
+	code := string(src)
+	for _, want := range []string{
+		"func(homun.Gen[Expr]) homun.Gen[*Expr]",
+		"func(homun.Gen[CallExpr]) homun.Gen[*CallExpr]",
+		"func(homun.Gen[Expr]) homun.Gen[[]Expr]",
+		"_homunGenDepthExpr(",
+		"_homunGenDepthCallExpr(",
+		"s.Node(\"Expr\", func() {",
+		"s.Node(\"CallExpr\", func() {",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated mutual recursion code missing %q\n--- code ---\n%s", want, code)
+		}
+	}
+
+	runGo(t, dir, "test", "-count=1", "-race", "./...")
+
+	// Also verify external test package (-pkg=astfx_test) compiles and runs cleanly.
+	extDir := setupTempFixtureModule(t, map[string]string{
+		"ast.go": `package astfx
+
+type A struct {
+	X int
+	B *B
+}
+
+type B struct {
+	Y string
+	A *A
+}
+`,
+		"ast_ext_test.go": `package astfx_test
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+)
+
+func TestExternalMutual(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("a", DefaultAGens().Gen())
+		_ = ht.Draw("b", DefaultBGens().Gen())
+	}, homun.WithChecks(30), homun.WithSeed(1), homun.WithNoCache())
+}
+`,
+	})
+	if _, extSrc, err := codegen.Run(codegen.Options{
+		Dir:   extDir,
+		Types: []string{"A", "B"},
+		Pkg:   "astfx_test",
+		Out:   "ast_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen.Run external mutual recursion failed: %v\n%s", err, string(extSrc))
 	}
 	runGo(t, extDir, "test", "-count=1", "-race", "./...")
 }

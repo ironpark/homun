@@ -570,6 +570,9 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.AttachHTMLTimeline(func(title string) string {
 					return linearize.FormatHTMLTimeline(title, prefixCopy, opsCopy, checked, linRes)
 				})
+				t.AttachTraceJSON(func(title, replayToken, failure string) ([]byte, error) {
+					return linearize.MarshalTraceJSON(title, replayToken, failure, opsCopy, checked, linRes)
+				})
 			}
 
 			if res.bubbleDeadlock != "" {

@@ -468,6 +468,13 @@ func TestTraceRingCapAndValidationPanics(t *testing.T) {
 		if !strings.Contains(string(rawJSON), `"kind": "dst"`) || !strings.Contains(string(rawJSON), `"DROP_CUT"`) {
 			t.Fatalf("unexpected MarshalTraceJSON output:\n%s", rawJSON)
 		}
+		htmlOut := cutOrd.FormatHTMLTrace(`<script>alert(1)</script>`, `<b>bad</b>`, "v1:deadbeef:1:0000000000000000:00")
+		if strings.Contains(htmlOut, "<script>") || strings.Contains(htmlOut, "<b>bad</b>") {
+			t.Fatalf("FormatHTMLTrace failed to escape HTML:\n%s", htmlOut)
+		}
+		if !strings.Contains(htmlOut, "&lt;script&gt;") || !strings.Contains(htmlOut, "DROP_CUT") || !strings.Contains(htmlOut, "HOMUN_REPLAY=v1:deadbeef") {
+			t.Fatalf("FormatHTMLTrace missing expected content:\n%s", htmlOut)
+		}
 
 		// DeliverDue(0) must panic.
 		mustPanic(t, "DeliverDue(0)", func() { _, _ = net.DeliverDue(0) })

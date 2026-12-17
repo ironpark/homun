@@ -158,7 +158,7 @@ func TestTBAdapterIsolation(t *testing.T) {
 				t.Fatalf("expected tb.%s to panic inside homun iteration", tc.name)
 			}
 		}
-	}, homun.WithChecks(5), homun.WithSeed(1))
+	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithWorkers(1))
 
 	for _, dir := range createdDirs {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -238,7 +238,7 @@ func TestCleanupFailuresAndNestedCleanupAndCanceledContext(t *testing.T) {
 	runRes := homun.Run("CustomPropName", func(t *homun.T) {
 		seenName = t.Name()
 		_ = t.Draw("x", gen.IntRange(0, 10))
-	}, homun.WithChecks(5), homun.WithSeed(1))
+	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithWorkers(1))
 	if !runRes.Passed || runRes.Checks != 5 || runRes.Seed != 1 || seenName != "CustomPropName" {
 		t.Fatalf("homun.Run violated isolation: passed=%v checks=%d seed=%d name=%q",
 			runRes.Passed, runRes.Checks, runRes.Seed, seenName)

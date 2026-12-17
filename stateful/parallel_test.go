@@ -986,6 +986,7 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"HOMUN_TEST_HTML_SUBPROC=1",
 		"HOMUN_HTML_TIMELINE="+outDir,
+		"HOMUN_TRACE_JSON="+outDir,
 		"HOMUN_CORPUS_PRUNE=",
 	)
 	out, err := cmd.CombinedOutput()
@@ -995,19 +996,35 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 	if !strings.Contains(string(out), "html timeline:") {
 		t.Fatalf("expected 'html timeline:' log line in output:\n%s", string(out))
 	}
+	if !strings.Contains(string(out), "trace json:") {
+		t.Fatalf("expected 'trace json:' log line in output:\n%s", string(out))
+	}
 
 	entries, err := os.ReadDir(outDir)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", outDir, err)
 	}
-	var htmlFiles []string
+	var htmlFiles, jsonFiles []string
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".html") {
 			htmlFiles = append(htmlFiles, filepath.Join(outDir, e.Name()))
+		} else if strings.HasSuffix(e.Name(), ".json") {
+			jsonFiles = append(jsonFiles, filepath.Join(outDir, e.Name()))
 		}
 	}
 	if len(htmlFiles) != 1 {
 		t.Fatalf("expected EXACTLY 1 HTML timeline file written on final shrunk failure, got %d: %v", len(htmlFiles), htmlFiles)
+	}
+	if len(jsonFiles) != 1 {
+		t.Fatalf("expected EXACTLY 1 JSON trace file written on final shrunk failure, got %d: %v", len(jsonFiles), jsonFiles)
+	}
+	rawJSON, err := os.ReadFile(jsonFiles[0])
+	if err != nil {
+		t.Fatalf("read json trace file: %v", err)
+	}
+	jsonStr := string(rawJSON)
+	if !strings.Contains(jsonStr, `"kind": "linearize"`) || !strings.Contains(jsonStr, `"verdict": "non-linearizable"`) || !strings.Contains(jsonStr, `"replay_token": "v1:`) {
+		t.Fatalf("unexpected JSON trace content:\n%s", jsonStr)
 	}
 	fi, err := os.Stat(htmlFiles[0])
 	if err != nil {

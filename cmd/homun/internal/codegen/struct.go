@@ -10,16 +10,21 @@ import (
 	"time"
 )
 
-// checkSiblingCycles detects mutual recursion cycles across requested sibling structs
-// (e.g., `type A struct{ B *B }; type B struct{ A *A }`), stopping at `homun:"-"` and `homun:"custom=..."`.
-// Direct self-recursion (`u -> u`) is allowed here and validated/emitted via gen.Recursive in emitStruct.
-func (g *generator) checkSiblingCycles(typeNames []string) error {
-	// Build adjacency list: sibling struct -> sibling structs referenced by non-ignored, non-custom fields.
-	// Also map each requested type name to its canonical underlying type key so alias pairs
-	// (`type NodeAlias = Node` with `-type=Node,NodeAlias`) are treated as self-edges rather
-	// than mutual cycles.
+// analyzeSiblingSCCs analyzes sibling struct dependencies using Tarjan's strongly connected
+// components (SCC) algorithm, stopping at `homun:"-"` and `homun:"custom=..."`.
+//   - Size-1 canonical SCCs (non-recursive structs, direct self-recursion, and alias pairs like
+//     `type NodeAlias = Node`) keep the existing non-recursive / gen.Recursive codegen path.
+//   - Size >= 2 canonical SCCs (mutual recursion like `Expr <-> CallExpr`) are registered in
+//     g.mutualSCC and emitted via shared depth-bounded helpers using Source.Node, provided all
+//     cycle edges are guarded (pointer, slice/map with min_len=0, or array of guarded types)
+//     and non-generic.
+func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 	adj := make(map[string][]string, len(typeNames))
 	canonicalKey := make(map[string]types.Type, len(typeNames))
+	var keyOrder []types.Type
+	seenKey := make(map[types.Type]bool, len(typeNames))
+	keyMembers := make(map[types.Type][]string, len(typeNames))
+
 	for _, tname := range typeNames {
 		obj := g.srcPkg.Scope().Lookup(tname)
 		if obj == nil {
@@ -30,11 +35,17 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 			continue
 		}
 		unaliased := types.Unalias(tn.Type())
+		var ck types.Type = unaliased
 		if named, ok := unaliased.(*types.Named); ok {
-			canonicalKey[tname] = named.Origin()
-		} else {
-			canonicalKey[tname] = unaliased
+			ck = named.Origin()
 		}
+		canonicalKey[tname] = ck
+		if !seenKey[ck] {
+			seenKey[ck] = true
+			keyOrder = append(keyOrder, ck)
+		}
+		keyMembers[ck] = append(keyMembers[ck], tname)
+
 		st, ok := unaliased.Underlying().(*types.Struct)
 		if !ok {
 			continue
@@ -58,36 +69,125 @@ func (g *generator) checkSiblingCycles(typeNames []string) error {
 		}
 	}
 
-	// Standard 3-color DFS (0=unvisited, 1=visiting, 2=done).
-	color := make(map[string]int, len(typeNames))
-	var path []string
-	var dfs func(u string) error
-	dfs = func(u string) error {
-		color[u] = 1
-		path = append(path, u)
+	// Build directed graph over canonical keys (ignoring self-loops).
+	keyAdj := make(map[types.Type][]types.Type, len(keyOrder))
+	keyEdgeSeen := make(map[types.Type]map[types.Type]bool, len(keyOrder))
+	for _, u := range typeNames {
+		uk := canonicalKey[u]
+		if uk == nil {
+			continue
+		}
 		for _, v := range adj[u] {
-			if v == u || (canonicalKey[u] != nil && canonicalKey[u] == canonicalKey[v]) {
-				continue // Direct self-recursion (including alias to self) is validated and generated via gen.Recursive in emitStruct.
+			vk := canonicalKey[v]
+			if vk == nil || vk == uk {
+				continue
 			}
-			if color[v] == 1 {
-				return fmt.Errorf("homun gen: recursive struct cycle detected (%s -> %s); break the cycle with `homun:\"custom=<fn>\"` or `homun:\"-\"`",
-					strings.Join(path, " -> "), v)
+			if keyEdgeSeen[uk] == nil {
+				keyEdgeSeen[uk] = make(map[types.Type]bool)
 			}
-			if color[v] == 0 {
-				if err := dfs(v); err != nil {
-					return err
+			if !keyEdgeSeen[uk][vk] {
+				keyEdgeSeen[uk][vk] = true
+				keyAdj[uk] = append(keyAdj[uk], vk)
+			}
+		}
+	}
+
+	// Tarjan's SCC algorithm over keyOrder.
+	index := 0
+	indices := make(map[types.Type]int, len(keyOrder))
+	lowlink := make(map[types.Type]int, len(keyOrder))
+	onStack := make(map[types.Type]bool, len(keyOrder))
+	var stack []types.Type
+	var mutualSCCs [][]types.Type
+
+	var strongConnect func(v types.Type)
+	strongConnect = func(v types.Type) {
+		index++
+		indices[v] = index
+		lowlink[v] = index
+		stack = append(stack, v)
+		onStack[v] = true
+
+		for _, w := range keyAdj[v] {
+			if indices[w] == 0 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if indices[w] < lowlink[v] {
+					lowlink[v] = indices[w]
 				}
 			}
 		}
-		path = path[:len(path)-1]
-		color[u] = 2
+
+		if lowlink[v] == indices[v] {
+			var comp []types.Type
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				comp = append(comp, w)
+				if w == v {
+					break
+				}
+			}
+			if len(comp) >= 2 {
+				mutualSCCs = append(mutualSCCs, comp)
+			}
+		}
+	}
+	for _, k := range keyOrder {
+		if indices[k] == 0 {
+			strongConnect(k)
+		}
+	}
+
+	if len(mutualSCCs) == 0 {
 		return nil
 	}
-	for _, tname := range typeNames {
-		if color[tname] == 0 {
-			if err := dfs(tname); err != nil {
+
+	// Reserve existing package-level identifiers so helper names never collide.
+	usedHelpers := make(map[string]bool)
+	for _, name := range g.srcPkg.Scope().Names() {
+		usedHelpers[name] = true
+	}
+	for name := range g.declared {
+		usedHelpers[name] = true
+	}
+
+	for _, compKeys := range mutualSCCs {
+		keySet := make(map[types.Type]bool, len(compKeys))
+		for _, k := range compKeys {
+			keySet[k] = true
+		}
+		// Collect members in deterministic -type order.
+		var members []string
+		for _, tname := range typeNames {
+			if keySet[canonicalKey[tname]] {
+				members = append(members, tname)
+			}
+		}
+		for _, m := range members {
+			obj := g.srcPkg.Scope().Lookup(m)
+			if tn, ok := obj.(*types.TypeName); ok {
+				if tps := typeParamsOf(tn.Type()); tps != nil && tps.Len() > 0 {
+					return fmt.Errorf("homun gen: generic mutually recursive struct cycle detected (%s); break the cycle with `homun:\"custom=<fn>\"` or `homun:\"-\"`",
+						strings.Join(members, " <-> "))
+				}
+			}
+		}
+		sccSet := make(map[string]bool, len(members))
+		for _, m := range members {
+			sccSet[m] = true
+		}
+		for _, m := range members {
+			g.mutualSCC[m] = sccSet
+			hName := uniqueIdent("_homunGenDepth"+m, usedHelpers)
+			if err := g.declareTopLevel(hName); err != nil {
 				return err
 			}
+			g.mutualHelper[m] = hName
 		}
 	}
 	return nil
@@ -218,10 +318,12 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	}
 
 	type fieldIR struct {
-		name      string
-		typeExpr  string
-		genExpr   string
-		recursive bool
+		name          string
+		typeExpr      string
+		genExpr       string
+		recursive     bool
+		mutualTargets []string
+		mutualVarBy   map[string]string
 	}
 
 	rootVisitKey := unaliased
@@ -246,6 +348,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	}
 
 	subName := uniqueIdent("_sub", pkgReserved)
+	mutualSCC := g.mutualSCC[typeName]
 
 	fields := make([]fieldIR, 0, st.NumFields())
 	usedFieldNames := make(map[string]bool, st.NumFields()+1)
@@ -278,30 +381,55 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
 
+		var tracker *mutualTracker
+		if mutualSCC != nil {
+			reserveCopy := make(map[string]bool, len(pkgReserved)+4)
+			for k := range pkgReserved {
+				reserveCopy[k] = true
+			}
+			tracker = &mutualTracker{
+				scc:     mutualSCC,
+				varBy:   make(map[string]string),
+				reserve: reserveCopy,
+			}
+		}
+
 		selfCtx := &selfRecCtx{
+			rootName:   typeName,
 			rootType:   unaliased,
 			rootNamed:  named,
 			rootOrigin: rootVisitKey,
 			subVar:     subName,
+			mutual:     tracker,
 		}
 		genExpr, err := g.genExprForTypeRec(f.Type(), ft, map[types.Type]bool{rootVisitKey: true}, true, selfCtx)
 		if err != nil {
 			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
 		}
 		usedFieldNames[f.Name()] = true
-		if selfCtx.usedSelf {
+		var mutualTargets []string
+		var mutualVarBy map[string]string
+		isRec := selfCtx.usedSelf
+		if tracker != nil && len(tracker.used) > 0 {
+			mutualTargets = tracker.used
+			mutualVarBy = tracker.varBy
+			isRec = true
+		}
+		if isRec {
 			hasRecursiveField = true
 		}
 		fields = append(fields, fieldIR{
-			name:      f.Name(),
-			typeExpr:  g.typeString(f.Type()),
-			genExpr:   genExpr,
-			recursive: selfCtx.usedSelf,
+			name:          f.Name(),
+			typeExpr:      g.typeString(f.Type()),
+			genExpr:       genExpr,
+			recursive:     isRec,
+			mutualTargets: mutualTargets,
+			mutualVarBy:   mutualVarBy,
 		})
 	}
 
 	depthField := ""
-	if hasRecursiveField {
+	if hasRecursiveField || mutualSCC != nil {
 		if !usedFieldNames["MaxDepth"] {
 			depthField = "MaxDepth"
 		} else {
@@ -312,13 +440,19 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, typeName)
 	fmt.Fprintf(b, "type %s%s struct {\n", gensName, tpDecl)
 	for _, f := range fields {
-		if f.recursive {
+		if mutualSCC != nil && len(f.mutualTargets) > 0 {
+			var paramTypes []string
+			for _, tgt := range f.mutualTargets {
+				paramTypes = append(paramTypes, fmt.Sprintf("%s.Gen[%s]", g.homunAlias, g.namedTypeExpr(tgt, nil)))
+			}
+			fmt.Fprintf(b, "\t%s func(%s) %s.Gen[%s]\n", f.name, strings.Join(paramTypes, ", "), g.homunAlias, f.typeExpr)
+		} else if f.recursive {
 			fmt.Fprintf(b, "\t%s func(%s.Gen[%s]) %s.Gen[%s]\n", f.name, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
 		} else {
 			fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
 		}
 	}
-	if hasRecursiveField {
+	if depthField != "" {
 		fmt.Fprintf(b, "\t%s int\n", depthField)
 	}
 	fmt.Fprintf(b, "}\n\n")
@@ -327,7 +461,15 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	fmt.Fprintf(b, "func Default%s%s(%s) %s%s {\n", gensName, tpDecl, strings.Join(genParamDecls, ", "), gensName, tpArgs)
 	fmt.Fprintf(b, "\treturn %s%s{\n", gensName, tpArgs)
 	for _, f := range fields {
-		if f.recursive {
+		if mutualSCC != nil && len(f.mutualTargets) > 0 {
+			var paramDecls []string
+			for _, tgt := range f.mutualTargets {
+				paramDecls = append(paramDecls, fmt.Sprintf("%s %s.Gen[%s]", f.mutualVarBy[tgt], g.homunAlias, g.namedTypeExpr(tgt, nil)))
+			}
+			fmt.Fprintf(b, "\t\t%s: func(%s) %s.Gen[%s] {\n", f.name, strings.Join(paramDecls, ", "), g.homunAlias, f.typeExpr)
+			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
+			fmt.Fprintf(b, "\t\t},\n")
+		} else if f.recursive {
 			fmt.Fprintf(b, "\t\t%s: func(%s %s.Gen[%s]) %s.Gen[%s] {\n", f.name, subName, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
 			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
 			fmt.Fprintf(b, "\t\t},\n")
@@ -335,14 +477,64 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 			fmt.Fprintf(b, "\t\t%s: %s,\n", f.name, f.genExpr)
 		}
 	}
-	if hasRecursiveField {
+	if depthField != "" {
 		fmt.Fprintf(b, "\t\t%s: 4,\n", depthField)
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
 
 	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, typeExpr)
 	fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", recvName, gensName, tpArgs, g.homunAlias, typeExpr)
-	if !hasRecursiveField {
+	if mutualSCC != nil {
+		for _, f := range fields {
+			if len(f.mutualTargets) > 0 {
+				fmt.Fprintf(b, "\tif %s.%s == nil {\n\t\tpanic(\"homun: %s.%s must not be nil\")\n\t}\n", recvName, f.name, gensName, f.name)
+			}
+		}
+		helperName := g.mutualHelper[typeName]
+		fmt.Fprintf(b, "\treturn %s(%s, %s.%s)\n}\n\n", helperName, recvName, recvName, depthField)
+
+		usedLocals := make(map[string]bool, len(pkgReserved)+len(g.imports.byAlias)+4)
+		for k := range pkgReserved {
+			usedLocals[k] = true
+		}
+		for alias := range g.imports.byAlias {
+			usedLocals[alias] = true
+		}
+		depthVar := uniqueIdent("_depth", usedLocals)
+		outVar := uniqueIdent("_out", usedLocals)
+		fmt.Fprintf(b, "func %s(%s %s, %s int) %s.Gen[%s] {\n", helperName, recvName, gensName, depthVar, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\tif %s <= 0 {\n", depthVar)
+		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
+		for _, f := range fields {
+			if len(f.mutualTargets) > 0 {
+				continue
+			}
+			fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+		}
+		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t}\n")
+		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "\t\tvar %s %s\n", outVar, typeExpr)
+		fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, typeName)
+		fmt.Fprintf(b, "\t\t\t%s = %s{\n", outVar, typeExpr)
+		for _, f := range fields {
+			if len(f.mutualTargets) > 0 {
+				var callArgs []string
+				for _, tgt := range f.mutualTargets {
+					if tgt == typeName {
+						callArgs = append(callArgs, fmt.Sprintf("%s(%s, %s-1)", helperName, recvName, depthVar))
+					} else {
+						callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[tgt], tgt, depthVar))
+					}
+				}
+				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s(%s)),\n", f.name, srcName, recvName, f.name, strings.Join(callArgs, ", "))
+			} else {
+				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+			}
+		}
+		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n")
+		fmt.Fprintf(b, "\t\treturn %s\n\t})\n}\n\n", outVar)
+	} else if !hasRecursiveField {
 		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
 		fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
 		for _, f := range fields {
@@ -399,7 +591,25 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	return nil
 }
 
+type mutualTracker struct {
+	scc     map[string]bool
+	used    []string
+	varBy   map[string]string
+	reserve map[string]bool
+}
+
+func (m *mutualTracker) record(target string) string {
+	if v, ok := m.varBy[target]; ok {
+		return v
+	}
+	v := uniqueIdent("_sub"+target, m.reserve)
+	m.varBy[target] = v
+	m.used = append(m.used, target)
+	return v
+}
+
 type selfRecCtx struct {
+	rootName    string
 	rootType    types.Type
 	rootNamed   *types.Named
 	rootOrigin  types.Type
@@ -407,6 +617,7 @@ type selfRecCtx struct {
 	guarded     bool
 	blockReason string
 	usedSelf    bool
+	mutual      *mutualTracker
 }
 
 func (c *selfRecCtx) child(guarded bool, blockReason string) *selfRecCtx {
@@ -418,12 +629,14 @@ func (c *selfRecCtx) child(guarded bool, blockReason string) *selfRecCtx {
 		br = blockReason
 	}
 	return &selfRecCtx{
+		rootName:    c.rootName,
 		rootType:    c.rootType,
 		rootNamed:   c.rootNamed,
 		rootOrigin:  c.rootOrigin,
 		subVar:      c.subVar,
 		guarded:     guarded,
 		blockReason: br,
+		mutual:      c.mutual,
 	}
 }
 
@@ -493,6 +706,9 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on recursive struct field %s", g.typeString(t))
 			}
+			if selfRec.mutual != nil && selfRec.mutual.scc[selfRec.rootName] {
+				return selfRec.mutual.record(selfRec.rootName), nil
+			}
 			selfRec.usedSelf = true
 			return selfRec.subVar, nil
 		}
@@ -511,6 +727,15 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 			objName := alias.Obj().Name()
 			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
+			}
+			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[objName] {
+				if selfRec.blockReason != "" {
+					return "", fmt.Errorf("recursive type %s: %s; use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t), selfRec.blockReason)
+				}
+				if !selfRec.guarded {
+					return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
+				}
+				return selfRec.mutual.record(objName), nil
 			}
 			if targs := alias.TypeArgs(); targs != nil && targs.Len() > 0 {
 				var typeArgStrs, genArgStrs []string
@@ -639,6 +864,15 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		if pkgPath == g.srcPkg.Path() && g.siblings[objName] {
 			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
+			}
+			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[objName] {
+				if selfRec.blockReason != "" {
+					return "", fmt.Errorf("recursive type %s: %s; use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t), selfRec.blockReason)
+				}
+				if !selfRec.guarded {
+					return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
+				}
+				return selfRec.mutual.record(objName), nil
 			}
 			if targs := named.TypeArgs(); targs != nil && targs.Len() > 0 {
 				var typeArgStrs, genArgStrs []string

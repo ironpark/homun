@@ -247,9 +247,9 @@ homun.Check(t, func(t *homun.T) {
 
 | Flag | Description |
 | --- | --- |
-| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens(...)` for structs (including generic structs like `Page[T]`) |
+| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens(...)` for structs (including generics, guarded self-recursion, and guarded mutual recursion `A <-> B`) |
 | `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, and `New<Iface>Suite` builder (including generic interfaces like `Repo[K, V]` with `WithClone<T>`/`NoClone<T>` safety guards) |
-| `-bundle=Pool:Method.param,...` | Bind stateful method parameters to a compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` method on `<Iface>Model` (repeatable or `;`-separated for multiple pools) |
+| `-bundle=Pool:Method.param[?],...` | Bind stateful method parameters to a compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` method on `<Iface>Model` (append `?` for mixed live+synthetic `Bundle.GenOr` with `With<Method>MixedProb`; repeatable or `;`-separated) |
 | `-skip-methods=M1,I.M2` | Skip specific stateful interface methods (unqualified only when one `-stateful` target is given) |
 | `-custom-args=M1,I.M2` | Allow arbitrary parameter types (e.g. `io.Reader`, `func(...)`) by requiring a custom arg generator and providing an optional `Prepare<M>` per-retry hook |
 | `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
@@ -269,7 +269,7 @@ homun.Check(t, func(t *homun.T) {
 | `oneof=A\|B\|C` | `string`, Int/Uint (and named types) | Discrete value set via `gen.OneOf` |
 | `custom=<fn>` | Any field | Call local zero-arg function `fn() homun.Gen[FieldType]` |
 
-#### Replay & Corpus CLI (`homun replay`, `homun corpus`)
+#### Replay, Corpus & Visual Inspector CLI (`homun replay`, `homun corpus`, `homun ui`)
 
 ```bash
 homun replay <token-or-file>                                  # Decode & inspect replay metadata and choice values
@@ -278,6 +278,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
+homun ui [-dir=testdata/homun] [trace.json]                   # Launch GPU interactive DST / Linearize / Corpus inspector
 ```
 
 ---
@@ -309,12 +310,14 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | Variable | Effect |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` | Override number of checks per `homun.Check` (default `100`) |
+| `HOMUN_WORKERS=<n>` | Deterministic multi-core `ModeCheck` worker count (`homun.WithWorkers(n)`, identical results across all parallel `n >= 2` with bounded `<= 2*n` window; explicit `WithWorkers(1)` pins sequential execution) |
 | `HOMUN_SEED=<uint64>` | Pin the PRNG seed for deterministic exploration |
 | `HOMUN_REPLAY=<token>` | Strictly replay a single encoded Choice-Tape token |
 | `HOMUN_SAVE_CORPUS=1` | Save shrunk failing tapes into `testdata/homun/` in `Check` and non-fuzzing `Fuzz` (strict `ModeReplay`-verified; ignored when `CI=true`) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune (or preview) confirmed schema-stale corpus entries during `go test` (ignored when `CI=true`; use `homun.WithPropID` in multi-`Check` tests) |
 | `HOMUN_CORPUS_STRICT=1` | Fail `go test` if any entry in an executed property's `testdata/homun/` directory is unverifiable, corrupt, has a mismatched `PropHash`, or is schema-stale (recommended in CI) |
-| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export a self-contained HTML timeline once for the final shrunk parallel or DST (`sim.Network.AttachTrace`) failure (`1` writes to `t.ArtifactDir()` with `-artifacts`, or `os.TempDir()/homun-timelines` otherwise) |
+| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export a `homun.trace.v1` JSON trace once for the final shrunk parallel or DST failure (open directly in `homun ui`) |
 | `HOMUN_NO_CACHE=1` | Bypass local out-of-tree failure cache |
 | `HOMUN_NO_TARGET=1` | Disable targeted hill-climbing (`t.Target`/`t.TargetNamed`) while keeping score validation and passive `Result.TargetBest` recording |
 | `HOMUN_STATS=1` | Log sorted `Label` (including automatic stateful `action:<name>` labels) / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
@@ -349,7 +352,7 @@ All examples live under `examples/` and are verified continuously with `go test 
 │   ├── regexgen/                       # Sound regexp/syntax-driven string generator
 │   ├── valfmt/                         # Safe cycle/budget-bounded value formatting
 │   └── difftest/                       # Isolated nested module: differential tests vs porcupine
-├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, version)
+├── cmd/homun/                          # Isolated nested module: `homun` CLI (gen, replay, corpus, ui, version)
 ├── bench/shrinking/                    # Isolated nested module: shrinking quality benchmarks vs rapid
 ├── examples/                           # Runnable examples (basic, stateful, e2e, codegen)
 └── docs/                               # Tutorials & modular design specs (DESIGN, GENERATORS, STATEFUL, DST, CODEGEN)

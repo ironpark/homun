@@ -60,6 +60,7 @@ type T struct {
 	ctx             context.Context
 	cancelCtx       context.CancelFunc
 	htmlTimeline    func(title string) string
+	traceJSON       func(title, replayToken, failure string) ([]byte, error)
 }
 
 func newT(outer testing.TB, propName string, src *tape.Source) *T {
@@ -204,6 +205,17 @@ func (t *T) FailureID(id string) {
 func (t *T) AttachHTMLTimeline(render func(title string) string) {
 	t.mu.Lock()
 	t.htmlTimeline = render
+	t.mu.Unlock()
+}
+
+// AttachTraceJSON registers a lazy JSON trace serializer (homun.trace.v1) for this iteration.
+// When HOMUN_TRACE_JSON is set (e.g. HOMUN_TRACE_JSON=1, HOMUN_TRACE_JSON=/tmp/out, or
+// HOMUN_TRACE_JSON=/tmp/trace.json), homun invokes render ONCE on the final shrunk failure
+// reported to *testing.T (never during shrinking), passing the property title, encoded v1:
+// replay token, and failure summary so tools such as `homun ui` can open it directly.
+func (t *T) AttachTraceJSON(render func(title, replayToken, failure string) ([]byte, error)) {
+	t.mu.Lock()
+	t.traceJSON = render
 	t.mu.Unlock()
 }
 
@@ -513,13 +525,13 @@ func (t *T) runCleanupsSince(base int) cleanupOutcome {
 	return out
 }
 
-func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title string) string) {
+func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title string) string, traceJSON func(title, replayToken, failure string) ([]byte, error)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	drawn = append([]drawnEntry(nil), t.drawn...)
 	logs = append([]string(nil), t.logs...)
 	failMsgs = append([]string(nil), t.failMsgs...)
-	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc, t.htmlTimeline
+	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc, t.htmlTimeline, t.traceJSON
 }
 
 func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry, targets map[string]float64) {
