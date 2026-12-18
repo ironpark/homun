@@ -1,7 +1,5 @@
 ![homun](docs/assets/banner.webp)
 
-# homun
-
 [![CI](https://github.com/ironpark/homun/actions/workflows/ci.yml/badge.svg)](https://github.com/ironpark/homun/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/ironpark/homun.svg)](https://pkg.go.dev/github.com/ironpark/homun)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
