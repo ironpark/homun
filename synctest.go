@@ -46,7 +46,7 @@ func isSyncTestBubbleDeadlock(r any) bool {
 
 func wrapBubblePanic(t *T, r any) any {
 	switch r.(type) {
-	case tape.FailNowSignal, tape.SkipNowSignal, tape.DiscardSignal, tape.OverrunSignal, syncTestBubbledPanic:
+	case tape.FailNowSignal, tape.SkipNowSignal, tape.DiscardSignal, tape.OverrunSignal, tape.CapturedPanicSignal, syncTestBubbledPanic:
 		return r
 	default:
 		return syncTestBubbledPanic{
@@ -207,6 +207,9 @@ func SyncTest(t *T, fn func(t *T)) {
 	}
 
 	if bubbleDeadlock != "" {
+		t.mu.Lock()
+		t.synctestDeadlocked = true
+		t.mu.Unlock()
 		if hasPanic {
 			// Preserve an already-captured failure/discard signal while logging the deadlock.
 			t.Logf("homun: synctest bubble deadlock during teardown: %s", bubbleDeadlock)

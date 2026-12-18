@@ -1,0 +1,288 @@
+package sched
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ironpark/homun/internal/goregistry"
+)
+
+// Go spawns fn as a tracked child goroutine under the active controlled Scheduler.
+// Outside an active sched.Run bubble, Go executes `go fn()` directly.
+func Go(fn func()) {
+	if fn == nil {
+		panic("sched.Go: fn must not be nil")
+	}
+	s, w, active := lookupCurrent("Go")
+	if !active {
+		go fn()
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	childIdx := w.childCount
+	w.childCount++
+	childPath := make([]int, len(w.path)+1)
+	copy(childPath, w.path)
+	childPath[len(w.path)] = childIdx
+	s.spawnWorkerLocked(childPath, fn, nil)
+	s.mu.Unlock()
+
+	// Yield a preemption point right after spawning so the scheduler can choose whether
+	// parent or newly spawned child runs next.
+	w.parkRunnable("go_spawn", pc)
+}
+
+// Tracked wraps fn so that even if invoked via an external spawner (e.g. errgroup.Group.Go
+// or context.AfterFunc) inside a controlled bubble, the closure executes as a tracked child
+// goroutine with a unique deterministic spawn path.
+//
+// Each invocation of the returned wrapper receives a distinct child path, always unblocks
+// cleanly on scheduler abort, and falls back directly to fn() if called after Run finishes.
+func Tracked(fn func()) func() {
+	if fn == nil {
+		panic("sched.Tracked: fn must not be nil")
+	}
+	s, w, active := lookupCurrent("Tracked")
+	if !active || w == nil {
+		return fn
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	baseIdx := w.childCount
+	w.childCount++
+	basePath := make([]int, len(w.path)+1)
+	copy(basePath, w.path)
+	basePath[len(w.path)] = baseIdx
+	s.mu.Unlock()
+
+	var invokeSeq atomic.Int64
+	return func() {
+		callIdx := int(invokeSeq.Add(1) - 1)
+		childPath := make([]int, len(basePath)+1)
+		copy(childPath, basePath)
+		childPath[len(basePath)] = callIdx
+
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		closeDone := func() { closeOnce.Do(func() { close(done) }) }
+
+		s.mu.Lock()
+		if s.finished {
+			s.mu.Unlock()
+			fn()
+			return
+		}
+		if s.aborted {
+			s.mu.Unlock()
+			return
+		}
+		s.spawnWorkerLocked(childPath, fn, closeDone)
+		s.mu.Unlock()
+
+		// If invoked synchronously from an already-tracked worker in this scheduler, wait
+		// with cooperative native-block tracking and abort responsiveness. Use goregistry.Lookup
+		// directly so external spawners (the intended callers of Tracked) are not flagged untracked.
+		if val, _, ok := goregistry.Lookup(); ok {
+			if cw, isW := val.(*worker); isW && cw != nil && cw.sched == s {
+				callPC := captureUserPC()
+				cw.enterNativeBlock(callPC)
+				select {
+				case <-done:
+				case <-s.abortCh:
+					panic(schedAbortSignal{})
+				}
+				cw.leaveNativeBlock("tracked_wait", callPC)
+				return
+			}
+		}
+
+		select {
+		case <-done:
+		case <-s.abortCh:
+		}
+	}
+}
+
+// Point introduces an explicit cooperative preemption point in a controlled sched.Run.
+// Outside an active sched.Run bubble, Point is a fast single-atomic-load no-op (~1ns).
+func Point() {
+	_, w, active := lookupCurrent("Point")
+	if !active || w == nil {
+		return
+	}
+	pc := captureUserPC()
+	w.parkRunnable("point", pc)
+}
+
+// Yield yields execution and demotes the calling worker's PCT priority below all current
+// priorities so spin/polling loops cannot starve lower-priority workers into false max_steps.
+// Outside an active sched.Run bubble, Yield is a no-op.
+func Yield() {
+	s, w, active := lookupCurrent("Yield")
+	if !active || w == nil {
+		return
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	w.priority = s.nextDropPrio
+	s.nextDropPrio--
+	s.mu.Unlock()
+
+	w.parkRunnable("yield", pc)
+}
+
+// Recv receives a single value from ch with controlled pre/post preemption hooks and
+// abortable teardown. If the worker wakes spontaneously (without holding the execution token),
+// Recv parks the worker before returning v to the caller so subsequent expressions cannot race.
+func Recv[T any](ch <-chan T) T {
+	v, _ := Recv2(ch)
+	return v
+}
+
+// Recv2 performs a comma-ok receive from ch with controlled pre/post preemption hooks and
+// abortable teardown.
+func Recv2[T any](ch <-chan T) (T, bool) {
+	s, w, active := lookupCurrent("Recv")
+	if !active {
+		v, ok := <-ch
+		return v, ok
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	w.parkRunnable("recv_pre", pc)
+
+	w.enterNativeBlock(pc)
+	var (
+		v  T
+		ok bool
+	)
+	select {
+	case v, ok = <-ch:
+	case <-s.abortCh:
+		panic(schedAbortSignal{})
+	}
+	w.leaveNativeBlock("recv_post", pc)
+	return v, ok
+}
+
+// Send sends v on ch with controlled pre/post preemption hooks and abortable teardown.
+func Send[T any](ch chan<- T, v T) {
+	s, w, active := lookupCurrent("Send")
+	if !active {
+		ch <- v
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	w.parkRunnable("send_pre", pc)
+
+	w.enterNativeBlock(pc)
+	completed := false
+	defer func() {
+		if !completed {
+			// If `ch <- v` panicked (e.g. send on closed channel) and user code recovers it,
+			// restore stateRunning so the worker does not remain marked stateBlockedNative.
+			s.mu.Lock()
+			if w.state == stateBlockedNative && s.tokenHolder == w {
+				w.state = stateRunning
+			}
+			s.mu.Unlock()
+		}
+	}()
+	select {
+	case ch <- v:
+		completed = true
+	case <-s.abortCh:
+		completed = true
+		panic(schedAbortSignal{})
+	}
+	w.leaveNativeBlock("send_post", pc)
+}
+
+// Sleep sleeps for virtual duration d with controlled pre/post arrival handling and
+// abortable teardown.
+func Sleep(d time.Duration) {
+	s, w, active := lookupCurrent("Sleep")
+	if !active {
+		time.Sleep(d)
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	w.parkRunnable("sleep_pre", pc)
+
+	if d <= 0 {
+		return
+	}
+	w.enterNativeBlock(pc)
+	tm := time.NewTimer(d)
+	select {
+	case <-tm.C:
+	case <-s.abortCh:
+		tm.Stop()
+		panic(schedAbortSignal{})
+	}
+	w.leaveNativeBlock("sleep_post", pc)
+}
+
+func (w *worker) enterNativeBlock(pc uintptr) {
+	s := w.sched
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	w.lastPC = pc
+	w.state = stateBlockedNative
+	s.mu.Unlock()
+}
+
+func (w *worker) leaveNativeBlock(kind string, pc uintptr) {
+	s := w.sched
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	if s.tokenHolder == w {
+		w.state = stateRunning
+		s.mu.Unlock()
+		w.parkRunnable(kind, pc)
+		return
+	}
+	w.lastPC = pc
+	w.state = stateRunnable
+	s.signalArrivalLocked()
+	s.recordTraceLocked(w.pathStr, "arrival_"+kind, pc)
+	ch := w.resumeCh
+	s.mu.Unlock()
+
+	if act := <-ch; act == tokenAbort {
+		panic(schedAbortSignal{})
+	}
+}

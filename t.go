@@ -52,6 +52,7 @@ type T struct {
 	cleanupsStarted      bool
 	failed               bool
 	skipped              bool
+	synctestDeadlocked   bool
 	failureID            string
 	failLoc              string
 	failMsgs             []string
@@ -673,6 +674,7 @@ func isIgnoredFrame(fn string, helpers map[string]struct{}) bool {
 		"github.com/ironpark/homun/gen.",
 		"github.com/ironpark/homun/stateful.",
 		"github.com/ironpark/homun/sim.",
+		"github.com/ironpark/homun/sched.",
 	} {
 		if after, ok := strings.CutPrefix(fn, pkg); ok {
 			rest := after
@@ -681,7 +683,7 @@ func isIgnoredFrame(fn string, helpers map[string]struct{}) bool {
 			}
 		}
 	}
-	if strings.HasPrefix(fn, "github.com/ironpark/homun/internal/") {
+	if strings.HasPrefix(fn, "github.com/ironpark/homun/internal/") || strings.HasPrefix(fn, "github.com/ironpark/homun/inject/") {
 		return true
 	}
 	return false

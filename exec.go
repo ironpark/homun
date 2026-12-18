@@ -23,14 +23,15 @@ type runPayload struct {
 }
 
 type runOutcome struct {
-	outcome     tape.Outcome
-	sig         tape.FailureSig
-	choices     []tape.Choice
-	canonical   []uint64
-	spans       []tape.Span
-	repeats     []tape.RepeatMeta
-	shrinkHints []tape.ShrinkHint
-	payload     runPayload
+	outcome            tape.Outcome
+	sig                tape.FailureSig
+	synctestDeadlocked bool
+	choices            []tape.Choice
+	canonical          []uint64
+	spans              []tape.Span
+	repeats            []tape.RepeatMeta
+	shrinkHints        []tape.ShrinkHint
+	payload            runPayload
 }
 
 // runSingle executes prop once on the caller's goroutine with sentinel panic isolation.
@@ -60,6 +61,9 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 
 		// Execute cleanups BEFORE finalizing Outcome so cleanup failures/panics are handled properly.
 		cOut := h.runCleanups()
+		h.mu.Lock()
+		res.synctestDeadlocked = h.synctestDeadlocked
+		h.mu.Unlock()
 		snap := h.takeSnapshot()
 		labels, covers, targets := h.snapshotStats()
 
@@ -173,6 +177,16 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 				} else {
 					res.outcome = tape.OutcomeOverrun
 				}
+			case tape.CapturedPanicSignal:
+				res.outcome = tape.OutcomeFail
+				res.sig = tape.FailureSig{
+					ID:        failID,
+					Kind:      tape.FailurePanic,
+					Location:  sig.Location,
+					PanicType: sig.PanicType,
+				}
+				res.payload.panicVal = sig.Val
+				res.payload.panicStack = sig.Stack
 			case syncTestBubbledPanic:
 				res.outcome = tape.OutcomeFail
 				res.sig = tape.FailureSig{
@@ -251,7 +265,7 @@ func shrinkFailure(
 		Payload:   initialOut.payload,
 	}
 	maxRuns := cfg.maxShrinks
-	if initialOut.sig.ID == syncTestDeadlockFailureID && maxRuns > maxSyncTestDeadlockShrinks {
+	if (initialOut.sig.ID == syncTestDeadlockFailureID || initialOut.synctestDeadlocked) && maxRuns > maxSyncTestDeadlockShrinks {
 		maxRuns = maxSyncTestDeadlockShrinks
 	}
 	sCfg := tape.ShrinkConfig{

@@ -1,0 +1,1061 @@
+package sched
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing/synctest"
+	"time"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/collections"
+	"github.com/ironpark/homun/internal/goregistry"
+	"github.com/ironpark/homun/internal/tape"
+)
+
+const (
+	defaultPCTDepth        = 2
+	defaultMaxSteps        = 10_000
+	defaultMaxVirtualTime  = time.Hour
+	defaultWatchdogTimeout = 10 * time.Second
+	defaultMaxTraceEvents  = 256
+	maxSafeProbeDuration   = time.Duration(1 << 62) // < math.MaxInt64 (Go 1.27 synctest safe)
+)
+
+// Failure signature IDs for controlled concurrency failures (distinct IDs prevent shrinker bug-swapping).
+const (
+	FailureDeadlock       = "sched:deadlock"
+	FailureMaxSteps       = "sched:max_steps"
+	FailureMaxVirtualTime = "sched:max_virtual_time"
+	FailureLeak           = "sched:leak"
+	FailureUntracked      = "sched:untracked"
+	FailureSharedLock     = "sched:shared_lock"
+	FailureStuck          = "sched:stuck"
+)
+
+// Config configures a controlled concurrency run executed via Run.
+type Config struct {
+	// PCTDepth bounds the maximum number of deletable PCT priority-change points drawn
+	// upfront from the Choice-Tape. Default 0 selects defaultPCTDepth (2); set < 0 to
+	// disable priority drops; clamped to 8.
+	PCTDepth int
+
+	// MaxSteps caps total scheduling dispatches per run (default 10_000).
+	// Exceeding MaxSteps fails loudly with FailureMaxSteps ("sched:max_steps").
+	MaxSteps int
+
+	// MaxVirtualTime caps total virtual bubble time across timer wakes (default 1h).
+	// Exceeding MaxVirtualTime fails loudly with FailureMaxVirtualTime.
+	MaxVirtualTime time.Duration
+
+	// WatchdogTimeout sets a progress-based real-time safety bound started outside the
+	// synctest bubble to diagnose hangs caused by uninstrumented non-durable blocking
+	// (e.g. raw stdlib sync.Mutex held across a callback). Resets on every coordinator step
+	// so healthy slow runs do not trip it. Default 10s; set < 0 to disable.
+	WatchdogTimeout time.Duration
+
+	// MaxTraceEvents caps retained scheduling events in Report.Trace (default 256).
+	MaxTraceEvents int
+
+	// onWatchdog is an internal test hook invoked instead of panicking on watchdog expiry.
+	onWatchdog func(msg string)
+}
+
+// Event describes a single scheduling step or synchronization transition in Report.Trace.
+type Event struct {
+	Step     int
+	Worker   string
+	Kind     string
+	Location string
+}
+
+// Report summarizes a controlled concurrency run.
+type Report struct {
+	Steps       int
+	Preemptions int
+	Goroutines  int
+	Deadlock    bool
+	Schedule    Schedule
+	Trace       []Event
+}
+
+type workerState uint8
+
+const (
+	stateSpawning workerState = iota
+	stateRunnable
+	stateRunning
+	stateBlockedLock
+	stateBlockedRWL
+	stateBlockedWG
+	stateBlockedOnce
+	stateBlockedNative
+	stateExited
+)
+
+type resumeAction uint8
+
+const (
+	tokenResume resumeAction = iota + 1
+	tokenAbort
+)
+
+type schedAbortSignal struct{}
+
+type rawEvent struct {
+	step   int
+	worker string
+	kind   string
+	pc     uintptr
+}
+
+type worker struct {
+	sched      *Scheduler
+	path       []int
+	pathStr    string
+	childCount int
+	priority   int
+	state      workerState
+	resumeCh   chan resumeAction
+	lastPC     uintptr
+	unbind     func()
+
+	waitingLock any // *Mutex, *RWMutex, *WaitGroup, or *Once
+	waitingRead bool
+	waitWGGen   uint64
+
+	heldMutexes   map[*Mutex]struct{}
+	heldRWWrite   map[*RWMutex]struct{}
+	heldRWReadCnt map[*RWMutex]int
+}
+
+// Scheduler coordinates deterministic 1-token goroutine execution inside a synctest bubble.
+type Scheduler struct {
+	bubbleID uint64
+	plan     Schedule
+	cfg      Config
+
+	lastProgressNano atomic.Int64
+
+	mu             sync.Mutex
+	workers        []*worker
+	rootWorker     *worker
+	tokenHolder    *worker
+	lastDispatched *worker
+	nextDropPrio   int
+	changeCursor   int
+	changeSteps    []int
+	steps          int
+	preemptions    int
+	aborted        bool
+	finished       bool
+	draining       bool
+
+	// Bubble-local abort channel closed during abortAndDrain so sched.Recv/Send/Sleep
+	// unwind cleanly without leaking blocked goroutines.
+	abortCh   chan struct{}
+	abortOnce sync.Once
+
+	// Per-run synchronization primitive models (keeps Mutex/RWMutex/WaitGroup/Once zero-value safe).
+	mutexModels map[*Mutex]*mutexModel
+	rwModels    map[*RWMutex]*rwModel
+	wgModels    map[*WaitGroup]*wgModel
+	onceModels  map[*Once]*onceModel
+
+	// Failure / panic capture from workers or untracked goroutines.
+	workerPanic     bool
+	workerPanicVal  any
+	untrackedFailID string
+	untrackedMsg    string
+
+	// Signaling channel for spontaneous wakes (timers, native channels, ctx.Done, exits).
+	anyArrival chan struct{}
+
+	traceRing collections.RingBuffer[rawEvent]
+}
+
+// activeBubbles maps Go 1.27 synctest bubble ID -> *Scheduler so goroutines inside a
+// controlled bubble can be checked for untracked access without global single-run locks.
+var (
+	activeBubbles     sync.Map // map[uint64]*Scheduler
+	activeBubbleCount atomic.Int64
+)
+
+// globalLockOwners records which bubble ID currently owns the physical sync.Mutex/sync.RWMutex
+// of a sched.Mutex / sched.RWMutex so cross-bubble contention under WithWorkers(n>1) is
+// diagnosed accurately as FailureSharedLock rather than FailureUntracked.
+var globalLockOwners sync.Map // map[any]uint64
+
+func lookupSchedulerForBubble(bubbleID uint64) (*Scheduler, bool) {
+	if bubbleID == 0 {
+		return nil, false
+	}
+	v, ok := activeBubbles.Load(bubbleID)
+	if !ok {
+		return nil, false
+	}
+	return v.(*Scheduler), true
+}
+
+func isSchedInternalFunc(fn string) bool {
+	if fn == "" {
+		return true
+	}
+	if strings.HasPrefix(fn, "runtime.") {
+		return true
+	}
+	if after, ok := strings.CutPrefix(fn, "github.com/ironpark/homun/sched."); ok {
+		if !strings.HasPrefix(after, "Test") && !strings.HasPrefix(after, "Example") {
+			return true
+		}
+	}
+	if strings.HasPrefix(fn, "github.com/ironpark/homun/inject/") ||
+		strings.HasPrefix(fn, "github.com/ironpark/homun/internal/") {
+		return true
+	}
+	return false
+}
+
+// captureUserPC captures the first caller PC outside github.com/ironpark/homun/sched and
+// inject/* shims so deadlock dumps, traces, and untracked errors always cite user code.
+func captureUserPC() uintptr {
+	var pcs [10]uintptr
+	n := runtime.Callers(2, pcs[:])
+	if n == 0 {
+		return 0
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		if !isSchedInternalFunc(f.Function) {
+			return f.PC
+		}
+		if !more {
+			break
+		}
+	}
+	return pcs[0]
+}
+
+func symbolizePC(pc uintptr) string {
+	if pc == 0 {
+		return ""
+	}
+	frames := runtime.CallersFrames([]uintptr{pc})
+	f, _ := frames.Next()
+	if f.File == "" {
+		return ""
+	}
+	file := f.File
+	if idx := strings.LastIndex(file, "/"); idx > 0 {
+		if prev := strings.LastIndex(file[:idx], "/"); prev >= 0 {
+			file = file[prev+1:]
+		}
+	}
+	return fmt.Sprintf("%s:%d", file, f.Line)
+}
+
+func normalizeConfig(cfg Config) Config {
+	if cfg.PCTDepth == 0 {
+		cfg.PCTDepth = defaultPCTDepth
+	} else if cfg.PCTDepth < 0 {
+		cfg.PCTDepth = 0
+	} else if cfg.PCTDepth > 8 {
+		cfg.PCTDepth = 8
+	}
+	if cfg.MaxSteps <= 0 {
+		cfg.MaxSteps = defaultMaxSteps
+	}
+	if cfg.MaxVirtualTime <= 0 {
+		cfg.MaxVirtualTime = defaultMaxVirtualTime
+	}
+	if cfg.WatchdogTimeout == 0 {
+		cfg.WatchdogTimeout = defaultWatchdogTimeout
+	}
+	if cfg.MaxTraceEvents <= 0 {
+		cfg.MaxTraceEvents = defaultMaxTraceEvents
+	}
+	return cfg
+}
+
+// Run executes fn under a deterministic 1-token controlled concurrency scheduler driven by
+// t's Choice-Tape inside a Go 1.27 testing/synctest bubble.
+//
+// Inside fn (and goroutines spawned via sched.Go / sched.WaitGroup.Go / sched.Tracked):
+//   - Only one tracked goroutine holds the execution token at a time.
+//   - Channels, timers, and WaitGroups used inside fn should be created inside fn so they
+//     belong to the synctest bubble and are durably blocking.
+//   - Do not call synctest.Wait() or homun.Advance() from inside fn (the coordinator owns Wait).
+//   - Controlled synchronization primitives (sched.Mutex, sched.RWMutex, sched.WaitGroup,
+//     sched.Once), cooperative channel/sleep helpers (sched.Recv, sched.Recv2, sched.Send,
+//     sched.Sleep), sched.Point, and sched.Yield hand control to the coordinator.
+//   - When fn returns, the bubble-scoped ctx passed to fn is canceled and background workers
+//     are drained; any still-blocked worker after drain fails with FailureLeak ("sched:leak").
+//   - Exact lock/WaitGroup/channel deadlocks fail immediately with FailureDeadlock
+//     ("sched:deadlock") and symbolized user call sites.
+//
+// Panics if t is nil, fn is nil, or Run is nested inside an already active synctest bubble.
+func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
+	if t == nil {
+		panic("sched.Run: t must not be nil")
+	}
+	if fn == nil {
+		panic("sched.Run: fn must not be nil")
+	}
+	if goregistry.CurrentInfo().BubbleID != 0 {
+		panic("sched.Run: cannot nest inside an active synctest bubble (call sched.Run directly inside homun.Check, not inside homun.SyncTest)")
+	}
+
+	cfg = normalizeConfig(cfg)
+	plan := t.Draw("sched:plan", GenSchedule(cfg.PCTDepth))
+
+	// Progress-based real-time watchdog started OUTSIDE the synctest bubble so it observes
+	// true wall time only when the coordinator makes zero forward progress for WatchdogTimeout.
+	var lastProgressNano atomic.Int64
+	lastProgressNano.Store(time.Now().UnixNano())
+	watchdogStop := make(chan struct{})
+	if cfg.WatchdogTimeout > 0 {
+		timeout := cfg.WatchdogTimeout
+		onWatchdog := cfg.onWatchdog
+		planStr := plan.String()
+		pollInterval := min(max(timeout/4, 10*time.Millisecond), 250*time.Millisecond)
+		go func() {
+			tk := time.NewTicker(pollInterval)
+			defer tk.Stop()
+			for {
+				select {
+				case <-watchdogStop:
+					return
+				case now := <-tk.C:
+					stalled := time.Duration(now.UnixNano() - lastProgressNano.Load())
+					if stalled >= timeout {
+						buf := make([]byte, 64*1024)
+						n := runtime.Stack(buf, true)
+						msg := fmt.Sprintf("%s: watchdog timeout after %v without scheduler progress (%s)\n%s",
+							FailureStuck, timeout, planStr, string(buf[:n]))
+						if onWatchdog != nil {
+							onWatchdog(msg)
+							return
+						}
+						panic(msg)
+					}
+				}
+			}
+		}()
+		defer close(watchdogStop)
+	}
+
+	var rep Report
+
+	homun.SyncTest(t, func(bt *homun.T) {
+		bubbleInfo := goregistry.CurrentInfo()
+		if bubbleInfo.BubbleID == 0 {
+			panic("sched.Run: internal error: expected non-zero synctest bubble ID inside homun.SyncTest")
+		}
+
+		// Sort PCT change steps once upfront for deterministic trigger matching.
+		changeSteps := make([]int, len(plan.Changes))
+		for i, cp := range plan.Changes {
+			changeSteps[i] = cp.Step
+		}
+		slices.Sort(changeSteps)
+
+		s := &Scheduler{
+			bubbleID:     bubbleInfo.BubbleID,
+			plan:         plan,
+			cfg:          cfg,
+			nextDropPrio: -1,
+			changeSteps:  changeSteps,
+			abortCh:      make(chan struct{}),
+			mutexModels:  make(map[*Mutex]*mutexModel),
+			rwModels:     make(map[*RWMutex]*rwModel),
+			wgModels:     make(map[*WaitGroup]*wgModel),
+			onceModels:   make(map[*Once]*onceModel),
+			anyArrival:   make(chan struct{}, 1),
+		}
+		touchProgress := func() {
+			now := time.Now().UnixNano()
+			lastProgressNano.Store(now)
+			s.lastProgressNano.Store(now)
+		}
+		touchProgress()
+
+		activeBubbles.Store(s.bubbleID, s)
+		activeBubbleCount.Add(1)
+		defer func() {
+			s.mu.Lock()
+			s.finished = true
+			s.sweepResidualLocksLocked()
+			s.mu.Unlock()
+			activeBubbles.Delete(s.bubbleID)
+			activeBubbleCount.Add(-1)
+		}()
+
+		runCtx, cancelRun := context.WithCancel(bt.Context())
+		defer cancelRun()
+
+		bubbleStart := time.Now()
+
+		// Spawn root worker [0].
+		s.mu.Lock()
+		root := s.spawnWorkerLocked([]int{0}, func() {
+			fn(runCtx)
+		}, nil)
+		s.rootWorker = root
+		s.mu.Unlock()
+
+		// Wait until root worker has registered its rtGid and parked at entry.
+		synctest.Wait()
+
+		var (
+			failID         string
+			failMsg        string
+			rethrowPanic   bool
+			rethrowVal     any
+			deadlockDetail string
+		)
+
+		for {
+			touchProgress()
+			s.mu.Lock()
+
+			// 1. Check untracked goroutine or cross-bubble shared-lock violation.
+			if s.untrackedMsg != "" {
+				failID = s.untrackedFailID
+				if failID == "" {
+					failID = FailureUntracked
+				}
+				failMsg = s.untrackedMsg
+				s.mu.Unlock()
+				s.abortAndDrain(cancelRun)
+				break
+			}
+
+			// 2. Check worker panic / homun failure signal.
+			if s.workerPanic {
+				rethrowPanic = true
+				rethrowVal = s.workerPanicVal
+				s.mu.Unlock()
+				s.abortAndDrain(cancelRun)
+				break
+			}
+
+			// 3. Check termination & background goroutine drain / leak.
+			liveCount := s.countLiveWorkersLocked()
+			if liveCount == 0 {
+				s.mu.Unlock()
+				break
+			}
+			if s.rootWorker.state == stateExited && !s.draining {
+				s.draining = true
+				s.mu.Unlock()
+				cancelRun()
+				synctest.Wait()
+				continue
+			}
+
+			// 4. Enforce virtual-time budget on every step (so a single Sleep(10s) with
+			// MaxVirtualTime=5s is caught immediately upon wake).
+			if elapsed := time.Since(bubbleStart); elapsed > cfg.MaxVirtualTime {
+				if s.draining {
+					failID = FailureLeak
+					failMsg = fmt.Sprintf("sched: leaked goroutine(s) exceeded MaxVirtualTime (%v) during teardown\n%s", cfg.MaxVirtualTime, s.formatWorkerDumpLocked())
+				} else {
+					failID = FailureMaxVirtualTime
+					failMsg = fmt.Sprintf("sched: exceeded MaxVirtualTime (%v; elapsed %v)\n%s", cfg.MaxVirtualTime, elapsed, s.formatWorkerDumpLocked())
+				}
+				s.mu.Unlock()
+				s.abortAndDrain(cancelRun)
+				break
+			}
+
+			// 5. Collect runnable workers sorted strictly by deterministic spawn path.
+			runnable := s.collectRunnableSortedLocked()
+			if len(runnable) == 0 {
+				// 5a. If NO live worker can wake from timers/native channels (all live workers
+				// are blocked on modeled Mutex/RWMutex/WaitGroup/Once), deadlock is 100% certain
+				// immediately — no timer probe needed (and avoids false cycles when a sleeping
+				// cross-goroutine unlocker IS waiting on a timer!).
+				if !s.hasExternalBlockedWorkerLocked() {
+					reason := s.detectWaitForDeadlockLocked()
+					if reason == "" {
+						reason = fmt.Sprintf("all %d live goroutine(s) blocked on modeled synchronization primitives", liveCount)
+					}
+					if s.draining {
+						failID = FailureLeak
+						failMsg = fmt.Sprintf("sched: leaked goroutine(s) after root returned (%s)\n%s", reason, s.formatWorkerDumpLocked())
+					} else {
+						rep.Deadlock = true
+						failID = FailureDeadlock
+						deadlockDetail = fmt.Sprintf("sched: deadlock detected (%s)\n%s", reason, s.formatWorkerDumpLocked())
+					}
+					s.mu.Unlock()
+					s.abortAndDrain(cancelRun)
+					break
+				}
+
+				// 5b. At least one live worker is in stateBlockedNative / stateRunning (e.g.
+				// sleeping on a virtual timer or waiting on a native channel). Probe with a
+				// finite Go-1.27-safe duration (1<<62 ns, NOT clamped to MaxVirtualTime) so we
+				// distinguish virtual-timer wakes from true channel deadlocks!
+				select {
+				case <-s.anyArrival:
+				default:
+				}
+				s.mu.Unlock()
+
+				tm := time.NewTimer(maxSafeProbeDuration)
+				probeFired := false
+				select {
+				case <-s.anyArrival:
+					tm.Stop()
+				case <-tm.C:
+					probeFired = true
+				}
+				// Second synctest.Wait() settles all same-instant timer wakes into parked arrivals.
+				synctest.Wait()
+
+				if probeFired {
+					s.mu.Lock()
+					if s.countLiveWorkersLocked() > 0 && len(s.collectRunnableSortedLocked()) == 0 {
+						reason := s.detectWaitForDeadlockLocked()
+						if reason == "" {
+							reason = fmt.Sprintf("all %d live goroutine(s) blocked, no pending timers", s.countLiveWorkersLocked())
+						}
+						if s.draining {
+							failID = FailureLeak
+							failMsg = fmt.Sprintf("sched: leaked goroutine(s) remain blocked after root returned (%s)\n%s", reason, s.formatWorkerDumpLocked())
+						} else {
+							rep.Deadlock = true
+							failID = FailureDeadlock
+							deadlockDetail = fmt.Sprintf("sched: deadlock detected (%s)\n%s", reason, s.formatWorkerDumpLocked())
+						}
+						s.mu.Unlock()
+						s.abortAndDrain(cancelRun)
+						break
+					}
+					s.mu.Unlock()
+				}
+				continue
+			}
+
+			// 6. Enforce MaxSteps budget.
+			if s.steps >= cfg.MaxSteps {
+				if s.draining {
+					failID = FailureLeak
+					failMsg = fmt.Sprintf("sched: leaked goroutine(s) did not exit within MaxSteps (%d)\n%s", cfg.MaxSteps, s.formatWorkerDumpLocked())
+				} else {
+					failID = FailureMaxSteps
+					failMsg = fmt.Sprintf("sched: exceeded MaxSteps (%d) (possible livelock)\n%s", cfg.MaxSteps, s.formatWorkerDumpLocked())
+				}
+				s.mu.Unlock()
+				s.abortAndDrain(cancelRun)
+				break
+			}
+
+			s.steps++
+
+			// 7. Apply PCT priority-change point(s) at this step.
+			for s.changeCursor < len(s.changeSteps) && s.changeSteps[s.changeCursor] < s.steps {
+				s.changeCursor++
+			}
+			for s.changeCursor < len(s.changeSteps) && s.changeSteps[s.changeCursor] == s.steps {
+				if len(runnable) > 1 {
+					top := s.pickHighestPriorityLocked(runnable)
+					top.priority = s.nextDropPrio
+					s.nextDropPrio--
+				}
+				s.changeCursor++
+			}
+
+			// 8. Pick highest-priority runnable worker (tie-break by lexicographic spawn path).
+			chosen := s.pickHighestPriorityLocked(runnable)
+			if s.lastDispatched != nil && s.lastDispatched != chosen {
+				// Count voluntary preemptions (when the previous worker was still runnable).
+				if s.lastDispatched.state == stateRunnable {
+					s.preemptions++
+				}
+				s.recordTraceLocked(chosen.pathStr, "switch", chosen.lastPC)
+			}
+			s.lastDispatched = chosen
+			s.tokenHolder = chosen
+			chosen.state = stateRunning
+			ch := chosen.resumeCh
+			s.mu.Unlock()
+
+			// 9. Dispatch execution token and wait for bubble quiescence.
+			ch <- tokenResume
+			synctest.Wait()
+
+			s.mu.Lock()
+			s.tokenHolder = nil
+			s.mu.Unlock()
+		}
+
+		// Snapshot report before exiting bubble.
+		s.mu.Lock()
+		rep.Steps = s.steps
+		rep.Preemptions = s.preemptions
+		rep.Goroutines = len(s.workers)
+		rep.Schedule = plan
+		rawEvents := s.traceRing.Snapshot()
+		s.mu.Unlock()
+
+		if len(rawEvents) > 0 {
+			rep.Trace = make([]Event, len(rawEvents))
+			for i, ev := range rawEvents {
+				rep.Trace[i] = Event{
+					Step:     ev.step,
+					Worker:   ev.worker,
+					Kind:     ev.kind,
+					Location: symbolizePC(ev.pc),
+				}
+			}
+		}
+
+		// Emit failure/panic INSIDE homun.SyncTest's callback (after abortAndDrain) so even if
+		// an unabortable raw <-ch worker triggers a teardown bubble deadlock, homun.SyncTest
+		// preserves our exact FailureID & worker dump while setting synctestDeadlocked=true
+		// to enforce maxSyncTestDeadlockShrinks.
+		if rethrowPanic {
+			panic(rethrowVal)
+		}
+		if deadlockDetail != "" {
+			bt.FailureID(FailureDeadlock)
+			bt.Fatalf("%s", deadlockDetail)
+		}
+		if failID != "" {
+			bt.FailureID(failID)
+			bt.Fatalf("%s", failMsg)
+		}
+	})
+
+	return rep
+}
+
+func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func()) *worker {
+	pCopy := slices.Clone(path)
+	prio := s.plan.Priorities[hashSpawnPath(pCopy)]
+	w := &worker{
+		sched:         s,
+		path:          pCopy,
+		pathStr:       formatPath(pCopy),
+		priority:      prio,
+		state:         stateSpawning,
+		resumeCh:      make(chan resumeAction, 1),
+		heldMutexes:   make(map[*Mutex]struct{}),
+		heldRWWrite:   make(map[*RWMutex]struct{}),
+		heldRWReadCnt: make(map[*RWMutex]int),
+	}
+	s.workers = append(s.workers, w)
+	s.recordTraceLocked(w.pathStr, "spawn", captureUserPC())
+
+	go func() {
+		_, unbind := goregistry.Bind(w)
+		s.mu.Lock()
+		w.unbind = unbind
+		s.mu.Unlock()
+
+		defer func() {
+			r := recover()
+			s.mu.Lock()
+			aborted := s.aborted
+			s.mu.Unlock()
+
+			// Only release locks owned by w on panic or abort unwind. On normal worker exit,
+			// preserve held locks so legal cross-goroutine unlock handoffs work and forgotten
+			// unlocks are caught (residual locks are swept at run teardown).
+			if r != nil || aborted {
+				w.releaseAllHeldLocks()
+			}
+			unbind()
+			if onExit != nil {
+				onExit()
+			}
+
+			s.mu.Lock()
+			w.state = stateExited
+			w.waitingLock = nil
+			w.waitingRead = false
+			if s.tokenHolder == w {
+				s.tokenHolder = nil
+			}
+			if r != nil {
+				if _, isAbort := r.(schedAbortSignal); !isAbort {
+					if !s.workerPanic {
+						s.workerPanic = true
+						s.workerPanicVal = captureWorkerPanic(r)
+					}
+				}
+			}
+			s.recordTraceLocked(w.pathStr, "exit", 0)
+			// Signal arrival so a coordinator parked on a timer probe sees worker exit/panic immediately.
+			s.signalArrivalLocked()
+			s.mu.Unlock()
+		}()
+
+		// Park at entry until coordinator dispatches our first execution token.
+		s.mu.Lock()
+		if s.aborted {
+			s.mu.Unlock()
+			return
+		}
+		w.state = stateRunnable
+		s.signalArrivalLocked()
+		s.mu.Unlock()
+
+		act := <-w.resumeCh
+		if act == tokenAbort {
+			return
+		}
+		fn()
+	}()
+	return w
+}
+
+func captureWorkerPanic(r any) any {
+	if tape.IsControlSignal(r) {
+		return r
+	}
+	return tape.CapturedPanicSignal{
+		Val:       r,
+		PanicType: fmt.Sprintf("%T", r),
+		Location:  symbolizePC(captureUserPC()),
+		Stack:     tape.TrimPanicStack(string(debug.Stack())),
+	}
+}
+
+func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
+	s.mu.Lock()
+	s.aborted = true
+	s.mu.Unlock()
+
+	s.abortOnce.Do(func() { close(s.abortCh) })
+	cancelRun()
+	// Settle any goroutines woken by abortCh / cancelRun before unwinding parked workers.
+	synctest.Wait()
+
+	for step := 0; ; step++ {
+		s.mu.Lock()
+		maxIter := len(s.workers)*4 + 16
+		if step >= maxIter {
+			s.mu.Unlock()
+			break
+		}
+		var target *worker
+		for _, w := range s.workers {
+			switch w.state {
+			case stateRunnable, stateBlockedLock, stateBlockedRWL, stateBlockedWG, stateBlockedOnce:
+				if target == nil || comparePath(w.path, target.path) < 0 {
+					target = w
+				}
+			}
+		}
+		if target == nil {
+			s.mu.Unlock()
+			break
+		}
+		target.state = stateRunning
+		ch := target.resumeCh
+		s.mu.Unlock()
+
+		ch <- tokenAbort
+		synctest.Wait()
+	}
+
+	// Cleanly sweep any locks still held by unabortable raw-blocked workers and unbind
+	// their goregistry entries so outer/package-level locks and activeCount never leak.
+	s.mu.Lock()
+	s.sweepResidualLocksLocked()
+	var unbinds []func()
+	for _, w := range s.workers {
+		if w.state != stateExited && w.unbind != nil {
+			unbinds = append(unbinds, w.unbind)
+		}
+	}
+	s.mu.Unlock()
+	for _, ub := range unbinds {
+		ub()
+	}
+}
+
+func (s *Scheduler) countLiveWorkersLocked() int {
+	n := 0
+	for _, w := range s.workers {
+		if w.state != stateExited {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Scheduler) hasExternalBlockedWorkerLocked() bool {
+	for _, w := range s.workers {
+		if w.state == stateBlockedNative || w.state == stateRunning || w.state == stateSpawning {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) collectRunnableSortedLocked() []*worker {
+	var out []*worker
+	for _, w := range s.workers {
+		if w.state == stateRunnable {
+			out = append(out, w)
+		}
+	}
+	slices.SortFunc(out, func(a, b *worker) int {
+		return comparePath(a.path, b.path)
+	})
+	return out
+}
+
+func (s *Scheduler) pickHighestPriorityLocked(runnable []*worker) *worker {
+	best := runnable[0]
+	for _, w := range runnable[1:] {
+		if w.priority > best.priority {
+			best = w
+		}
+	}
+	return best
+}
+
+func (s *Scheduler) signalArrivalLocked() {
+	select {
+	case s.anyArrival <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
+	s.traceRing.Push(rawEvent{
+		step:   s.steps,
+		worker: workerPath,
+		kind:   kind,
+		pc:     pc,
+	}, s.cfg.MaxTraceEvents)
+}
+
+func (s *Scheduler) recordViolation(failID string, pc uintptr, msg string) {
+	s.mu.Lock()
+	if s.untrackedMsg == "" {
+		s.untrackedFailID = failID
+		loc := symbolizePC(pc)
+		if loc != "" {
+			s.untrackedMsg = fmt.Sprintf("%s at %s", msg, loc)
+		} else {
+			s.untrackedMsg = msg
+		}
+		s.signalArrivalLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) recordUntracked(pc uintptr, op string) {
+	s.recordViolation(
+		FailureUntracked,
+		pc,
+		fmt.Sprintf("sched: untracked goroutine inside controlled bubble called %s (spawn goroutines via sched.Go / sched.WaitGroup.Go / sched.Tracked)", op),
+	)
+}
+
+// lookupCurrent returns the active (*Scheduler, *worker) for the calling goroutine.
+// Returns (nil, nil, false) when no controlled scheduler is active or the goroutine is
+// outside any active controlled bubble (clean passthrough).
+// If the goroutine is inside an active controlled bubble WITHOUT being tracked, it records
+// FailureUntracked on that bubble's Scheduler and returns (sched, nil, true); callers MUST
+// NOT fall through to blocking stdlib operations when active && w == nil.
+func lookupCurrent(op string) (*Scheduler, *worker, bool) {
+	if !goregistry.Active() && activeBubbleCount.Load() == 0 {
+		return nil, nil, false
+	}
+	val, info, ok := goregistry.Lookup()
+	if ok {
+		if w, isWorker := val.(*worker); isWorker && w != nil {
+			return w.sched, w, true
+		}
+	}
+	if info.BubbleID != 0 {
+		if s, exists := lookupSchedulerForBubble(info.BubbleID); exists {
+			s.recordUntracked(captureUserPC(), op)
+			return s, nil, true
+		}
+	}
+	return nil, nil, false
+}
+
+// parkRunnable transitions w to stateRunnable, parks on w.resumeCh, and panics with
+// schedAbortSignal if the coordinator aborts the run.
+func (w *worker) parkRunnable(kind string, pc uintptr) {
+	s := w.sched
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	w.lastPC = pc
+	w.state = stateRunnable
+	if s.tokenHolder == w {
+		s.tokenHolder = nil
+	} else {
+		s.signalArrivalLocked()
+	}
+	s.recordTraceLocked(w.pathStr, kind, pc)
+	ch := w.resumeCh
+	s.mu.Unlock()
+
+	if act := <-ch; act == tokenAbort {
+		panic(schedAbortSignal{})
+	}
+}
+
+// ensureToken guarantees w holds the coordinator's execution token before mutating any
+// scheduler model state. If w was woken spontaneously without the token, it records arrival
+// and parks until explicitly dispatched.
+func (w *worker) ensureToken(pc uintptr) {
+	s := w.sched
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	if s.tokenHolder == w {
+		s.mu.Unlock()
+		return
+	}
+	w.lastPC = pc
+	w.state = stateRunnable
+	s.signalArrivalLocked()
+	s.recordTraceLocked(w.pathStr, "arrival", pc)
+	ch := w.resumeCh
+	s.mu.Unlock()
+
+	if act := <-ch; act == tokenAbort {
+		panic(schedAbortSignal{})
+	}
+}
+
+func (w *worker) releaseAllHeldLocks() {
+	s := w.sched
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for m := range w.heldMutexes {
+		if lm, ok := s.mutexModels[m]; ok && lm.owner == w {
+			lm.owner = nil
+			globalLockOwners.Delete(m)
+			s.wakeAllLocked(lm.waiters)
+			lm.waiters = nil
+			m.mu.Unlock()
+		}
+		delete(w.heldMutexes, m)
+	}
+	for rw := range w.heldRWWrite {
+		if rm, ok := s.rwModels[rw]; ok && rm.writer == w {
+			rm.writer = nil
+			globalLockOwners.Delete(rw)
+			rw.mu.Unlock()
+			s.wakeRWAfterWriteUnlockLocked(rm)
+		}
+		delete(w.heldRWWrite, rw)
+	}
+	for rw, cnt := range w.heldRWReadCnt {
+		if rm, ok := s.rwModels[rw]; ok {
+			if cur := rm.readers[w]; cur > 0 {
+				delete(rm.readers, w)
+				for range cur {
+					rw.mu.RUnlock()
+				}
+				if len(rm.readers) == 0 {
+					globalLockOwners.Delete(rw)
+					s.wakeRWAfterLastRUnlockLocked(rm)
+				}
+			}
+		} else {
+			for range cnt {
+				rw.mu.RUnlock()
+			}
+		}
+		delete(w.heldRWReadCnt, rw)
+	}
+}
+
+// sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex still owned by
+// this Scheduler at teardown (e.g. locks left held by a worker that exited without unlocking
+// or by an unabortable native-blocked worker) so package-level locks never stay locked across runs.
+func (s *Scheduler) sweepResidualLocksLocked() {
+	for m, lm := range s.mutexModels {
+		if lm.owner != nil {
+			delete(lm.owner.heldMutexes, m)
+			lm.owner = nil
+			globalLockOwners.Delete(m)
+			m.mu.Unlock()
+		}
+	}
+	for rw, rm := range s.rwModels {
+		if rm.writer != nil {
+			delete(rm.writer.heldRWWrite, rw)
+			rm.writer = nil
+			globalLockOwners.Delete(rw)
+			rw.mu.Unlock()
+		}
+		if len(rm.readers) > 0 {
+			for r, cnt := range rm.readers {
+				delete(r.heldRWReadCnt, rw)
+				for range cnt {
+					rw.mu.RUnlock()
+				}
+			}
+			clear(rm.readers)
+			globalLockOwners.Delete(rw)
+		}
+	}
+}
+
+func (s *Scheduler) formatWorkerDumpLocked() string {
+	ws := slices.Clone(s.workers)
+	slices.SortFunc(ws, func(a, b *worker) int { return comparePath(a.path, b.path) })
+	var b strings.Builder
+	for _, w := range ws {
+		if w.state == stateExited {
+			continue
+		}
+		loc := symbolizePC(w.lastPC)
+		if loc == "" {
+			loc = "<unknown>"
+		}
+		fmt.Fprintf(&b, "  worker[%s] state=%s prio=%d at %s\n", w.pathStr, w.state.String(), w.priority, loc)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (st workerState) String() string {
+	switch st {
+	case stateSpawning:
+		return "spawning"
+	case stateRunnable:
+		return "runnable"
+	case stateRunning:
+		return "running"
+	case stateBlockedLock:
+		return "blocked(Mutex)"
+	case stateBlockedRWL:
+		return "blocked(RWMutex)"
+	case stateBlockedWG:
+		return "blocked(WaitGroup)"
+	case stateBlockedOnce:
+		return "blocked(Once)"
+	case stateBlockedNative:
+		return "blocked(native)"
+	case stateExited:
+		return "exited"
+	default:
+		return "unknown"
+	}
+}

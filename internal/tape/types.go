@@ -178,11 +178,21 @@ type OverrunSignal struct {
 	Reason string
 }
 
+// CapturedPanicSignal preserves the original panic value, type, user location, and
+// trimmed stack captured inside a worker goroutine (e.g. sched.Go) before re-panicking
+// on the coordinator goroutine so FailureSig and failure reports retain the true crash site.
+type CapturedPanicSignal struct {
+	Val       any
+	PanicType string
+	Location  string
+	Stack     string
+}
+
 // IsControlSignal reports whether a recovered panic value is an internal homun control
 // flow signal that must be re-panicked untouched rather than treated as a user/model panic.
 func IsControlSignal(r any) bool {
 	switch r.(type) {
-	case FailNowSignal, SkipNowSignal, DiscardSignal, OverrunSignal:
+	case FailNowSignal, SkipNowSignal, DiscardSignal, OverrunSignal, CapturedPanicSignal:
 		return true
 	default:
 		return false
