@@ -25,6 +25,11 @@ type Float interface {
 	~float32 | ~float64
 }
 
+// Complex constrains complex floating-point types.
+type Complex interface {
+	~complex64 | ~complex128
+}
+
 // Bool generates booleans (0 -> false, 1 -> true).
 func Bool() homun.Gen[bool] {
 	return homun.Custom(func(s *homun.Source) bool {
@@ -626,4 +631,53 @@ func Float64(opts ...FloatOption) homun.Gen[float64] {
 // (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN).
 func Float32(opts ...FloatOption) homun.Gen[float32] {
 	return floatWithOpts[float32](opts...)
+}
+
+// ComplexRange generates finite complex numbers whose real part lies in [minReal, maxReal]
+// and imaginary part lies in [minImag, maxImag], shrinking each component toward 0 when
+// 0 is in range. Supports both complex64/complex128 and named complex types.
+func ComplexRange[C Complex](minReal, maxReal, minImag, maxImag float64) homun.Gen[C] {
+	var zero C
+	if unsafe.Sizeof(zero) == 8 { // complex64
+		for name, v := range map[string]float64{
+			"minReal": minReal, "maxReal": maxReal,
+			"minImag": minImag, "maxImag": maxImag,
+		} {
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.IsInf(float64(float32(v)), 0) {
+				panic(fmt.Sprintf("gen.ComplexRange: %s (%v) must be finite float32", name, v))
+			}
+		}
+		rGen := FloatRange(float32(minReal), float32(maxReal))
+		iGen := FloatRange(float32(minImag), float32(maxImag))
+		return homun.Custom(func(s *homun.Source) C {
+			r := s.Draw(rGen)
+			im := s.Draw(iGen)
+			return C(complex(r, im))
+		})
+	}
+	rGen := FloatRange(minReal, maxReal)
+	iGen := FloatRange(minImag, maxImag)
+	return homun.Custom(func(s *homun.Source) C {
+		r := s.Draw(rGen)
+		im := s.Draw(iGen)
+		return C(complex(r, im))
+	})
+}
+
+// Complex128 generates complex128 values with finite components in [-1e12, 1e12] by default
+// (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN components).
+func Complex128(opts ...FloatOption) homun.Gen[complex128] {
+	fGen := Float64(opts...)
+	return homun.Custom(func(s *homun.Source) complex128 {
+		return complex(s.Draw(fGen), s.Draw(fGen))
+	})
+}
+
+// Complex64 generates complex64 values with finite components in [-1e12, 1e12] by default
+// (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN components).
+func Complex64(opts ...FloatOption) homun.Gen[complex64] {
+	fGen := Float32(opts...)
+	return homun.Custom(func(s *homun.Source) complex64 {
+		return complex(s.Draw(fGen), s.Draw(fGen))
+	})
 }

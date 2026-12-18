@@ -2414,3 +2414,171 @@ type Uploader interface {
 		t.Fatalf("unexpected parsed POSIX tag: %+v", ft3)
 	}
 }
+
+func TestCodegenStdlibDomainTypesAndComplex(t *testing.T) {
+	t.Parallel()
+	dir := setupTempFixtureModule(t, map[string]string{
+		"domain.go": `package domain
+
+import (
+	"database/sql"
+	"encoding/json"
+	"encoding/json/jsontext"
+	"io/fs"
+	"math/big"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"time"
+)
+
+type MyComplex complex128
+
+type Envelope struct {
+	OptInt    sql.Null[int]
+	OptTag    sql.Null[string] ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	NullStr   sql.NullString
+	NullI64   sql.NullInt64
+	NullI32   sql.NullInt32
+	NullI16   sql.NullInt16
+	NullByte  sql.NullByte
+	NullF64   sql.NullFloat64
+	NullBool  sql.NullBool
+	NullTime  sql.NullTime
+	Amount    *big.Int
+	Ratio     *big.Rat
+	Link      *url.URL
+	LinkVal   url.URL
+	Query     url.Values
+	RawJSON   json.RawMessage
+	TextJSON  jsontext.Value
+	IP        net.IP
+	CIDR      *net.IPNet
+	CIDRVal   net.IPNet
+	MAC       net.HardwareAddr
+	Mode      fs.FileMode
+	Headers   http.Header
+	Cookie    *http.Cookie
+	CookieVal http.Cookie
+	From      *mail.Address
+	FromVal   mail.Address
+	TZ        *time.Location
+	Z64       complex64
+	Z128      complex128
+	ZNamed    MyComplex
+}
+
+type DomainStore interface {
+	Record(amt *big.Int, ratio *big.Rat, u *url.URL, tz *time.Location, opt sql.Null[string], ip net.IP, hdr http.Header, z complex128) (*big.Int, error)
+}
+`,
+		"domain_verify_test.go": `package domain_test
+
+import (
+	"database/sql"
+	"encoding/json/v2"
+	"math/big"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"testing"
+	"time"
+
+	"example.com/fixture"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/stateful"
+)
+
+type memDomainStore struct{}
+
+func (memDomainStore) Record(amt *big.Int, _ *big.Rat, _ *url.URL, _ *time.Location, _ sql.Null[string], _ net.IP, _ http.Header, _ complex128) (*big.Int, error) {
+	if amt == nil {
+		return big.NewInt(0), nil
+	}
+	// Mutate caller's *big.Int in-place to verify stateful deep-cloning isolated args snapshot!
+	out := new(big.Int).Add(amt, big.NewInt(1))
+	amt.SetInt64(-999999)
+	return out, nil
+}
+
+type domainModel struct{}
+
+func (domainModel) InitSUT() domain.DomainStore { return memDomainStore{} }
+func (domainModel) InitModel() struct{}         { return struct{}{} }
+func (domainModel) ModelRecord(_ *struct{}, args DomainStoreRecordArgs, got0 *big.Int, _ error) error {
+	want := new(big.Int).Add(args.Amt, big.NewInt(1))
+	if got0.Cmp(want) != 0 {
+		return &net.AddrError{Err: "big.Int deep-clone failed: args.Amt was mutated by SUT"}
+	}
+	return nil
+}
+
+func TestGeneratedEnvelopeAndStatefulDomainStore(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		env := ht.Draw("env", DefaultEnvelopeGens().Gen())
+		if !env.NullStr.Valid && env.NullStr.String != "" {
+			ht.Fatalf("non-zero null string: %+v", env.NullStr)
+		}
+		if env.OptTag.Valid && len(env.OptTag.V) == 0 {
+			ht.Fatalf("OptTag min_len=1 violated: %+v", env.OptTag)
+		}
+		if env.Amount == nil || env.Ratio == nil || env.Ratio.Denom().Sign() <= 0 {
+			ht.Fatalf("invalid big numbers: %v %v", env.Amount, env.Ratio)
+		}
+		if env.Link == nil || env.Link.Host == "" || env.LinkVal.Host == "" {
+			ht.Fatalf("invalid URL: %v %v", env.Link, env.LinkVal)
+		}
+		var parsed any
+		if err := json.Unmarshal(env.RawJSON, &parsed); err != nil {
+			ht.Fatalf("RawJSON not valid JSON %q: %v", string(env.RawJSON), err)
+		}
+		if !env.TextJSON.IsValid() {
+			ht.Fatalf("TextJSON not valid: %q", string(env.TextJSON))
+		}
+		if len(env.IP) != net.IPv4len && len(env.IP) != net.IPv6len {
+			ht.Fatalf("invalid net.IP len %d", len(env.IP))
+		}
+		if env.CIDR == nil || !env.CIDR.Contains(env.CIDR.IP) {
+			ht.Fatalf("invalid CIDR: %v", env.CIDR)
+		}
+		if len(env.MAC) != 6 && len(env.MAC) != 8 {
+			ht.Fatalf("invalid MAC len %d", len(env.MAC))
+		}
+		if env.Cookie == nil || env.Cookie.Valid() != nil || env.CookieVal.Valid() != nil {
+			ht.Fatalf("invalid cookie: %+v", env.Cookie)
+		}
+		if env.From == nil {
+			ht.Fatalf("nil mail.Address")
+		}
+		if _, err := mail.ParseAddress(env.From.String()); err != nil {
+			ht.Fatalf("invalid mail.Address %q: %v", env.From.String(), err)
+		}
+		if env.TZ == nil {
+			ht.Fatalf("nil time.Location")
+		}
+		_ = env.Z64
+		_ = env.Z128
+		_ = env.ZNamed
+	}, homun.WithChecks(32), homun.WithSeed(7), homun.WithNoCache())
+
+	// Also verify stateful harness with *big.Int/*big.Rat/*url.URL/*time.Location/sql.Null/net.IP/http.Header/complex128!
+	stateful.Run(t, NewDomainStoreSuite[struct{}](domainModel{}).MaxSteps(4).Config(), homun.WithChecks(8), homun.WithSeed(13), homun.WithNoCache())
+}
+`,
+	})
+
+	if _, src, err := codegen.Run(codegen.Options{
+		Dir:      dir,
+		Pkg:      "domain_test",
+		Types:    []string{"Envelope"},
+		Stateful: []string{"DomainStore"},
+		Out:      "domain_homun_test.go",
+	}); err != nil {
+		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
+	}
+
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", "-race", ".")
+}

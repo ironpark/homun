@@ -25,7 +25,8 @@ func (g *generator) emitMutableReflectHelper(b *bytes.Buffer) {
 	refAlias := g.imports.add("reflect", "reflect")
 	fmt.Fprintf(b, "func %s(rt %s.Type, seen map[%s.Type]bool) bool {\n", g.mutableReflectHelperName, refAlias, refAlias)
 	fmt.Fprintf(b, "\tif rt == nil || seen[rt] {\n\t\treturn false\n\t}\n")
-	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && rt.Name() == \"Time\") || (rt.PkgPath() == \"net/netip\" && (rt.Name() == \"Addr\" || rt.Name() == \"Prefix\" || rt.Name() == \"AddrPort\")) {\n\t\treturn false\n\t}\n")
+	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && (rt.Name() == \"Time\" || rt.Name() == \"Location\")) || (rt.PkgPath() == \"net/url\" && rt.Name() == \"Userinfo\") || (rt.PkgPath() == \"net/netip\" && (rt.Name() == \"Addr\" || rt.Name() == \"Prefix\" || rt.Name() == \"AddrPort\")) {\n\t\treturn false\n\t}\n")
+	fmt.Fprintf(b, "\tif rt.Kind() == %s.Pointer {\n\t\te := rt.Elem()\n\t\tif (e.PkgPath() == \"time\" && e.Name() == \"Location\") || (e.PkgPath() == \"net/url\" && e.Name() == \"Userinfo\") {\n\t\t\treturn false\n\t\t}\n\t}\n", refAlias)
 	// Reject sync/sync/atomic and noCopy (Lock+Unlock) types so they are never treated as safely copyable.
 	fmt.Fprintf(b, "\tif rt.PkgPath() == \"sync\" || rt.PkgPath() == \"sync/atomic\" {\n\t\treturn true\n\t}\n")
 	fmt.Fprintf(b, "\tif rt.Kind() == %s.Struct {\n", refAlias)
@@ -196,15 +197,42 @@ func exportIdent(s string) string {
 }
 
 func isWellKnownImmutable(t types.Type) bool {
-	named, ok := types.Unalias(t).(*types.Named)
+	u := types.Unalias(t)
+	if ptr, ok := u.Underlying().(*types.Pointer); ok {
+		if elemNamed, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && elemNamed.Obj().Pkg() != nil {
+			pkg := elemNamed.Obj().Pkg().Path()
+			name := elemNamed.Obj().Name()
+			return (pkg == "time" && name == "Location") || (pkg == "net/url" && name == "Userinfo")
+		}
+		return false
+	}
+	named, ok := u.(*types.Named)
 	if !ok || named.Obj().Pkg() == nil {
 		return false
 	}
 	pkg := named.Obj().Pkg().Path()
 	name := named.Obj().Name()
-	return (pkg == "time" && (name == "Time" || name == "Duration")) ||
+	return (pkg == "time" && (name == "Time" || name == "Duration" || name == "Location")) ||
+		(pkg == "net/url" && name == "Userinfo") ||
 		(pkg == "uuid" && name == "UUID") ||
 		(pkg == "net/netip" && (name == "Addr" || name == "Prefix" || name == "AddrPort"))
+}
+
+func isWellKnownCloneableBigPtr(t types.Type) (string, bool) {
+	ptr, ok := types.Unalias(t).Underlying().(*types.Pointer)
+	if !ok {
+		return "", false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "math/big" {
+		return "", false
+	}
+	switch named.Obj().Name() {
+	case "Int", "Rat":
+		return named.Obj().Name(), true
+	default:
+		return "", false
+	}
 }
 
 func isNoCopyType(t types.Type) bool {
@@ -255,6 +283,9 @@ const maxAutoCloneDepth = 8
 // without copying lock values, hitting recursive cycles, exceeding auto-clone depth, or leaving shared mutable references.
 func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool, depth int) error {
 	if t == nil || isWellKnownImmutable(t) {
+		return nil
+	}
+	if _, ok := isWellKnownCloneableBigPtr(t); ok {
 		return nil
 	}
 	if depth > maxAutoCloneDepth && g.isMutableType(t, map[types.Type]bool{}) {
@@ -446,6 +477,15 @@ func (g *generator) deepCloneExpr(expr string, t types.Type, depth int, actRecv 
 
 	case *types.Pointer:
 		src := fmt.Sprintf("src%d", depth)
+		if bigName, ok := isWellKnownCloneableBigPtr(t); ok {
+			bigAlias := g.imports.add("math/big", "big")
+			if _, isDefined := u.(*types.Named); isDefined {
+				return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; return %s(new(%s.%s).Set((*%s.%s)(%s))) }(%s)",
+					src, typeExpr, typeExpr, src, typeExpr, bigAlias, bigName, bigAlias, bigName, src, expr)
+			}
+			return fmt.Sprintf("func(%s %s) %s { if %s == nil { return nil }; return new(%s.%s).Set(%s) }(%s)",
+				src, typeExpr, typeExpr, src, bigAlias, bigName, src, expr)
+		}
 		cp := fmt.Sprintf("cp%d", depth)
 		elemClone := g.deepCloneExpr("*"+src, x.Elem(), depth+1, actRecv, tpCloneFields)
 		if _, isDefined := u.(*types.Named); isDefined {

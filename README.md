@@ -308,10 +308,10 @@ homun test -inject=os,time,sched [-inject-deps] -v -race ./... # Run unmodified 
 
 - **Primitives**: `Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
 - **Integers**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
-- **Floats**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (decimal grids + linear + IEEE-754 exponent-ordered subnormal/wide-range tier)
+- **Floats & Complex**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (decimal grids + linear + IEEE-754 exponent-ordered subnormal/wide-range tier), `Complex64`, `Complex128`, `ComplexRange`
 - **Strings & Bytes**: `String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
 - **Collections & Combinators**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
+- **Stdlib Domain Types**: `UUIDv4`, `UUIDv7`, `Time`, `TimeZone`, `TimeWithZone`, `Duration`, `SQLNull` (`sql.Null[T]`), `BigInt`, `BigIntRange`, `BigRat` (`math/big`), `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `NetIP`, `NetIPNet`, `MACAddr`, `URL`, `ParsedURL` (`*url.URL`), `URLValues`, `JSONValue` (`encoding/json/v2`), `JSONRawMessage`, `JSONTextValue` (`jsontext.Value`), `FSPath` (`fs.ValidPath`), `FileMode`, `HTTPMethod`, `HTTPHeader`, `HTTPCookie`, `Email`, `MailAddress` (`*mail.Address`)
 
 ---
 

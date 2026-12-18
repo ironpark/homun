@@ -277,6 +277,122 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 				return "", fmt.Errorf("duration min (%s) > max (%s)", lo, hi)
 			}
 			return fmt.Sprintf("%s.Duration(%s.Duration(%d), %s.Duration(%d))", genAlias, timeAlias, int64(lo), timeAlias, int64(hi)), nil
+		case pkgPath == "database/sql" && objName == "Null" && named.TypeArgs() != nil && named.TypeArgs().Len() == 1:
+			ta := named.TypeArgs().At(0)
+			childSelf := selfRec.child(true, "")
+			elemExpr, err := g.genExprForTypeRec(ta, ft, visiting, isStructField, childSelf)
+			if err != nil {
+				return "", err
+			}
+			if childSelf != nil && childSelf.usedSelf {
+				selfRec.usedSelf = true
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return fmt.Sprintf("%s.SQLNull(0.3, %s)", genAlias, elemExpr), nil
+		case pkgPath == "database/sql" && (objName == "NullString" || objName == "NullInt64" || objName == "NullInt32" ||
+			objName == "NullInt16" || objName == "NullByte" || objName == "NullFloat64" || objName == "NullBool" || objName == "NullTime"):
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on sql.%s", objName)
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			sqlAlias := g.imports.add("database/sql", "sql")
+			switch objName {
+			case "NullString":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.StringAlphaNum(0, 16)).Map(func(n %s.Null[string]) %s.NullString { return %s.NullString{String: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullInt64":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int64](-1000, 1000)).Map(func(n %s.Null[int64]) %s.NullInt64 { return %s.NullInt64{Int64: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullInt32":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int32](-1000, 1000)).Map(func(n %s.Null[int32]) %s.NullInt32 { return %s.NullInt32{Int32: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullInt16":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int16](-1000, 1000)).Map(func(n %s.Null[int16]) %s.NullInt16 { return %s.NullInt16{Int16: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullByte":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.UintRange[byte](0, 255)).Map(func(n %s.Null[byte]) %s.NullByte { return %s.NullByte{Byte: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullFloat64":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.FloatRange[float64](-1000, 1000)).Map(func(n %s.Null[float64]) %s.NullFloat64 { return %s.NullFloat64{Float64: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullBool":
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.Bool()).Map(func(n %s.Null[bool]) %s.NullBool { return %s.NullBool{Bool: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
+			case "NullTime":
+				timeAlias := g.imports.add("time", "time")
+				return fmt.Sprintf("%s.SQLNull(0.3, %s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))).Map(func(n %s.Null[%s.Time]) %s.NullTime { return %s.NullTime{Time: n.V, Valid: n.Valid} })",
+					genAlias, genAlias, timeAlias, timeAlias, timeAlias, sqlAlias, timeAlias, sqlAlias, sqlAlias), nil
+			}
+		case pkgPath == "encoding/json" && objName == "RawMessage":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on json.RawMessage")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".JSONRawMessage(3)", nil
+		case pkgPath == "encoding/json/jsontext" && objName == "Value":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on jsontext.Value")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".JSONTextValue(3)", nil
+		case pkgPath == "net/url" && objName == "URL":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on url.URL")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			urlAlias := g.imports.add("net/url", "url")
+			return fmt.Sprintf("%s.ParsedURL().Map(func(u *%s.URL) %s.URL { return *u })", genAlias, urlAlias, urlAlias), nil
+		case pkgPath == "net/url" && objName == "Values":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on url.Values")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".URLValues()", nil
+		case pkgPath == "net/http" && objName == "Header":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on http.Header")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".HTTPHeader()", nil
+		case pkgPath == "net/http" && objName == "Cookie":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on http.Cookie")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			httpAlias := g.imports.add("net/http", "http")
+			return fmt.Sprintf("%s.HTTPCookie().Map(func(c *%s.Cookie) %s.Cookie { return *c })", genAlias, httpAlias, httpAlias), nil
+		case pkgPath == "net/mail" && objName == "Address":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on mail.Address")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			mailAlias := g.imports.add("net/mail", "mail")
+			return fmt.Sprintf("%s.MailAddress().Map(func(a *%s.Address) %s.Address { return *a })", genAlias, mailAlias, mailAlias), nil
+		case pkgPath == "net" && objName == "IP":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on net.IP")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".NetIP()", nil
+		case pkgPath == "net" && objName == "IPNet":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on net.IPNet")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			netAlias := g.imports.add("net", "net")
+			return fmt.Sprintf("%s.NetIPNet().Map(func(n *%s.IPNet) %s.IPNet { return *n })", genAlias, netAlias, netAlias), nil
+		case pkgPath == "net" && objName == "HardwareAddr":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on net.HardwareAddr")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".MACAddr()", nil
+		case pkgPath == "io/fs" && objName == "FileMode":
+			if ft.HasAnyConstraint() {
+				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on fs.FileMode")
+			}
+			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+			return genAlias + ".FileMode()", nil
 		}
 
 		if pkgPath == g.srcPkg.Path() && g.siblings[objName] {
@@ -327,6 +443,40 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		return g.genExprForBasic(unaliased, u, typeExpr, genAlias, ft)
 
 	case *types.Pointer:
+		// Recognize pointer-idiomatic Go standard library domain types directly before generic PtrOrNil.
+		if elemNamed, ok := types.Unalias(u.Elem()).(*types.Named); ok && elemNamed.Obj().Pkg() != nil {
+			pkgPath := elemNamed.Obj().Pkg().Path()
+			objName := elemNamed.Obj().Name()
+			var ptrBase string
+			switch {
+			case pkgPath == "math/big" && objName == "Int":
+				ptrBase = ".BigInt(128)"
+			case pkgPath == "math/big" && objName == "Rat":
+				ptrBase = ".BigRat(64)"
+			case pkgPath == "net/url" && objName == "URL":
+				ptrBase = ".ParsedURL()"
+			case pkgPath == "net" && objName == "IPNet":
+				ptrBase = ".NetIPNet()"
+			case pkgPath == "net/http" && objName == "Cookie":
+				ptrBase = ".HTTPCookie()"
+			case pkgPath == "net/mail" && objName == "Address":
+				ptrBase = ".MailAddress()"
+			case pkgPath == "time" && objName == "Location":
+				ptrBase = ".TimeZone()"
+			}
+			if ptrBase != "" {
+				if ft.HasAnyConstraint() {
+					return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on %s", typeExpr)
+				}
+				genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+				base := genAlias + ptrBase
+				if isDefined {
+					underExpr := g.typeString(u)
+					return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
+				}
+				return base, nil
+			}
+		}
 		if ft.HasMinLen || ft.HasMaxLen {
 			// Allow len tags to pass down ONLY if element is string/slice/map.
 			switch types.Unalias(u.Elem()).Underlying().(type) {
@@ -605,6 +755,12 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 		return fmt.Sprintf("%s.FloatRange[%s](%s, %s)", genAlias, typeExpr,
 			strconv.FormatFloat(lo, 'g', -1, bitSize),
 			strconv.FormatFloat(hi, 'g', -1, bitSize)), nil
+
+	case types.Complex64, types.Complex128:
+		if ft.HasAnyConstraint() {
+			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on complex type %s", typeExpr)
+		}
+		return fmt.Sprintf("%s.ComplexRange[%s](-1000, 1000, -1000, 1000)", genAlias, typeExpr), nil
 
 	case types.String:
 		if ft.HasMin || ft.HasMax {

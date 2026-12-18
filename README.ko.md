@@ -308,10 +308,10 @@ homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 무수정 stdli
 
 - **기본형**: `Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
 - **정수**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
-- **실수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (십진 그리드 + 선형 + IEEE-754 지수 정렬 subnormal/광역 티어)
+- **실수·복소수**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange` (십진 그리드 + 선형 + IEEE-754 지수 정렬 subnormal/광역 티어), `Complex64`, `Complex128`, `ComplexRange`
 - **문자열·바이트**: `String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
 - **컬렉션·조합자**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `URL`, `JSONValue` (`encoding/json/v2`)
+- **표준 도메인 타입**: `UUIDv4`, `UUIDv7`, `Time`, `TimeZone`, `TimeWithZone`, `Duration`, `SQLNull` (`sql.Null[T]`), `BigInt`, `BigIntRange`, `BigRat` (`math/big`), `IPAddr` (`net/netip.Addr`), `IPPrefix` (`net/netip.Prefix`), `AddrPort` (`net/netip.AddrPort`), `NetIP`, `NetIPNet`, `MACAddr`, `URL`, `ParsedURL` (`*url.URL`), `URLValues`, `JSONValue` (`encoding/json/v2`), `JSONRawMessage`, `JSONTextValue` (`jsontext.Value`), `FSPath` (`fs.ValidPath`), `FileMode`, `HTTPMethod`, `HTTPHeader`, `HTTPCookie`, `Email`, `MailAddress` (`*mail.Address`)
 
 ---
 
