@@ -818,10 +818,13 @@ func rewriteFile(
 		return nil, 0, firstErr
 	}
 
+	var extraFileAliases map[string]string // predeclared basic name -> hygienic file-scope alias (e.g. "uint64" -> "__homun_t_uint64")
 	if opts.InjectSched {
 		var schedRewritten map[*ast.Ident]bool
-		patches, usedSyncImport, usedSchedImport, schedRewritten, err = collectSchedRewrites(
-			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames, syncAlias, schedAlias, goVarPrefix, patches,
+		patches, usedSyncImport, usedSchedImport, schedRewritten, extraFileAliases, err = collectSchedRewrites(
+			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames,
+			opts, osAlias, timeAlias, syncAlias, schedAlias, goVarPrefix,
+			&usedOSImport, &usedTimeImport, patches,
 		)
 		if err != nil {
 			return nil, 0, err
@@ -912,8 +915,33 @@ func rewriteFile(
 	patches = append(patches, bytePatch{
 		start: pkgEnd,
 		end:   pkgEnd,
+		order: patchOrderDefault,
 		repl:  importStmts.String(),
 	})
+
+	// If any function locally shadowed a predeclared numeric type needed for a parent-side
+	// shift guard on an unexported external type, append hygienic file-scope type aliases
+	// right after the final top-level declaration (zero newlines added, zero public API surface).
+	if len(extraFileAliases) > 0 && len(file.Decls) > 0 {
+		lastDeclEnd := tf.Offset(file.Decls[len(file.Decls)-1].End())
+		if lastDeclEnd > 0 && lastDeclEnd <= len(src) {
+			keys := make([]string, 0, len(extraFileAliases))
+			for k := range extraFileAliases {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			var aliasDecls strings.Builder
+			for _, k := range keys {
+				fmt.Fprintf(&aliasDecls, "; type %s = %s", extraFileAliases[k], k)
+			}
+			patches = append(patches, bytePatch{
+				start: lastDeclEnd,
+				end:   lastDeclEnd,
+				order: patchOrderDefault,
+				repl:  aliasDecls.String(),
+			})
+		}
+	}
 
 	// Apply patches in descending offset order (non-overlapping, deterministic tie-breaking).
 	slices.SortStableFunc(patches, compareBytePatchesDesc)

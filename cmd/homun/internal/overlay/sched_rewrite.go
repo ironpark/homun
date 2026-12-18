@@ -39,6 +39,21 @@ func newExprClassifier(info *types.Info) *exprClassifier {
 	}
 }
 
+type typeNameCtx struct {
+	file             *ast.File
+	typesPkg         *types.Package
+	info             *types.Info
+	opts             Options
+	osAlias          string
+	timeAlias        string
+	syncAlias        string
+	usedOS           *bool
+	usedTime         *bool
+	usedSync         *bool
+	pkgUsedNames     map[string]bool
+	extraFileAliases map[string]string
+}
+
 // collectSchedRewrites collects line-preserving AST byte patches for `-inject=sched`:
 //   - `sync.{Mutex,RWMutex,WaitGroup,Once,OnceFunc,OnceValue,OnceValues}` qualifier swaps
 //   - `runtime.Gosched` -> `__homun_sched.Yield`
@@ -58,15 +73,34 @@ func collectSchedRewrites(
 	tf *token.File,
 	origPath string,
 	pkgUsedNames map[string]bool,
+	opts Options,
+	osAlias string,
+	timeAlias string,
 	syncAlias string,
 	schedAlias string,
 	goVarPrefix string,
+	usedOS *bool,
+	usedTime *bool,
 	basePatches []bytePatch,
-) (mergedPatches []bytePatch, usedSync bool, usedSched bool, rewrittenIdents map[*ast.Ident]bool, err error) {
-	_ = pkgUsedNames
+) (mergedPatches []bytePatch, usedSync bool, usedSched bool, rewrittenIdents map[*ast.Ident]bool, extraFileAliases map[string]string, err error) {
 	rewrittenIdents = make(map[*ast.Ident]bool)
+	extraFileAliases = make(map[string]string)
 	patches := slices.Clone(basePatches)
 	cls := newExprClassifier(info)
+	tnCtx := &typeNameCtx{
+		file:             file,
+		typesPkg:         typesPkg,
+		info:             info,
+		opts:             opts,
+		osAlias:          osAlias,
+		timeAlias:        timeAlias,
+		syncAlias:        syncAlias,
+		usedOS:           usedOS,
+		usedTime:         usedTime,
+		usedSync:         &usedSync,
+		pkgUsedNames:     pkgUsedNames,
+		extraFileAliases: extraFileAliases,
+	}
 
 	// 1. Identify excluded function spans (`init()`, `//go:nosplit`, `//go:noescape`).
 	excludedFuncs := collectExcludedFuncNodes(file)
@@ -99,14 +133,14 @@ func collectSchedRewrites(
 		case *ast.AssignStmt:
 			if len(node.Lhs) == 2 && len(node.Rhs) == 1 {
 				if un, ok := ast.Unparen(node.Rhs[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					witness, skipRaw := commaOkDefinedBoolWitness(node.Lhs[1], nil, node.Rhs[0].Pos(), file, typesPkg, info, src, tf)
+					witness, skipRaw := commaOkDefinedBoolWitness(node.Lhs[1], nil, node.Rhs[0].Pos(), tnCtx, src, tf)
 					commaOkMap[un] = commaOkInfo{outer: node.Rhs[0], witnessExpr: witness, skipRaw: skipRaw}
 				}
 			}
 		case *ast.ValueSpec:
 			if len(node.Names) == 2 && len(node.Values) == 1 {
 				if un, ok := ast.Unparen(node.Values[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					witness, skipRaw := commaOkDefinedBoolWitness(node.Names[1], node.Type, node.Values[0].Pos(), file, typesPkg, info, src, tf)
+					witness, skipRaw := commaOkDefinedBoolWitness(node.Names[1], node.Type, node.Values[0].Pos(), tnCtx, src, tf)
 					commaOkMap[un] = commaOkInfo{outer: node.Values[0], witnessExpr: witness, skipRaw: skipRaw}
 				}
 			}
@@ -337,19 +371,19 @@ func collectSchedRewrites(
 	walk(file)
 
 	if firstErr != nil {
-		return nil, false, false, nil, firstErr
+		return nil, false, false, nil, nil, firstErr
 	}
 
 	// 4. Process GoStmts in post-order (innermost first) so nested `go` statements compose
 	//    cleanly without overlapping byte patches.
 	for _, gs := range goStmts {
-		if err := rewriteGoStmt(fset, file, gs, typesPkg, info, cls, src, tf, origPath, schedAlias, goVarPrefix, &patches); err != nil {
-			return nil, false, false, nil, err
+		if err := rewriteGoStmt(fset, gs, tnCtx, cls, src, tf, origPath, schedAlias, goVarPrefix, &patches); err != nil {
+			return nil, false, false, nil, nil, err
 		}
 		usedSched = true
 	}
 
-	return patches, usedSync, usedSched, rewrittenIdents, nil
+	return patches, usedSync, usedSched, rewrittenIdents, extraFileAliases, nil
 }
 
 func isDefinedBoolType(t types.Type) bool {
@@ -387,13 +421,14 @@ type normTerm struct {
 }
 
 type normTypeSet struct {
-	all   bool // unconstrained (e.g. any, comparable, method-only interface)
-	terms []normTerm
+	all        bool // unconstrained (e.g. any, comparable, method-only interface)
+	comparable bool // restricted to comparable types (`comparable` constraint)
+	terms      []normTerm
 }
 
 // interfaceRestrictsTo computes the exact normalized Go type-set intersection of iface
 // (handling nested interfaces, union-of-interfaces like `B1 | B2`, multi-union intersections
-// like `interface{ ~bool|~string; ~bool|~int }`, `comparable`, and diamond embeddings)
+// like `interface{ ~bool|~string; ~bool|~int }`, `comparable` filtering, and diamond embeddings)
 // and reports whether the resulting non-empty type set satisfies pred for every term.
 func interfaceRestrictsTo(iface *types.Interface, pred func(types.Type) bool) bool {
 	ts := computeInterfaceTypeSet(iface, make(map[types.Type]*normTypeSet))
@@ -409,8 +444,11 @@ func interfaceRestrictsTo(iface *types.Interface, pred func(types.Type) bool) bo
 }
 
 func computeInterfaceTypeSet(iface *types.Interface, memo map[types.Type]*normTypeSet) normTypeSet {
-	if iface == nil || iface.NumEmbeddeds() == 0 {
+	if iface == nil {
 		return normTypeSet{all: true}
+	}
+	if iface.NumEmbeddeds() == 0 {
+		return normTypeSet{all: true, comparable: iface.IsComparable()}
 	}
 	if cached, ok := memo[iface]; ok {
 		if cached == nil {
@@ -420,10 +458,13 @@ func computeInterfaceTypeSet(iface *types.Interface, memo map[types.Type]*normTy
 	}
 	memo[iface] = nil
 
-	acc := normTypeSet{all: true}
+	acc := normTypeSet{all: true, comparable: iface.IsComparable()}
 	for i := range iface.NumEmbeddeds() {
 		embTS := computeTypeSetOf(iface.EmbeddedType(i), false, memo)
 		acc = intersectTypeSets(acc, embTS)
+	}
+	if acc.comparable && !acc.all {
+		acc.terms = filterComparableTerms(acc.terms)
 	}
 	res := acc
 	memo[iface] = &res
@@ -438,7 +479,11 @@ func computeTypeSetOf(t types.Type, tilde bool, memo map[types.Type]*normTypeSet
 		for i := range u.Len() {
 			term := u.Term(i)
 			sub := computeTypeSetOf(term.Type(), term.Tilde(), memo)
-			out = unionTypeSets(out, sub)
+			if i == 0 {
+				out = sub
+			} else {
+				out = unionTypeSets(out, sub)
+			}
 		}
 		return out
 	case *types.Interface:
@@ -454,8 +499,9 @@ func computeTypeSetOf(t types.Type, tilde bool, memo map[types.Type]*normTypeSet
 }
 
 func unionTypeSets(a, b normTypeSet) normTypeSet {
+	comp := a.comparable && b.comparable
 	if a.all || b.all {
-		return normTypeSet{all: true}
+		return normTypeSet{all: true, comparable: comp}
 	}
 	terms := make([]normTerm, 0, len(a.terms)+len(b.terms))
 	terms = append(terms, a.terms...)
@@ -464,27 +510,52 @@ func unionTypeSets(a, b normTypeSet) normTypeSet {
 			terms = append(terms, bt)
 		}
 	}
-	return normTypeSet{terms: terms}
+	return normTypeSet{comparable: comp, terms: terms}
 }
 
 func intersectTypeSets(a, b normTypeSet) normTypeSet {
+	comp := a.comparable || b.comparable
+	if a.all && b.all {
+		return normTypeSet{all: true, comparable: comp}
+	}
 	if a.all {
-		return b
+		terms := b.terms
+		if comp {
+			terms = filterComparableTerms(terms)
+		}
+		return normTypeSet{comparable: comp, terms: terms}
 	}
 	if b.all {
-		return a
+		terms := a.terms
+		if comp {
+			terms = filterComparableTerms(terms)
+		}
+		return normTypeSet{comparable: comp, terms: terms}
 	}
 	var out []normTerm
 	for _, at := range a.terms {
 		for _, bt := range b.terms {
 			if inter, ok := intersectTerm(at, bt); ok {
+				if comp && !types.Comparable(inter.typ) {
+					continue
+				}
 				if !containsTerm(out, inter) {
 					out = append(out, inter)
 				}
 			}
 		}
 	}
-	return normTypeSet{terms: out}
+	return normTypeSet{comparable: comp, terms: out}
+}
+
+func filterComparableTerms(terms []normTerm) []normTerm {
+	var out []normTerm
+	for _, term := range terms {
+		if types.Comparable(term.typ) {
+			out = append(out, term)
+		}
+	}
+	return out
 }
 
 func intersectTerm(a, b normTerm) (normTerm, bool) {
@@ -522,9 +593,7 @@ func commaOkDefinedBoolWitness(
 	lhsOk ast.Expr,
 	explicitSpecType ast.Expr,
 	usePos token.Pos,
-	file *ast.File,
-	typesPkg *types.Package,
-	info *types.Info,
+	tnCtx *typeNameCtx,
 	src []byte,
 	tf *token.File,
 ) (witness string, skipRaw bool) {
@@ -538,6 +607,7 @@ func commaOkDefinedBoolWitness(
 			return "", false
 		}
 	}
+	info := tnCtx.info
 	var okType types.Type
 	if explicitSpecType != nil {
 		if tv, ok := info.Types[explicitSpecType]; ok {
@@ -555,8 +625,18 @@ func commaOkDefinedBoolWitness(
 	if !isDefinedBoolType(okType) {
 		return "", false
 	}
-	// ValueSpec with explicit type expression (`var v, ok Flag = <-ch` or `var v, _ Flag = <-ch`):
-	// flatten any multiline type syntax (e.g. `dep.\nFlag`) and wrap in a nil-free struct pointer!
+	// Simple variable identifier (`_, ok = <-ch`): `&ok` infers B without reading ok (zero race!).
+	if explicitSpecType == nil {
+		if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok && id.Name != "_" {
+			return "&" + id.Name, false
+		}
+	}
+	// Resolve via nameableTypeAt FIRST (so rewritten stdlib type args like `GenFlag[sync.Mutex]`
+	// emit `GenFlag[__homun_sync.Mutex]` instead of stale `sync.Mutex`!).
+	if tn, ok := nameableTypeAt(okType, usePos, tnCtx); ok {
+		return "&((&struct{ x " + tn + " }{}).x)", false
+	}
+	// Fallback for ValueSpec with explicit type syntax (e.g. local/complex type syntax).
 	if explicitSpecType != nil {
 		tStart := tf.Offset(explicitSpecType.Pos())
 		tEnd := tf.Offset(explicitSpecType.End())
@@ -566,16 +646,6 @@ func commaOkDefinedBoolWitness(
 				return "&((&struct{ x " + flat + " }{}).x)", false
 			}
 		}
-	}
-	// Simple variable identifier (`_, ok = <-ch`): `&ok` infers B without reading ok (zero race!).
-	if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok && id.Name != "_" {
-		return "&" + id.Name, false
-	}
-	// General LHS (`_, a[0] = <-ch`, `_, *p = <-ch`, `_, s.ok = <-ch`, `_, m[k] = <-ch`):
-	// resolve the exact in-scope Go type expression at usePos (handles local, package, imported,
-	// dot-imported, alias, instantiated generic, and type params) with a nil-free pointer witness!
-	if tn, ok := nameableTypeAt(okType, usePos, file, typesPkg, info); ok {
-		return "&((&struct{ x " + tn + " }{}).x)", false
 	}
 	// Unnameable external unexported defined bool on non-ident LHS (e.g. `_, hs.Ok = <-ch`
 	// where `hs.Ok` has an unexported type from another package): leave receive raw rather than
@@ -697,10 +767,8 @@ type hoistedDecl struct {
 
 func rewriteGoStmt(
 	fset *token.FileSet,
-	file *ast.File,
 	gs *ast.GoStmt,
-	typesPkg *types.Package,
-	info *types.Info,
+	tnCtx *typeNameCtx,
 	cls *exprClassifier,
 	src []byte,
 	tf *token.File,
@@ -709,6 +777,7 @@ func rewriteGoStmt(
 	goVarPrefix string,
 	patches *[]bytePatch,
 ) error {
+	info := tnCtx.info
 	call := gs.Call
 	if call == nil {
 		return nil
@@ -753,7 +822,7 @@ func rewriteGoStmt(
 	// hoisted arg declarations onto a single line with `/*line :L:1*/` directives before `func`,
 	// restoring `/*line :<goLine>:1*/` right before `func`, and preserving original newlines in `(args...)`!
 	if _, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
-		hoist, fwdArgs, err := buildHoistedArgs(fset, file, call, goLine, typesPkg, info, cls, src, tf, goVarPrefix, *patches)
+		hoist, fwdArgs, err := buildHoistedArgs(fset, call, goLine, tnCtx, cls, src, tf, goVarPrefix, *patches)
 		if err != nil {
 			pos := fset.Position(gs.Pos())
 			return fmt.Errorf("overlay: %s:%d: %w", origPath, pos.Line, err)
@@ -818,7 +887,7 @@ func rewriteGoStmt(
 		return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for go callee expression", origPath, pos.Line)
 	}
 
-	hoist, fwdArgs, err := buildHoistedArgs(fset, file, call, goLine, typesPkg, info, cls, src, tf, goVarPrefix, *patches)
+	hoist, fwdArgs, err := buildHoistedArgs(fset, call, goLine, tnCtx, cls, src, tf, goVarPrefix, *patches)
 	if err != nil {
 		pos := fset.Position(gs.Pos())
 		return fmt.Errorf("overlay: %s:%d: %w", origPath, pos.Line, err)
@@ -1162,19 +1231,20 @@ func (c *exprClassifier) needsTargetNumericContext(e ast.Expr) bool {
 
 // nameableTypeAt resolves an exact, unshadowed Go type expression for t at lexical position
 // pos using go/types' own lexical Scope.Innermost(pos).LookupParent(name, pos).
-// Handles predeclared basic types (`uint64`, `int`, ...), type aliases (`type MyFlag = dep.Flag`),
-// package-level/local/dot-imported/imported named types (including generic instantiations like
-// `Flag[int]`), generic type parameters (`[B ~bool]`), and composite pointer/slice/array/map/chan.
+// Handles predeclared basic types (with hygienic file-scope alias fallback when shadowed locally),
+// rewritten stdlib types (`sync.Mutex` -> `__homun_sync.Mutex`, `os.File`, `time.Timer`),
+// type aliases (`type MyFlag = dep.Flag`), package/local/dot-imported/imported named types
+// (including generic instantiations like `Flag[chan (<-chan int)]`), generic type params,
+// and composite pointer/slice/array/map/chan types.
 func nameableTypeAt(
 	t types.Type,
 	pos token.Pos,
-	file *ast.File,
-	typesPkg *types.Package,
-	info *types.Info,
+	tnCtx *typeNameCtx,
 ) (string, bool) {
-	if t == nil {
+	if t == nil || tnCtx == nil {
 		return "", false
 	}
+	file, typesPkg, info := tnCtx.file, tnCtx.typesPkg, tnCtx.info
 	var curScope *types.Scope
 	if fileScope := info.Scopes[file]; fileScope != nil {
 		curScope = fileScope.Innermost(pos)
@@ -1189,7 +1259,7 @@ func nameableTypeAt(
 	// Try naming a *types.Alias directly in scope BEFORE unaliasing (e.g. `type MyFlag = dep.Flag`
 	// declared in another file of this package when the current file does not import `dep`).
 	if al, ok := t.(*types.Alias); ok {
-		if s, ok := nameTypeObjInScope(al.Obj(), al.TypeArgs(), pos, curScope, file, typesPkg, info); ok {
+		if s, ok := nameTypeObjInScope(al.Obj(), al.TypeArgs(), pos, curScope, tnCtx); ok {
 			return s, true
 		}
 	}
@@ -1205,6 +1275,21 @@ func nameableTypeAt(
 		if obj != nil && obj == types.Universe.Lookup(name) {
 			return name, true
 		}
+		// If the predeclared basic type is shadowed locally inside a function (e.g. `uint64 := 0`),
+		// check whether it is unshadowed at file/package scope and synthesize a hygienic file-scope
+		// alias (`type __homun_t_uint64 = uint64`) so parent-side type conversions still work!
+		if fileScope := info.Scopes[file]; fileScope != nil && len(file.Decls) > 0 {
+			_, fileObj := fileScope.LookupParent(name, file.Name.Pos())
+			if fileObj != nil && fileObj == types.Universe.Lookup(name) {
+				if existing, ok := tnCtx.extraFileAliases[name]; ok {
+					return existing, true
+				}
+				alias := pickHygienicAlias("__homun_t_"+name, tnCtx.pkgUsedNames)
+				tnCtx.pkgUsedNames[alias] = true
+				tnCtx.extraFileAliases[name] = alias
+				return alias, true
+			}
+		}
 		return "", false
 
 	case *types.TypeParam:
@@ -1219,34 +1304,38 @@ func nameableTypeAt(
 		return "", false
 
 	case *types.Named:
-		return nameTypeObjInScope(u.Obj(), u.TypeArgs(), pos, curScope, file, typesPkg, info)
+		return nameTypeObjInScope(u.Obj(), u.TypeArgs(), pos, curScope, tnCtx)
 
 	case *types.Pointer:
-		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+		if elem, ok := nameableTypeAt(u.Elem(), pos, tnCtx); ok {
 			return "*" + elem, true
 		}
 	case *types.Slice:
-		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+		if elem, ok := nameableTypeAt(u.Elem(), pos, tnCtx); ok {
 			return "[]" + elem, true
 		}
 	case *types.Array:
-		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+		if elem, ok := nameableTypeAt(u.Elem(), pos, tnCtx); ok {
 			return fmt.Sprintf("[%d]%s", u.Len(), elem), true
 		}
 	case *types.Map:
-		if k, ok := nameableTypeAt(u.Key(), pos, file, typesPkg, info); ok {
-			if v, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+		if k, ok := nameableTypeAt(u.Key(), pos, tnCtx); ok {
+			if v, ok := nameableTypeAt(u.Elem(), pos, tnCtx); ok {
 				return "map[" + k + "]" + v, true
 			}
 		}
 	case *types.Chan:
-		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+		if elem, ok := nameableTypeAt(u.Elem(), pos, tnCtx); ok {
 			switch u.Dir() {
 			case types.SendOnly:
 				return "chan<- " + elem, true
 			case types.RecvOnly:
 				return "<-chan " + elem, true
 			default:
+				// Go requires parentheses for `chan (<-chan T)` because `chan <-chan T` parses as `chan<- (chan T)`.
+				if strings.HasPrefix(elem, "<-chan ") {
+					return "chan (" + elem + ")", true
+				}
 				return "chan " + elem, true
 			}
 		}
@@ -1259,24 +1348,51 @@ func nameTypeObjInScope(
 	targs *types.TypeList,
 	pos token.Pos,
 	curScope *types.Scope,
-	file *ast.File,
-	typesPkg *types.Package,
-	info *types.Info,
+	tnCtx *typeNameCtx,
 ) (string, bool) {
 	if obj == nil {
 		return "", false
 	}
+	file, typesPkg, info := tnCtx.file, tnCtx.typesPkg, tnCtx.info
 	argsSuffix := ""
 	if targs != nil && targs.Len() > 0 {
 		parts := make([]string, targs.Len())
 		for i := range targs.Len() {
-			s, ok := nameableTypeAt(targs.At(i), pos, file, typesPkg, info)
+			s, ok := nameableTypeAt(targs.At(i), pos, tnCtx)
 			if !ok {
 				return "", false
 			}
 			parts[i] = s
 		}
 		argsSuffix = "[" + strings.Join(parts, ", ") + "]"
+	}
+	// Redirect rewritten stdlib types (`sync.Mutex`, `os.File`, `time.Timer`) to their injected
+	// shim aliases so generated witnesses & conversions match rewritten declarations even after
+	// original stdlib imports are blanked.
+	if obj.Pkg() != nil {
+		switch obj.Pkg().Path() {
+		case "sync":
+			if tnCtx.opts.InjectSched && syncSymbolPolicy[obj.Name()] == symRewrite {
+				if tnCtx.usedSync != nil {
+					*tnCtx.usedSync = true
+				}
+				return tnCtx.syncAlias + "." + obj.Name() + argsSuffix, true
+			}
+		case "os":
+			if tnCtx.opts.InjectOS && osSymbolPolicy[obj.Name()] == symRewrite {
+				if tnCtx.usedOS != nil {
+					*tnCtx.usedOS = true
+				}
+				return tnCtx.osAlias + "." + obj.Name() + argsSuffix, true
+			}
+		case "time":
+			if tnCtx.opts.InjectTime && timeSymbolPolicy[obj.Name()] == symRewrite {
+				if tnCtx.usedTime != nil {
+					*tnCtx.usedTime = true
+				}
+				return tnCtx.timeAlias + "." + obj.Name() + argsSuffix, true
+			}
+		}
 	}
 	// Direct lookup handles package-level, function-local, AND dot-imported types!
 	if _, found := curScope.LookupParent(obj.Name(), pos); found == obj {
@@ -1339,7 +1455,11 @@ func hoistShiftOperands(
 				if cls.needsTargetNumericContext(node.X) {
 					collect(node.X)
 				}
-				if tv, ok := info.Types[node.Y]; !ok || tv.Value == nil {
+				// Recurse into nested untyped-shift RHS (e.g. `1<<(1<<sh)`) so Go preserves
+				// contextual unsigned shift-RHS typing rather than defaulting `(1<<sh)` to signed `int`!
+				if cls.needsTargetNumericContext(node.Y) {
+					collect(node.Y)
+				} else if tv, ok := info.Types[node.Y]; !ok || tv.Value == nil {
 					rhsNodes = append(rhsNodes, node.Y)
 				}
 			} else {
@@ -1414,17 +1534,16 @@ func shouldHoistArg(arg ast.Expr, info *types.Info) bool {
 
 func buildHoistedArgs(
 	fset *token.FileSet,
-	file *ast.File,
 	call *ast.CallExpr,
 	goLine int,
-	typesPkg *types.Package,
-	info *types.Info,
+	tnCtx *typeNameCtx,
 	cls *exprClassifier,
 	src []byte,
 	tf *token.File,
 	goVarPrefix string,
 	allPatches []bytePatch,
 ) (hoist hoistedDecl, forwarded []forwardedArg, err error) {
+	info := tnCtx.info
 	if len(call.Args) == 0 {
 		return hoistedDecl{}, nil, nil
 	}
@@ -1456,9 +1575,18 @@ func buildHoistedArgs(
 		}
 	}
 
-	var lhsNames []string
-	var rhsExprs []string
-	var extraGuards []string
+	// Emit sequential per-arg statements when a fallback guard is needed so panics in arg[i]
+	// ALWAYS fire BEFORE side effects in arg[i+1] (strict Go left-to-right order).
+	var stmts []string
+	var pendingLHS []string
+	var pendingRHS []string
+	flushPending := func() {
+		if len(pendingLHS) > 0 {
+			stmts = append(stmts, strings.Join(pendingLHS, ", ")+" := "+strings.Join(pendingRHS, ", "))
+			pendingLHS = pendingLHS[:0]
+			pendingRHS = pendingRHS[:0]
+		}
+	}
 	usedLineDir := false
 
 	for i, arg := range call.Args {
@@ -1485,29 +1613,30 @@ func buildHoistedArgs(
 		if !isLastEllipsis && cls.needsTargetNumericContext(arg) {
 			// Evaluate the ENTIRE shift/builtin expression in the parent with an explicit
 			// conversion to its exact lexical target type (`uint64(1<<s)`, `int(min(1<<s, 4))`,
-			// `uint64(1/(1<<s))`, `localU(1<<s)`), preserving both target typing and all
-			// parent-side panics (negative shift, divide-by-zero) in left-to-right order!
+			// `uint64(1/(1<<s))`, `localU(1<<s)`, `GenU64[__homun_sync.Mutex](1<<s)`),
+			// preserving both target typing and all parent-side panics in left-to-right order!
 			if tv, ok := info.Types[arg]; ok && tv.Type != nil {
-				if typeName, canName := nameableTypeAt(tv.Type, arg.Pos(), file, typesPkg, info); canName {
+				if typeName, canName := nameableTypeAt(tv.Type, arg.Pos(), tnCtx); canName {
 					flatArg, ld, ok := flattenGoExprWithLines(argText, argLine, goLine)
 					if !ok {
 						return hoistedDecl{}, nil, fmt.Errorf("unable to preserve line numbers for hoisted go argument")
 					}
 					usedLineDir = usedLineDir || ld
-					lhsNames = append(lhsNames, name)
-					rhsExprs = append(rhsExprs, typeName+"("+flatArg+")")
+					pendingLHS = append(pendingLHS, name)
+					pendingRHS = append(pendingRHS, typeName+"("+flatArg+")")
 					forwarded = append(forwarded, forwardedArg{text: name, origStart: argStart})
 					continue
 				}
 			}
 			// Fallback for truly unnameable target types (unexported external types):
 			// hoist shift counts + evaluate the pure rewritten skeleton in the parent using its
-			// underlying predeclared basic type (e.g. `_ = uint64(1/(1<<__a0_s0))`) so BOTH
-			// negative-shift AND divide-by-zero panics still occur in the parent goroutine!
+			// underlying predeclared basic type (or hygienic file-scope alias if shadowed locally)
+			// immediately before later arguments are evaluated!
 			sLHS, sRHS, guards, rewritten, ld := hoistShiftOperands(fset, arg, goLine, info, cls, src, tf, allPatches, name)
 			usedLineDir = usedLineDir || ld
-			lhsNames = append(lhsNames, sLHS...)
-			rhsExprs = append(rhsExprs, sRHS...)
+			pendingLHS = append(pendingLHS, sLHS...)
+			pendingRHS = append(pendingRHS, sRHS...)
+			flushPending()
 			flatRewritten, ld2, ok := flattenGoExprWithLines(rewritten, argLine, goLine)
 			if ok {
 				rewritten = flatRewritten
@@ -1515,15 +1644,15 @@ func buildHoistedArgs(
 			evaluatedFullInParent := false
 			if ok {
 				if tv, hasTV := info.Types[arg]; hasTV && tv.Type != nil {
-					if underName, canNameUnder := nameableTypeAt(tv.Type.Underlying(), arg.Pos(), file, typesPkg, info); canNameUnder {
-						extraGuards = append(extraGuards, "_ = "+underName+"("+rewritten+")")
+					if underName, canNameUnder := nameableTypeAt(tv.Type.Underlying(), arg.Pos(), tnCtx); canNameUnder {
+						stmts = append(stmts, "_ = "+underName+"("+rewritten+")")
 						usedLineDir = usedLineDir || ld2
 						evaluatedFullInParent = true
 					}
 				}
 			}
 			if !evaluatedFullInParent {
-				extraGuards = append(extraGuards, guards...)
+				stmts = append(stmts, guards...)
 			}
 			forwarded = append(forwarded, forwardedArg{
 				text:        rewritten,
@@ -1539,8 +1668,8 @@ func buildHoistedArgs(
 			return hoistedDecl{}, nil, fmt.Errorf("unable to preserve line numbers for hoisted go argument")
 		}
 		usedLineDir = usedLineDir || ld
-		lhsNames = append(lhsNames, name)
-		rhsExprs = append(rhsExprs, flatArg)
+		pendingLHS = append(pendingLHS, name)
+		pendingRHS = append(pendingRHS, flatArg)
 		fwdText := name
 		if isLastEllipsis {
 			fwdText += "..."
@@ -1555,11 +1684,7 @@ func buildHoistedArgs(
 		})
 	}
 
-	var stmts []string
-	if len(lhsNames) > 0 {
-		stmts = append(stmts, strings.Join(lhsNames, ", ")+" := "+strings.Join(rhsExprs, ", "))
-	}
-	stmts = append(stmts, extraGuards...)
+	flushPending()
 	return hoistedDecl{
 		text:        strings.Join(stmts, "; "),
 		usedLineDir: usedLineDir,

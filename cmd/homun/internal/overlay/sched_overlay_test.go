@@ -469,6 +469,7 @@ func drainUnionOfChanIfaces[C CUnion](ch C) int {
 }
 
 type GenFlag[T any] bool
+type GenU64[T any] uint64
 type B1 interface{ ~bool }
 type B2 interface{ B1 }
 type B3 interface{ B1 }
@@ -478,6 +479,27 @@ type BDiamond interface {
 	B2
 	B3
 	comparable
+}
+
+func takeGenU64Chan(v GenU64[chan (<-chan int)], out chan<- uint64) { out <- uint64(v) }
+func takeGenU64Mutex(v GenU64[sync.Mutex], out chan<- uint64)        { out <- uint64(v) }
+
+func recvCompSliceBool[B interface {
+	~bool | ~[]byte
+	comparable
+}](ch <-chan int, p *B) {
+	_, *p = <-ch
+}
+
+func drainCompSliceChan[C interface {
+	~chan int | ~[]int
+	comparable
+}](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
 }
 
 func recvGenericBool[B BDiamond](ch <-chan int, p *B) (int, B) {
@@ -658,6 +680,31 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 		big := uint(64)
 		go dep.TakeHidden(1/(1<<big), uCh)
 	})
+	// Local shadowing of uint64 + strict left-to-right arg panic ordering!
+	assertParentPanic("shadowed_uint64_dep.TakeHidden(1/(1<<64))", func() {
+		calledLater := false
+		laterArg := func() chan<- uint64 {
+			calledLater = true
+			return uCh
+		}
+		uint64 := 0
+		_ = uint64
+		big := uint(64)
+		go dep.TakeHidden(1/(1<<big), laterArg())
+		if calledLater {
+			panic("laterArg should not have run before earlier panic")
+		}
+	})
+	// Nested untyped shift RHS (1<<(1<<sh)) with sh=63 must keep uint RHS typing (NO false panic!).
+	nestedShiftCh := make(chan uint64, 3)
+	sh63 := uint(63)
+	go dep.TakeHidden(1<<(1<<sh63), nestedShiftCh)
+	sh3 := uint(3)
+	go takeGenU64Chan(1<<sh3, nestedShiftCh)
+	go takeGenU64Mutex(1<<sh3, nestedShiftCh)
+	if (<-nestedShiftCh)+(<-nestedShiftCh)+(<-nestedShiftCh) != 16 {
+		panic("nestedShift / GenU64[chan (<-chan int)] / GenU64[sync.Mutex] mismatch")
+	}
 
 	// min(100, 2<<sh) must hoist sh in parent (no data race or stale value).
 	minCh := make(chan int, 1)
@@ -721,12 +768,18 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 	if gv, gb := recvGenericBool(pCh, &genFlag); gv != 99 || !bool(gb) || !bool(genFlag) {
 		panic("recvGenericBool mismatch")
 	}
-	extraB := make(chan int, 6)
-	for i := range 6 {
+	extraB := make(chan int, 9)
+	for i := range 9 {
 		extraB <- i
 	}
 	var gfArr [1]GenFlag[int]
 	_, gfArr[0] = <-extraB
+	var gfChanArr [1]GenFlag[chan (<-chan int)]
+	_, gfChanArr[0] = <-extraB
+	var gfMuArr [1]GenFlag[sync.Mutex]
+	_, gfMuArr[0] = <-extraB
+	var compSliceFlag Flag
+	recvCompSliceBool(extraB, &compSliceFlag)
 	var muFlag Flag
 	recvMultiUnionBool(extraB, &muFlag)
 	ubFlag := recvUnionOfBoolIfaces[Flag](extraB)
@@ -734,7 +787,11 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 	df := recvDotImportedFlag(extraB)
 	var hs dep.HiddenBoolHolder
 	_, hs.Ok = <-extraB
-	if !bool(gfArr[0]) || !bool(muFlag) || !bool(ubFlag) || !bool(af) || !bool(df) || !bool(hs.Ok) {
+	syncFlagCh := make(chan GenFlag[sync.Mutex], 1)
+	syncFlagCh <- GenFlag[sync.Mutex](true)
+	var _, okSyncSpec GenFlag[sync.Mutex] = <-syncFlagCh
+	if !bool(gfArr[0]) || !bool(gfChanArr[0]) || !bool(gfMuArr[0]) || !bool(compSliceFlag) ||
+		!bool(muFlag) || !bool(ubFlag) || !bool(af) || !bool(df) || !bool(hs.Ok) || !bool(okSyncSpec) {
 		panic("advanced defined-bool comma-ok mismatch")
 	}
 	cc := make(chan chan int, 1)
@@ -810,6 +867,13 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 	close(gStream5)
 	if drainUnionOfChanIfaces(gStream5) != 27 {
 		panic("drainUnionOfChanIfaces mismatch")
+	}
+	gStream6 := make(chan int, 2)
+	gStream6 <- 15
+	gStream6 <- 16
+	close(gStream6)
+	if drainCompSliceChan(gStream6) != 31 {
+		panic("drainCompSliceChan mismatch")
 	}
 
 	// 7. Multiline runtime.Gosched + context.AfterFunc variants (including nil stopped before cancel).
