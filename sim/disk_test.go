@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -966,5 +967,96 @@ func TestDiskReviewRegressions(t *testing.T) {
 			bad.MaxKeep = -1
 			sim.DiskActions(sim.DiskActionHooks[*sut, struct{}]{Disk: func(s *sut) *sim.Disk { return s.d }}, bad)
 		})
+	})
+
+	t.Run("post_fsync_clear_dirty_rename_preserves_tree_invariants", func(t *testing.T) {
+		// Case 1: Rename("a/sub","b/sub") dropped by FsyncClearDirty, then Rename("b/sub","c/sub")
+		// synced -> must NOT create duplicate-linked inode (a/sub + c/sub) or allow live self-loop.
+		d := sim.NewDisk(sim.DiskConfig{SectorSize: 16, FsyncFailMode: sim.FsyncClearDirty})
+		for _, dir := range []string{"a", "b", "c", "a/sub"} {
+			_ = d.Mkdir(dir, 0o755)
+		}
+		_ = d.SyncAll()
+		_ = d.Rename("a/sub", "b/sub")
+		d.FailNextSync(0, sim.ErrIO)
+		if err := d.SyncDir("a"); !errors.Is(err, sim.ErrIO) {
+			t.Fatalf("expected ErrIO, got %v", err)
+		}
+		if err := d.Rename("b/sub", "c/sub"); err != nil {
+			t.Fatalf("Rename(b/sub, c/sub): %v", err)
+		}
+		_ = d.SyncDir("c")
+		d.PowerLoss(sim.CrashPlan{})
+		if _, err := d.Stat("a/sub"); err != nil {
+			t.Fatalf("expected durable a/sub intact: %v", err)
+		}
+		if _, err := d.Stat("c/sub"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected c/sub absent (no duplicate-linked inode), got %v", err)
+		}
+
+		// Case 2: Rename("a/sub","b/sub") dropped by FsyncClearDirty, then Rename("a","b/sub/a")
+		// synced -> must NOT create disconnected cycle a -> sub -> a in durable plane.
+		d2 := sim.NewDisk(sim.DiskConfig{SectorSize: 16, FsyncFailMode: sim.FsyncClearDirty})
+		for _, dir := range []string{"a", "b", "a/sub"} {
+			_ = d2.Mkdir(dir, 0o755)
+		}
+		_ = d2.SyncAll()
+		_ = d2.Rename("a/sub", "b/sub")
+		d2.FailNextSync(0, sim.ErrIO)
+		_ = d2.SyncDir("a")
+		if err := d2.Rename("a", "b/sub/a"); err != nil {
+			t.Fatalf("Rename(a, b/sub/a): %v", err)
+		}
+		_ = d2.SyncDir(".")
+		d2.PowerLoss(sim.CrashPlan{})
+		if _, err := d2.Stat("a/sub"); err != nil {
+			t.Fatalf("expected durable a/sub preserved (no disconnected cycle): %v", err)
+		}
+	})
+
+	t.Run("dead_disk_clone_and_crash_states_match_powerloss_plus_torn_overflow_and_arm_trace", func(t *testing.T) {
+		d := sim.NewDisk(sim.DiskConfig{SectorSize: 16})
+		_ = d.WriteFile("f", []byte("durable"), 0o644)
+		_ = d.SyncAll()
+		_ = d.WriteFile("dirty", []byte("0123456789abcdefghij"), 0o644)
+
+		// Huge CrashPlan.Torn must not overflow int in computeTornBytes.
+		snapBig, repBig := d.CloneAfterPowerLoss(sim.CrashPlan{Keep: 1, Torn: math.MaxInt})
+		if repBig.TornBytes != 16 {
+			t.Fatalf("huge Torn clamped to %d bytes, want 16", repBig.TornBytes)
+		}
+		if b, err := snapBig.ReadFile("dirty"); err != nil || len(b) != 20 {
+			t.Fatalf("snapBig dirty: len=%d err=%v", len(b), err)
+		}
+
+		// ArmPowerLoss records trace event, and while dead, CloneAfterPowerLoss and CrashStates
+		// must match PowerLoss exactly.
+		d.ArmPowerLoss(0, sim.CrashPlan{})
+		if !strings.Contains(d.FormatTrace(), "arm_power_loss") {
+			t.Fatalf("expected arm_power_loss trace entry, got:\n%s", d.FormatTrace())
+		}
+		if err := d.WriteFile("trigger", []byte("x"), 0o644); !errors.Is(err, sim.ErrPowerLoss) {
+			t.Fatalf("expected ErrPowerLoss, got %v", err)
+		}
+		cloneDead, repDead := d.CloneAfterPowerLoss(sim.CrashPlan{Keep: 99})
+		if repDead.Plan != (sim.CrashPlan{}) {
+			t.Fatalf("CloneAfterPowerLoss on dead disk returned plan %+v, want DropAllDirty", repDead.Plan)
+		}
+		if _, err := cloneDead.Stat("dirty"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected CloneAfterPowerLoss on dead disk to drop dirty, got %v", err)
+		}
+		csCount := 0
+		for plan, snap := range d.CrashStates(32) {
+			csCount++
+			if plan != (sim.CrashPlan{}) {
+				t.Fatalf("CrashStates on dead disk yielded plan %+v, want DropAllDirty", plan)
+			}
+			if _, err := snap.Stat("dirty"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("CrashStates on dead disk kept dirty: %v", err)
+			}
+		}
+		if csCount != 1 {
+			t.Fatalf("expected CrashStates on dead disk to yield 1 state, got %d", csCount)
+		}
 	})
 }

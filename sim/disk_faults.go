@@ -339,6 +339,15 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 		if srcParent == nil || !srcParent.isDir || dstParent == nil || !dstParent.isDir {
 			return
 		}
+		// Require the source entry to still refer to rec.targetID in st so a follow-up rename
+		// after an earlier FsyncClearDirty drop cannot duplicate-link or resurrect dropped files.
+		if curID, ok := srcParent.entries[rec.name]; !ok || curID != rec.targetID {
+			return
+		}
+		// For directory renames, refuse moves into targetID's own subtree (prevents cycles).
+		if rec.targetIsDir && isInSubtree(st, rec.targetID, rec.dstParentID) {
+			return
+		}
 		in := ensureInode(rec.targetID, rec.targetIsDir, rec.targetMode)
 		if rec.targetMode != 0 {
 			in.mode = rec.targetMode
@@ -351,6 +360,33 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 		srcParent.modSeq = rec.seq
 		dstParent.modSeq = rec.seq
 	}
+}
+
+// isInSubtree reports whether candidateID equals rootID or is reachable from rootID in st.
+func isInSubtree(st *diskState, rootID, candidateID uint64) bool {
+	if rootID == candidateID {
+		return true
+	}
+	visited := map[uint64]bool{rootID: true}
+	queue := []uint64{rootID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		in := st.inodes[cur]
+		if in == nil || !in.isDir {
+			continue
+		}
+		for _, childID := range in.entries {
+			if childID == candidateID {
+				return true
+			}
+			if !visited[childID] {
+				visited[childID] = true
+				queue = append(queue, childID)
+			}
+		}
+	}
+	return false
 }
 
 func gcUnreachableInodes(st *diskState) {
@@ -475,12 +511,12 @@ func computeTornBytes(writeLen, sectorSize, torn int) int {
 		return 0
 	}
 	if writeLen > sectorSize {
-		// Sector-aligned torn prefix for multi-sector writes.
-		b := torn * sectorSize
-		if b >= writeLen {
-			return ((writeLen - 1) / sectorSize) * sectorSize
+		// Sector-aligned torn prefix for multi-sector writes (guarded against int overflow).
+		maxUnits := (writeLen - 1) / sectorSize
+		if torn >= maxUnits {
+			return maxUnits * sectorSize
 		}
-		return b
+		return torn * sectorSize
 	}
 	// Sub-sector byte prefix for small frames (e.g. WAL records smaller than SectorSize).
 	if torn >= writeLen {
@@ -559,6 +595,7 @@ func (d *Disk) ArmPowerLoss(after int, plan CrashPlan) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.armedCrash = &armedPowerLoss{remaining: after, plan: plan}
+	d.recordTraceLocked(DiskEventFault, ".", fmt.Sprintf("arm_power_loss(after=%d, %s)", after, plan))
 }
 
 // Reboot remounts the disk after an armed power loss (installing the captured crash image,
@@ -580,7 +617,17 @@ func (d *Disk) Reboot() {
 // image produced by plan without mutating the live Disk, consuming faults, or recording stats/traces.
 func (d *Disk) CloneAfterPowerLoss(plan CrashPlan) (*Disk, CrashReport) {
 	d.mu.Lock()
-	projected, rep := projectState(d.durable, d.journal, d.sectorSize, plan)
+	var (
+		projected diskState
+		rep       CrashReport
+	)
+	if d.dead && d.pendingCrash != nil {
+		// Match PowerLoss/Reboot exactly when an armed power loss has already captured the image.
+		projected = d.pendingCrash.clone()
+		rep = d.pendingReport
+	} else {
+		projected, rep = projectState(d.durable, d.journal, d.sectorSize, plan)
+	}
 	sec := d.sectorSize
 	maxFiles := d.maxFiles
 	maxTrace := d.maxTraceEvents
@@ -622,9 +669,21 @@ func (d *Disk) CrashStates(maxStates int) iter.Seq2[CrashPlan, *Disk] {
 	}
 	// Snapshot durable + journal once so iterating is completely isolated from live mutations.
 	d.mu.Lock()
-	durableSnap := d.durable.clone()
-	journalSnap := make([]journalRec, len(d.journal))
-	copy(journalSnap, d.journal)
+	var (
+		armedSnap   *diskState
+		armedPlan   CrashPlan
+		durableSnap diskState
+		journalSnap []journalRec
+	)
+	if d.dead && d.pendingCrash != nil {
+		cp := d.pendingCrash.clone()
+		armedSnap = &cp
+		armedPlan = d.pendingReport.Plan
+	} else {
+		durableSnap = d.durable.clone()
+		journalSnap = make([]journalRec, len(d.journal))
+		copy(journalSnap, d.journal)
+	}
 	sec := d.sectorSize
 	maxFiles := d.maxFiles
 	maxTrace := d.maxTraceEvents
@@ -634,8 +693,7 @@ func (d *Disk) CrashStates(maxStates int) iter.Seq2[CrashPlan, *Disk] {
 	capBytes := d.capacityBytes
 	d.mu.Unlock()
 
-	buildClone := func(plan CrashPlan) *Disk {
-		projected, _ := projectState(durableSnap, journalSnap, sec, plan)
+	wrapState := func(projected diskState) *Disk {
 		return &Disk{
 			sectorSize:     sec,
 			maxFiles:       maxFiles,
@@ -649,6 +707,17 @@ func (d *Disk) CrashStates(maxStates int) iter.Seq2[CrashPlan, *Disk] {
 			openCount:      make(map[uint64]int),
 			capacityBytes:  capBytes,
 		}
+	}
+
+	if armedSnap != nil {
+		return func(yield func(CrashPlan, *Disk) bool) {
+			yield(armedPlan, wrapState(armedSnap.clone()))
+		}
+	}
+
+	buildClone := func(plan CrashPlan) *Disk {
+		projected, _ := projectState(durableSnap, journalSnap, sec, plan)
+		return wrapState(projected)
 	}
 
 	return func(yield func(CrashPlan, *Disk) bool) {

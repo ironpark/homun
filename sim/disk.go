@@ -768,10 +768,14 @@ func (d *Disk) RemoveAll(name string) error {
 	if !ok {
 		return nil
 	}
-	return d.removeSubtreeLocked(parentID, parentIn, base, targetID, cleaned)
+	return d.removeSubtreeLocked(parentID, parentIn, base, targetID, cleaned, map[uint64]bool{})
 }
 
-func (d *Disk) removeSubtreeLocked(parentID uint64, parentIn *diskInode, base string, targetID uint64, fullPath string) error {
+func (d *Disk) removeSubtreeLocked(parentID uint64, parentIn *diskInode, base string, targetID uint64, fullPath string, visited map[uint64]bool) error {
+	if visited[targetID] {
+		return nil
+	}
+	visited[targetID] = true
 	targetIn := d.volatile.inodes[targetID]
 	if targetIn != nil && targetIn.isDir && len(targetIn.entries) > 0 {
 		names := make([]string, 0, len(targetIn.entries))
@@ -781,7 +785,7 @@ func (d *Disk) removeSubtreeLocked(parentID uint64, parentIn *diskInode, base st
 		slices.Sort(names)
 		for _, childName := range names {
 			childID := targetIn.entries[childName]
-			if err := d.removeSubtreeLocked(targetID, targetIn, childName, childID, fullPath+"/"+childName); err != nil {
+			if err := d.removeSubtreeLocked(targetID, targetIn, childName, childID, fullPath+"/"+childName, visited); err != nil {
 				return err
 			}
 		}
@@ -957,8 +961,13 @@ func (d *Disk) FilePaths() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []string
+	visited := make(map[uint64]bool)
 	var walk func(id uint64, prefix string)
 	walk = func(id uint64, prefix string) {
+		if visited[id] {
+			return
+		}
+		visited[id] = true
 		in := d.volatile.inodes[id]
 		if in == nil || !in.isDir {
 			return
