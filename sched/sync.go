@@ -31,7 +31,7 @@ func (s *Scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
 	return lm
 }
 
-func (s *Scheduler) tryAcquirePhysicalMutex(m *Mutex, pc uintptr, op string) bool {
+func (s *Scheduler) tryAcquirePhysicalMutexLocked(m *Mutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if m.mu.TryLock() {
 		trackGlobalLockAcquireLocked(m, s.bubbleID)
@@ -42,13 +42,13 @@ func (s *Scheduler) tryAcquirePhysicalMutex(m *Mutex, pc uintptr, op string) boo
 	globalLockMu.Unlock()
 
 	if otherBubble {
-		s.recordViolation(
+		s.recordViolationLocked(
 			FailureSharedLock,
 			pc,
 			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
 		)
 	} else {
-		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+		s.recordUntrackedLocked(pc, op+" (held by untracked goroutine)")
 	}
 	return false
 }
@@ -95,7 +95,7 @@ func (m *Mutex) Lock() {
 		}
 		lm := s.getMutexModelLocked(m)
 		if lm.owner == nil {
-			if !s.tryAcquirePhysicalMutex(m, pc, "Mutex.Lock") {
+			if !s.tryAcquirePhysicalMutexLocked(m, pc, "Mutex.Lock") {
 				s.mu.Unlock()
 				panic(schedAbortSignal{})
 			}
@@ -146,7 +146,7 @@ func (m *Mutex) TryLock() bool {
 		s.mu.Unlock()
 		return false
 	}
-	if !s.tryAcquirePhysicalMutex(m, pc, "Mutex.TryLock") {
+	if !s.tryAcquirePhysicalMutexLocked(m, pc, "Mutex.TryLock") {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
@@ -237,7 +237,7 @@ func (s *Scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
 	return rm
 }
 
-func (s *Scheduler) tryAcquirePhysicalRWWrite(rw *RWMutex, pc uintptr, op string) bool {
+func (s *Scheduler) tryAcquirePhysicalRWWriteLocked(rw *RWMutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if rw.mu.TryLock() {
 		trackGlobalLockAcquireLocked(rw, s.bubbleID)
@@ -248,18 +248,18 @@ func (s *Scheduler) tryAcquirePhysicalRWWrite(rw *RWMutex, pc uintptr, op string
 	globalLockMu.Unlock()
 
 	if otherBubble {
-		s.recordViolation(
+		s.recordViolationLocked(
 			FailureSharedLock,
 			pc,
 			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
 		)
 	} else {
-		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+		s.recordUntrackedLocked(pc, op+" (held by untracked goroutine)")
 	}
 	return false
 }
 
-func (s *Scheduler) tryAcquirePhysicalRWRead(rw *RWMutex, pc uintptr, op string) bool {
+func (s *Scheduler) tryAcquirePhysicalRWReadLocked(rw *RWMutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if rw.mu.TryRLock() {
 		trackGlobalLockAcquireLocked(rw, s.bubbleID)
@@ -270,13 +270,13 @@ func (s *Scheduler) tryAcquirePhysicalRWRead(rw *RWMutex, pc uintptr, op string)
 	globalLockMu.Unlock()
 
 	if otherBubble {
-		s.recordViolation(
+		s.recordViolationLocked(
 			FailureSharedLock,
 			pc,
 			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
 		)
 	} else {
-		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+		s.recordUntrackedLocked(pc, op+" (held by untracked goroutine)")
 	}
 	return false
 }
@@ -349,7 +349,7 @@ func (rw *RWMutex) Lock() {
 		}
 		rm := s.getRWModelLocked(rw)
 		if rm.writer == nil && len(rm.readers) == 0 && len(rm.readerCohort) == 0 {
-			if !s.tryAcquirePhysicalRWWrite(rw, pc, "RWMutex.Lock") {
+			if !s.tryAcquirePhysicalRWWriteLocked(rw, pc, "RWMutex.Lock") {
 				s.mu.Unlock()
 				panic(schedAbortSignal{})
 			}
@@ -403,7 +403,7 @@ func (rw *RWMutex) TryLock() bool {
 		s.mu.Unlock()
 		return false
 	}
-	if !s.tryAcquirePhysicalRWWrite(rw, pc, "RWMutex.TryLock") {
+	if !s.tryAcquirePhysicalRWWriteLocked(rw, pc, "RWMutex.TryLock") {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
@@ -488,7 +488,7 @@ func (rw *RWMutex) RLock() {
 		rm := s.getRWModelLocked(rw)
 		_, inCohort := rm.readerCohort[w]
 		if rm.writer == nil && (inCohort || (len(rm.writerWaiters) == 0 && !rm.writerReserved)) {
-			if !s.tryAcquirePhysicalRWRead(rw, pc, "RWMutex.RLock") {
+			if !s.tryAcquirePhysicalRWReadLocked(rw, pc, "RWMutex.RLock") {
 				s.mu.Unlock()
 				panic(schedAbortSignal{})
 			}
@@ -542,7 +542,7 @@ func (rw *RWMutex) TryRLock() bool {
 		s.mu.Unlock()
 		return false
 	}
-	if !s.tryAcquirePhysicalRWRead(rw, pc, "RWMutex.TryRLock") {
+	if !s.tryAcquirePhysicalRWReadLocked(rw, pc, "RWMutex.TryRLock") {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}

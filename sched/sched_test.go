@@ -673,3 +673,46 @@ func TestSchedUnlockOfUnlockedMutexFailsCleanly(t *testing.T) {
 		t.Fatalf("expected clean unlock_of_unlocked failure:\n%s", report)
 	}
 }
+
+// TestSchedPhysicalLockContentionReportsWithoutDeadlocking verifies that contending on a
+// sched.Mutex or sched.RWMutex already physically held outside the bubble immediately
+// reports FailureUntracked (without self-deadlocking on s.mu).
+func TestSchedPhysicalLockContentionReportsWithoutDeadlocking(t *testing.T) {
+	t.Run("mutex", func(t *testing.T) {
+		prop := func(t *homun.T) {
+			var mu sched.Mutex
+			mu.Lock()
+			defer mu.Unlock()
+			sched.Run(t, sched.Config{PCTDepth: -1, WatchdogTimeout: 2 * time.Second}, func(ctx context.Context) {
+				mu.Lock()
+				mu.Unlock()
+			})
+		}
+		report, _ := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(4))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
+		}
+		if !strings.Contains(report, "held by untracked goroutine") {
+			t.Fatalf("expected clean untracked contention report, got:\n%s", report)
+		}
+	})
+
+	t.Run("rwmutex", func(t *testing.T) {
+		prop := func(t *homun.T) {
+			var rw sched.RWMutex
+			rw.Lock()
+			defer rw.Unlock()
+			sched.Run(t, sched.Config{PCTDepth: -1, WatchdogTimeout: 2 * time.Second}, func(ctx context.Context) {
+				rw.RLock()
+				rw.RUnlock()
+			})
+		}
+		report, _ := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(4))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
+		}
+		if !strings.Contains(report, "held by untracked goroutine") {
+			t.Fatalf("expected clean untracked contention report for RWMutex, got:\n%s", report)
+		}
+	})
+}

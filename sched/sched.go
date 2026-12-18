@@ -860,8 +860,7 @@ func (s *Scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
 	}, s.cfg.MaxTraceEvents)
 }
 
-func (s *Scheduler) recordViolation(failID string, pc uintptr, msg string) {
-	s.mu.Lock()
+func (s *Scheduler) recordViolationLocked(failID string, pc uintptr, msg string) {
 	if s.untrackedMsg == "" {
 		s.untrackedFailID = failID
 		loc := symbolizePC(pc)
@@ -872,15 +871,26 @@ func (s *Scheduler) recordViolation(failID string, pc uintptr, msg string) {
 		}
 		s.signalArrivalLocked()
 	}
+}
+
+func (s *Scheduler) recordViolation(failID string, pc uintptr, msg string) {
+	s.mu.Lock()
+	s.recordViolationLocked(failID, pc, msg)
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) recordUntracked(pc uintptr, op string) {
-	s.recordViolation(
+func (s *Scheduler) recordUntrackedLocked(pc uintptr, op string) {
+	s.recordViolationLocked(
 		FailureUntracked,
 		pc,
 		fmt.Sprintf("sched: untracked goroutine inside controlled bubble called %s (spawn goroutines via sched.Go / sched.WaitGroup.Go / sched.Tracked)", op),
 	)
+}
+
+func (s *Scheduler) recordUntracked(pc uintptr, op string) {
+	s.mu.Lock()
+	s.recordUntrackedLocked(pc, op)
+	s.mu.Unlock()
 }
 
 // lookupCurrent returns the active (*Scheduler, *worker) for the calling goroutine.
