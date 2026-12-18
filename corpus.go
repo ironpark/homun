@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,9 +130,7 @@ func removeCachedReplay(path string) {
 	_ = os.Remove(path)
 }
 
-// sanitizePropDir converts a test/property ID into a safe, collision-resistant directory
-// component under testdata/homun/ by appending a short SHA-256 suffix of the raw ID.
-func sanitizePropDir(propID string) string {
+func sanitizePropPrefix(propID string) string {
 	var b strings.Builder
 	for _, r := range propID {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
@@ -143,12 +142,17 @@ func sanitizePropDir(propID string) string {
 			break
 		}
 	}
-	prefix := b.String()
-	if prefix == "" {
-		prefix = "homun"
+	if b.Len() == 0 {
+		return "homun"
 	}
+	return b.String()
+}
+
+// sanitizePropDir converts a test/property ID into a safe, collision-resistant directory
+// component under testdata/homun/ by appending a short SHA-256 suffix of the raw ID.
+func sanitizePropDir(propID string) string {
 	sum := sha256.Sum256([]byte(propID))
-	return prefix + "_" + hex.EncodeToString(sum[:4])
+	return sanitizePropPrefix(propID) + "_" + hex.EncodeToString(sum[:4])
 }
 
 // timelineFilename computes a safe, cross-package collision-resistant HTML filename
@@ -164,23 +168,8 @@ func traceJSONFilename(propID string) string {
 
 func artifactFilename(propID, ext string) string {
 	cwd, _ := os.Getwd()
-	var b strings.Builder
-	for _, r := range propID {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-		if b.Len() >= 48 {
-			break
-		}
-	}
-	prefix := b.String()
-	if prefix == "" {
-		prefix = "homun"
-	}
 	sum := sha256.Sum256([]byte(cwd + "\x00" + propID))
-	return prefix + "_" + hex.EncodeToString(sum[:6]) + ext
+	return sanitizePropPrefix(propID) + "_" + hex.EncodeToString(sum[:6]) + ext
 }
 
 func resolveCorpusBaseAndSubdir(cfg config, propID string) (baseDir, propSubdir string) {
@@ -189,11 +178,6 @@ func resolveCorpusBaseAndSubdir(cfg config, propID string) (baseDir, propSubdir 
 		base = filepath.Join("testdata", "homun")
 	}
 	return base, sanitizePropDir(propID)
-}
-
-func resolveCorpusDir(cfg config, propID string) string {
-	base, sub := resolveCorpusBaseAndSubdir(cfg, propID)
-	return filepath.Join(base, sub)
 }
 
 type corpusEntry struct {
@@ -209,34 +193,84 @@ type corpusEntry struct {
 
 const maxCorpusFileBytes = 4 * 1024 * 1024 // 4 MiB
 
+var errCorpusFileTooLarge = errors.New("exceeds 4 MiB size cap")
+
+func readRootFileBounded(root *os.Root, name string, maxBytes int64) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("non-regular file")
+	}
+	if fi.Size() > maxBytes {
+		return nil, errCorpusFileTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errCorpusFileTooLarge
+	}
+	return data, nil
+}
+
+var errSymlinkOrNonDir = errors.New("symlink or non-directory property corpus path")
+
+// openConfinedPropRoot opens baseDir/propSubdir via nested os.Root handles, rejecting
+// symlinks or non-directories at propSubdir. When create is true, missing directories are created.
+func openConfinedPropRoot(baseDir, propSubdir string, create bool) (baseRoot, propRoot *os.Root, err error) {
+	if create {
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return nil, nil, err
+		}
+	}
+	baseRoot, err = os.OpenRoot(baseDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if dirInfo, statErr := baseRoot.Lstat(propSubdir); statErr != nil {
+		if !create || !errors.Is(statErr, os.ErrNotExist) {
+			_ = baseRoot.Close()
+			return nil, nil, statErr
+		}
+		if mkErr := baseRoot.Mkdir(propSubdir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			_ = baseRoot.Close()
+			return nil, nil, mkErr
+		}
+	} else if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		_ = baseRoot.Close()
+		return nil, nil, errSymlinkOrNonDir
+	}
+	propRoot, err = baseRoot.OpenRoot(propSubdir)
+	if err != nil {
+		_ = baseRoot.Close()
+		return nil, nil, err
+	}
+	return baseRoot, propRoot, nil
+}
+
 // loadCorpusEntries reads all regular *.replay files in baseDir/propSubdir in deterministic
 // sorted filename order using os.Root confinement so neither propSubdir nor any file inside
 // it can escape via symlinks. Returns nil if the directory does not exist.
 func loadCorpusEntries(baseDir, propSubdir string) ([]corpusEntry, []string) {
-	baseRoot, err := os.OpenRoot(baseDir)
+	baseRoot, propRoot, err := openConfinedPropRoot(baseDir, propSubdir, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, []string{baseDir + ": " + err.Error()}
+		if errors.Is(err, errSymlinkOrNonDir) {
+			return nil, []string{filepath.Join(baseDir, propSubdir) + ": skipping symlink or non-directory property corpus path"}
+		}
+		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
 	}
 	defer baseRoot.Close()
-
-	dirInfo, err := baseRoot.Lstat(propSubdir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return nil, []string{filepath.Join(baseDir, propSubdir) + ": skipping symlink or non-directory property corpus path"}
-	}
-
-	propRoot, err := baseRoot.OpenRoot(propSubdir)
-	if err != nil {
-		return nil, []string{filepath.Join(baseDir, propSubdir) + ": " + err.Error()}
-	}
 	defer propRoot.Close()
 
 	dirFile, err := propRoot.Open(".")
@@ -258,7 +292,10 @@ func loadCorpusEntries(baseDir, propSubdir string) ([]corpusEntry, []string) {
 	slices.Sort(names)
 
 	displayDir := filepath.Join(baseDir, propSubdir)
-	absDir, _ := filepath.Abs(displayDir)
+	absDir, absErr := filepath.Abs(displayDir)
+	if absErr != nil {
+		absDir = displayDir
+	}
 	out := make([]corpusEntry, 0, len(names))
 	var warnings []string
 	for _, name := range names {
@@ -276,13 +313,13 @@ func loadCorpusEntries(baseDir, propSubdir string) ([]corpusEntry, []string) {
 			warnings = append(warnings, p+": exceeds 4 MiB size cap")
 			continue
 		}
-		b, err := propRoot.ReadFile(name)
+		b, err := readRootFileBounded(propRoot, name, maxCorpusFileBytes)
 		if err != nil {
-			warnings = append(warnings, p+": "+err.Error())
-			continue
-		}
-		if int64(len(b)) > maxCorpusFileBytes {
-			warnings = append(warnings, p+": exceeds 4 MiB size cap")
+			if errors.Is(err, errCorpusFileTooLarge) {
+				warnings = append(warnings, p+": exceeds 4 MiB size cap")
+			} else {
+				warnings = append(warnings, p+": "+err.Error())
+			}
 			continue
 		}
 		s := strings.TrimSpace(string(b))
@@ -313,24 +350,14 @@ func pruneStaleCorpusEntry(entry corpusEntry, dryRun bool, reportPath, reason st
 	if !dryRun && isCIEnv() {
 		return "", nil
 	}
-	baseRoot, err := os.OpenRoot(entry.baseDir)
+	baseRoot, propRoot, err := openConfinedPropRoot(entry.baseDir, entry.propSubdir, false)
 	if err != nil {
+		if errors.Is(err, errSymlinkOrNonDir) {
+			return "", errors.New("refusing to prune inside symlink or non-directory corpus path")
+		}
 		return "", err
 	}
 	defer baseRoot.Close()
-
-	dirInfo, err := baseRoot.Lstat(entry.propSubdir)
-	if err != nil {
-		return "", err
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return "", errors.New("refusing to prune inside symlink or non-directory corpus path")
-	}
-
-	propRoot, err := baseRoot.OpenRoot(entry.propSubdir)
-	if err != nil {
-		return "", err
-	}
 	defer propRoot.Close()
 
 	fi, err := propRoot.Lstat(entry.fileName)
@@ -343,8 +370,11 @@ func pruneStaleCorpusEntry(entry corpusEntry, dryRun bool, reportPath, reason st
 	if entry.origInfo != nil && !os.SameFile(entry.origInfo, fi) {
 		return "", errors.New("file identity changed during prune; skipping")
 	}
-	cur, err := propRoot.ReadFile(entry.fileName)
+	cur, err := readRootFileBounded(propRoot, entry.fileName, maxCorpusFileBytes)
 	if err != nil {
+		if errors.Is(err, errCorpusFileTooLarge) {
+			return "", errors.New("file content changed during prune; skipping")
+		}
 		return "", err
 	}
 	if !bytes.Equal(cur, entry.rawBytes) {
@@ -386,30 +416,14 @@ func saveCorpusEntry(cfg config, propID, replay string) (string, error) {
 		return "", nil
 	}
 	baseDir, propSubdir := resolveCorpusBaseAndSubdir(cfg, propID)
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
-		return "", err
-	}
-	baseRoot, err := os.OpenRoot(baseDir)
+	baseRoot, propRoot, err := openConfinedPropRoot(baseDir, propSubdir, true)
 	if err != nil {
+		if errors.Is(err, errSymlinkOrNonDir) {
+			return "", errors.New("refusing to save corpus inside symlink or non-directory path")
+		}
 		return "", err
 	}
 	defer baseRoot.Close()
-
-	if dirInfo, err := baseRoot.Lstat(propSubdir); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		if err := baseRoot.Mkdir(propSubdir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-	} else if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return "", errors.New("refusing to save corpus inside symlink or non-directory path")
-	}
-
-	propRoot, err := baseRoot.OpenRoot(propSubdir)
-	if err != nil {
-		return "", err
-	}
 	defer propRoot.Close()
 
 	sum := sha256.Sum256([]byte(replay))

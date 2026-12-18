@@ -308,4 +308,13 @@ func TestDiffTextMarshalerUncomparableBudgetAndMapDeterminism(t *testing.T) {
 	if !utf8.ValidString(gotKR) {
 		t.Fatalf("Diff produced invalid UTF-8 when truncating multi-byte runes")
 	}
+
+	// 8. Unexported []byte fields differing past index 64 must still be detected by Diff.
+	type PrivBytesWrap struct{ data []byte }
+	bA := make([]byte, 80)
+	bB := make([]byte, 80)
+	bB[70] = 1
+	if got := valfmt.Diff(PrivBytesWrap{data: bA}, PrivBytesWrap{data: bB}); got == "" {
+		t.Fatal("expected non-empty diff for unexported []byte differing at index 70")
+	}
 }

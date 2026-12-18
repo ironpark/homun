@@ -74,8 +74,14 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 		outPath = filepath.Join(dir, outPath)
 	}
 
-	absDir, _ := filepath.Abs(dir)
-	absOutPath, _ := filepath.Abs(outPath)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("homun gen: resolve directory %s: %w", dir, err)
+	}
+	absOutPath, err := filepath.Abs(outPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("homun gen: resolve output path %s: %w", outPath, err)
+	}
 	absOutDir := filepath.Dir(absOutPath)
 	sameOutDir := sameDirPath(absOutDir, absDir)
 
@@ -139,7 +145,11 @@ func Run(opts Options) (outPath string, generated []byte, err error) {
 
 	// Reserve existing package-level identifiers and local generated identifiers so generated
 	// import aliases never collide with package variables/types or local helper variables.
-	reserved := map[string]bool{"m": true, "s": true, "g": true, "a": true, "b": true, "sut": true, "spec": true, "v": true}
+	reserved := map[string]bool{
+		"m": true, "s": true, "g": true, "a": true, "b": true,
+		"sut": true, "spec": true, "v": true,
+		"args": true, "desc": true, "gens": true, "callArgs": true,
+	}
 	if samePkg {
 		for _, name := range pkg.Types.Scope().Names() {
 			reserved[name] = true
@@ -1036,6 +1046,11 @@ func (g *generator) typeString(t types.Type) string {
 		}
 		return g.imports.add(other.Path(), other.Name())
 	})
+}
+
+// formatTypeForError formats t for diagnostic error messages without mutating g.imports.
+func (g *generator) formatTypeForError(t types.Type) string {
+	return types.TypeString(t, types.RelativeTo(g.srcPkg))
 }
 
 type importSpec struct {

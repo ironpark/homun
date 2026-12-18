@@ -89,6 +89,11 @@ type FieldTag struct {
 	Custom    string
 }
 
+// HasAnyConstraint reports whether any value/length/pattern constraint key was set on the tag.
+func (ft FieldTag) HasAnyConstraint() bool {
+	return ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf
+}
+
 // ParseFieldTag parses and validates a `homun:"..."` struct tag value.
 func ParseFieldTag(raw string) (FieldTag, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -198,14 +203,12 @@ func splitTagSegments(raw string) ([]string, error) {
 	braceDepth := 0
 	parenDepth := 0
 	inBracket := false
-	inPOSIX := false
-	inQuote := false // inside \Q...\E
+	bracketPos := 0
+	var posixDelim byte // ':', '.', or '=' when inside [:...:], [. ... .], [=...=]
+	inQuote := false    // inside \Q...\E
 	escaped := false
-
-	inRegexValue := func() bool {
-		k, _, ok := strings.Cut(cur.String(), "=")
-		return ok && strings.TrimSpace(k) == "regex"
-	}
+	hasEq := false
+	isRegex := false
 
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
@@ -222,7 +225,7 @@ func splitTagSegments(raw string) ([]string, error) {
 		if escaped {
 			if ch == ',' {
 				cur.WriteByte(',')
-			} else if ch == 'Q' && inRegexValue() {
+			} else if ch == 'Q' && isRegex {
 				cur.WriteString(`\Q`)
 				inQuote = true
 			} else {
@@ -237,53 +240,61 @@ func splitTagSegments(raw string) ([]string, error) {
 			continue
 		}
 		if inBracket {
-			if inPOSIX {
-				if ch == ':' && i+1 < len(raw) && raw[i+1] == ']' {
-					cur.WriteString(":]")
+			if posixDelim != 0 {
+				if ch == posixDelim && i+1 < len(raw) && raw[i+1] == ']' {
+					cur.WriteByte(ch)
+					cur.WriteByte(']')
 					i++
-					inPOSIX = false
+					posixDelim = 0
 					continue
 				}
 				cur.WriteByte(ch)
 				continue
 			}
 			if ch == '[' && i+1 < len(raw) && (raw[i+1] == ':' || raw[i+1] == '.' || raw[i+1] == '=') {
+				posixDelim = raw[i+1]
 				cur.WriteByte(ch)
-				cur.WriteByte(raw[i+1])
+				cur.WriteByte(posixDelim)
 				i++
-				inPOSIX = true
 				continue
 			}
-			if ch == ']' {
+			if ch == ']' && !(bracketPos == 0 || (bracketPos == 1 && raw[i-1] == '^')) {
 				inBracket = false
 			}
+			bracketPos++
 			cur.WriteByte(ch)
 			continue
 		}
-		isRe := inRegexValue()
+		if !hasEq && ch == '=' {
+			hasEq = true
+			isRegex = strings.TrimSpace(cur.String()) == "regex"
+			cur.WriteByte(ch)
+			continue
+		}
 		switch ch {
 		case '[':
-			if isRe {
+			if isRegex {
 				inBracket = true
+				bracketPos = 0
 			}
 			cur.WriteByte(ch)
 		case '{':
-			if isRe {
+			if isRegex {
 				braceDepth++
 			}
 			cur.WriteByte(ch)
 		case '}':
-			if isRe && braceDepth > 0 {
+			if isRegex && braceDepth > 0 {
 				braceDepth--
 			}
 			cur.WriteByte(ch)
 		case '(':
-			if isRe {
+			if isRegex {
 				parenDepth++
 			}
 			cur.WriteByte(ch)
 		case ')':
-			if isRe && parenDepth > 0 {
+			if isRegex && parenDepth > 0 {
 				parenDepth--
 			}
 			cur.WriteByte(ch)
@@ -291,6 +302,8 @@ func splitTagSegments(raw string) ([]string, error) {
 			if braceDepth == 0 && parenDepth == 0 {
 				parts = append(parts, cur.String())
 				cur.Reset()
+				hasEq = false
+				isRegex = false
 				continue
 			}
 			cur.WriteByte(ch)

@@ -161,9 +161,49 @@ type unsealedEvent struct {
 	detail  string
 }
 
-type unsealedDropRing struct {
-	buf  []unsealedEvent
+type ringBuffer[T any] struct {
+	buf  []T
 	head int
+}
+
+func (r *ringBuffer[T]) push(ev T, limit int) (evicted bool) {
+	if len(r.buf) < limit {
+		r.buf = append(r.buf, ev)
+		return false
+	}
+	r.buf[r.head] = ev
+	r.head++
+	if r.head == limit {
+		r.head = 0
+	}
+	return true
+}
+
+func (r *ringBuffer[T]) forEach(fn func(T)) {
+	for _, ev := range r.buf[r.head:] {
+		fn(ev)
+	}
+	for _, ev := range r.buf[:r.head] {
+		fn(ev)
+	}
+}
+
+func (r *ringBuffer[T]) snapshot() []T {
+	if len(r.buf) == 0 {
+		return nil
+	}
+	out := make([]T, len(r.buf))
+	if r.head == 0 {
+		copy(out, r.buf)
+	} else {
+		k := copy(out, r.buf[r.head:])
+		copy(out[k:], r.buf[:r.head])
+	}
+	return out
+}
+
+type unsealedDropRing struct {
+	ring ringBuffer[unsealedEvent]
 	seq  uint64
 }
 
@@ -208,8 +248,7 @@ type Network[M any] struct {
 	unsealedPerLink map[linkKey]int
 	unsealedDrops   map[linkKey]*unsealedDropRing
 	pending         []sealedEnv[M]
-	trace           []TraceEvent
-	traceHead       int
+	traceRing       ringBuffer[TraceEvent]
 	droppedTrace    int
 	stats           Stats
 }
@@ -241,16 +280,7 @@ func New[M any](cfg Config[M]) *Network[M] {
 		panic("sim.New: Config.MaxTraceEvents must not be negative")
 	}
 
-	nodes := make([]NodeID, len(cfg.Nodes))
-	copy(nodes, cfg.Nodes)
-	for _, id := range nodes {
-		if id == "" {
-			panic("sim.New: Config.Nodes must not contain empty NodeID")
-		}
-	}
-	slices.Sort(nodes)
-	nodes = slices.Compact(nodes)
-
+	nodes := canonicalNodes("sim.New: Config.Nodes", cfg.Nodes)
 	verifyInBubble()
 
 	maxPending := cfg.MaxPending
@@ -266,14 +296,7 @@ func New[M any](cfg Config[M]) *Network[M] {
 	for i, id := range nodes {
 		nodeIdx[id] = i
 	}
-	links := make([][2]NodeID, 0, len(nodes)*(len(nodes)-1))
-	for i, a := range nodes {
-		for j, b := range nodes {
-			if i != j {
-				links = append(links, [2]NodeID{a, b})
-			}
-		}
-	}
+	links := canonicalLinks(nodes)
 
 	return &Network[M]{
 		nodes:           nodes,
@@ -392,16 +415,9 @@ func (n *Network[M]) recordUnsealedDropLocked(at time.Time, fromIdx, toIdx int, 
 		kind:    kind,
 		detail:  detail,
 	}
-	if len(ring.buf) < n.maxTraceEvents {
-		ring.buf = append(ring.buf, ev)
-		return
+	if ring.ring.push(ev, n.maxTraceEvents) {
+		n.droppedTrace++
 	}
-	ring.buf[ring.head] = ev
-	ring.head++
-	if ring.head == n.maxTraceEvents {
-		ring.head = 0
-	}
-	n.droppedTrace++
 }
 
 func (n *Network[M]) sendInternal(from, to NodeID, payload M, checkGen bool, gen uint64) bool {
@@ -455,30 +471,48 @@ func (n *Network[M]) sendInternal(from, to NodeID, payload M, checkGen bool, gen
 }
 
 func (n *Network[M]) appendTraceLocked(ev TraceEvent) {
-	if len(n.trace) < n.maxTraceEvents {
-		n.trace = append(n.trace, ev)
-		return
+	if n.traceRing.push(ev, n.maxTraceEvents) {
+		n.droppedTrace++
 	}
-	n.trace[n.traceHead] = ev
-	n.traceHead++
-	if n.traceHead == n.maxTraceEvents {
-		n.traceHead = 0
-	}
-	n.droppedTrace++
 }
 
 func (n *Network[M]) snapshotTraceLocked() []TraceEvent {
-	if len(n.trace) == 0 {
-		return nil
+	return n.traceRing.snapshot()
+}
+
+func canonicalNodes(caller string, raw []NodeID) []NodeID {
+	nodes := make([]NodeID, len(raw))
+	copy(nodes, raw)
+	for _, id := range nodes {
+		if id == "" {
+			panic(caller + " must not contain empty NodeID")
+		}
 	}
-	out := make([]TraceEvent, len(n.trace))
-	if n.traceHead == 0 {
-		copy(out, n.trace)
-	} else {
-		k := copy(out, n.trace[n.traceHead:])
-		copy(out[k:], n.trace[:n.traceHead])
+	slices.Sort(nodes)
+	return slices.Compact(nodes)
+}
+
+func canonicalLinks(nodes []NodeID) [][2]NodeID {
+	links := make([][2]NodeID, 0, len(nodes)*(max(len(nodes)-1, 0)))
+	for i, a := range nodes {
+		for j, b := range nodes {
+			if i != j {
+				links = append(links, [2]NodeID{a, b})
+			}
+		}
 	}
-	return out
+	return links
+}
+
+func (n *Network[M]) withSettledLock(op string, fn func()) {
+	n.enterDriver(op)
+	defer n.exitDriver()
+
+	synctest.Wait()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.sealLocked()
+	fn()
 }
 
 func envRootID[M any](e sealedEnv[M]) uint64 {
@@ -556,12 +590,7 @@ func (n *Network[M]) sealLocked() {
 					},
 				})
 			}
-			for _, ev := range ring.buf[ring.head:] {
-				appendEv(ev)
-			}
-			for _, ev := range ring.buf[:ring.head] {
-				appendEv(ev)
-			}
+			ring.ring.forEach(appendEv)
 		}
 		clear(n.unsealedDrops)
 	}
@@ -775,30 +804,17 @@ func (n *Network[M]) Advance(d time.Duration) {
 	n.mu.Unlock()
 }
 
-// Pending returns a deterministic snapshot of all sealed in-flight envelopes ordered by
-// (ReadyAt, SentAt, From, To, LinkSeq, Copy). Call Settle() first to seal newly sent messages.
-func (n *Network[M]) Pending() []Envelope[M] {
+func (n *Network[M]) snapshotPending(filter func(e sealedEnv[M], now time.Time) bool) []Envelope[M] {
 	n.mu.Lock()
-	raw := slices.Clone(n.pending)
-	n.mu.Unlock()
-
-	out := make([]Envelope[M], len(raw))
-	for i, e := range raw {
-		out[i] = n.toEnvelope(e, true)
-	}
-	return out
-}
-
-// Deliverable returns a deterministic snapshot of sealed envelopes currently eligible for
-// delivery (ReadyAt <= time.Now(), recipient alive, and link not cut). Call Settle() first
-// to seal newly sent messages.
-func (n *Network[M]) Deliverable() []Envelope[M] {
-	n.mu.Lock()
-	now := time.Now()
 	var raw []sealedEnv[M]
-	for _, e := range n.pending {
-		if n.isDeliverableLocked(e, now) {
-			raw = append(raw, e)
+	if filter == nil {
+		raw = slices.Clone(n.pending)
+	} else {
+		now := time.Now()
+		for _, e := range n.pending {
+			if filter(e, now) {
+				raw = append(raw, e)
+			}
 		}
 	}
 	n.mu.Unlock()
@@ -808,6 +824,21 @@ func (n *Network[M]) Deliverable() []Envelope[M] {
 		out[i] = n.toEnvelope(e, true)
 	}
 	return out
+}
+
+// Pending returns a deterministic snapshot of all sealed in-flight envelopes ordered by
+// (ReadyAt, SentAt, From, To, LinkSeq, Copy). Call Settle() first to seal newly sent messages.
+func (n *Network[M]) Pending() []Envelope[M] {
+	return n.snapshotPending(nil)
+}
+
+// Deliverable returns a deterministic snapshot of sealed envelopes currently eligible for
+// delivery (ReadyAt <= time.Now(), recipient alive, and link not cut). Call Settle() first
+// to seal newly sent messages.
+func (n *Network[M]) Deliverable() []Envelope[M] {
+	return n.snapshotPending(func(e sealedEnv[M], now time.Time) bool {
+		return n.isDeliverableLocked(e, now)
+	})
 }
 
 // PendingOnLink returns sealed in-flight envelopes on link (from, to) in canonical order.
@@ -815,21 +846,9 @@ func (n *Network[M]) Deliverable() []Envelope[M] {
 func (n *Network[M]) PendingOnLink(from, to NodeID) []Envelope[M] {
 	fromIdx := n.mustNodeIdx("PendingOnLink", from)
 	toIdx := n.mustNodeIdx("PendingOnLink", to)
-
-	n.mu.Lock()
-	var raw []sealedEnv[M]
-	for _, e := range n.pending {
-		if e.fromIdx == fromIdx && e.toIdx == toIdx {
-			raw = append(raw, e)
-		}
-	}
-	n.mu.Unlock()
-
-	out := make([]Envelope[M], len(raw))
-	for i, e := range raw {
-		out[i] = n.toEnvelope(e, true)
-	}
-	return out
+	return n.snapshotPending(func(e sealedEnv[M], _ time.Time) bool {
+		return e.fromIdx == fromIdx && e.toIdx == toIdx
+	})
 }
 
 // DeliverableOnLink returns sealed envelopes currently eligible for delivery on link (from, to)
@@ -837,22 +856,9 @@ func (n *Network[M]) PendingOnLink(from, to NodeID) []Envelope[M] {
 func (n *Network[M]) DeliverableOnLink(from, to NodeID) []Envelope[M] {
 	fromIdx := n.mustNodeIdx("DeliverableOnLink", from)
 	toIdx := n.mustNodeIdx("DeliverableOnLink", to)
-
-	n.mu.Lock()
-	now := time.Now()
-	var raw []sealedEnv[M]
-	for _, e := range n.pending {
-		if e.fromIdx == fromIdx && e.toIdx == toIdx && n.isDeliverableLocked(e, now) {
-			raw = append(raw, e)
-		}
-	}
-	n.mu.Unlock()
-
-	out := make([]Envelope[M], len(raw))
-	for i, e := range raw {
-		out[i] = n.toEnvelope(e, true)
-	}
-	return out
+	return n.snapshotPending(func(e sealedEnv[M], now time.Time) bool {
+		return e.fromIdx == fromIdx && e.toIdx == toIdx && n.isDeliverableLocked(e, now)
+	})
 }
 
 // Deliver delivers the sealed envelope with the given ID if it is currently deliverable,
@@ -1086,60 +1092,47 @@ func (n *Network[M]) Duplicate(id uint64) (Envelope[M], bool) {
 // Cut asymmetrically cuts link from -> to. Messages sent while cut are dropped immediately;
 // messages sent before Cut remain queued and become deliverable again after Heal.
 func (n *Network[M]) Cut(from, to NodeID) {
-	n.enterDriver("Cut")
-	defer n.exitDriver()
-
 	fromIdx := n.mustNodeIdx("Cut", from)
 	toIdx := n.mustNodeIdx("Cut", to)
 	if fromIdx == toIdx {
 		return
 	}
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	lk := linkKey{from: fromIdx, to: toIdx}
-	if !n.cut[lk] {
-		n.cut[lk] = true
-		n.stats.Cuts++
-		n.appendTraceLocked(TraceEvent{
-			At:   time.Now().Sub(n.startAt),
-			Kind: EventCut,
-			From: from,
-			To:   to,
-		})
-	}
-	n.mu.Unlock()
+	n.withSettledLock("Cut", func() {
+		lk := linkKey{from: fromIdx, to: toIdx}
+		if !n.cut[lk] {
+			n.cut[lk] = true
+			n.stats.Cuts++
+			n.appendTraceLocked(TraceEvent{
+				At:   time.Now().Sub(n.startAt),
+				Kind: EventCut,
+				From: from,
+				To:   to,
+			})
+		}
+	})
 }
 
 // Heal restores a previously cut directional link from -> to. Link delays are preserved.
 func (n *Network[M]) Heal(from, to NodeID) {
-	n.enterDriver("Heal")
-	defer n.exitDriver()
-
 	fromIdx := n.mustNodeIdx("Heal", from)
 	toIdx := n.mustNodeIdx("Heal", to)
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	lk := linkKey{from: fromIdx, to: toIdx}
-	if n.cut[lk] {
-		delete(n.cut, lk)
-		n.stats.Heals++
-		n.appendTraceLocked(TraceEvent{
-			At:   time.Now().Sub(n.startAt),
-			Kind: EventHeal,
-			From: from,
-			To:   to,
-		})
-	}
-	n.mu.Unlock()
+	n.withSettledLock("Heal", func() {
+		lk := linkKey{from: fromIdx, to: toIdx}
+		if n.cut[lk] {
+			delete(n.cut, lk)
+			n.stats.Heals++
+			n.appendTraceLocked(TraceEvent{
+				At:   time.Now().Sub(n.startAt),
+				Kind: EventHeal,
+				From: from,
+				To:   to,
+			})
+		}
+	})
 }
 
 // Partition symmetrically cuts all links between groupA and groupB in both directions.
 func (n *Network[M]) Partition(groupA, groupB []NodeID) {
-	n.enterDriver("Partition")
-	defer n.exitDriver()
-
 	aIdx := make([]int, len(groupA))
 	for i, id := range groupA {
 		aIdx[i] = n.mustNodeIdx("Partition", id)
@@ -1153,30 +1146,28 @@ func (n *Network[M]) Partition(groupA, groupB []NodeID) {
 	slices.Sort(bIdx)
 	bIdx = slices.Compact(bIdx)
 
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	now := time.Now().Sub(n.startAt)
-	for _, a := range aIdx {
-		for _, b := range bIdx {
-			if a == b {
-				continue
-			}
-			for _, lk := range []linkKey{{a, b}, {b, a}} {
-				if !n.cut[lk] {
-					n.cut[lk] = true
-					n.stats.Cuts++
-					n.appendTraceLocked(TraceEvent{
-						At:   now,
-						Kind: EventCut,
-						From: n.nodes[lk.from],
-						To:   n.nodes[lk.to],
-					})
+	n.withSettledLock("Partition", func() {
+		now := time.Now().Sub(n.startAt)
+		for _, a := range aIdx {
+			for _, b := range bIdx {
+				if a == b {
+					continue
+				}
+				for _, lk := range []linkKey{{a, b}, {b, a}} {
+					if !n.cut[lk] {
+						n.cut[lk] = true
+						n.stats.Cuts++
+						n.appendTraceLocked(TraceEvent{
+							At:   now,
+							Kind: EventCut,
+							From: n.nodes[lk.from],
+							To:   n.nodes[lk.to],
+						})
+					}
 				}
 			}
 		}
-	}
-	n.mu.Unlock()
+	})
 }
 
 // Isolate symmetrically cuts all links between id and every other node.
@@ -1194,36 +1185,31 @@ func (n *Network[M]) Isolate(id NodeID) {
 // HealAll clears every active link cut. Link delays configured via SetDelay are preserved;
 // call ClearDelays to reset delays.
 func (n *Network[M]) HealAll() {
-	n.enterDriver("HealAll")
-	defer n.exitDriver()
-
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	if len(n.cut) > 0 {
-		keys := make([]linkKey, 0, len(n.cut))
-		for k := range n.cut {
-			keys = append(keys, k)
-		}
-		slices.SortFunc(keys, func(a, b linkKey) int {
-			if c := cmp.Compare(a.from, b.from); c != 0 {
-				return c
+	n.withSettledLock("HealAll", func() {
+		if len(n.cut) > 0 {
+			keys := make([]linkKey, 0, len(n.cut))
+			for k := range n.cut {
+				keys = append(keys, k)
 			}
-			return cmp.Compare(a.to, b.to)
-		})
-		clear(n.cut)
-		now := time.Now().Sub(n.startAt)
-		for _, lk := range keys {
-			n.stats.Heals++
-			n.appendTraceLocked(TraceEvent{
-				At:   now,
-				Kind: EventHeal,
-				From: n.nodes[lk.from],
-				To:   n.nodes[lk.to],
+			slices.SortFunc(keys, func(a, b linkKey) int {
+				if c := cmp.Compare(a.from, b.from); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.to, b.to)
 			})
+			clear(n.cut)
+			now := time.Now().Sub(n.startAt)
+			for _, lk := range keys {
+				n.stats.Heals++
+				n.appendTraceLocked(TraceEvent{
+					At:   now,
+					Kind: EventHeal,
+					From: n.nodes[lk.from],
+					To:   n.nodes[lk.to],
+				})
+			}
 		}
-	}
-	n.mu.Unlock()
+	})
 }
 
 // SetDelay sets the deterministic propagation delay applied to future sends on from -> to.
@@ -1232,49 +1218,39 @@ func (n *Network[M]) SetDelay(from, to NodeID, d time.Duration) {
 	if d < 0 {
 		panic("sim.Network.SetDelay: delay must not be negative")
 	}
-	n.enterDriver("SetDelay")
-	defer n.exitDriver()
-
 	fromIdx := n.mustNodeIdx("SetDelay", from)
 	toIdx := n.mustNodeIdx("SetDelay", to)
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	lk := linkKey{from: fromIdx, to: toIdx}
-	if n.delay[lk] != d {
-		if d == 0 {
-			delete(n.delay, lk)
-		} else {
-			n.delay[lk] = d
+	n.withSettledLock("SetDelay", func() {
+		lk := linkKey{from: fromIdx, to: toIdx}
+		if n.delay[lk] != d {
+			if d == 0 {
+				delete(n.delay, lk)
+			} else {
+				n.delay[lk] = d
+			}
+			n.appendTraceLocked(TraceEvent{
+				At:     time.Now().Sub(n.startAt),
+				Kind:   EventDelay,
+				From:   from,
+				To:     to,
+				Detail: d.String(),
+			})
 		}
-		n.appendTraceLocked(TraceEvent{
-			At:     time.Now().Sub(n.startAt),
-			Kind:   EventDelay,
-			From:   from,
-			To:     to,
-			Detail: d.String(),
-		})
-	}
-	n.mu.Unlock()
+	})
 }
 
 // ClearDelays resets all per-link propagation delays back to 0.
 func (n *Network[M]) ClearDelays() {
-	n.enterDriver("ClearDelays")
-	defer n.exitDriver()
-
-	synctest.Wait()
-	n.mu.Lock()
-	n.sealLocked()
-	if len(n.delay) > 0 {
-		clear(n.delay)
-		n.appendTraceLocked(TraceEvent{
-			At:     time.Now().Sub(n.startAt),
-			Kind:   EventDelay,
-			Detail: "clear",
-		})
-	}
-	n.mu.Unlock()
+	n.withSettledLock("ClearDelays", func() {
+		if len(n.delay) > 0 {
+			clear(n.delay)
+			n.appendTraceLocked(TraceEvent{
+				At:     time.Now().Sub(n.startAt),
+				Kind:   EventDelay,
+				Detail: "clear",
+			})
+		}
+	})
 }
 
 // Crash marks id crashed, invalidates existing Endpoint(id) handles, drops all pending

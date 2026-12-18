@@ -835,3 +835,21 @@ func TestPanickingErrorAndFinalErrMatchesBestPrefix(t *testing.T) {
 		t.Fatalf("expected FinalErr/Reason aligned with BestPrefix [0 1] (state=12), got err=%v reason=%q", rAlign.FinalErr, rAlign.Reason)
 	}
 }
+
+func TestFormatTimelineIncompleteFirstOpAndControlChars(t *testing.T) {
+	ops := []linearize.Op[regModel]{
+		{ID: 0, Worker: 0, CallSeq: 1, ReturnSeq: 9999, Incomplete: true, Desc: "Put(\x1b[31mred\x1b[0m)\t\n"},
+		{ID: 1, Worker: 1, CallSeq: 2, ReturnSeq: 5, Desc: "Get() -> 1"},
+	}
+	out := linearize.FormatTimeline(ops)
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("FormatTimeline failed to escape ANSI control byte:\n%s", out)
+	}
+	if !strings.Contains(out, `\x1b`) || !strings.Contains(out, `\t`) {
+		t.Fatalf("expected escaped control characters in FormatTimeline:\n%s", out)
+	}
+	// Because ops[0] is incomplete, ReturnSeq=9999 must be ignored so ops[1] [2..5] spans to the right edge (not collapsed to col 0).
+	if !strings.Contains(out, "===]") {
+		t.Fatalf("expected ops[1] bar to span across [1..5] scale (not collapsed by incomplete ops[0].ReturnSeq=9999):\n%s", out)
+	}
+}

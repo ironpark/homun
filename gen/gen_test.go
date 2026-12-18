@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ironpark/homun"
@@ -643,5 +644,43 @@ func TestPillar1SpanNodeUnwrapAndCleanFloatShrinking(t *testing.T) {
 	}()
 	if !didPanic {
 		t.Fatal("expected gen.PtrOrNil(NaN, ...) to panic")
+	}
+
+	// Defensive-copy regression: mutating caller slices after OneOf/OneOfGen/Weighted must not affect generator.
+	vals := []int{10, 20}
+	oneOf := gen.OneOf(vals...)
+	vals[0], vals[1] = 999, 999
+	gs := []homun.Gen[int]{gen.Const(1), gen.Const(2)}
+	oneOfGen := gen.OneOfGen(gs...)
+	gs[0], gs[1] = homun.Gen[int]{}, homun.Gen[int]{}
+	ws := []gen.WeightedGen[int]{gen.Weight(1, gen.Const(3)), gen.Weight(1, gen.Const(4))}
+	weighted := gen.Weighted(ws...)
+	ws[0], ws[1] = gen.WeightedGen[int]{}, gen.WeightedGen[int]{}
+
+	defCopyRes := homun.Run("combinator_defensive_copy", func(ht *homun.T) {
+		v1 := ht.Draw("v1", oneOf)
+		if v1 != 10 && v1 != 20 {
+			ht.Fatalf("OneOf observed mutated caller slice: %d", v1)
+		}
+		v2 := ht.Draw("v2", oneOfGen)
+		if v2 != 1 && v2 != 2 {
+			ht.Fatalf("OneOfGen observed mutated caller slice: %d", v2)
+		}
+		v3 := ht.Draw("v3", weighted)
+		if v3 != 3 && v3 != 4 {
+			ht.Fatalf("Weighted observed mutated caller slice: %d", v3)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(7))
+	if !defCopyRes.Passed {
+		t.Fatalf("combinator defensive copy failed:\n%s", defCopyRes.FailureReport)
+	}
+
+	// RuneFrom must clamp huge Range32.Hi to utf8.MaxRune instead of iterating billions of times.
+	hugeTbl := &unicode.RangeTable{
+		R32: []unicode.Range32{{Lo: 0x10000, Hi: 0xFFFFFFFF, Stride: 2}},
+	}
+	hugeRune := gen.RuneFrom(nil, hugeTbl)
+	if r := hugeRune.Example(1); r < 0x10000 || r > utf8.MaxRune {
+		t.Fatalf("unexpected rune from huge Range32: %U", r)
 	}
 }

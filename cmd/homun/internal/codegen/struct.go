@@ -679,7 +679,7 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 
 	unaliased := types.Unalias(t)
 	if tp, ok := unaliased.(*types.TypeParam); ok {
-		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+		if ft.HasAnyConstraint() {
 			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on generic type parameter %s", tp.Obj().Name())
 		}
 		if vname, ok := g.typeParamGenVars[tp.Obj().Name()]; ok {
@@ -703,7 +703,7 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 			if !selfRec.matchesUniformSelf(unaliased) {
 				return "", fmt.Errorf("non-uniform recursive type %s requires `homun:\"custom=<fn>\"` or `homun:\"-\"`", g.typeString(t))
 			}
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on recursive struct field %s", g.typeString(t))
 			}
 			if selfRec.mutual != nil && selfRec.mutual.scc[selfRec.rootName] {
@@ -725,7 +725,7 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		}
 		if alias.Obj().Pkg() != nil && alias.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[alias.Obj().Name()] {
 			objName := alias.Obj().Name()
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
 			}
 			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[objName] {
@@ -767,25 +767,25 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		objName := named.Obj().Name()
 		switch {
 		case pkgPath == "uuid" && objName == "UUID":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on uuid.UUID")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".UUIDv4()", nil
 		case pkgPath == "net/netip" && objName == "Addr":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.Addr")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".IPAddr()", nil
 		case pkgPath == "net/netip" && objName == "Prefix":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.Prefix")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 			return genAlias + ".IPPrefix()", nil
 		case pkgPath == "net/netip" && objName == "AddrPort":
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on netip.AddrPort")
 			}
 			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
@@ -862,7 +862,7 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		}
 
 		if pkgPath == g.srcPkg.Path() && g.siblings[objName] {
-			if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+			if ft.HasAnyConstraint() {
 				return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on struct field %s", objName)
 			}
 			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[objName] {
@@ -938,7 +938,7 @@ func (g *generator) genExprForTypeRec(t types.Type, ft FieldTag, visiting map[ty
 		return base, nil
 
 	case *types.Array:
-		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+		if ft.HasAnyConstraint() {
 			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on fixed-length array type %s", typeExpr)
 		}
 		const maxAutoArrayLen = 1024
@@ -1063,7 +1063,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 
 	switch b.Kind() {
 	case types.Bool:
-		if ft.HasMin || ft.HasMax || ft.HasMinLen || ft.HasMaxLen || ft.HasRegex || ft.HasOneOf {
+		if ft.HasAnyConstraint() {
 			return "", fmt.Errorf("min/max/len/regex/oneof tags are not valid on bool type %s", typeExpr)
 		}
 		if isNamed {

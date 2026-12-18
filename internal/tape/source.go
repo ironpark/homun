@@ -452,13 +452,13 @@ func (s *Source) checkDrawLimit() {
 	}
 }
 
-func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {
-	if max == 0 {
+func (s *Source) drawCheck(maxVal uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {
+	if maxVal == 0 {
 		return 0
 	}
 	if edgeProb > 0 && s.rng.Float64() < edgeProb {
 		if len(edges) > 0 {
-			e := min(edges[s.rng.N(len(edges))], max)
+			e := min(edges[s.rng.N(len(edges))], maxVal)
 			return e
 		}
 		switch s.rng.N(4) {
@@ -467,36 +467,36 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 		case 1:
 			return 1
 		case 2:
-			return max - 1
+			return maxVal - 1
 		default:
-			return max
+			return maxVal
 		}
 	}
 
 	// For wide numeric ranges, mix log-uniform bit-width sampling with uniform sampling
 	// so small values (0..100), medium values, and full-width values are all well-covered.
-	if useLogBias && max > 256 {
+	if useLogBias && maxVal > 256 {
 		ramp := min(s.size*2.0, 1.0)
 		// Higher probability of log-uniform when size is small, still 50% at full size.
 		logProb := 0.85 - 0.35*ramp
 		if s.rng.Float64() < logProb {
-			maxBits := bits.Len64(max)
+			maxBits := bits.Len64(maxVal)
 			// Scale max bit width smoothly during early ramp, full width once ramp == 1.
 			effBits := maxBits
 			if ramp < 1.0 {
-				effBits = min(maxInt(8, int(math.Ceil(float64(maxBits)*(0.25+0.75*ramp)))), maxBits)
+				effBits = min(max(8, int(math.Ceil(float64(maxBits)*(0.25+0.75*ramp)))), maxBits)
 			}
 			bw := s.rng.N(effBits + 1) // 0..effBits
 			if bw == 0 {
 				return 0
 			}
 			if bw == 64 {
-				if max == math.MaxUint64 {
+				if maxVal == math.MaxUint64 {
 					return s.rng.Uint64()
 				}
-				return s.rng.N(max + 1)
+				return s.rng.N(maxVal + 1)
 			}
-			capVal := min((uint64(1)<<uint(bw))-1, max)
+			capVal := min((uint64(1)<<uint(bw))-1, maxVal)
 			if capVal == math.MaxUint64 {
 				return s.rng.Uint64()
 			}
@@ -504,17 +504,10 @@ func (s *Source) drawCheck(max uint64, edgeProb float64, edges []uint64, useLogB
 		}
 	}
 
-	if max == math.MaxUint64 {
+	if maxVal == math.MaxUint64 {
 		return s.rng.Uint64()
 	}
-	return s.rng.N(max + 1)
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return s.rng.N(maxVal + 1)
 }
 
 func (s *Source) drawFuzz(max uint64) uint64 {
@@ -604,12 +597,20 @@ func (s *Source) CancelSpan(id int) {
 	}
 	if n := len(s.spanStack); n > 0 && s.spanStack[n-1] == id {
 		s.spanStack = s.spanStack[:n-1]
-	}
-	if id == len(s.spans)-1 {
-		s.spans = s.spans[:id]
+		if id == len(s.spans)-1 {
+			s.spans = s.spans[:id]
+			return
+		}
 	} else {
-		s.spans[id].End = s.spans[id].Start
+		// Never truncate s.spans if id is not top of spanStack; unwind if nested.
+		for i := len(s.spanStack) - 1; i >= 0; i-- {
+			if s.spanStack[i] == id {
+				s.EndSpan(id)
+				return
+			}
+		}
 	}
+	s.spans[id].End = s.spans[id].Start
 }
 
 // CloseOpenSpans finalizes any spans left open due to early failure/panic.

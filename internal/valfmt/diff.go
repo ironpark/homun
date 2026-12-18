@@ -31,8 +31,16 @@ type diffState struct {
 	active    map[diffVisitKey]bool
 	lines     []string
 	nodes     int
+	maxNodes  int
 	bytes     int
 	truncated bool
+}
+
+func (st *diffState) nodeLimit() int {
+	if st.maxNodes > 0 {
+		return st.maxNodes
+	}
+	return maxDiffNodes
 }
 
 // Diff computes a concise, deterministic, path-level structural diff between ref and cand.
@@ -101,7 +109,7 @@ func (st *diffState) addLine(line string) {
 }
 
 func (st *diffState) limitReached() bool {
-	if len(st.lines) >= maxDiffLines || st.nodes >= maxDiffNodes || st.bytes >= maxDiffBytes {
+	if len(st.lines) >= maxDiffLines || st.nodes >= st.nodeLimit() || st.bytes >= maxDiffBytes {
 		st.truncated = true
 		return true
 	}
@@ -223,9 +231,9 @@ func (st *diffState) diff(path string, r, c reflect.Value, depth int, unexported
 			}
 		}
 	}
-	if r.Type() == byteSliceType && r.CanInterface() && c.CanInterface() {
-		rb := r.Interface().([]byte)
-		cb := c.Interface().([]byte)
+	if r.Type() == byteSliceType {
+		rb := r.Bytes()
+		cb := c.Bytes()
 		if (rb == nil) != (cb == nil) || !slices.Equal(rb, cb) {
 			st.addLine(fmt.Sprintf("%s: %s != %s", pathLabel(path), formatValueScoped(r, unexported), formatValueScoped(c, unexported)))
 		}
@@ -496,15 +504,23 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int, unexpor
 		}
 		if j-i > 1 {
 			kp := joinMapKey(path, entries[i].keyStr)
+			remaining := st.nodeLimit() - st.nodes
+			if remaining <= 0 {
+				st.truncated = true
+				return
+			}
+			perSubLimit := max(1, remaining/(j-i))
 			type subResult struct {
 				lines     []string
 				joined    string
 				truncated bool
 			}
 			results := make([]subResult, 0, j-i)
+			totalSubNodes := 0
 			for k := i; k < j; k++ {
-				sub := &diffState{active: st.active}
+				sub := &diffState{active: st.active, maxNodes: perSubLimit}
 				sub.diff(kp, entries[k].rVal, entries[k].cVal, depth+1, unexported)
+				totalSubNodes += sub.nodes
 				if len(sub.lines) > 0 || sub.truncated {
 					results = append(results, subResult{
 						lines:     sub.lines,
@@ -513,6 +529,7 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int, unexpor
 					})
 				}
 			}
+			st.nodes += totalSubNodes
 			slices.SortFunc(results, func(a, b subResult) int {
 				if d := cmp.Compare(a.joined, b.joined); d != 0 {
 					return d
@@ -624,9 +641,6 @@ func atomicEqualScoped(r, c reflect.Value, unexported bool) bool {
 	}
 	if rv, rok := readWellKnownStdlib(r); rok {
 		if cv, cok := readWellKnownStdlib(c); cok {
-			if rt, isTime := rv.(time.Time); isTime {
-				return rt.Equal(cv.(time.Time)) && formatValueScoped(r, unexported) == formatValueScoped(c, unexported)
-			}
 			return rv == cv
 		}
 	}

@@ -220,10 +220,14 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 	if l.hoveredOp >= 0 {
 		focus = l.hoveredOp
 	}
-	var active LinearizeOp
+	var (
+		active    LinearizeOp
+		hasActive bool
+	)
 	for _, o := range l.lin.Operations {
 		if o.Idx == focus {
 			active = o
+			hasActive = true
 			clipped.FillRect(ggui.Rct(ggui.Pt(timeToX(o.Call), r.Origin.Y+linTopH), ggui.Sz(max(1, timeToX(o.Return)-timeToX(o.Call)), r.Size.H-linTopH-linSummaryH)), withAlpha(colViolet, 24))
 			break
 		}
@@ -322,9 +326,9 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 
 		clipped.FillRoundRect(barR, 8, fill)
 		borderW := 1.4
-		if op.Idx == focus {
+		if hasActive && op.Idx == focus {
 			borderW = 2.5
-		} else if overlaps(active, op) {
+		} else if hasActive && overlaps(active, op) {
 			borderW = 2
 		}
 		clipped.StrokeRoundRect(barR, 8, borderW, stroke)
@@ -352,10 +356,10 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 		}
 		label = fit(clipped, t, 11, label, availW)
 		clipped.DrawText(label, t.Mono.Font, 11, ggui.Pt(textStartX, barR.Origin.Y+13), textCol)
-		if op.Idx != focus && !overlaps(active, op) {
+		if hasActive && op.Idx != focus && !overlaps(active, op) {
 			clipped.FillRoundRect(barR, 8, withAlpha(t.Card, 36))
 		}
-		if op.Idx == focus || overlaps(active, op) {
+		if hasActive && (op.Idx == focus || overlaps(active, op)) {
 			desc := fmt.Sprintf("#%d  ·  %s", op.Idx, op.Return-op.Call)
 			if op.Idx == focus {
 				desc = "▶ " + desc
@@ -363,7 +367,7 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 			clipped.DrawText(fit(clipped, t, 11, desc, barR.Size.W), t.Mono.Font, 11, ggui.Pt(x1, barR.Origin.Y-20), colViolet)
 		}
 	}
-	if len(l.lin.Operations) > 0 {
+	if hasActive {
 		y := r.Origin.Y + r.Size.H - linSummaryH
 		clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, y), ggui.Sz(r.Size.W, linSummaryH)), withAlpha(t.Muted, 118))
 		desc := fmt.Sprintf("W%d   /   OP #%d    ·    %s — %s", active.Worker, active.Idx, active.Call, active.Return)

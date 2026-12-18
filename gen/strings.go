@@ -219,13 +219,17 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			if r32.Stride == 0 || r32.Lo > r32.Hi {
 				panic(fmt.Sprintf("gen.RuneFrom: invalid unicode.Range32 {Lo:%#x, Hi:%#x, Stride:%d}", r32.Lo, r32.Hi, r32.Stride))
 			}
-			if r32.Stride == 1 {
-				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r32.Lo), rune(r32.Hi))
+			if r32.Lo > uint32(utf8.MaxRune) {
 				continue
 			}
-			for c := r32.Lo; c <= r32.Hi; {
+			hi := min(r32.Hi, uint32(utf8.MaxRune))
+			if r32.Stride == 1 {
+				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r32.Lo), rune(hi))
+				continue
+			}
+			for c := r32.Lo; c <= hi; {
 				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(c), rune(c))
-				if c > r32.Hi-r32.Stride {
+				if c > hi-r32.Stride {
 					break
 				}
 				c += r32.Stride

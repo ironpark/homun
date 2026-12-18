@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/ironpark/homun/internal/valfmt"
@@ -530,4 +532,55 @@ func (p privateUserStringer) Error() string {
 
 func (p privateUserStringer) MarshalText() ([]byte, error) {
 	return []byte(p.String()), nil
+}
+
+func TestFormatNaNMapKeysAndBoundedBytes(t *testing.T) {
+	// 1. NaN map keys must format their real value (not <nil>) and tie-break deterministically.
+	nanMap := map[float64]int{math.NaN(): 42}
+	if got := valfmt.Format(nanMap); got != "map[float64]int{NaN:42}" {
+		t.Fatalf("Format(NaN map) = %q, want map[float64]int{NaN:42}", got)
+	}
+	multiNaN := map[float64]int{math.NaN(): 10, math.NaN(): 20}
+	for range 20 {
+		if got := valfmt.Format(multiNaN); got != "map[float64]int{NaN:10, NaN:20}" {
+			t.Fatalf("Format(multi NaN map) = %q, want deterministic NaN:10, NaN:20", got)
+		}
+	}
+
+	// 2. []byte NUL and invalid UTF-8 slices stay bounded under 8 KiB.
+	nulBytes := make([]byte, 4096)
+	if got := valfmt.Format(nulBytes); len(got) > 5000 {
+		t.Fatalf("Format(4KiB NUL []byte) exceeded budget: len=%d", len(got))
+	}
+	badBytes := make([]byte, 4096)
+	for i := range badBytes {
+		badBytes[i] = 0xff
+	}
+	if got := valfmt.Format(badBytes); len(got) > 5000 {
+		t.Fatalf("Format(4KiB invalid UTF-8 []byte) exceeded budget: len=%d", len(got))
+	}
+
+	// 3. Multi-byte UTF-8 []byte > 4 KiB trims on rune boundary and stays valid UTF-8.
+	krBytes := []byte(strings.Repeat("가", 2000)) // 6000 bytes
+	gotKR := valfmt.Format(krBytes)
+	if !utf8.ValidString(gotKR) || !strings.HasPrefix(gotKR, `[]byte("가`) {
+		t.Fatalf("expected UTF-8 boundary truncation for []byte, got %q", gotKR[:min(len(gotKR), 64)])
+	}
+
+	// 4. Unexported []byte struct field formats as []byte("...").
+	type hasPrivBytes struct{ b []byte }
+	if got := valfmt.Format(hasPrivBytes{b: []byte("hi")}); got != `valfmt_test.hasPrivBytes{b:[]byte("hi")}` {
+		t.Fatalf("Format(unexported []byte) = %q", got)
+	}
+
+	// 5. Wide compound-key map does not burn main budget and emit empty {...}.
+	type compoundKey struct{ A, B, C, D int }
+	wide := make(map[compoundKey]int, 90)
+	for i := range 90 {
+		wide[compoundKey{i, i + 1, i + 2, i + 3}] = i
+	}
+	gotWide := valfmt.Format(wide)
+	if gotWide == "map[valfmt_test.compoundKey]int{...}" {
+		t.Fatalf("wide compound-key map emitted empty truncated map: %q", gotWide)
+	}
 }

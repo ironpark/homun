@@ -36,6 +36,7 @@ type model struct {
 
 	VisibleDSTIndices ggui.Source[[]int]
 	VisibleCorpus     ggui.Source[[]CorpusEntry]
+	Theme             ggui.Source[*theme.Theme]
 }
 
 func newModel(doc *Document) *model {
@@ -83,6 +84,19 @@ func newModel(doc *Document) *model {
 		CorpusQuery:    ggui.State(""),
 		SelectedCorpus: ggui.State(initCorpus),
 	}
+
+	preset := theme.Preset{Base: theme.BaseZinc, Accent: theme.AccentIndigo}
+	m.Theme = ggui.Map(m.Dark, func(dark bool) *theme.Theme {
+		t := *preset.For(dark)
+		if dark {
+			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0x101114), rgb(0x191b20), rgb(0x22252b), rgb(0x30333b), rgb(0xa6adbc)
+		} else {
+			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0xffffff), rgb(0xf8f9fb), rgb(0xeff1f5), rgb(0xdde1e8), rgb(0x596375)
+		}
+		t.Secondary, t.Accent, t.Radius, t.IconSize = t.Muted, t.Muted, 6, 16
+		_, _, _, t.Destructive, t.Primary, _ = palette(&t)
+		return &t
+	})
 
 	m.VisibleDSTIndices = ggui.Map(m.DSTFilter, func(filter string) []int {
 		if m.doc.DST == nil {
@@ -138,18 +152,7 @@ func matchesDSTFilter(kind, filter string) bool {
 }
 
 func appTheme(m *model) ggui.Source[*theme.Theme] {
-	preset := theme.Preset{Base: theme.BaseZinc, Accent: theme.AccentIndigo}
-	return ggui.Map(m.Dark, func(dark bool) *theme.Theme {
-		t := *preset.For(dark)
-		if dark {
-			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0x101114), rgb(0x191b20), rgb(0x22252b), rgb(0x30333b), rgb(0xa6adbc)
-		} else {
-			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0xffffff), rgb(0xf8f9fb), rgb(0xeff1f5), rgb(0xdde1e8), rgb(0x596375)
-		}
-		t.Secondary, t.Accent, t.Radius, t.IconSize = t.Muted, t.Muted, 6, 16
-		_, _, _, t.Destructive, t.Primary, _ = palette(&t)
-		return &t
-	})
+	return m.Theme
 }
 
 var activeTab = ui.NewVariant("active-tab", func(t *theme.Theme) ui.ButtonStyle {

@@ -42,25 +42,26 @@ type T struct {
 	propName string
 	src      *Source
 
-	mu              sync.Mutex
-	drawn           []drawnEntry
-	logs            []string
-	labels          map[string]int
-	covers          map[string]coverEntry
-	targets         map[string]float64
-	cleanups        []func()
-	cleanupsStarted bool
-	failed          bool
-	skipped         bool
-	failureID       string
-	failLoc         string
-	failMsgs        []string
-	helpers         map[string]struct{}
-	baseCtx         context.Context
-	ctx             context.Context
-	cancelCtx       context.CancelFunc
-	htmlTimeline    func(title string) string
-	traceJSON       func(title, replayToken, failure string) ([]byte, error)
+	mu                sync.Mutex
+	drawn             []drawnEntry
+	logs              []string
+	labels            map[string]int
+	covers            map[string]coverEntry
+	targets           map[string]float64
+	cleanups          []func()
+	cleanupsStarted   bool
+	failed            bool
+	skipped           bool
+	failureID         string
+	failLoc           string
+	failMsgs          []string
+	bubbleCleanupErrs []any
+	helpers           map[string]struct{}
+	baseCtx           context.Context
+	ctx               context.Context
+	cancelCtx         context.CancelFunc
+	htmlTimeline      func(title, replayToken, failure string) string
+	traceJSON         func(title, replayToken, failure string) ([]byte, error)
 }
 
 func newT(outer testing.TB, propName string, src *tape.Source) *T {
@@ -203,6 +204,16 @@ func (t *T) FailureID(id string) {
 // When HOMUN_HTML_TIMELINE is set (e.g. HOMUN_HTML_TIMELINE=1 or HOMUN_HTML_TIMELINE=/tmp/out),
 // homun invokes render ONCE on the final shrunk failure reported to *testing.T (never during shrinking).
 func (t *T) AttachHTMLTimeline(render func(title string) string) {
+	if render == nil {
+		t.attachHTMLTimelineWithMeta(nil)
+		return
+	}
+	t.attachHTMLTimelineWithMeta(func(title, _, _ string) string {
+		return render(title)
+	})
+}
+
+func (t *T) attachHTMLTimelineWithMeta(render func(title, replayToken, failure string) string) {
 	t.mu.Lock()
 	t.htmlTimeline = render
 	t.mu.Unlock()
@@ -341,42 +352,37 @@ func (t *T) Fatalf(format string, args ...any) {
 	panic(tape.FailNowSignal{})
 }
 
+func (t *T) skipNow() {
+	t.mu.Lock()
+	failed := t.failed
+	if !failed {
+		t.skipped = true
+	}
+	t.mu.Unlock()
+	if failed {
+		panic(tape.FailNowSignal{})
+	}
+	panic(tape.SkipNowSignal{})
+}
+
 // Skip discards the current iteration (same semantics as Assume(false)).
 // If the iteration has already failed, the failure is preserved.
 func (t *T) Skip(args ...any) {
 	t.Log(args...)
-	if t.Failed() {
-		panic(tape.FailNowSignal{})
-	}
-	t.mu.Lock()
-	t.skipped = true
-	t.mu.Unlock()
-	panic(tape.SkipNowSignal{})
+	t.skipNow()
 }
 
 // Skipf discards the current iteration with a formatted log message.
 // If the iteration has already failed, the failure is preserved.
 func (t *T) Skipf(format string, args ...any) {
 	t.Logf(format, args...)
-	if t.Failed() {
-		panic(tape.FailNowSignal{})
-	}
-	t.mu.Lock()
-	t.skipped = true
-	t.mu.Unlock()
-	panic(tape.SkipNowSignal{})
+	t.skipNow()
 }
 
 // SkipNow discards the current iteration immediately.
 // If the iteration has already failed, the failure is preserved.
 func (t *T) SkipNow() {
-	if t.Failed() {
-		panic(tape.FailNowSignal{})
-	}
-	t.mu.Lock()
-	t.skipped = true
-	t.mu.Unlock()
-	panic(tape.SkipNowSignal{})
+	t.skipNow()
 }
 
 // Skipped reports whether the iteration was skipped.
@@ -537,7 +543,27 @@ func (t *T) runCleanupsSince(base int) cleanupOutcome {
 	return out
 }
 
-func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title string) string, traceJSON func(title, replayToken, failure string) ([]byte, error)) {
+func (t *T) appendBubbleCleanupErrs(errs []any) {
+	if len(errs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.bubbleCleanupErrs = append(t.bubbleCleanupErrs, errs...)
+	t.mu.Unlock()
+}
+
+func (t *T) takeBubbleCleanupErrs() []any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.bubbleCleanupErrs) == 0 {
+		return nil
+	}
+	errs := t.bubbleCleanupErrs
+	t.bubbleCleanupErrs = nil
+	return errs
+}
+
+func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title, replayToken, failure string) string, traceJSON func(title, replayToken, failure string) ([]byte, error)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	drawn = append([]drawnEntry(nil), t.drawn...)
@@ -566,12 +592,19 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 
 // captureUserLocation finds the first non-homun, non-helper logical stack frame file:line.
 func (t *T) captureUserLocation() string {
+	var helpers map[string]struct{}
+	t.mu.Lock()
+	if len(t.helpers) > 0 {
+		helpers = maps.Clone(t.helpers)
+	}
+	t.mu.Unlock()
+
 	var pcs [32]uintptr
 	n := runtime.Callers(1, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		fr, more := frames.Next()
-		if !t.isIgnoredFrame(fr.Function) {
+		if !isIgnoredFrame(fr.Function, helpers) {
 			return fmt.Sprintf("%s:%d", filepath.Base(fr.File), fr.Line)
 		}
 		if !more {
@@ -581,14 +614,11 @@ func (t *T) captureUserLocation() string {
 	return ""
 }
 
-func (t *T) isIgnoredFrame(fn string) bool {
+func isIgnoredFrame(fn string, helpers map[string]struct{}) bool {
 	if fn == "" {
 		return true
 	}
-	t.mu.Lock()
-	_, isHelper := t.helpers[fn]
-	t.mu.Unlock()
-	if isHelper {
+	if _, isHelper := helpers[fn]; isHelper {
 		return true
 	}
 	if strings.HasPrefix(fn, "runtime.") || strings.HasPrefix(fn, "testing.") {
@@ -598,6 +628,7 @@ func (t *T) isIgnoredFrame(fn string) bool {
 		"github.com/ironpark/homun.",
 		"github.com/ironpark/homun/gen.",
 		"github.com/ironpark/homun/stateful.",
+		"github.com/ironpark/homun/sim.",
 	} {
 		if after, ok := strings.CutPrefix(fn, pkg); ok {
 			rest := after

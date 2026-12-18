@@ -2358,3 +2358,59 @@ func TestExternalMutual(t *testing.T) {
 	}
 	runGo(t, extDir, "test", "-count=1", "-race", "./...")
 }
+
+func TestCodegenCustomArgsNonCloneableImportHygieneAndTags(t *testing.T) {
+	// Regression: speculative validateCloneableType on a -custom-args struct containing a
+	// non-cloneable external interface (io.Reader) must NOT pollute g.imports with an unused "io" import.
+	dir := setupTempFixtureModule(t, map[string]string{
+		"upload.go": `package uploadfx
+
+import "io"
+
+type UploadReq struct {
+	Data []byte
+	Body io.Reader
+}
+
+type Uploader interface {
+	Upload(req UploadReq) error
+	Count() int
+}
+`,
+	})
+	_, src, err := codegen.Run(codegen.Options{
+		Dir:        dir,
+		Stateful:   []string{"Uploader"},
+		CustomArgs: []string{"Uploader.Upload"},
+		Out:        "upload_homun_test.go",
+	})
+	if err != nil {
+		t.Fatalf("codegen.Run failed on -custom-args struct with io.Reader (likely unused import leak): %v\n%s", err, string(src))
+	}
+	if strings.Contains(string(src), "\t\"io\"") {
+		t.Fatalf("generated code leaked unused io import:\n%s", string(src))
+	}
+
+	// Regression: splitTagSegments must handle leading ']' / '[^]' containing commas inside bracket classes.
+	ft, err := codegen.ParseFieldTag(`regex=[]a,b]`)
+	if err != nil {
+		t.Fatalf("ParseFieldTag leading ] failed: %v", err)
+	}
+	if !ft.HasRegex || ft.Regex != `[]a,b]` {
+		t.Fatalf("unexpected parsed tag: %+v", ft)
+	}
+	ft2, err := codegen.ParseFieldTag(`regex=[^]a,b]`)
+	if err != nil {
+		t.Fatalf("ParseFieldTag negated leading ] failed: %v", err)
+	}
+	if !ft2.HasRegex || ft2.Regex != `[^]a,b]` {
+		t.Fatalf("unexpected parsed negated leading ] tag: %+v", ft2)
+	}
+	ft3, err := codegen.ParseFieldTag(`regex=[[:alpha:],]+`)
+	if err != nil {
+		t.Fatalf("ParseFieldTag POSIX class failed: %v", err)
+	}
+	if !ft3.HasRegex || ft3.Regex != `[[:alpha:],]+` {
+		t.Fatalf("unexpected parsed POSIX tag: %+v", ft3)
+	}
+}

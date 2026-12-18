@@ -46,23 +46,9 @@ func MarshalTraceJSON[M any](title, replayToken, failure string, ops []Op[M], ch
 		}
 	}
 
-	var minSeq, maxSeq int64
-	maxWorker := -1
-	for i, op := range ops {
-		if i == 0 || op.CallSeq < minSeq {
-			minSeq = op.CallSeq
-		}
-		end := op.ReturnSeq
-		if op.Incomplete || end < op.CallSeq {
-			end = op.CallSeq
-		}
-		if i == 0 || end > maxSeq {
-			maxSeq = end
-		}
-		if op.Worker > maxWorker {
-			maxWorker = op.Worker
-		}
-	}
+	stats := computeHistoryStats(ops)
+	minSeq, maxSeq := stats.minSeq, stats.maxSeq
+	maxWorker := stats.maxWorker
 	if maxSeq <= minSeq {
 		maxSeq = minSeq + 1
 	}

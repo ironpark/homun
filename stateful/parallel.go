@@ -260,6 +260,64 @@ type hookRunOutcome struct {
 	goexit   bool
 }
 
+func runHookAsync(fn func()) <-chan hookRunOutcome {
+	done := make(chan hookRunOutcome, 1)
+	go func() {
+		completed := false
+		defer func() {
+			if !completed {
+				done <- hookRunOutcome{goexit: true}
+			}
+		}()
+		if pval, _, ok := guardRecover(fn); ok {
+			completed = true
+			done <- hookRunOutcome{panicVal: pval}
+			return
+		}
+		completed = true
+		done <- hookRunOutcome{}
+	}()
+	return done
+}
+
+func (c ParallelConfig[S, M]) linearizeConfig(initModel M, finalCheck func(M) error, timeout time.Duration) linearize.Config[M] {
+	return linearize.Config[M]{
+		InitModel:  initModel,
+		CloneModel: c.CloneModel,
+		EqualModel: c.EqualModel,
+		HashModel:  c.HashModel,
+		MaxNodes:   c.MaxLinearizeNodes,
+		Timeout:    timeout,
+		FinalCheck: finalCheck,
+	}
+}
+
+func reportCloseFailure[M any](t *homun.T, res *parallelAttempt[M], withTimeline bool, attachTimeline func(*parallelAttempt[M])) {
+	if res.closePanic == nil && !res.closeGoexit && !res.closeBlocked {
+		return
+	}
+	if withTimeline && attachTimeline != nil {
+		attachTimeline(res)
+	}
+	timelineSuffix := ""
+	if withTimeline {
+		timelineSuffix = "\ntimeline:\n" + linearize.FormatTimeline(res.ops)
+	}
+	if res.closePanic != nil {
+		t.FailureID("stateful:parallel:close_panic")
+		t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s%s",
+			res.closePanic, formatPrefixLogs(res.prefixLogs), timelineSuffix)
+	}
+	if res.closeGoexit {
+		t.FailureID("stateful:parallel:close_goexit")
+		t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s%s",
+			formatPrefixLogs(res.prefixLogs), timelineSuffix)
+	}
+	t.FailureID("stateful:parallel:deadlock")
+	t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s%s",
+		formatPrefixLogs(res.prefixLogs), timelineSuffix)
+}
+
 // closeSUTSafe closes sut. In non-synctest mode with AttemptTimeout > 0, CloseSUT is always
 // bounded on a separate goroutine so a lock-contending CloseSUT (whether workers timed out or
 // leaked a mutex before returning) cannot hang `go test`. Goexit inside CloseSUT is also
@@ -279,22 +337,7 @@ func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut boo
 	if timedOut && grace > maxCloseGraceTimeout {
 		grace = maxCloseGraceTimeout
 	}
-	done := make(chan hookRunOutcome, 1)
-	go func() {
-		completed := false
-		defer func() {
-			if !completed {
-				done <- hookRunOutcome{goexit: true}
-			}
-		}()
-		if pval, _, ok := guardRecover(func() { closeFn(sut) }); ok {
-			completed = true
-			done <- hookRunOutcome{panicVal: pval}
-			return
-		}
-		completed = true
-		done <- hookRunOutcome{}
-	}()
+	done := runHookAsync(func() { closeFn(sut) })
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
@@ -470,21 +513,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			_, isFailNow := ctrlSignal.(tape.FailNowSignal)
 			_, isOverrun := ctrlSignal.(tape.OverrunSignal)
 			if !isFailNow && !isOverrun {
-				if attempt0.closePanic != nil {
-					t.FailureID("stateful:parallel:close_panic")
-					t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s",
-						attempt0.closePanic, formatPrefixLogs(attempt0.prefixLogs))
-				}
-				if attempt0.closeGoexit {
-					t.FailureID("stateful:parallel:close_goexit")
-					t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s",
-						formatPrefixLogs(attempt0.prefixLogs))
-				}
-				if attempt0.closeBlocked {
-					t.FailureID("stateful:parallel:deadlock")
-					t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s",
-						formatPrefixLogs(attempt0.prefixLogs))
-				}
+				reportCloseFailure(t, &attempt0, false, nil)
 			} else if attempt0.closePanic != nil {
 				t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
 			}
@@ -496,21 +525,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			// Check CloseSUT teardown failures BEFORE prefixIndeterminate early return so a
 			// CloseSUT panic/Goexit/deadlock is never swallowed as a discard.
 			if res.prefixIndeterminate || res.rebindFailed {
-				if res.closePanic != nil {
-					t.FailureID("stateful:parallel:close_panic")
-					t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s",
-						res.closePanic, formatPrefixLogs(res.prefixLogs))
-				}
-				if res.closeGoexit {
-					t.FailureID("stateful:parallel:close_goexit")
-					t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s",
-						formatPrefixLogs(res.prefixLogs))
-				}
-				if res.closeBlocked {
-					t.FailureID("stateful:parallel:deadlock")
-					t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s",
-						formatPrefixLogs(res.prefixLogs))
-				}
+				reportCloseFailure(t, res, false, nil)
 				if res.rebindFailed {
 					t.Label("parallel:rebind_mismatch")
 				}
@@ -535,15 +550,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				res.initInvErr == nil &&
 				res.prefixSpecErr == nil &&
 				res.prefixInvErr == nil {
-				res.linRes = linearize.Check(res.ops, linearize.Config[M]{
-					InitModel:  res.prefixModel,
-					CloneModel: cfg.CloneModel,
-					EqualModel: cfg.EqualModel,
-					HashModel:  cfg.HashModel,
-					MaxNodes:   cfg.MaxLinearizeNodes,
-					Timeout:    cfg.LinearizeTimeout,
-					FinalCheck: res.finalCheck,
-				})
+				res.linRes = linearize.Check(res.ops, cfg.linearizeConfig(res.prefixModel, res.finalCheck, cfg.LinearizeTimeout))
 				res.linChecked = true
 			}
 
@@ -627,24 +634,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.Fatalf("stateful parallel prefix invariant violation: %v\nprefix:\n%s%s",
 					res.prefixInvErr, formatPrefixLogs(res.prefixLogs), closeSuffix)
 			}
-			if res.closePanic != nil {
-				attachTimeline(res)
-				t.FailureID("stateful:parallel:close_panic")
-				t.Fatalf("stateful parallel CloseSUT panic: %v\nprefix:\n%s\ntimeline:\n%s",
-					res.closePanic, formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
-			}
-			if res.closeGoexit {
-				attachTimeline(res)
-				t.FailureID("stateful:parallel:close_goexit")
-				t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s\ntimeline:\n%s",
-					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
-			}
-			if res.closeBlocked {
-				attachTimeline(res)
-				t.FailureID("stateful:parallel:deadlock")
-				t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s\ntimeline:\n%s",
-					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops))
-			}
+			reportCloseFailure(t, res, true, attachTimeline)
 			if res.linRes.ModelPanic != nil {
 				attachTimeline(res)
 				t.FailureID("stateful:parallel:model_panic")
@@ -1306,24 +1296,9 @@ func runWorkersAndCheck[S any, M any](
 		if grace > maxCloseGraceTimeout {
 			grace = maxCloseGraceTimeout
 		}
-		var abortDone chan hookRunOutcome
+		var abortDone <-chan hookRunOutcome
 		if cfg.AbortSUT != nil {
-			abortDone = make(chan hookRunOutcome, 1)
-			go func() {
-				completed := false
-				defer func() {
-					if !completed {
-						abortDone <- hookRunOutcome{goexit: true}
-					}
-				}()
-				if pval, _, ok := guardRecover(func() { cfg.AbortSUT(sut) }); ok {
-					completed = true
-					abortDone <- hookRunOutcome{panicVal: pval}
-					return
-				}
-				completed = true
-				abortDone <- hookRunOutcome{}
-			}()
+			abortDone = runHookAsync(func() { cfg.AbortSUT(sut) })
 		}
 		if doneCh != nil {
 			joinTimer := time.NewTimer(grace)
@@ -1384,15 +1359,7 @@ func runWorkersAndCheck[S any, M any](
 		}
 		res.finalCheck = fn
 		if !inSyncTest {
-			res.linRes = linearize.Check(res.ops, linearize.Config[M]{
-				InitModel:  prefixModel,
-				CloneModel: cfg.CloneModel,
-				EqualModel: cfg.EqualModel,
-				HashModel:  cfg.HashModel,
-				MaxNodes:   cfg.MaxLinearizeNodes,
-				Timeout:    cfg.LinearizeTimeout,
-				FinalCheck: res.finalCheck,
-			})
+			res.linRes = linearize.Check(res.ops, cfg.linearizeConfig(prefixModel, res.finalCheck, cfg.LinearizeTimeout))
 			res.linChecked = true
 		}
 		return
@@ -1400,23 +1367,17 @@ func runWorkersAndCheck[S any, M any](
 
 	// Legacy live-SUT CheckInvariant path (must run before CloseSUT while sut is alive).
 	if cfg.CheckInvariant != nil || !inSyncTest {
-		linCfg := linearize.Config[M]{
-			InitModel:  prefixModel,
-			CloneModel: cfg.CloneModel,
-			EqualModel: cfg.EqualModel,
-			HashModel:  cfg.HashModel,
-			MaxNodes:   cfg.MaxLinearizeNodes,
-			Timeout:    cfg.LinearizeTimeout,
-		}
+		timeout := cfg.LinearizeTimeout
 		if inSyncTest {
-			linCfg.Timeout = -1
+			timeout = -1
 		}
+		var finalCheck func(M) error
 		if cfg.CheckInvariant != nil {
-			linCfg.FinalCheck = func(finalM M) error {
+			finalCheck = func(finalM M) error {
 				return cfg.CheckInvariant(sut, finalM)
 			}
 		}
-		res.linRes = linearize.Check(res.ops, linCfg)
+		res.linRes = linearize.Check(res.ops, cfg.linearizeConfig(prefixModel, finalCheck, timeout))
 		res.linChecked = true
 	}
 }

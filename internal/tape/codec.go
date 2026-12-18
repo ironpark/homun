@@ -122,6 +122,10 @@ func DecodeReplay(encoded string, maxDraws int) (ReplayData, error) {
 	if err != nil {
 		return ReplayData{}, fmt.Errorf("homun: invalid replay schema hash: %w", err)
 	}
+	maxHexLen := int64(count) * binary.MaxVarintLen64 * 2
+	if int64(len(parts[4])) > maxHexLen {
+		return ReplayData{}, fmt.Errorf("homun: replay payload too large for %d choices (%d hex chars > max %d)", count, len(parts[4]), maxHexLen)
+	}
 	raw, err := hex.DecodeString(parts[4])
 	if err != nil {
 		return ReplayData{}, fmt.Errorf("homun: invalid replay payload hex: %w", err)

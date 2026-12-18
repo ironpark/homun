@@ -143,24 +143,8 @@ func Actions[S any, Model any, Msg any](getNet func(S) *Network[Msg], cfg FaultC
 		panic("sim.Actions: MaxDelayTicks must not be negative")
 	}
 
-	nodes := make([]NodeID, len(cfg.Nodes))
-	copy(nodes, cfg.Nodes)
-	for _, id := range nodes {
-		if id == "" {
-			panic("sim.Actions: Nodes must not contain empty NodeID")
-		}
-	}
-	slices.Sort(nodes)
-	nodes = slices.Compact(nodes)
-
-	links := make([][2]NodeID, 0, len(nodes)*(max(len(nodes)-1, 0)))
-	for i, a := range nodes {
-		for j, b := range nodes {
-			if i != j {
-				links = append(links, [2]NodeID{a, b})
-			}
-		}
-	}
+	nodes := canonicalNodes("sim.Actions: Nodes", cfg.Nodes)
+	links := canonicalLinks(nodes)
 
 	needLink := cfg.DeliverLinkWeight > 0 || cfg.DropLinkWeight > 0 || cfg.DuplicateLinkWeight > 0 ||
 		cfg.CutLinkWeight > 0 || cfg.HealLinkWeight > 0 || cfg.SetDelayWeight > 0

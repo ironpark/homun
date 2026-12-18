@@ -3,9 +3,12 @@ package homun
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ironpark/homun/internal/tape"
 )
 
 func TestTContextAndOutput(t *testing.T) {
@@ -249,4 +252,102 @@ func TestTContextDerivesFromParentTB(t *testing.T) {
 		t.Fatalf("expected pass, got failure:\n%s",
 			formatFailureReport("t_context_parent", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes))
 	}
+}
+
+func TestSyncTestCleanupContractAndTeardownIsolation(t *testing.T) {
+	t.Run("discard_ignores_non_panic_cleanup_error", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(1, 2))
+		src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
+		out := runSingle(t, "synctest_discard_cleanup_err", src, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				ht.Cleanup(func() {
+					ht.Error("non-panic cleanup error after discard")
+				})
+				ht.Assume(false)
+			})
+		}, nil)
+		if out.outcome != tape.OutcomeDiscard {
+			t.Fatalf("expected OutcomeDiscard, got %s (failMsgs=%v)", out.outcome, out.payload.failMsgs)
+		}
+	})
+
+	t.Run("discard_promotes_cleanup_panic", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(1, 2))
+		src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
+		out := runSingle(t, "synctest_discard_cleanup_panic", src, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				ht.Cleanup(func() {
+					panic("cleanup boom")
+				})
+				ht.Assume(false)
+			})
+		}, nil)
+		if out.outcome != tape.OutcomeFail {
+			t.Fatalf("expected OutcomeFail when bubble cleanup panics after Assume(false), got %s", out.outcome)
+		}
+		if out.payload.panicVal != "cleanup boom" {
+			t.Fatalf("expected cleanup panic value, got %v", out.payload.panicVal)
+		}
+	})
+
+	t.Run("body_panic_preserves_bubble_cleanup_errors", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(1, 2))
+		src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
+		out := runSingle(t, "synctest_body_and_cleanup_panic", src, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				ht.Cleanup(func() {
+					panic("secondary cleanup boom")
+				})
+				panic("primary body boom")
+			})
+		}, nil)
+		if out.outcome != tape.OutcomeFail {
+			t.Fatalf("expected OutcomeFail, got %s", out.outcome)
+		}
+		if out.payload.panicVal != "primary body boom" {
+			t.Fatalf("expected primary body panic, got %v", out.payload.panicVal)
+		}
+		if len(out.payload.cleanupErrs) != 1 || out.payload.cleanupErrs[0] != "secondary cleanup boom" {
+			t.Fatalf("expected bubble cleanup error preserved, got %v", out.payload.cleanupErrs)
+		}
+	})
+
+	t.Run("winding_down_goroutine_sees_canceled_bubble_ctx_and_does_not_leak_cleanup", func(t *testing.T) {
+		outerCleanupRan := false
+		leakedLateCleanupRan := false
+		sawUncanceledOuterCtx := false
+
+		rng := rand.New(rand.NewPCG(1, 2))
+		src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
+		out := runSingle(t, "synctest_late_teardown_isolation", src, func(ht *T) {
+			ht.Cleanup(func() { outerCleanupRan = true })
+			SyncTest(ht, func(ht *T) {
+				ctx := ht.Context()
+				go func() {
+					<-ctx.Done()
+					// After bubble teardown starts and cleanups finish, ht.Context() must still
+					// be the canceled bubble context (never the live outer context), and any
+					// late ht.Cleanup registered while winding down must not leak outside.
+					if ht.Context().Err() == nil {
+						sawUncanceledOuterCtx = true
+					}
+					ht.Cleanup(func() {
+						leakedLateCleanupRan = true
+					})
+				}()
+			})
+		}, nil)
+		if out.outcome != tape.OutcomePass {
+			t.Fatalf("expected OutcomePass, got %s (failMsgs=%v)", out.outcome, out.payload.failMsgs)
+		}
+		if !outerCleanupRan {
+			t.Fatal("expected outer cleanup to run")
+		}
+		if sawUncanceledOuterCtx {
+			t.Fatal("winding-down bubble goroutine observed uncanceled outer context")
+		}
+		if leakedLateCleanupRan {
+			t.Fatal("late bubble cleanup leaked and executed outside the synctest bubble")
+		}
+	})
 }

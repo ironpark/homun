@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ironpark/homun/cmd/homun/internal/replaytoken"
 )
 
 type decodedReplayInfo struct {
@@ -76,20 +77,14 @@ func runReplay(args []string, stdout io.Writer) error {
 	}
 
 	if *runFlag != "" {
-		pkgPat := strings.TrimSpace(*pkgFlag)
-		if pkgPat == "" || strings.HasPrefix(pkgPat, "-") {
-			return fmt.Errorf("homun replay: invalid -pkg pattern %q", pkgPat)
+		pkgPat, err := validatePkgPattern("homun replay", *pkgFlag)
+		if err != nil {
+			return err
 		}
 		// Strip inherited HOMUN_* env vars (except HOMUN_MAX_DRAWS) so parent settings such
 		// as HOMUN_CORPUS_PRUNE, HOMUN_SAVE_CORPUS, HOMUN_SEED, or HOMUN_CHECKS cannot hijack
 		// or mutate corpus state during strict replay execution.
-		var env []string
-		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "HOMUN_") && !strings.HasPrefix(kv, "HOMUN_MAX_DRAWS=") {
-				continue
-			}
-			env = append(env, kv)
-		}
+		env := sanitizedHomunEnv()
 		// Record structured REPLAY_RUN events from the runtime into a private temp file so
 		// multi-package runs (`-pkg=./...` with sibling `[no test files]` packages) succeed
 		// whenever the target replay actually executed, while mismatched PropHash or no-test
@@ -175,7 +170,7 @@ func loadReplayInput(arg string) (rawToken, sourceDesc string, err error) {
 	if strings.HasPrefix(arg, "v1:") {
 		return arg, "inline token", nil
 	}
-	b, readErr := readRegularFileBounded(arg, maxCorpusFileBytes)
+	b, _, readErr := readRegularFileBounded(arg, maxCorpusFileBytes)
 	if readErr != nil {
 		return "", "", fmt.Errorf("homun replay: %q is neither a v1: token nor a readable regular file: %w", arg, readErr)
 	}
@@ -187,56 +182,19 @@ func loadReplayInput(arg string) (rawToken, sourceDesc string, err error) {
 }
 
 func parseReplayTokenDetailed(raw string) (decodedReplayInfo, error) {
-	parts := strings.Split(strings.TrimSpace(raw), ":")
-	if len(parts) != 5 {
-		return decodedReplayInfo{}, errors.New("invalid replay format (expected 5 colon-separated fields)")
-	}
-	if parts[0] != "v1" {
-		return decodedReplayInfo{}, fmt.Errorf("unsupported replay version %q (expected v1)", parts[0])
-	}
-	if len(parts[1]) != 8 {
-		return decodedReplayInfo{}, fmt.Errorf("invalid prop hash length %q", parts[1])
-	}
-	if _, err := strconv.ParseUint(parts[1], 16, 32); err != nil {
-		return decodedReplayInfo{}, fmt.Errorf("invalid prop hash %q: %w", parts[1], err)
-	}
-	count, err := strconv.Atoi(parts[2])
-	if err != nil || count < 0 {
-		return decodedReplayInfo{}, fmt.Errorf("invalid choice count %q", parts[2])
-	}
-	if len(parts[3]) != 16 {
-		return decodedReplayInfo{}, fmt.Errorf("invalid schema hash length %q", parts[3])
-	}
-	if _, err := strconv.ParseUint(parts[3], 16, 64); err != nil {
-		return decodedReplayInfo{}, fmt.Errorf("invalid schema hash %q: %w", parts[3], err)
-	}
-	payload, err := hex.DecodeString(parts[4])
-	if err != nil {
-		return decodedReplayInfo{}, fmt.Errorf("invalid hex payload: %w", err)
-	}
-	// Every encoded uvarint consumes at least 1 byte, so count cannot exceed len(payload).
-	if count > len(payload) {
-		return decodedReplayInfo{}, fmt.Errorf("choice count %d exceeds payload byte length %d", count, len(payload))
-	}
-	vals := make([]uint64, 0, min(count, 1024))
-	rem := payload
-	for i := range count {
-		v, n := binary.Uvarint(rem)
-		if n <= 0 {
-			return decodedReplayInfo{}, fmt.Errorf("truncated or overflowing varint at choice %d", i)
-		}
-		vals = append(vals, v)
-		rem = rem[n:]
-	}
-	if len(rem) != 0 {
-		return decodedReplayInfo{}, fmt.Errorf("trailing %d undecoded payload byte(s)", len(rem))
+	pt := replaytoken.Parse(raw, replaytoken.ParseOptions{
+		StrictHexLen: true,
+		DecodeValues: true,
+	})
+	if pt.Status != replaytoken.StatusValid {
+		return decodedReplayInfo{}, errors.New(pt.Reason)
 	}
 	return decodedReplayInfo{
-		Raw:        strings.TrimSpace(raw),
-		Version:    parts[0],
-		PropHash:   strings.ToLower(parts[1]),
-		Count:      count,
-		SchemaHash: strings.ToLower(parts[3]),
-		Values:     vals,
+		Raw:        pt.Raw,
+		Version:    pt.Version,
+		PropHash:   pt.PropHashHex,
+		Count:      pt.Count,
+		SchemaHash: pt.SchemaHashHex,
+		Values:     pt.Values,
 	}, nil
 }

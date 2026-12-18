@@ -200,31 +200,17 @@ func (st *fmtState) format(rv reflect.Value, depth int, unexported bool) string 
 		}
 	}
 
+	// Format []byte uniformly even inside unexported struct fields without invoking user methods,
+	// keeping output strictly bounded under maxOutputBytes and trimming UTF-8 on rune boundaries.
+	if rv.Type() == byteSliceType {
+		return st.charge(formatByteSlice(rv.Bytes()))
+	}
+
 	// Interface-based formatting for exported / interfaceable values ONLY (never invoke arbitrary
 	// user String/Error/TextMarshaler methods on values reached through an unexported struct field).
 	if !unexported && rv.CanInterface() {
 		v := rv.Interface()
 
-		if rv.Type() == timeType {
-			return st.charge(v.(time.Time).Format(time.RFC3339Nano))
-		}
-		if rv.Type() == byteSliceType {
-			b := v.([]byte)
-			if b == nil {
-				return st.charge("[]byte(nil)")
-			}
-			if len(b) > maxOutputBytes/2 {
-				b = b[:maxOutputBytes/2]
-				if utf8.Valid(b) {
-					return st.charge(fmt.Sprintf("[]byte(%q...)", string(b)))
-				}
-				return st.charge(fmt.Sprintf("[]byte{..., len=%d}", rv.Len()))
-			}
-			if utf8.Valid(b) {
-				return st.charge(fmt.Sprintf("[]byte(%q)", string(b)))
-			}
-			return st.charge(fmt.Sprintf("%#v", b))
-		}
 		if errVal, ok := v.(error); ok {
 			msg, panicked := safeCallString(errVal.Error)
 			if panicked {
@@ -388,11 +374,40 @@ func (st *fmtState) formatSequence(rv reflect.Value, depth int, unexported bool)
 	return b.String()
 }
 
+func formatByteSlice(b []byte) string {
+	if b == nil {
+		return "[]byte(nil)"
+	}
+	origLen := len(b)
+	const maxBytes = maxOutputBytes / 2
+	if origLen > maxBytes {
+		n := maxBytes
+		for n > 0 && !utf8.RuneStart(b[n]) {
+			n--
+		}
+		if n == 0 {
+			n = maxBytes
+		}
+		if utf8.Valid(b[:n]) {
+			return fmt.Sprintf("[]byte(%s...)", quoteCapped(string(b[:n])))
+		}
+		return fmt.Sprintf("[]byte{..., len=%d}", origLen)
+	}
+	if utf8.Valid(b) {
+		return fmt.Sprintf("[]byte(%s)", quoteCapped(string(b)))
+	}
+	if origLen <= maxCollectionElems {
+		return fmt.Sprintf("%#v", b)
+	}
+	return fmt.Sprintf("[]byte{..., len=%d}", origLen)
+}
+
 type mapKeyEntry struct {
 	keyStr string
 	valStr string
 	hasVal bool
 	keyVal reflect.Value
+	valVal reflect.Value
 }
 
 func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) string {
@@ -401,22 +416,25 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 	if total > maxSortScan {
 		return st.charge(fmt.Sprintf("%s{len=%d, ...}", rv.Type().String(), total))
 	}
+	// Format keys inside a dedicated bounded scratch state (sharing st.active for cycle safety)
+	// so wide compound-key maps cannot exhaust st's main budget during randomized MapRange order.
+	keySt := &fmtState{active: st.active}
 	keys := make([]mapKeyEntry, 0, total)
 	iter := rv.MapRange()
-	extra := false
 	for iter.Next() {
-		if st.budgetExceeded() {
-			extra = true
-			break
+		if keySt.budgetExceeded() {
+			return st.charge(fmt.Sprintf("%s{len=%d, ...}", rv.Type().String(), total))
 		}
 		k := iter.Key()
+		v := iter.Value()
 		keys = append(keys, mapKeyEntry{
-			keyStr: st.format(k, depth+1, unexported),
+			keyStr: keySt.format(k, depth+1, unexported),
 			keyVal: k,
+			valVal: v,
 		})
 	}
 	// When multiple distinct keys format to the same keyStr (e.g. *int pointers with equal
-	// dereferenced values), include formatted value strings as a deterministic tie-breaker.
+	// dereferenced values, or NaN float keys), include formatted value strings as a deterministic tie-breaker.
 	keyCounts := make(map[string]int, len(keys))
 	for _, ke := range keys {
 		keyCounts[ke.keyStr]++
@@ -434,7 +452,7 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 				tieExhausted = true
 				break
 			}
-			keys[i].valStr = tieSt.format(rv.MapIndex(keys[i].keyVal), depth+1, unexported)
+			keys[i].valStr = tieSt.format(keys[i].valVal, depth+1, unexported)
 			keys[i].hasVal = true
 		}
 	}
@@ -457,7 +475,7 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 	b.WriteByte('{')
 	st.bytes += b.Len()
 	limit := min(len(keys), maxCollectionElems)
-	truncated := extra || len(keys) > limit
+	truncated := len(keys) > limit
 	wroteAny := false
 	for i := range limit {
 		if st.budgetExceeded() {
@@ -468,14 +486,15 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 			b.WriteString(", ")
 			st.bytes += 2
 		}
-		b.WriteString(keys[i].keyStr)
+		st.nodes++
+		b.WriteString(st.charge(keys[i].keyStr))
 		b.WriteByte(':')
 		st.bytes++
 		if keys[i].hasVal {
 			st.nodes++
 			b.WriteString(st.charge(keys[i].valStr))
 		} else {
-			b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1, unexported))
+			b.WriteString(st.format(keys[i].valVal, depth+1, unexported))
 		}
 		wroteAny = true
 	}

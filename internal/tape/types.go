@@ -100,7 +100,6 @@ const (
 	FailureNone FailureKind = iota
 	FailureAssert
 	FailurePanic
-	FailureGoexit
 )
 
 func (k FailureKind) String() string {
@@ -111,8 +110,6 @@ func (k FailureKind) String() string {
 		return "assert"
 	case FailurePanic:
 		return "panic"
-	case FailureGoexit:
-		return "goexit"
 	default:
 		return fmt.Sprintf("failure(%d)", k)
 	}

@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/homun/internal/linearize"
+	"github.com/ironpark/homun/internal/atomicfile"
 	"github.com/ironpark/homun/internal/tape"
 	"github.com/ironpark/homun/internal/testhook"
 	"github.com/ironpark/homun/internal/valfmt"
@@ -131,59 +131,39 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	}
 	// Environment variables override code-level Options in Check/Fuzz/Replay so CI/CLI
 	// invocations can adjust check counts, seeds, or replays without editing tests.
-	if v := os.Getenv("HOMUN_CHECKS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.checks = n
-		}
+	if n, ok := parseEnvPositiveInt("HOMUN_CHECKS"); ok {
+		cfg.checks = n
 	}
-	if v := os.Getenv("HOMUN_SEED"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("HOMUN_SEED")); v != "" {
 		if s, err := strconv.ParseUint(v, 0, 64); err == nil {
 			cfg.seed = s
 			cfg.hasSeed = true
 		}
 	}
-	if v := os.Getenv("HOMUN_MAX_SHRINKS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.maxShrinks = n
-		}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_SHRINKS"); ok {
+		cfg.maxShrinks = n
 	}
-	if v := os.Getenv("HOMUN_MAX_DRAWS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.maxDraws = n
-		}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_DRAWS"); ok {
+		cfg.maxDraws = n
 	}
-	if strings.EqualFold(os.Getenv("HOMUN_SHRINK"), "any") {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("HOMUN_SHRINK")), "any") {
 		cfg.shrinkAny = true
 	}
-	if v := os.Getenv("HOMUN_REPLAY"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("HOMUN_REPLAY")); v != "" {
 		cfg.replayOverride = v
 	}
-	if isEnvTrue(os.Getenv("HOMUN_NO_CACHE")) {
-		cfg.noCache = true
-	}
-	if isEnvTrue(os.Getenv("HOMUN_SAVE_CORPUS")) {
-		cfg.saveCorpus = true
-	}
-	if isEnvTrue(os.Getenv("HOMUN_CORPUS_STRICT")) {
-		cfg.strictCorpus = true
-	}
-	if isEnvTrue(os.Getenv("HOMUN_STATS")) {
-		cfg.stats = true
-	}
-	if isEnvTrue(os.Getenv("HOMUN_NO_TARGET")) {
-		cfg.noTarget = true
-	}
+	applyEnvBoolOverride("HOMUN_NO_CACHE", &cfg.noCache)
+	applyEnvBoolOverride("HOMUN_SAVE_CORPUS", &cfg.saveCorpus)
+	applyEnvBoolOverride("HOMUN_CORPUS_STRICT", &cfg.strictCorpus)
+	applyEnvBoolOverride("HOMUN_STATS", &cfg.stats)
+	applyEnvBoolOverride("HOMUN_NO_TARGET", &cfg.noTarget)
 	if !cfg.workersSet {
-		if v := strings.TrimSpace(os.Getenv("HOMUN_WORKERS")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				cfg.workers = n
-			}
+		if n, ok := parseEnvPositiveInt("HOMUN_WORKERS"); ok {
+			cfg.workers = n
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("HOMUN_MAX_FAILURES")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.maxFailures = n
-		}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_FAILURES"); ok {
+		cfg.maxFailures = n
 	}
 	if v := strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE")); v != "" {
 		switch {
@@ -198,6 +178,27 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 		cfg.pruneEventsPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_EVENTS"))
 	}
 	return cfg
+}
+
+func parseEnvPositiveInt(key string) (int, bool) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil && n > 0
+}
+
+func applyEnvBoolOverride(key string, dst *bool) {
+	s := strings.TrimSpace(os.Getenv(key))
+	if s == "" {
+		return
+	}
+	if s == "1" || strings.EqualFold(s, "true") {
+		*dst = true
+	} else if s == "0" || strings.EqualFold(s, "false") {
+		*dst = false
+	}
 }
 
 func isEnvTrue(v string) bool {
@@ -427,6 +428,7 @@ func recordExplicitPropIDCallSite(propID string) (duplicated bool) {
 		if fr.Function != "" &&
 			!strings.HasPrefix(fr.Function, "github.com/ironpark/homun.") &&
 			!strings.HasPrefix(fr.Function, "github.com/ironpark/homun/stateful.") &&
+			!strings.HasPrefix(fr.Function, "github.com/ironpark/homun/sim.") &&
 			!strings.HasPrefix(fr.Function, "runtime.") &&
 			!strings.HasPrefix(fr.Function, "testing.") {
 			site = fmt.Sprintf("%s:%d", fr.File, fr.Line)
@@ -458,7 +460,7 @@ type runPayload struct {
 	panicVal     any
 	panicStack   string
 	cleanupErrs  []any
-	htmlTimeline func(title string) string
+	htmlTimeline func(title, replayToken, failure string) string
 	traceJSON    func(title, replayToken, failure string) ([]byte, error)
 }
 
@@ -519,7 +521,12 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 			res.payload.failMsgs = append(res.payload.failMsgs, overrunReason)
 		}
 		res.payload.failMsgs = append(res.payload.failMsgs, failMsgs...)
-		res.payload.cleanupErrs = cOut.errors
+		bubbleErrs := h.takeBubbleCleanupErrs()
+		if len(bubbleErrs) > 0 {
+			res.payload.cleanupErrs = append(bubbleErrs, cOut.errors...)
+		} else {
+			res.payload.cleanupErrs = cOut.errors
+		}
 
 		// Handle cleanup failures/panics:
 		//   - Body already Failed: preserve primary failure (cleanup errors attached above).
@@ -664,13 +671,17 @@ func shrinkFailure(
 	prop func(*T),
 ) tape.ShrinkResult {
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
-	bestSoFarReplay := tape.EncodeReplay(propID, initialOut.choices, initialOut.spans)
+	bestCanon := initialOut.canonical
+	bestChoices := initialOut.choices
+	bestSpans := initialOut.spans
 	goexitShrinkHint := func() string {
 		if testName == "" {
 			return ""
 		}
-		return fmt.Sprintf("\n  (occurred during shrinking; last known failing tape)\n  HOMUN_REPLAY=%s go test -run=^%s$\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$",
-			bestSoFarReplay, testName, seed, testName)
+		pat := formatGoTestRunPattern(testName)
+		bestSoFarReplay := tape.EncodeReplay(propID, bestChoices, bestSpans)
+		return fmt.Sprintf("\n  (occurred during shrinking; last known failing tape)\n  HOMUN_REPLAY=%s go test -run=%s\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s",
+			bestSoFarReplay, pat, seed, pat)
 	}
 
 	initial := tape.EvalResult{
@@ -694,8 +705,12 @@ func shrinkFailure(
 	return tape.Shrink(initial, sCfg, func(cand []uint64) tape.EvalResult {
 		ss := tape.NewShrinkSource(cand, limits)
 		r := runSingle(outer, propID, ss, prop, goexitShrinkHint)
-		if r.outcome == tape.OutcomeFail && tape.ShortlexLess(r.canonical, initial.Canonical) {
-			bestSoFarReplay = tape.EncodeReplay(propID, r.choices, r.spans)
+		if r.outcome == tape.OutcomeFail &&
+			(cfg.shrinkAny || initial.Sig.Matches(r.sig)) &&
+			tape.ShortlexLess(r.canonical, bestCanon) {
+			bestCanon = r.canonical
+			bestChoices = r.choices
+			bestSpans = r.spans
 		}
 		return tape.EvalResult{
 			Outcome:     r.outcome,
@@ -818,7 +833,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		if testName == "" {
 			return ""
 		}
-		return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=^%s$", cfg.seed, testName)
+		return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s", cfg.seed, formatGoTestRunPattern(testName))
 	}
 
 	const goldenRatioFrac = 0.6180339887498949
@@ -836,6 +851,51 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		passiveTargetBest map[string]float64
 		te                *targetEngine
 	)
+
+	recordLabels := func(labels map[string]int) {
+		if len(labels) == 0 {
+			return
+		}
+		if labelHits == nil {
+			labelHits = make(map[string]int)
+		}
+		for k, cnt := range labels {
+			if cnt > 0 {
+				labelHits[k]++
+			}
+		}
+	}
+	recordCovers := func(covers map[string]coverEntry, unbiased bool) {
+		if len(covers) == 0 {
+			return
+		}
+		reqs, hits := &coverReqs, &coverHits
+		if unbiased {
+			reqs, hits = &unbiasedCoverReqs, &unbiasedCoverHits
+		}
+		if *reqs == nil {
+			*reqs = make(map[string]float64)
+			*hits = make(map[string]int)
+		}
+		for k, ce := range covers {
+			if prev, ok := (*reqs)[k]; !ok || ce.minPct > prev {
+				(*reqs)[k] = ce.minPct
+			}
+			if ce.hit {
+				(*hits)[k]++
+			}
+		}
+	}
+	recordPassiveTargets := func(targets map[string]float64) {
+		if passiveTargetBest == nil {
+			passiveTargetBest = make(map[string]float64)
+		}
+		for k, sc := range targets {
+			if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
+				passiveTargetBest[k] = sc
+			}
+		}
+	}
 
 	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
 		if te != nil && te.targetedRuns > 0 {
@@ -922,6 +982,20 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			out[k] = v
 		}
 		return out
+	}
+
+	baseExec := func() checkExecution {
+		_, cHits, cDenom, _ := effectiveCoverStats()
+		return checkExecution{
+			seed:        cfg.seed,
+			checks:      passed,
+			discards:    discards,
+			labelCounts: labelHits,
+			coverCounts: cHits,
+			coverChecks: cDenom,
+			targetBest:  snapshotTargetBest(),
+			statsReport: buildStatsReport(),
+		}
 	}
 
 	consecDiscards := 0
@@ -1063,40 +1137,11 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 						passed++
 						consecDiscards = 0
 						preTargetingPassed++
-						if len(out.payload.labels) > 0 {
-							if labelHits == nil {
-								labelHits = make(map[string]int)
-							}
-							for k, cnt := range out.payload.labels {
-								if cnt > 0 {
-									labelHits[k]++
-								}
-							}
-						}
-						if len(out.payload.covers) > 0 {
-							if coverReqs == nil {
-								coverReqs = make(map[string]float64)
-								coverHits = make(map[string]int)
-							}
-							for k, ce := range out.payload.covers {
-								if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
-									coverReqs[k] = ce.minPct
-								}
-								if ce.hit {
-									coverHits[k]++
-								}
-							}
-						}
+						recordLabels(out.payload.labels)
+						recordCovers(out.payload.covers, false)
 						if len(out.payload.targets) > 0 {
 							if cfg.noTarget {
-								if passiveTargetBest == nil {
-									passiveTargetBest = make(map[string]float64)
-								}
-								for k, sc := range out.payload.targets {
-									if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
-										passiveTargetBest[k] = sc
-									}
-								}
+								recordPassiveTargets(out.payload.targets)
 							} else {
 								te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
 								te.observeRandom(out)
@@ -1176,85 +1221,35 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				collected = append(collected, collectedFailure{origOut: orig, shrinkRes: sRes})
 			}
 			if len(collected) > 0 && (!handoffTarget || len(collected) >= cfg.maxFailures || passed+failedAttempts >= cfg.checks) {
-				_, cHits, cDenom, _ := effectiveCoverStats()
-				return checkExecution{
-					passed:      false,
-					seed:        cfg.seed,
-					checks:      passed,
-					discards:    discards,
-					origOut:     collected[0].origOut,
-					shrinkRes:   collected[0].shrinkRes,
-					failures:    collected,
-					labelCounts: labelHits,
-					coverCounts: cHits,
-					coverChecks: cDenom,
-					targetBest:  snapshotTargetBest(),
-					statsReport: buildStatsReport(),
-				}
+				exec := baseExec()
+				exec.origOut = collected[0].origOut
+				exec.shrinkRes = collected[0].shrinkRes
+				exec.failures = collected
+				return exec
 			}
 		}
 		if failOut != nil {
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, *failOut, prop)
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				origOut:     *failOut,
-				shrinkRes:   sRes,
-				failures:    []collectedFailure{{origOut: *failOut, shrinkRes: sRes}},
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
+			exec := baseExec()
+			exec.origOut = *failOut
+			exec.shrinkRes = sRes
+			exec.failures = []collectedFailure{{origOut: *failOut, shrinkRes: sRes}}
+			return exec
 		}
 		if goexitedCommitted || (anyGoexit && (!doneCommit || (outer != nil && outer.Failed()))) {
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				goexited:    true,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
+			exec := baseExec()
+			exec.goexited = true
+			return exec
 		}
 		if gaveUp {
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				gaveUp:      true,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
+			exec := baseExec()
+			exec.gaveUp = true
+			return exec
 		}
 		if otherOut != nil {
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				origOut:     *otherOut,
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
+			exec := baseExec()
+			exec.origOut = *otherOut
+			return exec
 		}
 		_ = handoffTarget
 	}
@@ -1318,57 +1313,15 @@ seqLoop:
 			} else if !isMutated {
 				preTargetingPassed++
 			}
-			if len(out.payload.labels) > 0 {
-				if labelHits == nil {
-					labelHits = make(map[string]int)
-				}
-				for k, cnt := range out.payload.labels {
-					if cnt > 0 {
-						labelHits[k]++
-					}
-				}
-			}
-			if !isMutated && len(out.payload.covers) > 0 {
-				if isUnbiasedPostWarmup {
-					if unbiasedCoverReqs == nil {
-						unbiasedCoverReqs = make(map[string]float64)
-						unbiasedCoverHits = make(map[string]int)
-					}
-					for k, ce := range out.payload.covers {
-						if prev, ok := unbiasedCoverReqs[k]; !ok || ce.minPct > prev {
-							unbiasedCoverReqs[k] = ce.minPct
-						}
-						if ce.hit {
-							unbiasedCoverHits[k]++
-						}
-					}
-				} else {
-					if coverReqs == nil {
-						coverReqs = make(map[string]float64)
-						coverHits = make(map[string]int)
-					}
-					for k, ce := range out.payload.covers {
-						if prev, ok := coverReqs[k]; !ok || ce.minPct > prev {
-							coverReqs[k] = ce.minPct
-						}
-						if ce.hit {
-							coverHits[k]++
-						}
-					}
-				}
+			recordLabels(out.payload.labels)
+			if !isMutated {
+				recordCovers(out.payload.covers, isUnbiasedPostWarmup)
 			}
 			if isMutated {
 				te.observeMutationPass(activeLabel, activeMove, out, max(cfg.checks-(passed+failedAttempts), 0))
 			} else if len(out.payload.targets) > 0 {
 				if cfg.noTarget {
-					if passiveTargetBest == nil {
-						passiveTargetBest = make(map[string]float64)
-					}
-					for k, sc := range out.payload.targets {
-						if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
-							passiveTargetBest[k] = sc
-						}
-					}
+					recordPassiveTargets(out.payload.targets)
 				} else {
 					if te == nil {
 						te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
@@ -1387,19 +1340,9 @@ seqLoop:
 				if len(collected) > 0 {
 					break seqLoop
 				}
-				_, cHits, cDenom, _ := effectiveCoverStats()
-				return checkExecution{
-					passed:      false,
-					gaveUp:      true,
-					seed:        cfg.seed,
-					checks:      passed,
-					discards:    discards,
-					labelCounts: labelHits,
-					coverCounts: cHits,
-					coverChecks: cDenom,
-					targetBest:  snapshotTargetBest(),
-					statsReport: buildStatsReport(),
-				}
+				exec := baseExec()
+				exec.gaveUp = true
+				return exec
 			}
 		case tape.OutcomeFail:
 			if multiFail {
@@ -1421,70 +1364,32 @@ seqLoop:
 				continue
 			}
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				origOut:     out,
-				shrinkRes:   sRes,
-				failures:    []collectedFailure{{origOut: out, shrinkRes: sRes}},
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-				statsReport: buildStatsReport(),
-			}
+			exec := baseExec()
+			exec.origOut = out
+			exec.shrinkRes = sRes
+			exec.failures = []collectedFailure{{origOut: out, shrinkRes: sRes}}
+			return exec
 		default:
 			if len(collected) > 0 {
 				break seqLoop
 			}
-			_, cHits, cDenom, _ := effectiveCoverStats()
-			return checkExecution{
-				passed:      false,
-				seed:        cfg.seed,
-				checks:      passed,
-				discards:    discards,
-				origOut:     out,
-				labelCounts: labelHits,
-				coverCounts: cHits,
-				coverChecks: cDenom,
-				targetBest:  snapshotTargetBest(),
-			}
+			exec := baseExec()
+			exec.origOut = out
+			return exec
 		}
 	}
 
 	if len(collected) > 0 {
-		_, cHits, cDenom, _ := effectiveCoverStats()
-		return checkExecution{
-			passed:      false,
-			seed:        cfg.seed,
-			checks:      passed,
-			discards:    discards,
-			origOut:     collected[0].origOut,
-			shrinkRes:   collected[0].shrinkRes,
-			failures:    collected,
-			labelCounts: labelHits,
-			coverCounts: cHits,
-			coverChecks: cDenom,
-			targetBest:  snapshotTargetBest(),
-			statsReport: buildStatsReport(),
-		}
+		exec := baseExec()
+		exec.origOut = collected[0].origOut
+		exec.shrinkRes = collected[0].shrinkRes
+		exec.failures = collected
+		return exec
 	}
 
 	cReqs, cHits, cDenom, targetedActive := effectiveCoverStats()
-	exec := checkExecution{
-		passed:      true,
-		seed:        cfg.seed,
-		checks:      passed,
-		discards:    discards,
-		labelCounts: labelHits,
-		coverCounts: cHits,
-		coverChecks: cDenom,
-		targetBest:  snapshotTargetBest(),
-		statsReport: buildStatsReport(),
-	}
+	exec := baseExec()
+	exec.passed = true
 	if len(cReqs) > 0 {
 		var (
 			rep    string
@@ -1679,15 +1584,13 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	// so multi-Check tests and `go test ./...` are never disrupted by unrelated replays
 	// (including unrelated tests with smaller WithMaxDraws limits).
 	if cfg.replayOverride != "" && cfg.pruneMode == pruneOff {
-		if peekHash, ok := tape.PeekReplayPropHash(cfg.replayOverride); ok && !cfg.ignorePropHash && peekHash != tape.PropHash(propID) {
-			// Belongs to another property; ignore cleanly.
-		} else if rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws); err == nil {
-			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
-				runStrictReplay(t, propID, cfg.replayOverride, cfg, prop, true)
-				return
-			}
-		} else if os.Getenv("HOMUN_REPLAY") != "" {
+		matched, err := matchReplayOverride(cfg, propID)
+		if err != nil {
 			t.Fatalf("%v", err)
+		}
+		if matched {
+			runStrictReplay(t, propID, cfg.replayOverride, cfg, prop, true)
+			return
 		}
 	}
 
@@ -1790,9 +1693,10 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 				note = " (note: generator schema changed since corpus was saved; re-encoded replay below)"
 			}
 			freshReplay := tape.EncodeReplay(propID, cOut.choices, cOut.spans)
-			htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
-			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
-				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), htmlNote, freshReplay, formatGoTestRunPattern(t.Name()))
+			htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, freshReplay, cOut.payload)
+			jsonNote := maybeWriteTraceJSON(t, propID, cfg, freshReplay, cOut.payload)
+			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
+				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), htmlNote, jsonNote, freshReplay, formatGoTestRunPattern(t.Name()))
 			return
 		case cOut.outcome == tape.OutcomePass && schemaOK:
 			// Valid passing regression guard — always preserved and protected!
@@ -1841,10 +1745,10 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 					} else if savedPath != "" {
 						saveNote = fmt.Sprintf("\nsaved corpus: %s", savedPath)
 					}
-					htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
+					htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cached, cOut.payload)
 					jsonNote := maybeWriteTraceJSON(t, propID, cfg, cached, cOut.payload)
-					t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-						cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, jsonNote, cached, t.Name())
+					t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
+						cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, jsonNote, cached, formatGoTestRunPattern(t.Name()))
 					return
 				case cOut.outcome == tape.OutcomeFail && (!schemaOK || !sigMatches):
 					// A reproduced failure MUST NEVER be silently skipped even when the generator
@@ -1871,7 +1775,7 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 						}
 					}
 					if bestPayload, ok := sRes.BestPayload.(runPayload); ok {
-						if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
+						if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestReplay, bestPayload); htmlNote != "" {
 							t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
 						}
 						if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
@@ -1936,7 +1840,7 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 	}
 	if bestPayload, ok := failures[0].shrinkRes.BestPayload.(runPayload); ok {
-		if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
+		if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestReplay, bestPayload); htmlNote != "" {
 			t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
 		}
 		if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
@@ -1972,6 +1876,29 @@ func isArtifactsEnabled() bool {
 	return v == "true" || v == "1"
 }
 
+func resolveArtifactPath(t *testing.T, envKey, defaultSubdir, filename, allowFileExt string) string {
+	env := strings.TrimSpace(os.Getenv(envKey))
+	if env == "" || env == "0" || strings.EqualFold(env, "false") {
+		return ""
+	}
+	if env == "1" || strings.EqualFold(env, "true") {
+		var dir string
+		if isArtifactsEnabled() {
+			dir = t.ArtifactDir()
+		} else {
+			dir = filepath.Join(os.TempDir(), defaultSubdir)
+		}
+		if dir == "" {
+			return ""
+		}
+		return filepath.Join(dir, filename)
+	}
+	if allowFileExt != "" && strings.HasSuffix(strings.ToLower(env), allowFileExt) {
+		return env
+	}
+	return filepath.Join(env, filename)
+}
+
 // maybeWriteHTMLTimeline writes a self-contained HTML timeline ONCE for the final failure
 // payload when HOMUN_HTML_TIMELINE is set (and not in dry-run prune mode).
 // When HOMUN_HTML_TIMELINE=1:
@@ -1980,30 +1907,16 @@ func isArtifactsEnabled() bool {
 //     file survives after `go test` exits (t.ArtifactDir() is deleted on exit without -artifacts).
 //
 // Write errors are logged without masking the actual test failure.
-func maybeWriteHTMLTimeline(t *testing.T, propID string, cfg config, payload runPayload) string {
+func maybeWriteHTMLTimeline(t *testing.T, propID string, cfg config, replayToken string, payload runPayload) string {
 	if payload.htmlTimeline == nil || cfg.pruneMode == pruneDryRun {
 		return ""
 	}
-	env := strings.TrimSpace(os.Getenv("HOMUN_HTML_TIMELINE"))
-	if env == "" || env == "0" || strings.EqualFold(env, "false") {
+	path := resolveArtifactPath(t, "HOMUN_HTML_TIMELINE", "homun-timelines", timelineFilename(propID), "")
+	if path == "" {
 		return ""
 	}
-	var dir string
-	if env == "1" || strings.EqualFold(env, "true") {
-		if isArtifactsEnabled() {
-			dir = t.ArtifactDir()
-		} else {
-			dir = filepath.Join(os.TempDir(), "homun-timelines")
-		}
-	} else {
-		dir = env
-	}
-	if dir == "" {
-		return ""
-	}
-	path := filepath.Join(dir, timelineFilename(propID))
-	content := payload.htmlTimeline(propID)
-	if err := linearize.WriteHTMLFile(path, content); err != nil {
+	content := payload.htmlTimeline(propID, replayToken, payloadFailureSummary(payload))
+	if err := atomicfile.WriteHTMLFile(path, content); err != nil {
 		t.Logf("homun: failed to write HTML timeline to %s: %v", path, err)
 		return ""
 	}
@@ -2043,24 +1956,7 @@ func maybeWriteTraceJSON(t *testing.T, propID string, cfg config, replayToken st
 	if payload.traceJSON == nil || cfg.pruneMode == pruneDryRun {
 		return ""
 	}
-	env := strings.TrimSpace(os.Getenv("HOMUN_TRACE_JSON"))
-	if env == "" || env == "0" || strings.EqualFold(env, "false") {
-		return ""
-	}
-	var path string
-	if env == "1" || strings.EqualFold(env, "true") {
-		var dir string
-		if isArtifactsEnabled() {
-			dir = t.ArtifactDir()
-		} else {
-			dir = filepath.Join(os.TempDir(), "homun-traces")
-		}
-		path = filepath.Join(dir, traceJSONFilename(propID))
-	} else if strings.HasSuffix(strings.ToLower(env), ".json") {
-		path = env
-	} else {
-		path = filepath.Join(env, traceJSONFilename(propID))
-	}
+	path := resolveArtifactPath(t, "HOMUN_TRACE_JSON", "homun-traces", traceJSONFilename(propID), ".json")
 	if path == "" {
 		return ""
 	}
@@ -2069,11 +1965,25 @@ func maybeWriteTraceJSON(t *testing.T, propID string, cfg config, replayToken st
 		t.Logf("homun: failed to encode trace JSON for %s: %v", path, err)
 		return ""
 	}
-	if err := linearize.WriteFile(path, ".homun-trace-*.json", string(data)); err != nil {
+	if err := atomicfile.WriteFile(path, ".homun-trace-*.json", string(data)); err != nil {
 		t.Logf("homun: failed to write trace JSON to %s: %v", path, err)
 		return ""
 	}
 	return fmt.Sprintf("\ntrace json: %s\n  inspect: homun ui %s", path, path)
+}
+
+func matchReplayOverride(cfg config, propID string) (bool, error) {
+	if cfg.replayOverride == "" {
+		return false, nil
+	}
+	if peekHash, ok := tape.PeekReplayPropHash(cfg.replayOverride); ok && !cfg.ignorePropHash && peekHash != tape.PropHash(propID) {
+		return false, nil
+	}
+	rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws)
+	if err != nil {
+		return false, err
+	}
+	return cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID), nil
 }
 
 func isFuzzingWorker() bool {
@@ -2105,30 +2015,19 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 		propID = cfg.propID
 	}
 
-	replayForThisFuzz := false
-	if cfg.replayOverride != "" {
-		if peekHash, ok := tape.PeekReplayPropHash(cfg.replayOverride); ok && !cfg.ignorePropHash && peekHash != tape.PropHash(propID) {
-			// Belongs to another property; ignore cleanly.
-		} else {
-			rd, err := tape.DecodeReplay(cfg.replayOverride, cfg.maxDraws)
-			if err != nil {
-				f.Fatalf("%v", err)
-			}
-			if cfg.ignorePropHash || rd.PropHash == tape.PropHash(propID) {
-				replayForThisFuzz = true
-			}
-		}
+	replayForThisFuzz, err := matchReplayOverride(cfg, propID)
+	if err != nil {
+		f.Fatalf("%v", err)
 	}
 
 	f.Add([]byte{})
 
-	ranReplay := false
+	var ranReplay atomic.Bool
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if replayForThisFuzz {
-			if ranReplay {
+			if !ranReplay.CompareAndSwap(false, true) {
 				return
 			}
-			ranReplay = true
 			runStrictReplay(t, propID, cfg.replayOverride, cfg, prop, true)
 			return
 		}
@@ -2141,12 +2040,14 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 		case tape.OutcomeFail:
 			if isFuzzingWorker() {
 				replayStr := tape.EncodeReplay(propID, out.choices, out.spans)
-				htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, out.payload)
-				t.Fatalf("homun: fuzz property failed (%s)\n%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-					out.sig, formatPayloadDetails(out.payload), htmlNote, replayStr, fuzzTestName)
+				htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, replayStr, out.payload)
+				jsonNote := maybeWriteTraceJSON(t, propID, cfg, replayStr, out.payload)
+				t.Fatalf("homun: fuzz property failed (%s)\n%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
+					out.sig, formatPayloadDetails(out.payload), htmlNote, jsonNote, replayStr, formatGoTestRunPattern(fuzzTestName))
 				return
 			}
 			sRes := shrinkFailure(t, propID, fuzzTestName, 0, cfg, out, prop)
+			bestReplay := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
 			if cfg.saveCorpus && !isCIEnv() && sRes.Status != tape.ShrinkFlaky {
 				wantSchema := tape.SchemaHash(sRes.BestChoices, sRes.BestSpans)
 				verifySrc := tape.NewReplaySource(sRes.Best, limits)
@@ -2154,8 +2055,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 				schemaStatus := verifySrc.ValidateReplay(len(sRes.BestChoices), wantSchema)
 				sigOK := cfg.shrinkAny || verifyOut.sig == sRes.BestSig
 				if verifyOut.outcome == tape.OutcomeFail && schemaStatus == tape.OutcomePass && sigOK {
-					replayStr := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
-					if savedPath, err := saveCorpusEntry(cfg, propID, replayStr); err != nil {
+					if savedPath, err := saveCorpusEntry(cfg, propID, bestReplay); err != nil {
 						t.Logf("homun: failed to save regression corpus entry: %v", err)
 					} else if savedPath != "" {
 						t.Logf("homun: saved regression corpus entry to %s", savedPath)
@@ -2166,8 +2066,11 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 				}
 			}
 			if bestPayload, ok := sRes.BestPayload.(runPayload); ok {
-				if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
+				if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestReplay, bestPayload); htmlNote != "" {
 					t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
+				}
+				if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
+					t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
 				}
 			}
 			t.Fatalf("%s", formatFailureReport(propID, fuzzTestName, 0, len(out.canonical), out, &sRes))
@@ -2221,7 +2124,7 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 		t.Fatalf("homun: replay was discarded (Assume/Filter rejected recorded tape)")
 	}
 	if out.outcome == tape.OutcomeFail {
-		htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, out.payload)
+		htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, encoded, out.payload)
 		jsonNote := maybeWriteTraceJSON(t, propID, cfg, encoded, out.payload)
 		if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {
 			gotHash := tape.SchemaHash(out.choices, out.spans)

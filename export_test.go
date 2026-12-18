@@ -60,12 +60,13 @@ func RunAndShrinkForTest(
 				ss := tape.NewShrinkSource(cand, limits)
 				r := runSingle(outer, outer.Name(), ss, prop, nil)
 				return tape.EvalResult{
-					Outcome:   r.outcome,
-					Choices:   r.choices,
-					Canonical: r.canonical,
-					Spans:     r.spans,
-					Sig:       r.sig,
-					Payload:   r.payload,
+					Outcome:     r.outcome,
+					Choices:     r.choices,
+					Canonical:   r.canonical,
+					Spans:       r.spans,
+					ShrinkHints: r.shrinkHints,
+					Sig:         r.sig,
+					Payload:     r.payload,
 				}
 			})
 			rep := tape.EncodeReplay(outer.Name(), res.BestChoices, res.BestSpans)

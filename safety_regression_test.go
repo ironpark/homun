@@ -1,6 +1,7 @@
 package homun
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,6 +194,29 @@ func TestIndependentReviewRegressions(t *testing.T) {
 		Check(t, func(ht *T) {
 			_ = ht.src.DrawUint64(5)
 		}, WithPropID("PropB_Unrelated"), WithMaxDraws(5), WithChecks(5), WithSeed(1), WithNoCache())
+	})
+
+	t.Run("cancel_span_non_top_does_not_panic", func(t *testing.T) {
+		src := tape.NewReplaySource([]uint64{1, 2}, tape.Limits{})
+		id1 := src.BeginSpan(tape.SpanElement, "outer")
+		_ = src.Draw(10)
+		id2 := src.BeginSpan(tape.SpanElement, "inner")
+		_ = src.Draw(10)
+		// End id2 first so id1 is on top, then cancel id2 (not on top, equals len(spans)-1).
+		src.EndSpan(id2)
+		src.CancelSpan(id2)
+		// Now open another span so id1 is NOT on top and cancel id1.
+		_ = src.BeginSpan(tape.SpanElement, "nested")
+		src.CancelSpan(id1)
+		src.CloseOpenSpans()
+	})
+
+	t.Run("decode_replay_rejects_oversized_hex_before_alloc", func(t *testing.T) {
+		oversizedHex := strings.Repeat("ff", 100)
+		tok := fmt.Sprintf("v1:12345678:1:0000000000000000:%s", oversizedHex)
+		if _, err := tape.DecodeReplay(tok, 100); err == nil {
+			t.Fatal("expected oversized hex payload to fail DecodeReplay")
+		}
 	})
 }
 

@@ -3,13 +3,14 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/ironpark/homun/cmd/homun/internal/replaytoken"
 )
 
 // TraceEvent mirrors sim.TraceEvent in homun.trace.v1 JSON files.
@@ -206,49 +207,48 @@ func LoadFile(path string) (*Document, error) {
 	return doc, nil
 }
 
-// LoadCorpusDir scans dir for *.replay files containing v1: replay tokens.
+// LoadCorpusDir scans dir for *.replay files containing valid v1: replay tokens.
 func LoadCorpusDir(dir string) []CorpusEntry {
 	if dir == "" {
 		return nil
 	}
+	const maxCorpusBytes = 4 << 20
 	var entries []CorpusEntry
 	nextID := 1
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || filepath.Ext(path) != ".replay" {
 			return nil
 		}
-		raw, err := os.ReadFile(path)
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
 		if err != nil {
 			return nil
 		}
-		tok := strings.TrimSpace(string(raw))
-		if !strings.HasPrefix(tok, "v1:") {
+		raw, readErr := io.ReadAll(io.LimitReader(f, maxCorpusBytes+1))
+		_ = f.Close()
+		if readErr != nil || len(raw) > maxCorpusBytes {
 			return nil
 		}
-		propHash, count, schemaHash := parseV1Header(tok)
+		pt := replaytoken.Parse(string(raw), replaytoken.ParseOptions{MaxChoices: 100_000})
+		if pt.Status != replaytoken.StatusValid {
+			return nil
+		}
 		prop := filepath.Base(filepath.Dir(path))
 		entries = append(entries, CorpusEntry{
 			ID:         nextID,
 			Property:   prop,
-			Token:      tok,
-			PropHash:   propHash,
-			Count:      count,
-			SchemaHash: schemaHash,
+			Token:      pt.Raw,
+			PropHash:   pt.PropHashHex,
+			Count:      pt.Count,
+			SchemaHash: pt.SchemaHashHex,
 			Path:       path,
 		})
 		nextID++
 		return nil
 	})
 	return entries
-}
-
-func parseV1Header(tok string) (propHash string, count int, schemaHash string) {
-	parts := strings.Split(tok, ":")
-	if len(parts) < 5 {
-		return "", 0, ""
-	}
-	n, _ := strconv.Atoi(parts[2])
-	return parts[1], n, parts[3]
 }
 
 // DemoDocument returns a realistic built-in sample showcasing homun's DST leader-lease

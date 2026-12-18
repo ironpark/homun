@@ -24,6 +24,9 @@ func runUI(args []string) error {
 	if fs.NArg() > 1 {
 		return fmt.Errorf("homun ui: expected at most 1 trace JSON file, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
 	}
+	if *demoFlag && fs.NArg() > 0 {
+		return fmt.Errorf("homun ui: -demo cannot be combined with trace file %q", fs.Arg(0))
+	}
 
 	var doc *homunui.Document
 	if fs.NArg() == 1 && !*demoFlag {

@@ -2,7 +2,6 @@ package linearize
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -36,32 +35,10 @@ func formatTimeline[M any](ops []Op[M], bestPrefix []int, blocked []BlockedOp) s
 		blockedErr[bo.OpIdx] = bo.Err
 	}
 
-	minSeq := ops[0].CallSeq
-	maxSeq := ops[0].ReturnSeq
-	workerSet := make(map[int]struct{})
-	numCompleted := 0
-	for _, op := range ops {
-		if !op.Incomplete {
-			numCompleted++
-		}
-		if op.CallSeq < minSeq {
-			minSeq = op.CallSeq
-		}
-		end := op.ReturnSeq
-		if op.Incomplete || end < op.CallSeq {
-			end = op.CallSeq
-		}
-		if end > maxSeq {
-			maxSeq = end
-		}
-		workerSet[op.Worker] = struct{}{}
-	}
-
-	workers := make([]int, 0, len(workerSet))
-	for w := range workerSet {
-		workers = append(workers, w)
-	}
-	slices.Sort(workers)
+	stats := computeHistoryStats(ops)
+	minSeq, maxSeq := stats.minSeq, stats.maxSeq
+	numCompleted := stats.completedCount
+	workers := stats.workers
 
 	const width = 48
 	span := maxSeq - minSeq
@@ -80,22 +57,9 @@ func formatTimeline[M any](ops []Op[M], bestPrefix []int, blocked []BlockedOp) s
 	}
 
 	var b strings.Builder
+	byWorker := groupOpsByWorker(ops, workers)
 	for _, w := range workers {
-		var wIndices []int
-		for idx, op := range ops {
-			if op.Worker == w {
-				wIndices = append(wIndices, idx)
-			}
-		}
-		slices.SortFunc(wIndices, func(a, b int) int {
-			if ops[a].CallSeq < ops[b].CallSeq {
-				return -1
-			}
-			if ops[a].CallSeq > ops[b].CallSeq {
-				return 1
-			}
-			return ops[a].ID - ops[b].ID
-		})
+		wIndices := byWorker[w]
 
 		for _, idx := range wIndices {
 			op := ops[idx]
@@ -165,8 +129,25 @@ func formatTimeline[M any](ops []Op[M], bestPrefix []int, blocked []BlockedOp) s
 }
 
 func sanitizeASCIIInline(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\\n")
-	s = strings.ReplaceAll(s, "\r", "\\r")
-	s = strings.ReplaceAll(s, "\n", "\\n")
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\r' && i+1 < len(s) && s[i+1] == '\n':
+			b.WriteString(`\n`)
+			i++
+		case c == '\r':
+			b.WriteString(`\r`)
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\t':
+			b.WriteString(`\t`)
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

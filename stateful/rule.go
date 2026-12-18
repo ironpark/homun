@@ -122,27 +122,30 @@ func (a ruleAction[S, M, A, R]) Pre(m M) bool {
 	return a.pre(m, a.args)
 }
 
+func buildRuleObservation[M any, R any](isEmptyRes, canBeIndeterminate bool, res R, stepClosure func(*M) error) Observation[M] {
+	var obsDesc string
+	if isEmptyRes {
+		obsDesc = "ok"
+	} else {
+		obsDesc = valfmt.Format(res)
+	}
+	if isResultIndeterminate(canBeIndeterminate, res) {
+		return ObserveIndeterminate(obsDesc, stepClosure)
+	}
+	return Observe(obsDesc, stepClosure)
+}
+
 func (a ruleAction[S, M, A, R]) Invoke(sut S) Observation[M] {
 	callArgs := a.args
 	if a.cloneArgs != nil {
 		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
 	}
 	res := a.call(sut, callArgs)
-	var obsDesc string
-	if a.isEmptyRes {
-		obsDesc = "ok"
-	} else {
-		obsDesc = valfmt.Format(res)
-	}
 	planArgs := a.args
 	stepFn := a.step
-	stepClosure := func(m *M) error {
+	return buildRuleObservation(a.isEmptyRes, a.canBeIndeterminate, res, func(m *M) error {
 		return stepFn(m, planArgs, res)
-	}
-	if isResultIndeterminate(a.canBeIndeterminate, res) {
-		return ObserveIndeterminate(obsDesc, stepClosure)
-	}
-	return Observe(obsDesc, stepClosure)
+	})
 }
 
 // Rule constructs a closure-based ActionSpec whose argument generator depends on model state M.
@@ -318,22 +321,12 @@ func (a bundleRuleAction[S, M, T, A, R]) Invoke(sut S) Observation[M] {
 		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
 	}
 	res := a.call(sut, a.handle, callArgs)
-	var obsDesc string
-	if a.isEmptyRes {
-		obsDesc = "ok"
-	} else {
-		obsDesc = valfmt.Format(res)
-	}
 	handle := a.handle
 	planArgs := a.args
 	stepFn := a.step
-	stepClosure := func(m *M) error {
+	return buildRuleObservation(a.isEmptyRes, a.canBeIndeterminate, res, func(m *M) error {
 		return stepFn(m, handle, planArgs, res)
-	}
-	if isResultIndeterminate(a.canBeIndeterminate, res) {
-		return ObserveIndeterminate(obsDesc, stepClosure)
-	}
-	return Observe(obsDesc, stepClosure)
+	})
 }
 
 // BundleRule constructs a closure-based ActionSpec that draws a live handle from extract(m),

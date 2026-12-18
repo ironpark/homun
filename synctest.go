@@ -102,12 +102,13 @@ func SyncTest(t *T, fn func(t *T)) {
 	t.mu.Unlock()
 
 	var (
-		hasPanic         bool
-		capturedPanic    any
-		cleanupOut       cleanupOutcome
-		bubbleDeadlock   string
-		innerTeardownRan bool
-		restored         bool
+		hasPanic                bool
+		capturedPanic           any
+		bodyFailedBeforeCleanup bool
+		cleanupOut              cleanupOutcome
+		bubbleDeadlock          string
+		innerTeardownRan        bool
+		restored                bool
 	)
 
 	restoreScope := func() {
@@ -117,14 +118,13 @@ func SyncTest(t *T, fn func(t *T)) {
 		restored = true
 		dropped := 0
 		t.mu.Lock()
-		if !innerTeardownRan {
-			// fn itself deadlocked inside the bubble, so the inner defer never ran.
-			// Never cancel the bubbled ctx or run bubble-scoped cleanups outside the bubble
-			// (touching a bubbled channel from outside triggers an unrecoverable runtime fatal).
-			if len(t.cleanups) > cleanupBase {
-				dropped = len(t.cleanups) - cleanupBase
-				t.cleanups = t.cleanups[:cleanupBase]
-			}
+		// Never run bubble-scoped cleanups outside the bubble (whether because fn deadlocked
+		// before inner teardown ran, or because a winding-down bubble goroutine registered a
+		// late cleanup after runCleanupsSince finished): touching a bubbled channel outside
+		// a bubble triggers an unrecoverable runtime fatal.
+		if len(t.cleanups) > cleanupBase {
+			dropped = len(t.cleanups) - cleanupBase
+			t.cleanups = t.cleanups[:cleanupBase]
 		}
 		t.baseCtx = prevBaseCtx
 		t.ctx = prevCtx
@@ -132,7 +132,11 @@ func SyncTest(t *T, fn func(t *T)) {
 		t.cleanupsStarted = prevCleanupsStarted
 		t.mu.Unlock()
 		if dropped > 0 {
-			t.Logf("homun: skipped %d bubble-scoped Cleanup function(s) after synctest bubble deadlock", dropped)
+			if !innerTeardownRan {
+				t.Logf("homun: skipped %d bubble-scoped Cleanup function(s) after synctest bubble deadlock", dropped)
+			} else {
+				t.Logf("homun: skipped %d late bubble-scoped Cleanup function(s) registered during teardown", dropped)
+			}
 		}
 	}
 	defer restoreScope()
@@ -156,7 +160,11 @@ func SyncTest(t *T, fn func(t *T)) {
 			defer func() {
 				// Cancel bubble-scoped context and run bubble-scoped cleanups BEFORE
 				// synctest.Test checks bubble quiescence so background goroutines can exit.
+				// Keep t.cleanupsStarted=true and the canceled bubble context in place until
+				// synctest.Test returns so winding-down goroutines never observe the outer
+				// non-bubble context or leak cleanups into the outer scope.
 				t.mu.Lock()
+				bodyFailedBeforeCleanup = t.failed
 				t.cleanupsStarted = true
 				cancel := t.cancelCtx
 				t.mu.Unlock()
@@ -165,7 +173,6 @@ func SyncTest(t *T, fn func(t *T)) {
 				}
 				cleanupOut = t.runCleanupsSince(cleanupBase)
 				innerTeardownRan = true
-				restoreScope()
 			}()
 
 			func() {
@@ -180,8 +187,26 @@ func SyncTest(t *T, fn func(t *T)) {
 		})
 	}()
 
+	restoreScope()
+	t.appendBubbleCleanupErrs(cleanupOut.errors)
+
+	isNonFailSignal := false
+	if hasPanic {
+		switch capturedPanic.(type) {
+		case tape.DiscardSignal, tape.SkipNowSignal, tape.OverrunSignal:
+			isNonFailSignal = true
+		}
+	}
+	if isNonFailSignal && !bodyFailedBeforeCleanup && !cleanupOut.panicked {
+		// Match runSingle's contract: non-panic cleanup assertions (e.g. t.Error) must not
+		// promote a Discard/Skip/Overrun iteration to OutcomeFail.
+		t.mu.Lock()
+		t.failed = false
+		t.failLoc = ""
+		t.mu.Unlock()
+	}
+
 	if bubbleDeadlock != "" {
-		restoreScope()
 		if hasPanic {
 			// Preserve an already-captured failure/discard signal while logging the deadlock.
 			t.Logf("homun: synctest bubble deadlock during teardown: %s", bubbleDeadlock)
@@ -189,6 +214,15 @@ func SyncTest(t *T, fn func(t *T)) {
 		}
 		t.FailureID(syncTestDeadlockFailureID)
 		t.Fatalf("homun: synctest deadlock: %s", bubbleDeadlock)
+	}
+	if isNonFailSignal && !bodyFailedBeforeCleanup && cleanupOut.panicked {
+		// Match runSingle's contract: cleanup panics ALWAYS promote Discard/Overrun to OutcomeFail.
+		panic(syncTestBubbledPanic{
+			val:       cleanupOut.panicVal,
+			panicType: cleanupOut.panicType,
+			location:  cleanupOut.panicLoc,
+			stack:     cleanupOut.panicStack,
+		})
 	}
 	if hasPanic {
 		panic(capturedPanic)

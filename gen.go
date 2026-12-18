@@ -10,46 +10,11 @@ import (
 const maxFilterAttempts = 64
 
 func init() {
-	tape.IsShrinkSource = func(src any) bool {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.Mode() == tape.ModeShrink
-		}
-		return false
-	}
-	tape.AddShrinkHint = func(src any, lastN int, replacement []uint64) {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			s.inner.AddShrinkHint(lastN, replacement)
-		}
-	}
-	tape.SourceChoiceLen = func(src any) int {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.ChoiceLen()
-		}
-		return 0
-	}
-	tape.SourceSpanLen = func(src any) int {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.SpanLen()
-		}
-		return 0
-	}
-	tape.SourceLimits = func(src any) tape.Limits {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.Limits()
-		}
-		return tape.Limits{}
-	}
-	tape.SliceSourceChoices = func(src any, start int) []uint64 {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.RawValuesSince(start)
+	tape.UnwrapSource = func(src any) *tape.Source {
+		if s, ok := src.(*Source); ok && s != nil {
+			return s.inner
 		}
 		return nil
-	}
-	tape.SourceSubSchemaHash = func(src any, startChoice, startSpan int) uint64 {
-		if s, ok := src.(*Source); ok && s != nil && s.inner != nil {
-			return s.inner.SubSchemaHash(startChoice, startSpan)
-		}
-		return 0
 	}
 	tape.ReplayChoices = func(choices []uint64, expectedSchema uint64, limits tape.Limits, fn func(src any)) (ok bool) {
 		rs := tape.NewExactReplaySource(choices, limits)
@@ -68,6 +33,11 @@ func init() {
 		fn(hs)
 		rs.CloseOpenSpans()
 		return rs.ConsumedAllReplay() && tape.SchemaHash(rs.Choices(), rs.Spans()) == expectedSchema
+	}
+	tape.AttachHTMLTimelineWithMeta = func(t any, render func(title, replayToken, failure string) string) {
+		if ht, ok := t.(*T); ok && ht != nil {
+			ht.attachHTMLTimelineWithMeta(render)
+		}
 	}
 }
 

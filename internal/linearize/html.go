@@ -3,10 +3,9 @@ package linearize
 import (
 	"fmt"
 	"html"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
+
+	"github.com/ironpark/homun/internal/atomicfile"
 )
 
 // FormatHTMLTimeline renders a self-contained, zero-external-dependency HTML swimlane
@@ -57,28 +56,10 @@ func FormatHTMLTimeline[M any](title string, prefixLogs []string, ops []Op[M], c
 		}
 	}
 
-	completedCount := 0
-	incompleteCount := 0
-	var minSeq, maxSeq int64
-	workerSet := make(map[int]struct{})
-	for i, op := range ops {
-		if op.Incomplete {
-			incompleteCount++
-		} else {
-			completedCount++
-		}
-		if i == 0 || op.CallSeq < minSeq {
-			minSeq = op.CallSeq
-		}
-		end := op.ReturnSeq
-		if op.Incomplete || end < op.CallSeq {
-			end = op.CallSeq
-		}
-		if i == 0 || end > maxSeq {
-			maxSeq = end
-		}
-		workerSet[op.Worker] = struct{}{}
-	}
+	stats := computeHistoryStats(ops)
+	completedCount := stats.completedCount
+	incompleteCount := stats.incompleteCount
+	minSeq, maxSeq := stats.minSeq, stats.maxSeq
 	if incompleteCount > 0 {
 		maxSeq++ // Leave visual headroom on the right for open-ended incomplete bars.
 	}
@@ -86,12 +67,7 @@ func FormatHTMLTimeline[M any](title string, prefixLogs []string, ops []Op[M], c
 	if span <= 0 {
 		span = 1
 	}
-
-	workers := make([]int, 0, len(workerSet))
-	for w := range workerSet {
-		workers = append(workers, w)
-	}
-	slices.Sort(workers)
+	workers := stats.workers
 
 	var b strings.Builder
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
@@ -208,22 +184,9 @@ th{color:var(--muted);border-top:none}
 	if len(ops) == 0 {
 		b.WriteString("<div style=\"color:var(--muted)\">(empty concurrent history)</div>\n")
 	} else {
+		byWorker := groupOpsByWorker(ops, workers)
 		for _, w := range workers {
-			var wIndices []int
-			for idx, op := range ops {
-				if op.Worker == w {
-					wIndices = append(wIndices, idx)
-				}
-			}
-			slices.SortFunc(wIndices, func(a, b int) int {
-				if ops[a].CallSeq != ops[b].CallSeq {
-					if ops[a].CallSeq < ops[b].CallSeq {
-						return -1
-					}
-					return 1
-				}
-				return a - b
-			})
+			wIndices := byWorker[w]
 
 			fmt.Fprintf(&b, "<div class=\"lane\"><div class=\"lane-label\">W%d</div><div class=\"tracks\">\n", w)
 			for _, idx := range wIndices {
@@ -329,37 +292,10 @@ func WriteHTMLTimeline[M any](path, title string, prefixLogs []string, ops []Op[
 
 // WriteHTMLFile atomically writes pre-rendered HTML content to path with 0600 permissions.
 func WriteHTMLFile(path, content string) error {
-	return WriteFile(path, ".homun-timeline-*.html", content)
+	return atomicfile.WriteHTMLFile(path, content)
 }
 
 // WriteFile writes content atomically to path (0600 permissions) using a sibling temp file.
 func WriteFile(path, tmpPattern, content string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, tmpPattern)
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return atomicfile.WriteFile(path, tmpPattern, content)
 }

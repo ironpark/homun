@@ -4,7 +4,7 @@ package gen
 import (
 	"fmt"
 	"math"
-	"reflect"
+	"unsafe"
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/internal/tape"
@@ -133,7 +133,7 @@ func decodeSignedRank(lo, hi int64, rank uint64) int64 {
 }
 
 func signedBounds[N Signed]() (minVal, maxVal N) {
-	bits := reflect.TypeFor[N]().Bits()
+	bits := int(unsafe.Sizeof(minVal)) * 8
 	maxU := ^uint64(0) >> (64 - bits)
 	hi := int64(maxU >> 1)
 	lo := -hi - 1
@@ -445,7 +445,7 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 			// equivalent linear/decimal-tier choices [t, negBit, uLinear] so tier reduction
 			// does not clamp a huge IEEE bit offset to maxSteps (and lose interior decimals
 			// like 0.5000000000000001 -> 0.51). No-op outside ModeShrink.
-			if tape.IsShrinkSource != nil && tape.IsShrinkSource(s) && tape.AddShrinkHint != nil && tierIdx > 0 {
+			if ts := unwrapTapeSource(s); ts != nil && ts.Mode() == tape.ModeShrink && tierIdx > 0 {
 				val := float64(res)
 				var frac float64
 				switch {
@@ -456,19 +456,9 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 						frac = (-val) / (-lo)
 					}
 				case lo >= 0:
-					diff := hi - lo
-					if math.IsInf(diff, 0) {
-						frac = (val*0.5 - lo*0.5) / (hi*0.5 - lo*0.5)
-					} else {
-						frac = (val - lo) / diff
-					}
+					frac = (val - lo) / (hi - lo)
 				default:
-					diff := hi - lo
-					if math.IsInf(diff, 0) {
-						frac = (hi*0.5 - val*0.5) / (hi*0.5 - lo*0.5)
-					} else {
-						frac = (hi - val) / diff
-					}
+					frac = (hi - val) / (hi - lo)
 				}
 				if !math.IsNaN(frac) && !math.IsInf(frac, 0) {
 					if frac < 0 {
@@ -490,9 +480,9 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 						negBit = 1
 					}
 					for t := 0; t < tierIdx; t++ {
-						tape.AddShrinkHint(s, 3, []uint64{uint64(t), negBit, uCeil})
+						ts.AddShrinkHint(3, []uint64{uint64(t), negBit, uCeil})
 						if uFloor != uCeil {
-							tape.AddShrinkHint(s, 3, []uint64{uint64(t), negBit, uFloor})
+							ts.AddShrinkHint(3, []uint64{uint64(t), negBit, uFloor})
 						}
 					}
 				}
@@ -589,62 +579,51 @@ func FloatRange[F Float](minVal, maxVal F) homun.Gen[F] {
 	})
 }
 
-// Float64 generates finite float64 values in [-1e12, 1e12] by default
-// (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN).
-func Float64(opts ...FloatOption) homun.Gen[float64] {
+func unwrapTapeSource(s *homun.Source) *tape.Source {
+	if tape.UnwrapSource == nil {
+		return nil
+	}
+	return tape.UnwrapSource(s)
+}
+
+var specialFloatWeights = []int{85, 5, 4, 3, 3}
+
+func floatWithOpts[F Float](opts ...FloatOption) homun.Gen[F] {
 	var cfg floatCfg
 	for _, o := range opts {
 		if o != nil {
 			o(&cfg)
 		}
 	}
-	base := FloatRange[float64](-1e12, 1e12)
+	base := FloatRange[F](-1e12, 1e12)
 	if !cfg.special {
 		return base
 	}
-	return homun.Custom(func(s *homun.Source) float64 {
-		kind := s.DrawWeighted([]int{85, 5, 4, 3, 3})
+	return homun.Custom(func(s *homun.Source) F {
+		kind := s.DrawWeighted(specialFloatWeights)
 		switch kind {
 		case 0:
 			return s.Draw(base)
 		case 1:
-			return math.Copysign(0, -1)
+			return F(math.Copysign(0, -1))
 		case 2:
-			return math.Inf(1)
+			return F(math.Inf(1))
 		case 3:
-			return math.Inf(-1)
+			return F(math.Inf(-1))
 		default:
-			return math.NaN()
+			return F(math.NaN())
 		}
 	})
+}
+
+// Float64 generates finite float64 values in [-1e12, 1e12] by default
+// (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN).
+func Float64(opts ...FloatOption) homun.Gen[float64] {
+	return floatWithOpts[float64](opts...)
 }
 
 // Float32 generates finite float32 values in [-1e12, 1e12] by default
 // (pass WithSpecialFloats to also include -0.0, +Inf, -Inf, and NaN).
 func Float32(opts ...FloatOption) homun.Gen[float32] {
-	var cfg floatCfg
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
-	base := FloatRange[float32](-1e12, 1e12)
-	if !cfg.special {
-		return base
-	}
-	return homun.Custom(func(s *homun.Source) float32 {
-		kind := s.DrawWeighted([]int{85, 5, 4, 3, 3})
-		switch kind {
-		case 0:
-			return s.Draw(base)
-		case 1:
-			return float32(math.Copysign(0, -1))
-		case 2:
-			return float32(math.Inf(1))
-		case 3:
-			return float32(math.Inf(-1))
-		default:
-			return float32(math.NaN())
-		}
-	})
+	return floatWithOpts[float32](opts...)
 }

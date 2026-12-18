@@ -37,7 +37,7 @@ Every generator in `homun/gen` satisfies two invariants:
 - When `ieee-log` is inactive: decimal grids share 45%, linear gets 55%.
 
 **Shrink hints (`ModeShrink` only)**:
-Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `FloatRange` checks `tape.IsShrinkSource(s)` (zero work and zero allocations in `ModeCheck`/`ModeReplay`/`ModeFuzz`/`ModeMutate`) and registers `ShrinkHint` candidates mapping decoded `ieee-log` values into equivalent `[lowerTier, sign, uFloor/uCeil]` tuples. Interior decimal failures (e.g., `0.5 < x < 0.6`) always snap cleanly to `0.51` while true subnormal failures stay in `ieee-log` and shrink to `SmallestNonzeroFloat*`.
+Because `ieee-log` bit offsets do not share scale with linear `[0, 2^53 - 1]`, `FloatRange` checks the unwrapped tape source mode (`ModeShrink`, zero work and zero allocations in `ModeCheck`/`ModeReplay`/`ModeFuzz`/`ModeMutate`) and registers `ShrinkHint` candidates mapping decoded `ieee-log` values into equivalent `[lowerTier, sign, uFloor/uCeil]` tuples. Interior decimal failures (e.g., `0.5 < x < 0.6`) always snap cleanly to `0.51` while true subnormal failures stay in `ieee-log` and shrink to `SmallestNonzeroFloat*`.
 
 **`Float64` and `Float32`**:
 - `Float64(opts...)` wraps `FloatRange[float64](-1e12, 1e12)`.

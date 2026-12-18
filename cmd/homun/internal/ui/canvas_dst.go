@@ -197,8 +197,8 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 			ggui.Pt(x, r.Origin.Y+r.Size.H-8),
 			1.5, withAlpha(t.MutedFg, 90),
 		)
-		node = fit(clipped, t, 12, node, min(76, (r.Size.W-dstTimeW)/float64(len(d.dst.Nodes))-36))
-		tw := clipped.TextWidth(node, t.Mono.Font, 12)
+		label := fit(clipped, t, 12, node, min(76, (r.Size.W-dstTimeW)/float64(len(d.dst.Nodes))-36))
+		tw := clipped.TextWidth(label, t.Mono.Font, 12)
 		pillW := max(52.0, tw+32)
 		pillR := ggui.Rct(ggui.Pt(x-pillW/2, headY+7), ggui.Sz(pillW, 26))
 		isDown := selectedCrashed[node]
@@ -211,7 +211,7 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		clipped.FillRoundRect(pillR, 7, t.Card)
 		clipped.StrokeRoundRect(pillR, 7, 1.2, pillBorder)
 		clipped.FillCircle(ggui.Pt(pillR.Origin.X+11, headY+20), 3.5, dotCol)
-		clipped.DrawText(node, t.Mono.Font, 12, ggui.Pt(pillR.Origin.X+20, headY+13), t.Fg)
+		clipped.DrawText(label, t.Mono.Font, 12, ggui.Pt(pillR.Origin.X+20, headY+13), t.Fg)
 	}
 
 	if len(rows) == 0 {

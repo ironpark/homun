@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ironpark/homun"
 )
@@ -18,9 +19,10 @@ func OneOf[T any](vals ...T) homun.Gen[T] {
 	if len(vals) == 0 {
 		panic("gen.OneOf: requires at least one value")
 	}
-	max := uint64(len(vals) - 1)
+	copied := slices.Clone(vals)
+	max := uint64(len(copied) - 1)
 	return homun.Custom(func(s *homun.Source) T {
-		return vals[s.DrawUint64(max)]
+		return copied[s.DrawUint64(max)]
 	})
 }
 
@@ -29,15 +31,16 @@ func OneOfGen[T any](gens ...homun.Gen[T]) homun.Gen[T] {
 	if len(gens) == 0 {
 		panic("gen.OneOfGen: requires at least one generator")
 	}
-	for i, g := range gens {
+	copied := slices.Clone(gens)
+	for i, g := range copied {
 		if g.IsZero() {
 			panic(fmt.Sprintf("gen.OneOfGen: generator %d must not be zero-value Gen", i))
 		}
 	}
-	max := uint64(len(gens) - 1)
+	max := uint64(len(copied) - 1)
 	return homun.Custom(func(s *homun.Source) T {
 		idx := s.DrawUint64(max)
-		return s.Draw(gens[idx])
+		return s.Draw(copied[idx])
 	})
 }
 
@@ -63,6 +66,7 @@ func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
 		panic("gen.Weighted: requires at least one entry")
 	}
 	weights := make([]int, len(entries))
+	gens := make([]homun.Gen[T], len(entries))
 	for i, e := range entries {
 		if e.weight <= 0 {
 			panic(fmt.Sprintf("gen.Weighted: entry %d has non-positive weight %d", i, e.weight))
@@ -71,10 +75,11 @@ func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
 			panic(fmt.Sprintf("gen.Weighted: entry %d generator must not be zero-value Gen", i))
 		}
 		weights[i] = e.weight
+		gens[i] = e.gen
 	}
 	return homun.Custom(func(s *homun.Source) T {
 		idx := s.DrawWeighted(weights)
-		return s.Draw(entries[idx].gen)
+		return s.Draw(gens[idx])
 	})
 }
 

@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,8 +11,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
+
+	"github.com/ironpark/homun/cmd/homun/internal/replaytoken"
 )
 
 const (
@@ -41,6 +40,7 @@ type parsedCorpusToken struct {
 	SchemaHash uint64
 	Canonical  string // normalized canonical token for dedup
 	RawBytes   []byte
+	Info       os.FileInfo
 	Reason     string
 }
 
@@ -49,118 +49,40 @@ type parsedCorpusToken struct {
 //   - Future versions ("v2:..."), unrelated non-v1 files, I/O/permission errors, and files exceeding
 //     size/choice limits are NEVER marked corrupt and are preserved with a warning.
 func inspectCorpusFile(path string) parsedCorpusToken {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return parsedCorpusToken{Status: statusReadError, Reason: err.Error()}
-	}
-	if !info.Mode().IsRegular() {
-		return parsedCorpusToken{Status: statusReadError, Reason: "not a regular file"}
-	}
-	if info.Size() > maxCorpusFileBytes {
-		return parsedCorpusToken{Status: statusReadError, Reason: fmt.Sprintf("file size %d exceeds %d bytes", info.Size(), maxCorpusFileBytes)}
-	}
-	rawBytes, err := os.ReadFile(path)
+	rawBytes, info, err := readRegularFileBounded(path, maxCorpusFileBytes)
 	if err != nil {
 		return parsedCorpusToken{Status: statusReadError, Reason: err.Error()}
 	}
 	tok := parseCorpusToken(string(rawBytes))
 	tok.RawBytes = rawBytes
+	tok.Info = info
 	return tok
 }
 
 func parseCorpusToken(raw string) parsedCorpusToken {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return parsedCorpusToken{Status: statusForeign, Reason: "empty file (not a v1 replay token)"}
+	pt := replaytoken.Parse(raw, replaytoken.ParseOptions{MaxChoices: defaultMaxDraws})
+	var st tokenStatus
+	switch pt.Status {
+	case replaytoken.StatusValid:
+		st = statusValid
+	case replaytoken.StatusCorruptV1:
+		st = statusCorruptV1
+	case replaytoken.StatusUnknownVersion:
+		st = statusUnknownVersion
+	case replaytoken.StatusTooManyChoices:
+		st = statusUnsupported
+	default:
+		st = statusForeign
 	}
-	prefix, _, hasColon := strings.Cut(s, ":")
-	if hasColon && len(prefix) >= 2 && prefix[0] == 'v' && isAllDigits(prefix[1:]) && prefix != "v1" {
-		return parsedCorpusToken{
-			Status:  statusUnknownVersion,
-			Version: prefix,
-			Reason:  fmt.Sprintf("unsupported future/unknown replay version %q", prefix),
-		}
-	}
-	if !strings.HasPrefix(s, "v1:") {
-		return parsedCorpusToken{
-			Status: statusForeign,
-			Reason: "not a homun v1 replay token",
-		}
-	}
-
-	parts := strings.Split(s, ":")
-	if len(parts) != 5 {
-		return parsedCorpusToken{
-			Status: statusCorruptV1,
-			Reason: fmt.Sprintf("expected 5 colon-separated fields, got %d", len(parts)),
-		}
-	}
-	ph, err := strconv.ParseUint(parts[1], 16, 32)
-	if err != nil {
-		return parsedCorpusToken{Status: statusCorruptV1, Reason: fmt.Sprintf("invalid prop hash: %v", err)}
-	}
-	count, err := strconv.Atoi(parts[2])
-	if err != nil || count < 0 {
-		return parsedCorpusToken{Status: statusCorruptV1, Reason: fmt.Sprintf("invalid choice count %q", parts[2])}
-	}
-	if count > defaultMaxDraws {
-		return parsedCorpusToken{
-			Status: statusUnsupported,
-			Reason: fmt.Sprintf("choice count %d exceeds default limit %d", count, defaultMaxDraws),
-		}
-	}
-	sh, err := strconv.ParseUint(parts[3], 16, 64)
-	if err != nil {
-		return parsedCorpusToken{Status: statusCorruptV1, Reason: fmt.Sprintf("invalid schema hash: %v", err)}
-	}
-	payload, err := hex.DecodeString(parts[4])
-	if err != nil {
-		return parsedCorpusToken{Status: statusCorruptV1, Reason: fmt.Sprintf("invalid payload hex: %v", err)}
-	}
-
-	// Exact varint verification matching internal/tape/codec.go DecodeReplay.
-	pos := 0
-	for i := range count {
-		if pos >= len(payload) {
-			return parsedCorpusToken{
-				Status: statusCorruptV1,
-				Reason: fmt.Sprintf("truncated payload (got %d of %d choices)", i, count),
-			}
-		}
-		_, n := binary.Uvarint(payload[pos:])
-		if n <= 0 {
-			return parsedCorpusToken{
-				Status: statusCorruptV1,
-				Reason: fmt.Sprintf("corrupted varint at choice %d", i),
-			}
-		}
-		pos += n
-	}
-	if pos != len(payload) {
-		return parsedCorpusToken{
-			Status: statusCorruptV1,
-			Reason: fmt.Sprintf("trailing bytes in payload (%d unread)", len(payload)-pos),
-		}
-	}
-
-	canonical := fmt.Sprintf("v1:%08x:%d:%016x:%s", uint32(ph), count, sh, hex.EncodeToString(payload))
 	return parsedCorpusToken{
-		Status:     statusValid,
-		Version:    "v1",
-		PropHash:   uint32(ph),
-		Count:      count,
-		SchemaHash: sh,
-		Canonical:  canonical,
+		Status:     st,
+		Version:    pt.Version,
+		PropHash:   pt.PropHash,
+		Count:      pt.Count,
+		SchemaHash: pt.SchemaHash,
+		Canonical:  pt.Canonical,
+		Reason:     pt.Reason,
 	}
-}
-
-func isAllDigits(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return len(s) > 0
 }
 
 func runCorpus(args []string, stdout io.Writer) error {
@@ -244,8 +166,8 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 		if dirExplicit && filepath.Clean(*dirFlag) != filepath.Clean(defaultDir) {
 			return fmt.Errorf("homun corpus prune: -stale cannot be combined with custom -dir=%q (runtime tests resolve each package's testdata/homun)", *dirFlag)
 		}
-		if strings.TrimSpace(*pkgFlag) == "" || strings.HasPrefix(strings.TrimSpace(*pkgFlag), "-") {
-			return fmt.Errorf("homun corpus prune: invalid -pkg pattern %q (must not start with '-')", *pkgFlag)
+		if _, err := validatePkgPattern("homun corpus prune", *pkgFlag); err != nil {
+			return err
 		}
 		if !*dryRun && isCIEnv() {
 			return errors.New("homun corpus prune: refusing to delete stale corpus entries in CI (pass -dry-run to preview)")
@@ -280,19 +202,20 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 		keepInfo  os.FileInfo
 		keepBytes []byte
 	}
-	var toPrune []pruneItem
-	var warnings int
-	seenByDir := make(map[string]map[string]struct {
+	type keptCorpusFile struct {
 		path  string
 		rel   string
 		info  os.FileInfo
 		bytes []byte
-	})
+	}
+	var toPrune []pruneItem
+	var warnings int
+	seenByDir := make(map[string]map[string]keptCorpusFile)
 
 	for _, path := range files {
 		rel, _ := filepath.Rel(absRoot, path)
-		origInfo, _ := os.Lstat(path)
 		tok := inspectCorpusFile(path)
+		origInfo := tok.Info
 		switch tok.Status {
 		case statusCorruptV1:
 			toPrune = append(toPrune, pruneItem{
@@ -305,12 +228,7 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 		case statusValid:
 			parent := filepath.Dir(path)
 			if seenByDir[parent] == nil {
-				seenByDir[parent] = make(map[string]struct {
-					path  string
-					rel   string
-					info  os.FileInfo
-					bytes []byte
-				})
+				seenByDir[parent] = make(map[string]keptCorpusFile)
 			}
 			if prev, dup := seenByDir[parent][tok.Canonical]; dup {
 				toPrune = append(toPrune, pruneItem{
@@ -326,12 +244,12 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 				})
 				continue
 			}
-			seenByDir[parent][tok.Canonical] = struct {
-				path  string
-				rel   string
-				info  os.FileInfo
-				bytes []byte
-			}{path: path, rel: rel, info: origInfo, bytes: tok.RawBytes}
+			seenByDir[parent][tok.Canonical] = keptCorpusFile{
+				path:  path,
+				rel:   rel,
+				info:  origInfo,
+				bytes: tok.RawBytes,
+			}
 		default:
 			// Preserve unknown versions, non-v1 foreign files, oversized/unreadable files.
 			warnings++
@@ -365,7 +283,7 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "warning: skipping %s (identity or type changed during prune)\n", rel)
 			continue
 		}
-		cur, err := corpusRoot.ReadFile(rel)
+		cur, err := readRootFileBounded(corpusRoot, rel, maxCorpusFileBytes)
 		if err != nil || !bytes.Equal(cur, item.rawBytes) {
 			fmt.Fprintf(stdout, "warning: skipping %s (changed during prune)\n", rel)
 			continue
@@ -376,7 +294,7 @@ func runCorpusPrune(args []string, stdout io.Writer) error {
 				fmt.Fprintf(stdout, "warning: skipping %s (kept original %s identity changed)\n", rel, filepath.Base(item.keepPath))
 				continue
 			}
-			keepCur, err := corpusRoot.ReadFile(item.keepRel)
+			keepCur, err := readRootFileBounded(corpusRoot, item.keepRel, maxCorpusFileBytes)
 			if err != nil || !bytes.Equal(keepCur, item.keepBytes) {
 				fmt.Fprintf(stdout, "warning: skipping %s (kept original %s changed)\n", rel, filepath.Base(item.keepPath))
 				continue
@@ -450,17 +368,7 @@ func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) er
 	_ = evFile.Close()
 	defer os.Remove(evPath)
 
-	var env []string
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "HOMUN_REPLAY=") ||
-			strings.HasPrefix(kv, "HOMUN_SAVE_CORPUS=") ||
-			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE=") ||
-			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_REPORT=") ||
-			strings.HasPrefix(kv, "HOMUN_CORPUS_PRUNE_EVENTS=") {
-			continue
-		}
-		env = append(env, kv)
-	}
+	env := sanitizedHomunEnv()
 	// Always execute `go test` in read-only dry-run mode and aggregate events across ALL tests
 	// and sequential subtests before removing any file, so a shared WithPropID in a later
 	// subtest can protect corpus files before deletion occurs.

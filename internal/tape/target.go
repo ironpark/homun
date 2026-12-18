@@ -272,13 +272,17 @@ func hasApplicableStructuralOp(parent TargetTape, maxDraws int) bool {
 		}
 		if len(r.Elems) > 0 && len(r.Elems) < r.MaxLen {
 			for _, e := range r.Elems {
-				if e.Start < e.End && e.End <= n && (e.End-e.Start) <= maxDraws-n {
+				if e.Start >= 0 && e.Start < e.End && e.End <= n && (e.End-e.Start) <= maxDraws-n {
 					return true
 				}
 			}
 		}
 		if len(r.Elems) > r.MinLen {
-			return true
+			for _, e := range r.Elems {
+				if e.Start >= 0 && e.Start < e.End && e.End <= n {
+					return true
+				}
+			}
 		}
 		if len(r.Elems) >= 2 {
 			return true

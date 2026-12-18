@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/tape"
 )
 
 // AttachTrace registers lazy HTML (HOMUN_HTML_TIMELINE) and JSON (HOMUN_TRACE_JSON) trace
@@ -19,13 +20,23 @@ func (n *Network[M]) AttachTrace(t *homun.T, title string) {
 	if t == nil || n == nil {
 		return
 	}
-	t.AttachHTMLTimeline(func(propTitle string) string {
-		effective := title
-		if effective == "" {
-			effective = propTitle
-		}
-		return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, "", "")
-	})
+	if tape.AttachHTMLTimelineWithMeta != nil {
+		tape.AttachHTMLTimelineWithMeta(t, func(propTitle, replayToken, failure string) string {
+			effective := title
+			if effective == "" {
+				effective = propTitle
+			}
+			return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, failure, replayToken)
+		})
+	} else {
+		t.AttachHTMLTimeline(func(propTitle string) string {
+			effective := title
+			if effective == "" {
+				effective = propTitle
+			}
+			return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, "", "")
+		})
+	}
 	t.AttachTraceJSON(func(propTitle, replayToken, failure string) ([]byte, error) {
 		out := n.TraceSnapshot()
 		if title != "" {

@@ -306,7 +306,7 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 
 	var cache *stateCache[M]
 	if cfg.EqualModel != nil {
-		cache = newStateCache(cfg.EqualModel, cfg.HashModel, defaultMaxCacheEntries, singleWord)
+		cache = newStateCache(cfg.EqualModel, cfg.HashModel, defaultMaxCacheEntries)
 	}
 
 	nodes := 0
@@ -716,21 +716,19 @@ type cacheEntry[M any] struct {
 }
 
 type stateCache[M any] struct {
-	equal      func(a, b M) bool
-	hash       func(M) uint64
-	buckets    map[uint64][]cacheEntry[M]
-	count      int
-	maxSize    int
-	singleWord bool
+	equal   func(a, b M) bool
+	hash    func(M) uint64
+	buckets map[uint64][]cacheEntry[M]
+	count   int
+	maxSize int
 }
 
-func newStateCache[M any](equal func(a, b M) bool, hash func(M) uint64, maxSize int, singleWord bool) *stateCache[M] {
+func newStateCache[M any](equal func(a, b M) bool, hash func(M) uint64, maxSize int) *stateCache[M] {
 	return &stateCache[M]{
-		equal:      equal,
-		hash:       hash,
-		buckets:    make(map[uint64][]cacheEntry[M]),
-		maxSize:    maxSize,
-		singleWord: singleWord,
+		equal:   equal,
+		hash:    hash,
+		buckets: make(map[uint64][]cacheEntry[M]),
+		maxSize: maxSize,
 	}
 }
 

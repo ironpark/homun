@@ -233,13 +233,15 @@ func drawStep[S any, M any](
 		actGen = spec.Gen(model)
 	})
 
+	var ts *tape.Source
+	if captureChoices && tape.UnwrapSource != nil {
+		ts = tape.UnwrapSource(s)
+	}
 	startChoice := 0
 	startSpan := 0
-	if captureChoices && tape.SourceChoiceLen != nil {
-		startChoice = tape.SourceChoiceLen(s)
-		if tape.SourceSpanLen != nil {
-			startSpan = tape.SourceSpanLen(s)
-		}
+	if ts != nil {
+		startChoice = ts.ChoiceLen()
+		startSpan = ts.SpanLen()
 	}
 
 	var act Action[S, M]
@@ -254,14 +256,10 @@ func drawStep[S any, M any](
 	var genChoices []uint64
 	var genSchema uint64
 	var limits tape.Limits
-	if captureChoices && tape.SliceSourceChoices != nil {
-		genChoices = tape.SliceSourceChoices(s, startChoice)
-		if tape.SourceSubSchemaHash != nil {
-			genSchema = tape.SourceSubSchemaHash(s, startChoice, startSpan)
-		}
-		if tape.SourceLimits != nil {
-			limits = tape.SourceLimits(s)
-		}
+	if ts != nil {
+		genChoices = ts.RawValuesSince(startChoice)
+		genSchema = ts.SubSchemaHash(startChoice, startSpan)
+		limits = ts.Limits()
 	}
 
 	// Snapshot act.String() before Invoke so a panicking String() cannot mask a SUT panic.
@@ -348,12 +346,8 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 				invoked = true
 			}()
 			if rulePanic != nil {
-				lines := strings.Split(rulePanic.stack, "\n")
-				if len(lines) > 8 {
-					lines = lines[:8]
-				}
 				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:%s", ds.specName, rulePanic.suffix))
-				t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, strings.Join(lines, "\n"))
+				t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, trimStack(rulePanic.stack))
 			}
 
 			if obs == nil {
@@ -448,12 +442,8 @@ func callModelGuard(t *homun.T, failureID, where string, fn func()) {
 			panic(r)
 		}
 		stack := tape.TrimPanicStack(string(debug.Stack()))
-		lines := strings.Split(stack, "\n")
-		if len(lines) > 8 {
-			lines = lines[:8]
-		}
 		t.FailureID(failureID)
-		t.Fatalf("stateful model/harness panic in %s: %v\n%s", where, r, strings.Join(lines, "\n"))
+		t.Fatalf("stateful model/harness panic in %s: %v\n%s", where, r, trimStack(stack))
 	}()
 	fn()
 }

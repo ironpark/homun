@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"go/types"
+	"maps"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -137,12 +139,12 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	for fn := range iface.Methods() {
 		ifaceMethodNames[fn.Name()] = true
 	}
-	for mname := range skipSet {
+	for _, mname := range slices.Sorted(maps.Keys(skipSet)) {
 		if !ifaceMethodNames[mname] {
 			return fmt.Errorf("homun gen: -skip-methods: method %s.%s does not exist", ifaceName, mname)
 		}
 	}
-	for mname := range customSet {
+	for _, mname := range slices.Sorted(maps.Keys(customSet)) {
 		if !ifaceMethodNames[mname] {
 			return fmt.Errorf("homun gen: -custom-args: method %s.%s does not exist", ifaceName, mname)
 		}
@@ -174,13 +176,20 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		}
 	}
 
-	// Pick safe local/receiver names that never collide with interface type parameters (e.g., `type Lower[a any] interface`).
+	// Pick safe local/receiver names that never collide with interface type parameters or import aliases.
 	safeVar := func(base, fallback string) string {
-		if !tpSet[base] {
+		conflicts := func(name string) bool {
+			if tpSet[name] {
+				return true
+			}
+			_, usedAlias := g.imports.byAlias[name]
+			return usedAlias
+		}
+		if !conflicts(base) {
 			return base
 		}
 		name := fallback
-		for i := 2; tpSet[name]; i++ {
+		for i := 2; conflicts(name); i++ {
 			name = fmt.Sprintf("%s%d", fallback, i)
 		}
 		return name
@@ -391,7 +400,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 				firstSel = sel
 			} else if !types.Identical(types.Unalias(firstType), types.Unalias(pType)) {
 				return fmt.Errorf("homun gen: -bundle pool %q: mismatched parameter types: %s.%s.%s has type %s, %s.%s.%s has type %s",
-					poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, g.typeString(firstType), ifaceName, sel.method, sel.param, g.typeString(pType))
+					poolSpec.rawName, ifaceName, firstSel.method, firstSel.param, g.formatTypeForError(firstType), ifaceName, sel.method, sel.param, g.formatTypeForError(pType))
 			}
 			refs = append(refs, boundRef{mi: mi, pi: pi, mixed: sel.mixed})
 		}
@@ -1080,7 +1089,7 @@ const maxTypeInspectDepth = 32
 
 func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]bool, depth int) (bool, error) {
 	if depth > maxTypeInspectDepth {
-		return false, fmt.Errorf("type %s exceeds maximum nesting depth (%d)", g.typeString(t), maxTypeInspectDepth)
+		return false, fmt.Errorf("type %s exceeds maximum nesting depth (%d)", g.formatTypeForError(t), maxTypeInspectDepth)
 	}
 	u := types.Unalias(t)
 	if tp, ok := u.(*types.TypeParam); ok {
@@ -1101,24 +1110,24 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]b
 	switch x := u.Underlying().(type) {
 	case *types.Basic:
 		if x.Info()&types.IsFloat != 0 {
-			return false, fmt.Errorf("float type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.typeString(t))
+			return false, fmt.Errorf("float type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
 		}
 		if x.Info()&types.IsComplex != 0 {
-			return false, fmt.Errorf("complex type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.typeString(t))
+			return false, fmt.Errorf("complex type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
 		}
 		return false, nil
 	case *types.Pointer:
 		return false, nil
 	case *types.Interface:
-		return false, fmt.Errorf("interface type %s is not safe as a -bundle handle (runtime == can panic on uncomparable dynamic values)", g.typeString(t))
+		return false, fmt.Errorf("interface type %s is not safe as a -bundle handle (runtime == can panic on uncomparable dynamic values)", g.formatTypeForError(t))
 	case *types.Slice:
-		return false, fmt.Errorf("slice type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+		return false, fmt.Errorf("slice type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
 	case *types.Map:
-		return false, fmt.Errorf("map type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+		return false, fmt.Errorf("map type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
 	case *types.Signature:
-		return false, fmt.Errorf("function type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+		return false, fmt.Errorf("function type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
 	case *types.Chan:
-		return false, fmt.Errorf("channel type %s is not supported as a -bundle handle", g.typeString(t))
+		return false, fmt.Errorf("channel type %s is not supported as a -bundle handle", g.formatTypeForError(t))
 	case *types.Array:
 		return g.validateBundleHandleType(x.Elem(), visiting, depth+1)
 	case *types.Struct:
@@ -1126,7 +1135,7 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]b
 		for f := range x.Fields() {
 			fieldHasTP, err := g.validateBundleHandleType(f.Type(), visiting, depth+1)
 			if err != nil {
-				return false, fmt.Errorf("struct %s field %s: %w", g.typeString(t), f.Name(), err)
+				return false, fmt.Errorf("struct %s field %s: %w", g.formatTypeForError(t), f.Name(), err)
 			}
 			if fieldHasTP {
 				hasTP = true
@@ -1135,7 +1144,7 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]b
 		return hasTP, nil
 	default:
 		if !types.Comparable(u) {
-			return false, fmt.Errorf("type %s is not comparable and cannot be used as a -bundle handle", g.typeString(t))
+			return false, fmt.Errorf("type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
 		}
 		return false, nil
 	}
@@ -1259,7 +1268,7 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 		return nil
 	}
 	if depth > maxAutoCloneDepth && g.isMutableType(t, map[types.Type]bool{}) {
-		return fmt.Errorf("type %s exceeds maximum automatic deep-clone nesting depth (%d)", g.typeString(t), maxAutoCloneDepth)
+		return fmt.Errorf("type %s exceeds maximum automatic deep-clone nesting depth (%d)", g.formatTypeForError(t), maxAutoCloneDepth)
 	}
 	u := types.Unalias(t)
 	if _, isTP := u.(*types.TypeParam); isTP {
@@ -1268,11 +1277,11 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 		return nil
 	}
 	if isNoCopyType(u) {
-		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.typeString(t))
+		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.formatTypeForError(t))
 	}
 	visitKey := types.TypeString(u, nil)
 	if visiting[visitKey] {
-		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.typeString(t))
+		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.formatTypeForError(t))
 	}
 	visiting[visitKey] = true
 	defer delete(visiting, visitKey)
@@ -1288,7 +1297,7 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 		return g.validateCloneableType(x.Elem(), visiting, depth+1)
 	case *types.Map:
 		if g.isConcreteMutableType(x.Key(), map[types.Type]bool{}) {
-			return fmt.Errorf("map key type %s in %s is mutable and cannot be safely snapshotted", g.typeString(x.Key()), g.typeString(t))
+			return fmt.Errorf("map key type %s in %s is mutable and cannot be safely snapshotted", g.formatTypeForError(x.Key()), g.formatTypeForError(t))
 		}
 		return g.validateCloneableType(x.Elem(), visiting, depth+1)
 	case *types.Struct:
@@ -1297,13 +1306,12 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 				continue
 			}
 			if isNoCopyType(f.Type()) {
-				return fmt.Errorf("field %s.%s (%s) is a non-copyable lock/sync value", g.typeString(t), f.Name(), g.typeString(f.Type()))
+				return fmt.Errorf("field %s.%s (%s) is a non-copyable lock/sync value", g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()))
 			}
-			accessible := f.Exported() || (g.samePkg && f.Pkg() != nil && f.Pkg().Path() == g.srcPkg.Path())
-			if !accessible {
+			if !g.isFieldAccessible(f) {
 				if g.hasAnyMutableField(f.Type(), map[types.Type]bool{}) {
 					return fmt.Errorf("type %s has unexported mutable field %s (%s) from another package and cannot be deeply snapshotted",
-						g.typeString(t), f.Name(), g.typeString(f.Type()))
+						g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()))
 				}
 				continue
 			}
@@ -1313,46 +1321,19 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 		}
 		return nil
 	case *types.Interface, *types.Signature, *types.Chan:
-		return fmt.Errorf("nested %s in %s cannot be deeply snapshotted", u.String(), g.typeString(t))
+		return fmt.Errorf("nested %s in %s cannot be deeply snapshotted", u.String(), g.formatTypeForError(t))
 	default:
 		return nil
 	}
 }
 
+func (g *generator) isFieldAccessible(f *types.Var) bool {
+	return f.Exported() || (g.samePkg && f.Pkg() != nil && f.Pkg().Path() == g.srcPkg.Path())
+}
+
 // isConcreteMutableType reports whether t is definitely mutable without counting generic type parameters.
 func (g *generator) isConcreteMutableType(t types.Type, seen map[types.Type]bool) bool {
-	if t == nil || isWellKnownImmutable(t) {
-		return false
-	}
-	u := types.Unalias(t)
-	if _, isTP := u.(*types.TypeParam); isTP {
-		return false
-	}
-	if seen[u] {
-		return false
-	}
-	seen[u] = true
-	switch x := u.Underlying().(type) {
-	case *types.Slice, *types.Map, *types.Pointer:
-		return true
-	case *types.Array:
-		return g.isConcreteMutableType(x.Elem(), seen)
-	case *types.Struct:
-		for f := range x.Fields() {
-			if f.Name() == "_" {
-				continue
-			}
-			if !f.Exported() && (!g.samePkg || f.Pkg() == nil || f.Pkg().Path() != g.srcPkg.Path()) {
-				continue
-			}
-			if g.isConcreteMutableType(f.Type(), seen) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
+	return g.isMutableTypeInternal(t, seen, false)
 }
 
 // hasAnyMutableField reports whether t contains any slice, map, pointer, chan, func, or interface
@@ -1387,12 +1368,16 @@ func (g *generator) hasAnyMutableField(t types.Type, seen map[types.Type]bool) b
 }
 
 func (g *generator) isMutableType(t types.Type, seen map[types.Type]bool) bool {
+	return g.isMutableTypeInternal(t, seen, true)
+}
+
+func (g *generator) isMutableTypeInternal(t types.Type, seen map[types.Type]bool, includeTypeParams bool) bool {
 	if t == nil || isWellKnownImmutable(t) {
 		return false
 	}
 	u := types.Unalias(t)
 	if _, isTP := u.(*types.TypeParam); isTP {
-		return true
+		return includeTypeParams
 	}
 	if seen[u] {
 		return false
@@ -1402,16 +1387,13 @@ func (g *generator) isMutableType(t types.Type, seen map[types.Type]bool) bool {
 	case *types.Slice, *types.Map, *types.Pointer:
 		return true
 	case *types.Array:
-		return g.isMutableType(x.Elem(), seen)
+		return g.isMutableTypeInternal(x.Elem(), seen, includeTypeParams)
 	case *types.Struct:
 		for f := range x.Fields() {
-			if f.Name() == "_" {
+			if f.Name() == "_" || !g.isFieldAccessible(f) {
 				continue
 			}
-			if !f.Exported() && (!g.samePkg || f.Pkg() == nil || f.Pkg().Path() != g.srcPkg.Path()) {
-				continue
-			}
-			if g.isMutableType(f.Type(), seen) {
+			if g.isMutableTypeInternal(f.Type(), seen, includeTypeParams) {
 				return true
 			}
 		}
