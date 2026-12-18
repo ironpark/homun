@@ -27,12 +27,12 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Property invariants & generators | `homun.Check(t, func(t *homun.T) { ... })` + `homun/gen` | [references/generators.md](references/generators.md) |
 | Multi-core exploration | `homun.WithWorkers(n)` / `HOMUN_WORKERS=n` (`WithWorkers(1)` to pin sequential) | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Compare Candidate vs Reference oracle | `homun.CheckDiff(t, homun.DiffSpec[In, Out]{...})` (with path-level diffs) | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
-| Reach extreme values / deep states | `t.Target(score)` / `t.TargetNamed(label, score)` (maximize; negate to minimize) | [references/generators.md](references/generators.md) |
+| Reach extreme values / deep states | `t.Target(score)` / `WithSwarm()` / `WithCoverageGuided()` (`HOMUN_SWARM`, `HOMUN_COVERAGE_GUIDED`) | [references/generators.md](references/generators.md) |
 | Guard against vacuous passes | `t.Classify(name, cond)` + `t.Cover(name, minPct, cond)` + `HOMUN_STATS=1` | [references/generators.md](references/generators.md) |
 | Virtual-time property (TTL, timers) | `homun.SyncTest(t, func(t *homun.T) { ... })` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Sequential / parallel linearizability | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Dynamic handles & ambiguous timeouts | `stateful.Bundle[T]`, `BundleRule`, `stateful.IndeterminateResult` | [references/stateful-parallel.md](references/stateful-parallel.md) |
-| Deterministic network/fault sim (DST) | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.Actions` / `AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
+| Deterministic network/HTTP/TCP DST | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.NewTransport` (`net.Conn`/`net.Listener`) / `sim.Actions` | [references/dst-sim.md](references/dst-sim.md) |
 | Crash-consistent virtual disk DST | `sim.NewDisk` / `sim.DiskActions` / `ArmPowerLoss` / `CrashStates` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |

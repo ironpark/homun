@@ -145,7 +145,7 @@ homun.Check(t, func(t *homun.T) {
 }, homun.WithChecks(300))
 ```
 
-상태 기반 테스트에서는 `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) 훅에서 `t.Target(float64(len(m)))`를 호출해 깊은 상태를 유도할 수 있습니다. `homun.WithNoTargeting()` 또는 `HOMUN_NO_TARGET=1`로 언제든 비활성화할 수 있습니다.
+상태 기반 테스트에서는 `stateful.Config.AfterStep` (`func(t *homun.T, sut S, m M)`) 훅에서 `t.Target(float64(len(m)))`를 호출해 깊은 상태를 유도할 수 있습니다. `homun.WithNoTargeting()` 또는 `HOMUN_NO_TARGET=1`로 언제든 비활성화할 수 있습니다. 수동 점수 함수 없이도 깊은 상태와 희귀 분기를 자동 탐색하려면 **Swarm Testing** (`homun.WithSwarm()` / `HOMUN_SWARM=1`) 및 **커버리지 유도 Choice-Tape 탐색** (`homun.WithCoverageGuided()` / `HOMUN_COVERAGE_GUIDED=1`, `go test -cover` 실시간 `testing.Coverage()` + 구조/라벨 신규성 + `SpliceTape` 교차)을 활성화할 수 있습니다.
 
 ### 4. 차등 테스트 (`homun.CheckDiff`) & 네이티브 Go 퍼징
 
@@ -323,6 +323,8 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | 병렬 테스트 및 DST 최종 축소 실패 시 `homun.trace.v1` JSON 트레이스 저장 (`homun ui`로 바로 열람) |
 | `HOMUN_NO_CACHE=1` | 로컬 실패 캐시 우회 |
 | `HOMUN_NO_TARGET=1` | 타깃 힐클라이밍(`t.Target`/`t.TargetNamed`) 비활성화 (점수 유한성 검증과 `Result.TargetBest` 수동 기록은 유지) |
+| `HOMUN_SWARM=1` | 결정론적 시도별 Swarm Testing 활성화 (`homun.WithSwarm()`, 가중 분기 서브셋·시퀀스 길이·엣지 편향 변조, Choice-Tape 스키마 변경 없음; 다중 분기 `t.Cover` 도달률을 낮출 수 있음) |
+| `HOMUN_COVERAGE_GUIDED=1` | 커버리지 유도 Choice-Tape 탐색 활성화 (`homun.WithCoverageGuided()`, `go test -cover` 실시간 `testing.Coverage()` + 구조/라벨 신규성 + `SpliceTape` 교차; `WithWorkers`를 재정의하고 순차 실행) |
 | `HOMUN_STATS=1` | `Label`(상태 테스트 자동 `action:<name>` 라벨 포함) / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
 | `HOMUN_MAX_DRAWS=<n>` | 단일 반복당 최대 choice draw 수 재정의 (기본값 `100000`) |
@@ -337,7 +339,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 
 - [`examples/basic/basic_test.go`](examples/basic/basic_test.go) — 기본 PBT, `gen.StringRegex`/`UUIDv7`/`Time`/`Duration`, `FlatMap` 의존 생성, 축소 시연, `homun.Fuzz` 연동
 - [`examples/stateful/`](examples/stateful/) — 순차 `stateful.Run`, 병렬 `stateful.RunParallel`, `UseSyncTest` 가상 시간 TTL 테스트, lost-update 동시성 버그 탐지, [`recipes_test.go`](examples/stateful/recipes_test.go)(협력적 yield gap, 액션별 장애 주입, `FinalSnapshot` 크래시 복구)
-- [`examples/e2e/`](examples/e2e/) — 실전 엔드-투-엔드 대표 예제: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go)(CRC32 프레임 WAL + 원자적 배치 + 체크포인트 컴팩션 + 장애 주입 + `t.TargetNamed` + 크래시 복구), [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]`, `UseSyncTest` 15분 가상 TTL·백그라운드 ticker 리퍼, `IndeterminateResult`/`ObserveIndeterminate` 504 타임아웃, `t.Target`을 결합한 HTTP 세션·지갑 게이트웨이), [`dst_leader_lease_kv_e2e_test.go`](examples/e2e/dst_leader_lease_kv_e2e_test.go)(`sim.Network` + `homun.SyncTest` 기반 3노드 리더 리스 복제 KV 결정론적 시뮬레이션), [`dst_wal_disk_e2e_test.go`](examples/e2e/dst_wal_disk_e2e_test.go)(`sim.Disk`, `DiskActions`, `ArmPowerLoss`, `CrashStates` 기반 크래시 일관성 WAL + 체크포인트 KV 엔진), [`dst_linearize_bundle_e2e_test.go`](examples/e2e/dst_linearize_bundle_e2e_test.go)(`sim.Network`, 노드별 `sim.Disk`, 비동기 중첩 `stateful.History` 선형화 및 `homun ui` `kind: "bundle"` 내보내기를 결합한 3복제본 KV)
+- [`examples/e2e/`](examples/e2e/) — 실전 엔드-투-엔드 대표 예제: [`wal_kv_e2e_test.go`](examples/e2e/wal_kv_e2e_test.go)(CRC32 프레임 WAL + 원자적 배치 + 체크포인트 컴팩션 + 장애 주입 + `t.TargetNamed` + 크래시 복구), [`http_session_server_e2e_test.go`](examples/e2e/http_session_server_e2e_test.go)(`Bundle[T]`, `UseSyncTest` 15분 가상 TTL·백그라운드 ticker 리퍼, `IndeterminateResult`/`ObserveIndeterminate` 504 타임아웃, `t.Target`을 결합한 HTTP 세션·지갑 게이트웨이), [`dst_leader_lease_kv_e2e_test.go`](examples/e2e/dst_leader_lease_kv_e2e_test.go)(`sim.Network` + `homun.SyncTest` 기반 3노드 리더 리스 복제 KV 결정론적 시뮬레이션), [`dst_wal_disk_e2e_test.go`](examples/e2e/dst_wal_disk_e2e_test.go)(`sim.Disk`, `DiskActions`, `ArmPowerLoss`, `CrashStates` 기반 크래시 일관성 WAL + 체크포인트 KV 엔진), [`dst_linearize_bundle_e2e_test.go`](examples/e2e/dst_linearize_bundle_e2e_test.go)(`sim.Network`, 노드별 `sim.Disk`, 비동기 중첩 `stateful.History` 선형화 및 `homun ui` `kind: "bundle"` 내보내기를 결합한 3복제본 KV), [`dst_http_transport_e2e_test.go`](examples/e2e/dst_http_transport_e2e_test.go)(`sim.Transport` `net.Listener`/`net.Conn` + `sim.Disk` + `stateful.History` 위에서 수정 없이 실행되는 Go `net/http.Server` · `http.Client` 결제 원장 DST)
 - [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 도메인 구조체 및 상태 인터페이스(`Cache`, `Repository[K, V]`, `BlobStore`, `ArgsGens`·`-bundle` 적용 `SessionStore`)
 
 ---

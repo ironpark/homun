@@ -43,6 +43,8 @@ type config struct {
 	workers         int
 	workersSet      bool
 	maxFailures     int
+	swarm           bool
+	coverageGuided  bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -89,6 +91,8 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	applyEnvBoolOverride("HOMUN_CORPUS_STRICT", &cfg.strictCorpus)
 	applyEnvBoolOverride("HOMUN_STATS", &cfg.stats)
 	applyEnvBoolOverride("HOMUN_NO_TARGET", &cfg.noTarget)
+	applyEnvBoolOverride("HOMUN_SWARM", &cfg.swarm)
+	applyEnvBoolOverride("HOMUN_COVERAGE_GUIDED", &cfg.coverageGuided)
 	if !cfg.workersSet {
 		if n, ok := parseEnvPositiveInt("HOMUN_WORKERS"); ok {
 			cfg.workers = n
@@ -299,6 +303,8 @@ func WithNoTargeting() Option {
 //   - Values n <= 1 explicitly pin the standard sequential loop (taking precedence over
 //     HOMUN_WORKERS so tests with non-thread-safe properties can opt out). When WithWorkers is
 //     not passed, HOMUN_WORKERS=n sets the worker count.
+//   - WithCoverageGuided() / HOMUN_COVERAGE_GUIDED=1 forces sequential execution (overriding
+//     WithWorkers) so per-iteration coverage deltas are attributed accurately.
 //   - Speculative execution is bounded to a sliding window of at most 2*n attempts ahead of
 //     the next commit index.
 func WithWorkers(n int) Option {
@@ -325,5 +331,50 @@ func WithMaxFailures(n int) Option {
 		} else {
 			c.maxFailures = 1
 		}
+	}
+}
+
+// WithSwarm enables deterministic per-attempt Swarm Testing (Groce et al.) during ModeCheck
+// exploration. Each attempt deterministically activates a varied subset/boost of weighted
+// branches (stateful actions, sim fault rules, gen.Weighted) along with varied sequence-length
+// and edge-bias profiles (~25% of iterations keep all branches enabled so full-feature
+// combinations are never starved).
+//
+// Swarm Testing consumes zero Choice-Tape entries and never alters Choice.Max or SchemaHash,
+// so counterexamples shrink normally and replay identically via standard v1: replay tokens.
+// Note: because Swarm intentionally omits subsets of weighted branches on ~50% of runs,
+// strict multi-branch t.Cover thresholds may observe lower hit rates unless relaxed or paired
+// with WithCoverageGuided()/t.Target (whose unbiased post-warmup Cover sample disables Swarm).
+// Can also be enabled globally via HOMUN_SWARM=1 (or disabled with HOMUN_SWARM=0).
+func WithSwarm() Option {
+	return func(c *config) {
+		c.swarm = true
+	}
+}
+
+// WithCoverageGuided enables coverage-guided Choice-Tape exploration during Check/Run.
+//
+// How it works:
+//   - Inside `go test -cover` (in any cover mode: `set`, `count`, or `atomic` / `-race -cover`),
+//     homun reads zero-alloc `testing.Coverage()` before and after each property attempt without
+//     calling ClearCounters (preserving `go test -cover` / `-coverprofile` output intact) to
+//     detect inputs that reach new instrumented basic blocks.
+//   - In standalone `go build -cover -covermode=atomic` binaries (outside `go test`), homun
+//     reads `runtime/coverage.WriteCounters` deltas to track both new basic blocks and AFL-style
+//     power-of-2 per-iteration hit-count buckets.
+//   - Always (even without `-cover`), homun tracks novel t.Label/t.Classify combinations,
+//     newly hit t.Cover predicates, and Choice-Tape structural SchemaHash discoveries.
+//   - Interesting passing tapes are retained in a bounded energy-weighted frontier corpus and
+//     evolved via MutateCoverageTape and SpliceTape crossover.
+//   - Forces sequential execution (overriding WithWorkers / HOMUN_WORKERS) so per-iteration
+//     coverage deltas are attributed accurately; preserves unbiased t.Cover sampling and emits
+//     standard v1: replay tokens. Because `testing.Coverage()` is process-global under `-cover`,
+//     exact exploration trajectories under `-cover` depend on prior test runs in the same binary
+//     (strict v1: Replay remains 100% deterministic).
+//
+// Can also be enabled globally via HOMUN_COVERAGE_GUIDED=1 (or disabled with HOMUN_COVERAGE_GUIDED=0).
+func WithCoverageGuided() Option {
+	return func(c *config) {
+		c.coverageGuided = true
 	}
 }

@@ -1,0 +1,579 @@
+package homun
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
+	"runtime/coverage"
+	"slices"
+	"testing"
+
+	"github.com/ironpark/homun/internal/tape"
+)
+
+const (
+	covMaxCorpusSize   = 128
+	covMaxTapeLen      = 16_384
+	covRandomProb      = 0.20
+	covCoverRandomProb = 0.30
+	covHotFocusBudget  = 32
+)
+
+type covBlockKey struct {
+	pkgID  uint32
+	funcID uint32
+	block  uint32
+}
+
+type covSeed struct {
+	tape       tape.TargetTape
+	novelty    int
+	born       int // monotonic insertion sequence number for recency
+	selections int
+	children   int
+}
+
+type covRuntimeKind uint8
+
+const (
+	covRuntimeNone            covRuntimeKind = iota
+	covRuntimeTestingSnapshot                // testing.Coverage() (zero-alloc, works in all `go test -cover` modes)
+	covRuntimeWriteCounters                  // runtime/coverage.WriteCounters (for `go build -cover -covermode=atomic`)
+)
+
+type coverageEngine struct {
+	rng            *rand.Rand
+	maxDraws       int
+	warmupChecks   int
+	maxMutDiscards int
+
+	// Go runtime coverage tracking:
+	//   - Inside `go test -cover` (any mode: set/count/atomic), uses zero-alloc testing.Coverage().
+	//   - In standalone `go build -cover -covermode=atomic` binaries, uses runtime/coverage.WriteCounters.
+	// Neither path ever calls ClearCounters(), preserving `go test -cover` reports intact.
+	coverMode      string
+	runtimeKind    covRuntimeKind
+	prevCovFrac    float64
+	covBuf         bytes.Buffer
+	prevCounters   map[covBlockKey]uint32
+	seenBuckets    map[covBlockKey]uint8
+	discoveredCov  int // count of iterations that increased code coverage (or new blocks)
+	discoveredBkts int // new AFL hit-count buckets (WriteCounters atomic mode)
+
+	// Always-on structural & label novelty tracking (active even without -cover).
+	seenLabels      map[string]bool
+	seenLabelCombos map[uint64]bool
+	seenSchemas     map[uint64]bool
+	seenCoverHits   map[string]bool
+
+	corpus       []covSeed
+	nextBorn     int
+	hotIdx       int // index in corpus receiving immediate focused mutation after a breakthrough
+	hotRemaining int
+	guidedRuns   int
+	mutDiscards  int
+	splices      int
+}
+
+func newCoverageEngine(seed uint64, checks, maxDraws int) *coverageEngine {
+	warmup := min(checks, max(6, checks/12))
+	mode := testing.CoverMode()
+	ce := &coverageEngine{
+		rng:             rand.New(rand.NewPCG(seed^0xa0761d6478bd642f, seed^0xe7037ed1a0b428db)),
+		maxDraws:        maxDraws,
+		warmupChecks:    warmup,
+		maxMutDiscards:  max(checks*4, 400),
+		coverMode:       mode,
+		seenLabels:      make(map[string]bool),
+		seenLabelCombos: make(map[uint64]bool),
+		seenSchemas:     make(map[uint64]bool),
+		seenCoverHits:   make(map[string]bool),
+		hotIdx:          -1,
+	}
+	if mode != "" {
+		// Inside `go test -cover`, testing.Coverage() directly scans live counter slabs
+		// with zero allocations in set, count, and atomic modes.
+		ce.runtimeKind = covRuntimeTestingSnapshot
+		ce.prevCovFrac = testing.Coverage()
+	} else {
+		// Outside `go test -cover`, check if running inside a `go build -cover -covermode=atomic`
+		// binary where runtime/coverage.WriteCounters is already initialized.
+		ce.prevCounters = make(map[covBlockKey]uint32, 256)
+		ce.seenBuckets = make(map[covBlockKey]uint8, 256)
+		if ce.syncCountersBaseline() {
+			ce.runtimeKind = covRuntimeWriteCounters
+			ce.coverMode = "atomic"
+		} else {
+			ce.prevCounters = nil
+			ce.seenBuckets = nil
+		}
+	}
+	return ce
+}
+
+// syncCountersBaseline refreshes prevCounters to the current cumulative runtime counts
+// WITHOUT touching seenBuckets (so per-iteration AFL delta buckets are never poisoned by
+// cumulative process-wide counts).
+func (ce *coverageEngine) syncCountersBaseline() bool {
+	ce.covBuf.Reset()
+	if err := coverage.WriteCounters(&ce.covBuf); err != nil {
+		return false
+	}
+	return parseCovCounters(ce.covBuf.Bytes(), func(k covBlockKey, val uint32) {
+		if val > 0 {
+			ce.prevCounters[k] = val
+		}
+	})
+}
+
+// beginIteration refreshes the runtime coverage baseline right before executing a single
+// property attempt so code paths inside homun's own mutation/bookkeeping loop, discarded
+// attempts, and shrinking are excluded from the iteration's coverage delta.
+func (ce *coverageEngine) beginIteration() {
+	switch ce.runtimeKind {
+	case covRuntimeTestingSnapshot:
+		ce.prevCovFrac = testing.Coverage()
+	case covRuntimeWriteCounters:
+		if !ce.syncCountersBaseline() {
+			ce.runtimeKind = covRuntimeNone
+		}
+	}
+}
+
+// observeRuntimeCoverage checks whether the last execution reached new instrumented code.
+// Returns (newCodeHits, newBuckets).
+func (ce *coverageEngine) observeRuntimeCoverage() (newCode, newBuckets int) {
+	switch ce.runtimeKind {
+	case covRuntimeTestingSnapshot:
+		cur := testing.Coverage()
+		if cur > ce.prevCovFrac {
+			ce.prevCovFrac = cur
+			ce.discoveredCov++
+			return 1, 0
+		}
+		return 0, 0
+
+	case covRuntimeWriteCounters:
+		ce.covBuf.Reset()
+		if err := coverage.WriteCounters(&ce.covBuf); err != nil {
+			ce.runtimeKind = covRuntimeNone
+			return 0, 0
+		}
+		ok := parseCovCounters(ce.covBuf.Bytes(), func(k covBlockKey, val uint32) {
+			if val == 0 {
+				return
+			}
+			prev := ce.prevCounters[k]
+			if prev == 0 {
+				ce.prevCounters[k] = val
+				ce.seenBuckets[k] |= aflBucketBit(val)
+				newCode++
+				return
+			}
+			if val > prev {
+				delta := val - prev
+				ce.prevCounters[k] = val
+				bit := aflBucketBit(delta)
+				if ce.seenBuckets[k]&bit == 0 {
+					ce.seenBuckets[k] |= bit
+					newBuckets++
+				}
+			}
+		})
+		if !ok {
+			ce.runtimeKind = covRuntimeNone
+			return 0, 0
+		}
+		ce.discoveredCov += newCode
+		ce.discoveredBkts += newBuckets
+		return newCode, newBuckets
+
+	default:
+		return 0, 0
+	}
+}
+
+func (ce *coverageEngine) shouldMutate(passed, remaining int, hasCover bool, unbiasedPostWarmup int) bool {
+	if passed < ce.warmupChecks || len(ce.corpus) == 0 {
+		return false
+	}
+	if ce.mutDiscards >= ce.maxMutDiscards {
+		return false
+	}
+	if hasCover {
+		if ce.guidedRuns == 0 && remaining < 2 {
+			return false
+		}
+		if ce.guidedRuns >= 1 && unbiasedPostWarmup == 0 {
+			return false
+		}
+	}
+	pRand := covRandomProb
+	if hasCover && pRand < covCoverRandomProb {
+		pRand = covCoverRandomProb
+	}
+	if ce.mutDiscards > 32 && ce.mutDiscards > ce.guidedRuns*4 && pRand < 0.50 {
+		pRand = 0.50
+	}
+	return ce.rng.Float64() >= pRand
+}
+
+func (ce *coverageEngine) pickSeedIndex() (idx int, isHot bool) {
+	if ce.hotRemaining > 0 && ce.hotIdx >= 0 && ce.hotIdx < len(ce.corpus) {
+		ce.hotRemaining--
+		return ce.hotIdx, true
+	}
+	n := len(ce.corpus)
+	if n == 1 {
+		return 0, false
+	}
+	bestIdx := ce.rng.N(n)
+	bestScore := ce.seedEnergy(ce.corpus[bestIdx])
+	trials := min(6, n-1)
+	for range trials {
+		cand := ce.rng.N(n)
+		sc := ce.seedEnergy(ce.corpus[cand])
+		if sc > bestScore {
+			bestIdx = cand
+			bestScore = sc
+		}
+	}
+	return bestIdx, false
+}
+
+func (ce *coverageEngine) seedEnergy(s covSeed) float64 {
+	base := float64(max(1, s.novelty))
+	if s.children == 0 {
+		// Prefer unexpanded frontier leaves over ancestors that already yielded breakthroughs.
+		base *= 2.0
+	}
+	if s.selections < 16 {
+		base *= 4.0
+	}
+	// True recency based on monotonic insertion order (born), bounded smoothly so early
+	// seeds remain reachable even after full-corpus evictions.
+	age := max(0, ce.nextBorn-1-s.born)
+	recency := 1.0 + 4.0/(1.0+float64(age)*0.15)
+	lenPenalty := 1.0 + float64(len(s.tape.Raw))/128.0
+	return (base * recency) / (float64(s.selections+1) * lenPenalty)
+}
+
+// propose generates a mutated or spliced candidate Choice-Tape from the coverage frontier.
+func (ce *coverageEngine) propose() (parentIdx int, seedVals []uint64, ok bool) {
+	if len(ce.corpus) == 0 {
+		return -1, nil, false
+	}
+	parentIdx, isHot := ce.pickSeedIndex()
+	s := &ce.corpus[parentIdx]
+	s.selections++
+	parent := s.tape
+
+	// Give hot frontier breakthroughs direct local mutations first before splicing with older seeds.
+	if !isHot && len(ce.corpus) >= 2 && s.selections > 8 && ce.rng.N(100) < 25 {
+		otherIdx := ce.rng.N(len(ce.corpus) - 1)
+		if otherIdx >= parentIdx {
+			otherIdx++
+		}
+		if vals, spliced := tape.SpliceTape(parent, ce.corpus[otherIdx].tape, ce.rng, ce.maxDraws); spliced {
+			ce.splices++
+			return parentIdx, vals, true
+		}
+	}
+
+	vals, mutated := tape.MutateCoverageTape(parent, ce.rng, ce.maxDraws)
+	if !mutated {
+		return -1, nil, false
+	}
+	return parentIdx, vals, true
+}
+
+func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int) {
+	if guided {
+		ce.guidedRuns++
+	}
+	newCode, newBuckets := ce.observeRuntimeCoverage()
+
+	newLabels := 0
+	newLabelCombo := 0
+	if len(out.payload.labels) > 0 {
+		keys := make([]string, 0, len(out.payload.labels))
+		for k, cnt := range out.payload.labels {
+			if cnt > 0 {
+				keys = append(keys, k)
+				if !ce.seenLabels[k] {
+					ce.seenLabels[k] = true
+					newLabels++
+				}
+			}
+		}
+		if len(keys) > 0 {
+			slices.Sort(keys)
+			comboHash := hashStringSlice(keys)
+			if !ce.seenLabelCombos[comboHash] {
+				ce.seenLabelCombos[comboHash] = true
+				newLabelCombo = 1
+			}
+		}
+	}
+
+	newCoverHits := 0
+	for k, c := range out.payload.covers {
+		if c.hit && !ce.seenCoverHits[k] {
+			ce.seenCoverHits[k] = true
+			newCoverHits++
+		}
+	}
+
+	newSchema := 0
+	if len(out.choices) > 0 {
+		sh := tape.SchemaHash(out.choices, out.spans)
+		if !ce.seenSchemas[sh] {
+			ce.seenSchemas[sh] = true
+			newSchema = 1
+		}
+	}
+
+	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newBuckets*2 + newLabelCombo*2 + newSchema
+	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
+		return
+	}
+	if guided && parentIdx >= 0 && parentIdx < len(ce.corpus) {
+		ce.corpus[parentIdx].children++
+	}
+
+	born := ce.nextBorn
+	ce.nextBorn++
+	seed := covSeed{
+		tape:    tape.NewTargetTape(out.choices, out.canonical, out.repeats),
+		novelty: novelty,
+		born:    born,
+	}
+	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0
+	var insertedIdx int
+	if len(ce.corpus) < covMaxCorpusSize {
+		insertedIdx = len(ce.corpus)
+		ce.corpus = append(ce.corpus, seed)
+	} else {
+		// Evict the lowest-energy slot, protecting the active hotIdx while hotRemaining > 0.
+		worstIdx := -1
+		worstEnergy := 0.0
+		for i := range ce.corpus {
+			if ce.hotRemaining > 0 && i == ce.hotIdx && !isBreakthrough {
+				continue
+			}
+			e := ce.seedEnergy(ce.corpus[i])
+			if worstIdx < 0 || e < worstEnergy {
+				worstEnergy = e
+				worstIdx = i
+			}
+		}
+		if worstIdx < 0 {
+			return
+		}
+		if !isBreakthrough && ce.seedEnergy(seed) < worstEnergy {
+			return
+		}
+		insertedIdx = worstIdx
+		ce.corpus[worstIdx] = seed
+		if worstIdx == ce.hotIdx && !isBreakthrough {
+			ce.hotIdx = -1
+			ce.hotRemaining = 0
+		}
+	}
+	if isBreakthrough {
+		ce.hotIdx = insertedIdx
+		ce.hotRemaining = covHotFocusBudget
+	}
+}
+
+func (ce *coverageEngine) observeDiscard(guided bool) {
+	if guided {
+		ce.mutDiscards++
+	}
+	// Baseline is refreshed cleanly by beginIteration() before the next attempt so
+	// discarded inputs never inflate discoveredCov/discoveredBkts or pollute seenBuckets.
+}
+
+func (ce *coverageEngine) formatSummary() string {
+	if ce == nil {
+		return ""
+	}
+	mode := "structural"
+	if ce.runtimeKind != covRuntimeNone && ce.coverMode != "" {
+		mode = ce.coverMode
+	}
+	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, schemas=%d, labels=%d)",
+		mode, len(ce.corpus), ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, len(ce.seenSchemas), len(ce.seenLabels))
+}
+
+func aflBucketBit(v uint32) uint8 {
+	switch {
+	case v == 0:
+		return 0
+	case v == 1:
+		return 1 << 0
+	case v == 2:
+		return 1 << 1
+	case v == 3:
+		return 1 << 2
+	case v <= 7:
+		return 1 << 3
+	case v <= 15:
+		return 1 << 4
+	case v <= 31:
+		return 1 << 5
+	case v <= 63:
+		return 1 << 6
+	default:
+		return 1 << 7
+	}
+}
+
+func hashStringSlice(xs []string) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, s := range xs {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= 1099511628211
+		}
+		h ^= 0xff
+		h *= 1099511628211
+	}
+	return h
+}
+
+// parseCovCounters parses Go's standard runtime/coverage v1 binary counter format
+// (internal/coverage CounterFileHeader + one or more [CounterSegmentHeader, preamble,
+// counters, CounterFileFooter] segments) without importing internal packages.
+// Returns false cleanly if the header, version, bounds, or footer magic do not match v1.
+func parseCovCounters(data []byte, visit func(k covBlockKey, val uint32)) bool {
+	const (
+		fileHdrSize = 32
+		segHdrSize  = 16
+		footerSize  = 16
+		ctrRaw      = 1
+		ctrULeb128  = 2
+	)
+	totalLen := uint64(len(data))
+	if totalLen < fileHdrSize+segHdrSize+footerSize {
+		return false
+	}
+	if data[0] != 0x00 || data[1] != 'c' || data[2] != 'w' || data[3] != 'm' {
+		return false
+	}
+	// File header, segment headers, and segment footers are always LittleEndian per Go stdlib
+	// internal/coverage/decodecounter; BigEndian (data[25]) applies only to CtrRaw counter words.
+	if binary.LittleEndian.Uint32(data[4:8]) != 1 {
+		return false
+	}
+	flavor := data[24]
+	if flavor != ctrRaw && flavor != ctrULeb128 {
+		return false
+	}
+	var ctrOrder binary.ByteOrder = binary.LittleEndian
+	if data[25] != 0 {
+		ctrOrder = binary.BigEndian
+	}
+
+	pos := uint64(fileHdrSize)
+	segments := uint32(0)
+	for pos < totalLen {
+		if pos+segHdrSize > totalLen {
+			return false
+		}
+		fcnEntries := binary.LittleEndian.Uint64(data[pos : pos+8])
+		strTabLen := uint64(binary.LittleEndian.Uint32(data[pos+8 : pos+12]))
+		argsLen := uint64(binary.LittleEndian.Uint32(data[pos+12 : pos+16]))
+		pos += segHdrSize
+
+		if strTabLen > totalLen-pos || argsLen > totalLen-pos-strTabLen {
+			return false
+		}
+		pos += strTabLen + argsLen
+		// Preamble (segment header + strtab + args) is padded to a 4-byte boundary relative to
+		// the segment start (0 when ArgsLen already includes padding per Go's encodecounter).
+		if rem := (segHdrSize + strTabLen + argsLen) & 3; rem != 0 {
+			pad := 4 - rem
+			if pad > totalLen-pos {
+				return false
+			}
+			pos += pad
+		}
+
+		// Reserve space for the mandatory 16-byte per-segment CounterFileFooter.
+		if footerSize > totalLen-pos {
+			return false
+		}
+		dataLimit := totalLen - footerSize
+
+		for range fcnEntries {
+			numCounters, next, ok := readCovUint32(data, pos, dataLimit, flavor, ctrOrder)
+			if !ok {
+				return false
+			}
+			pos = next
+			pkgID, next, ok := readCovUint32(data, pos, dataLimit, flavor, ctrOrder)
+			if !ok {
+				return false
+			}
+			pos = next
+			funcID, next, ok := readCovUint32(data, pos, dataLimit, flavor, ctrOrder)
+			if !ok {
+				return false
+			}
+			pos = next
+			for blk := uint32(0); blk < numCounters; blk++ {
+				val, next, ok := readCovUint32(data, pos, dataLimit, flavor, ctrOrder)
+				if !ok {
+					return false
+				}
+				pos = next
+				if val > 0 {
+					visit(covBlockKey{pkgID: pkgID, funcID: funcID, block: blk}, val)
+				}
+			}
+		}
+
+		// Every segment ends immediately with a 16-byte CounterFileFooter (no post-counter pad).
+		if pos+footerSize > totalLen {
+			return false
+		}
+		if data[pos] != 0x00 || data[pos+1] != 'c' || data[pos+2] != 'w' || data[pos+3] != 'm' {
+			return false
+		}
+		segments++
+		if binary.LittleEndian.Uint32(data[pos+8:pos+12]) != segments {
+			return false
+		}
+		pos += footerSize
+	}
+	return segments > 0
+}
+
+func readCovUint32(data []byte, pos, limit uint64, flavor uint8, order binary.ByteOrder) (uint32, uint64, bool) {
+	if flavor == 1 { // CtrRaw
+		if pos+4 > limit {
+			return 0, pos, false
+		}
+		return order.Uint32(data[pos : pos+4]), pos + 4, true
+	}
+	// CtrULeb128 (strictly bounded to 32-bit unsigned integer).
+	var val uint32
+	var shift uint
+	for {
+		if pos >= limit || shift >= 35 {
+			return 0, pos, false
+		}
+		b := data[pos]
+		pos++
+		if shift == 28 && b > 0x0f {
+			return 0, pos, false
+		}
+		val |= uint32(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return val, pos, true
+		}
+		shift += 7
+	}
+}

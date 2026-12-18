@@ -177,3 +177,13 @@ Calling `net.AttachTrace(t, ...)`, `disk.AttachTrace(t, node)`, and `h.Check(t, 
 ### Runnable Full-Stack Bundle Showcase
 
 See [`examples/e2e/dst_linearize_bundle_e2e_test.go`](../examples/e2e/dst_linearize_bundle_e2e_test.go) for a complete 3-replica KV cluster combining `sim.Network`, per-node `sim.Disk` WAL durability (`Clock: net.Elapsed`), overlapping async multi-client requests checked solely by `stateful.History` inside `Config.Final`, automatic `kind: "bundle"` JSON export, 3x strict replay stability verification, and fixed-cluster replay pass.
+
+## 7. Deterministic `net.Listener` / `net.Conn` Transport (`sim.Transport`)
+
+`sim.NewTransport(sim.TransportConfig{...})` layers a deterministic TCP-like byte-stream transport (`net.Listener`, `net.Conn` with `CloseRead`/`CloseWrite` half-close, out-of-order/duplicate reassembly within `[readSeq, readSeq + MaxRecvBuffer)`, and virtual-time deadlines) directly on top of `*sim.Network[sim.Segment]`:
+
+- Pass `tr.Dialer("client")` directly to `http.Transport.DialContext` and serve real Go `net/http.Server` handlers over `tr.Listen("api", 80)` inside `homun.SyncTest`.
+- Every `SYN`/`SYNACK`/`DATA`/`ACK`/`FIN`/`RST` frame passes through `tr.Network()`, so `sim.Actions`, asymmetric cuts/delays, packet drops/reordering/duplication, `ResetConn` / `ResetNodeConns`, `ActiveConns`, `Crash`/`Restart`, and `AttachTrace` / `homun ui` work out of the box.
+- Set `MaxSegmentSize` to force deterministic chunking/partial reads, and optional `RetransmitInterval > 0` for ACK + per-segment virtual-time retransmission recovery (including TCP `FIN_WAIT_1` linger on `Close()`).
+- **Determinism & crash hygiene**: `http.Server.Close()` does not wait for active HTTP handler goroutines — track and join handlers before calling `sim.Disk.PowerLoss` inside `OnCrash`, and stagger per-request timeouts across concurrent client goroutines on the same link so simultaneous timeouts do not tie inside `synctest`.
+- See [`examples/e2e/dst_http_transport_e2e_test.go`](../examples/e2e/dst_http_transport_e2e_test.go) for a production-style `net/http` payment ledger service backed by `sim.Disk` and verified with `stateful.History` linearizability under retries, timeouts, and network partitions.

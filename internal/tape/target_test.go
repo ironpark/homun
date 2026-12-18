@@ -371,3 +371,124 @@ func TestShrinkMutatedEmptyTapeStillReverified(t *testing.T) {
 		t.Fatalf("expected ShrinkFlaky when mutated empty tape fails re-verification, got %s (calls=%d)", res.Status, calls)
 	}
 }
+
+func TestSpliceTapeAndMutateCoverageTape(t *testing.T) {
+	rng := rand.New(rand.NewPCG(99, 100))
+
+	pa := NewTargetTape(
+		[]Choice{{Value: 1, Max: 1}, {Value: 10, Max: 50}, {Value: 0, Max: 1}},
+		[]uint64{1, 10, 0},
+		[]RepeatMeta{{MinLen: 0, MaxLen: 5, OptionalStopIdx: 2, Elems: []RepeatElem{{Start: 0, End: 2}}}},
+	)
+	pb := NewTargetTape(
+		[]Choice{{Value: 1, Max: 1}, {Value: 42, Max: 50}, {Value: 0, Max: 1}},
+		[]uint64{1, 42, 0},
+		[]RepeatMeta{{MinLen: 0, MaxLen: 5, OptionalStopIdx: 2, Elems: []RepeatElem{{Start: 0, End: 2}}}},
+	)
+	origA := slices.Clone(pa.Raw)
+	origB := slices.Clone(pb.Raw)
+
+	sawRepeatSplice := false
+	sawRawSplice := false
+	for range 100 {
+		out, ok := SpliceTape(pa, pb, rng, 16)
+		if !ok || len(out) == 0 || len(out) > 16 {
+			t.Fatalf("SpliceTape returned invalid candidate: ok=%v out=%v", ok, out)
+		}
+		if len(out) == 5 && slices.Contains(out, 42) && slices.Contains(out, 10) {
+			sawRepeatSplice = true
+		}
+		if len(out) != 5 {
+			sawRawSplice = true
+		}
+	}
+	if !sawRepeatSplice || !sawRawSplice {
+		t.Fatalf("expected both Repeat and raw splice candidates: repeat=%v raw=%v", sawRepeatSplice, sawRawSplice)
+	}
+	if !slices.Equal(pa.Raw, origA) || !slices.Equal(pb.Raw, origB) {
+		t.Fatalf("SpliceTape mutated parent tapes")
+	}
+
+	// MutateCoverageTape should reach distant discrete values directly without mutating parent.
+	seenHigh := false
+	for range 200 {
+		out, ok := MutateCoverageTape(pa, rng, 16)
+		if !ok || len(out) == 0 {
+			t.Fatalf("MutateCoverageTape failed: ok=%v out=%v", ok, out)
+		}
+		if len(out) >= 2 && out[1] >= 40 {
+			seenHigh = true
+		}
+	}
+	if !seenHigh {
+		t.Fatalf("expected MutateCoverageTape to explore distant discrete choice values")
+	}
+	if !slices.Equal(pa.Raw, origA) {
+		t.Fatalf("MutateCoverageTape mutated parent tape")
+	}
+
+	// Regression: SpliceTape must never panic when len(parentA.Raw) > maxDraws or maxDraws < 2.
+	longRaw := make([]uint64, 16)
+	longChoices := make([]Choice, 16)
+	for i := range longRaw {
+		longRaw[i] = uint64(i)
+		longChoices[i] = Choice{Value: uint64(i), Max: 20}
+	}
+	longParent := NewTargetTape(longChoices, longRaw, nil)
+	for range 50 {
+		out, ok := SpliceTape(longParent, pb, rng, 4)
+		if !ok || len(out) == 0 || len(out) > 4 {
+			t.Fatalf("SpliceTape(maxDraws=4) invalid: ok=%v out=%v", ok, out)
+		}
+	}
+	if out, ok := SpliceTape(longParent, pb, rng, 1); ok || out != nil {
+		t.Fatalf("expected SpliceTape(maxDraws=1) to return (nil, false), got (%v, %v)", out, ok)
+	}
+
+	// Regression: spliceRepeats must normalize shifted mandatory elements' continue bit 0 -> 1.
+	shiftParent := NewTargetTape(
+		[]Choice{
+			{Value: 1, Max: 1}, {Value: 4, Max: 10}, // mandatory elem 0
+			{Value: 0, Max: 1}, {Value: 7, Max: 10}, // mandatory elem 1 with bit 0!
+			{Value: 0, Max: 1},  // stop
+			{Value: 9, Max: 10}, // trailing field
+		},
+		[]uint64{1, 4, 0, 7, 0, 9},
+		[]RepeatMeta{{
+			MinLen:          2,
+			MaxLen:          4,
+			OptionalStopIdx: 4,
+			Elems:           []RepeatElem{{Start: 0, End: 2}, {Start: 2, End: 4}},
+		}},
+	)
+	donorParent := NewTargetTape(
+		[]Choice{{Value: 1, Max: 1}, {Value: 8, Max: 10}, {Value: 0, Max: 1}},
+		[]uint64{1, 8, 0},
+		[]RepeatMeta{{
+			MinLen:          2,
+			MaxLen:          4,
+			OptionalStopIdx: 2,
+			Elems:           []RepeatElem{{Start: 0, End: 2}},
+		}},
+	)
+	sawShiftedNorm := false
+	for range 100 {
+		out, ok := spliceRepeats(shiftParent, donorParent, rng, 16)
+		if !ok || len(out) != 8 {
+			t.Fatalf("spliceRepeats returned unexpected: ok=%v out=%v", ok, out)
+		}
+		// Trailing [0, 9] must remain intact, and shifted element at index 2 (pos 4) must have bit 1.
+		if out[6] != 0 || out[7] != 9 {
+			t.Fatalf("spliceRepeats corrupted trailing field: %v", out)
+		}
+		if out[4] != 1 {
+			t.Fatalf("spliceRepeats left shifted optional element continue bit 0: %v", out)
+		}
+		if slices.Equal(out, []uint64{1, 8, 1, 4, 1, 7, 0, 9}) {
+			sawShiftedNorm = true
+		}
+	}
+	if !sawShiftedNorm {
+		t.Fatalf("expected to observe insert-at-0 with shifted mandatory bit normalized")
+	}
+}

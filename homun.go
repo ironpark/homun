@@ -115,7 +115,11 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		unbiasedCoverHits map[string]int
 		passiveTargetBest map[string]float64
 		te                *targetEngine
+		ce                *coverageEngine
 	)
+	if cfg.coverageGuided {
+		ce = newCoverageEngine(cfg.seed, cfg.checks, cfg.maxDraws)
+	}
 
 	recordLabels := func(labels map[string]int) {
 		if len(labels) == 0 {
@@ -163,7 +167,8 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 	}
 
 	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
-		if te != nil && te.targetedRuns > 0 {
+		guidedActive := (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0)
+		if guidedActive {
 			if unbiasedPostWarmup > 0 {
 				if len(coverReqs) == 0 {
 					return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
@@ -193,23 +198,27 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			return ""
 		}
 		var parts []string
-		cReqs, cHits, cDenom, targetedActive := effectiveCoverStats()
-		if targetedActive {
+		cReqs, cHits, cDenom, guidedActive := effectiveCoverStats()
+		targetActive := te != nil && te.targetedRuns > 0
+		modeLabel := "guided"
+		preLabel := "pre-guided"
+		if targetActive {
+			modeLabel = "targeted"
+			preLabel = "pre-targeting"
+		}
+		if guidedActive {
 			if len(cReqs) > 0 {
 				rep, _ := formatDistributionReport("homun: coverage (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
 				parts = append(parts, rep)
 			}
 			if len(labelHits) > 0 {
-				rep, _ := formatDistributionReport("homun: label distribution (all passing checks, targeted)", passed, labelHits, nil, nil)
+				rep, _ := formatDistributionReport(fmt.Sprintf("homun: label distribution (all passing checks, %s)", modeLabel), passed, labelHits, nil, nil)
 				parts = append(parts, rep)
-			}
-			if ts := formatTargetSummary(te.bestScores, te.targetedRuns, te.skippedOversized); ts != "" {
-				parts = append(parts, ts)
 			}
 		} else {
 			if cDenom != passed {
 				if len(cReqs) > 0 {
-					rep, _ := formatDistributionReport("homun: coverage (pre-targeting sample)", cDenom, nil, cReqs, cHits)
+					rep, _ := formatDistributionReport(fmt.Sprintf("homun: coverage (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
 					parts = append(parts, rep)
 				}
 				if len(labelHits) > 0 {
@@ -220,17 +229,20 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, cReqs, cHits)
 				parts = append(parts, rep)
 			}
-			best := passiveTargetBest
-			targetedRuns := 0
-			skipped := 0
-			if te != nil && len(te.bestScores) > 0 {
-				best = te.bestScores
-				targetedRuns = te.targetedRuns
-				skipped = te.skippedOversized
-			}
-			if ts := formatTargetSummary(best, targetedRuns, skipped); ts != "" {
-				parts = append(parts, ts)
-			}
+		}
+		best := passiveTargetBest
+		targetedRuns := 0
+		skipped := 0
+		if te != nil && len(te.bestScores) > 0 {
+			best = te.bestScores
+			targetedRuns = te.targetedRuns
+			skipped = te.skippedOversized
+		}
+		if ts := formatTargetSummary(best, targetedRuns, skipped); ts != "" {
+			parts = append(parts, ts)
+		}
+		if cs := ce.formatSummary(); cs != "" {
+			parts = append(parts, cs)
 		}
 		return strings.Join(parts, "\n")
 	}
@@ -275,7 +287,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		seenOrigSigs = make(map[string]bool, cfg.maxFailures)
 		reportedSigs = make(map[string]bool, cfg.maxFailures)
 	}
-	if cfg.workers > 1 && cfg.checks > 1 {
+	if cfg.workers > 1 && cfg.checks > 1 && !cfg.coverageGuided {
 		// Deterministic parallel ModeCheck phase:
 		// Each logical attempt index gets an independent deterministic PRNG and size, and
 		// results commit strictly in index order 0, 1, 2, ... so findings, LabelCounts,
@@ -323,6 +335,9 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 							uint64(attemptIdx+1)*0xbf58476d1ce4e5b9,
 						))
 						src := tape.NewCheckSource(wRNG, attemptSize, limits)
+						if cfg.swarm {
+							src.EnableSwarm(cfg.seed ^ (uint64(attemptIdx+1) * 0x9e3779b97f4a7c15))
+						}
 						out := runSingle(outer, propID, src, prop, goexitCheckHint)
 						resultsCh <- workerResult{idx: attemptIdx, out: out}
 						sent = true
@@ -516,8 +531,10 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		_ = handoffTarget
 	}
 
+	seqAttempt := 0
 seqLoop:
 	for passed+failedAttempts < cfg.checks {
+		seqAttempt++
 		size := 0.0
 		if cfg.checks > 1 {
 			size = float64(passed+failedAttempts) / float64(cfg.checks-1)
@@ -532,38 +549,66 @@ seqLoop:
 			size = math.Mod(size+float64(consecDiscards-2)*goldenRatioFrac, 1.0)
 		}
 
-		isMutated := false
+		isTargetMut := false
+		isCovMut := false
 		isUnbiasedPostWarmup := false
 		hasCover := len(coverReqs) > 0 || len(unbiasedCoverReqs) > 0
 		remaining := max(cfg.checks-(passed+failedAttempts), 1)
 		var (
-			activeLabel string
-			activeMove  tape.ChoiceMove
-			src         *tape.Source
+			activeLabel  string
+			activeMove   tape.ChoiceMove
+			covParentIdx = -1
+			src          *tape.Source
 		)
-		if te != nil && te.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup) {
+		wantTarget := te != nil && te.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup)
+		wantCov := ce != nil && ce.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup)
+		preferCov := wantCov && (!wantTarget || (seqAttempt&1) == 1)
+
+		if wantTarget && !preferCov {
 			if lbl, seedVals, mv, ok := te.propose(remaining); ok {
-				isMutated = true
+				isTargetMut = true
 				activeLabel = lbl
 				activeMove = mv
 				src = tape.NewMutateSource(seedVals, te.rng, size, limits)
+				if cfg.swarm {
+					src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+				}
 				src.EnableRepeatTracking()
 			}
 		}
+		if !isTargetMut && wantCov {
+			if pIdx, seedVals, ok := ce.propose(); ok {
+				isCovMut = true
+				covParentIdx = pIdx
+				src = tape.NewMutateSource(seedVals, ce.rng, size, limits)
+				if cfg.swarm {
+					src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+				}
+				src.EnableRepeatTracking()
+			}
+		}
+		isMutated := isTargetMut || isCovMut
 		if !isMutated {
 			runSize := size
-			if te != nil && te.targetedRuns > 0 {
+			if (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0) {
 				// Use a golden-ratio low-discrepancy sequence over [0, 1) so post-warmup
 				// unbiased ModeCheck checks span the full size ramp without warmup bias.
 				isUnbiasedPostWarmup = true
 				runSize = math.Mod(0.5+float64(unbiasedPostWarmup)*goldenRatioFrac, 1.0)
 			}
 			src = tape.NewCheckSource(rng, runSize, limits)
-			if te != nil {
+			// Keep post-warmup unbiased t.Cover samples free of Swarm subset bias when Cover is active.
+			if cfg.swarm && !(isUnbiasedPostWarmup && hasCover) {
+				src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+			}
+			if te != nil || ce != nil {
 				src.EnableRepeatTracking()
 			}
 		}
 
+		if ce != nil {
+			ce.beginIteration()
+		}
 		out := runSingle(outer, propID, src, prop, goexitCheckHint)
 
 		switch out.outcome {
@@ -579,7 +624,10 @@ seqLoop:
 			if !isMutated {
 				recordCovers(out.payload.covers, isUnbiasedPostWarmup)
 			}
-			if isMutated {
+			if ce != nil {
+				ce.observePass(out, isCovMut, covParentIdx)
+			}
+			if isTargetMut {
 				te.observeMutationPass(activeLabel, activeMove, out, max(cfg.checks-(passed+failedAttempts), 0))
 			} else if len(out.payload.targets) > 0 {
 				if cfg.noTarget {
@@ -592,9 +640,19 @@ seqLoop:
 				}
 			}
 		case tape.OutcomeDiscard:
-			if isMutated {
+			if isTargetMut {
 				te.observeMutationDiscard(activeLabel, max(cfg.checks-(passed+failedAttempts), 0))
+				if ce != nil {
+					ce.observeDiscard(false)
+				}
 				continue
+			}
+			if isCovMut {
+				ce.observeDiscard(true)
+				continue
+			}
+			if ce != nil {
+				ce.observeDiscard(false)
 			}
 			discards++
 			consecDiscards++

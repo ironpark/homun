@@ -37,6 +37,15 @@ type Source struct {
 	// Optional shrink hints recorded only in ModeShrink (never hashed into SchemaHash).
 	shrinkHints []ShrinkHint
 
+	// Optional Swarm Testing configuration (ModeCheck / ModeMutate live tail only;
+	// never affects decoding, Replay, Shrink, or SchemaHash).
+	swarmEnabled   bool
+	swarmSeed      uint64
+	swarmAllActive bool    // true on ~25% baseline iterations so full-feature combos are never starved
+	swarmRegime    uint8   // 0=compact k-subset, 1=50% coin flip, 2=focused boost
+	swarmLenScale  float64 // modulates DrawContinue target length
+	swarmEdgeScale float64 // modulates drawCheck edge probability
+
 	// Resource guard for zero-choice loops / collection elements.
 	steps int
 }
@@ -74,6 +83,51 @@ func NewMutateSource(seedVals []uint64, rng *rand.Rand, size float64, limits Lim
 		replayVals:   seedVals,
 		trackRepeats: true,
 	}
+}
+
+// EnableSwarm activates deterministic per-attempt Swarm Testing on a ModeCheck or
+// ModeMutate source. Swarm Testing modulates branch subsets (DrawWeighted), sequence length
+// targets (DrawContinue), and edge probability (drawCheck) during live generation only;
+// it consumes zero Choice-Tape entries and never changes Choice.Max or SchemaHash.
+func (s *Source) EnableSwarm(seed uint64) {
+	if s.mode != ModeCheck && s.mode != ModeMutate {
+		return
+	}
+	s.swarmEnabled = true
+	s.swarmSeed = seed
+	h0 := splitMix64(seed ^ 0x517cc1b727220a95)
+	s.swarmAllActive = (h0 & 3) == 0 // 25% full-feature baseline iterations
+	s.swarmRegime = uint8((h0 >> 2) % 3)
+
+	switch (h0 >> 5) % 3 {
+	case 0:
+		if !s.swarmAllActive && s.swarmRegime == 0 {
+			// Compact subsets benefit from longer chains to reach deep states.
+			s.swarmLenScale = 1.85
+		} else {
+			s.swarmLenScale = 0.40 // short, bursty sequences
+		}
+	case 1:
+		s.swarmLenScale = 1.00 // standard length ramp
+	default:
+		s.swarmLenScale = 1.85 // deep, long chains
+	}
+
+	switch (h0 >> 8) % 3 {
+	case 0:
+		s.swarmEdgeScale = 0.35 // interior-heavy
+	case 1:
+		s.swarmEdgeScale = 1.00 // balanced
+	default:
+		s.swarmEdgeScale = 1.90 // edge-heavy
+	}
+}
+
+func splitMix64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
 }
 
 // EnableRepeatTracking opts a ModeCheck source into recording RepeatMeta for targeted mutations.
@@ -380,8 +434,11 @@ func (s *Source) DrawContinue(maxExtra int) bool {
 	// Target expected length scales with min(maxExtra, 64) and ramp, with occasional empty/short runs.
 	capExtra := float64(min(maxExtra, 64))
 	target := 0.5 + ramp*(capExtra*0.6)
-	if target < 0.5 {
-		target = 0.5
+	if s.swarmEnabled && s.swarmLenScale > 0 {
+		target *= s.swarmLenScale
+	}
+	if target < 0.25 {
+		target = 0.25
 	}
 	// Geometric mean length = p / (1 - p) => p = target / (1 + target).
 	p := target / (1.0 + target)
@@ -431,10 +488,16 @@ func (s *Source) DrawWeighted(weights []int) int {
 	}
 
 	s.checkDrawLimit()
-	pick := s.rng.N(total)
+	effWeights := posWeights
+	effTotal := total
+	var swarmBuf [8]int
+	if s.swarmEnabled && !s.swarmAllActive && len(posWeights) >= 3 {
+		effWeights, effTotal = s.swarmMaskWeights(posWeights, total, swarmBuf[:0])
+	}
+	pick := s.rng.N(effTotal)
 	var acc uint64
 	var chosen uint64
-	for i, w := range posWeights {
+	for i, w := range effWeights {
 		acc += uint64(w)
 		if pick < acc {
 			chosen = uint64(i)
@@ -443,6 +506,126 @@ func (s *Source) DrawWeighted(weights []int) int {
 	}
 	s.choices = append(s.choices, Choice{Value: chosen, Max: max})
 	return posIdx[int(chosen)]
+}
+
+// swarmMaskWeights computes a deterministic per-attempt swarm weight mask for a discrete
+// DrawWeighted site with >= 3 positive-weight branches. The mask is pure in (s.swarmSeed,
+// posWeights), consumes zero RNG draws or tape choices, and preserves Choice.Max verbatim.
+func (s *Source) swarmMaskWeights(posWeights []int, total uint64, scratch []int) ([]int, uint64) {
+	// Derive site signature from branch count and weights so distinct DrawWeighted sites
+	// in the same property get independent swarm subsets, while repeated draws at the same
+	// site (e.g. stateful action selection across steps) share one coherent swarm profile.
+	var sig uint64 = 14695981039346656037
+	sig ^= uint64(len(posWeights))
+	sig *= 1099511628211
+	for _, w := range posWeights {
+		sig ^= uint64(w)
+		sig *= 1099511628211
+	}
+	siteHash := splitMix64(s.swarmSeed ^ sig)
+
+	n := len(posWeights)
+	var masked []int
+	if cap(scratch) >= n {
+		masked = scratch[:n]
+		clear(masked)
+	} else {
+		masked = make([]int, n)
+	}
+	regime := s.swarmRegime
+
+	var effTotal uint64
+	activeCount := 0
+	switch regime {
+	case 0:
+		// Regime 0: compact k-subset (k in [1, max(2, n/3)] for n>=4; [2, 2] for n==3) via
+		// deterministic partial shuffle. Excels at reaching deep states blocked by destructive
+		// actions (Reset/Clear/Crash/HealAll).
+		minK := 2
+		if n >= 4 {
+			minK = 1
+		}
+		maxK := max(2, n/3)
+		k := minK
+		if maxK > minK {
+			k = minK + int((siteHash>>8)%uint64(maxK-minK+1))
+		}
+		if k > n {
+			k = n
+		}
+		var permBuf [16]int
+		perm := permBuf[:0]
+		if n > len(permBuf) {
+			perm = make([]int, n)
+		} else {
+			perm = permBuf[:n]
+		}
+		for i := range n {
+			perm[i] = i
+		}
+		for i := range k {
+			h := splitMix64(siteHash ^ (uint64(i+1) * 0x9e3779b97f4a7c15))
+			j := i + int(h%uint64(n-i))
+			perm[i], perm[j] = perm[j], perm[i]
+			idx := perm[i]
+			w := posWeights[idx]
+			if uint64(w) > math.MaxUint64-effTotal {
+				return posWeights, total
+			}
+			masked[idx] = w
+			effTotal += uint64(w)
+		}
+	case 1:
+		// Regime 1: classic Swarm Testing coin flip (~50% active with mild 1x-2x weight jitter).
+		for i, w := range posWeights {
+			h := splitMix64(siteHash ^ (uint64(i+1) * 0x9e3779b97f4a7c15))
+			if h%100 < 50 {
+				mult := 1 + int((h>>8)&1)
+				ew := w
+				if mult == 2 && w <= math.MaxInt/2 {
+					ew = w * 2
+				}
+				if uint64(ew) > math.MaxUint64-effTotal {
+					return posWeights, total
+				}
+				masked[i] = ew
+				effTotal += uint64(ew)
+				activeCount++
+			}
+		}
+		// Guarantee at least 2 distinct branches remain active when n >= 3.
+		minActive := min(2, n)
+		for k := 0; activeCount < minActive; k++ {
+			pick := int(splitMix64(siteHash^uint64(k+0x12345)) % uint64(n))
+			if masked[pick] == 0 {
+				w := posWeights[pick]
+				if uint64(w) > math.MaxUint64-effTotal {
+					return posWeights, total
+				}
+				masked[pick] = w
+				effTotal += uint64(w)
+				activeCount++
+			}
+		}
+	default:
+		// Regime 2: focused boost — keep all branches active, boost 1-2 chosen branches 4x.
+		boostA := int((siteHash >> 8) % uint64(n))
+		boostB := int((siteHash >> 20) % uint64(n))
+		for i, w := range posWeights {
+			ew := w
+			if i == boostA || i == boostB {
+				if ew <= math.MaxInt/4 {
+					ew *= 4
+				}
+			}
+			if uint64(ew) > math.MaxUint64-effTotal {
+				return posWeights, total
+			}
+			masked[i] = ew
+			effTotal += uint64(ew)
+		}
+	}
+	return masked, effTotal
 }
 
 func (s *Source) checkDrawLimit() {
@@ -455,6 +638,9 @@ func (s *Source) checkDrawLimit() {
 func (s *Source) drawCheck(maxVal uint64, edgeProb float64, edges []uint64, useLogBias bool) uint64 {
 	if maxVal == 0 {
 		return 0
+	}
+	if s.swarmEnabled && edgeProb > 0 && s.swarmEdgeScale > 0 {
+		edgeProb = min(edgeProb*s.swarmEdgeScale, 0.90)
 	}
 	if edgeProb > 0 && s.rng.Float64() < edgeProb {
 		if len(edges) > 0 {

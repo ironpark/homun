@@ -133,6 +133,68 @@ func MutateTape(parent TargetTape, rng *rand.Rand, maxDraws int) (seedVals []uin
 	return mutateChoices(parent, mutableIdx, rng)
 }
 
+// MutateCoverageTape produces a coverage-guided mutation from parent. Unlike MutateTape
+// (which emphasizes small hill-climbing steps for continuous t.Target gradients),
+// MutateCoverageTape gives strong weight to full-range single-choice replacement so discrete
+// branch predicates (magic values, opcodes, enums, state IDs) without continuous gradients
+// are discovered rapidly, while still retaining structural Repeat mutations and local steps.
+func MutateCoverageTape(parent TargetTape, rng *rand.Rand, maxDraws int) ([]uint64, bool) {
+	if maxDraws <= 0 {
+		maxDraws = DefaultMaxDraws
+	}
+	if len(parent.Choices) == 0 && len(parent.Repeats) == 0 {
+		return nil, false
+	}
+	var mutableIdx []int
+	for i, c := range parent.Choices {
+		if c.Max > 0 {
+			mutableIdx = append(mutableIdx, i)
+		}
+	}
+	hasStruct := hasApplicableStructuralOp(parent, maxDraws)
+	if len(mutableIdx) == 0 && !hasStruct {
+		return nil, false
+	}
+	if hasStruct && (len(mutableIdx) == 0 || rng.N(100) < 35) {
+		if cand, ok := mutateStructural(parent, rng, maxDraws); ok {
+			return cand, true
+		}
+	}
+	if len(mutableIdx) == 0 {
+		return nil, false
+	}
+	// 55% full-range single-choice replacement (cracks discrete magic/branch values rapidly);
+	// 45% standard MutateTape local/log/correlated perturbations.
+	if rng.N(100) < 55 {
+		out := slices.Clone(parent.Raw)
+		idx := mutableIdx[rng.N(len(mutableIdx))]
+		c := parent.Choices[idx]
+		out[idx] = uniformDifferentChoice(c.Value, c.Max, rng)
+		return out, true
+	}
+	vals, _, ok := mutateChoices(parent, mutableIdx, rng)
+	return vals, ok
+}
+
+func uniformDifferentChoice(cur, maxVal uint64, rng *rand.Rand) uint64 {
+	if maxVal == 0 {
+		return 0
+	}
+	if maxVal == math.MaxUint64 {
+		v := rng.Uint64()
+		if v == cur {
+			v ^= 1
+		}
+		return v
+	}
+	// Uniform over [0, maxVal] excluding cur.
+	v := rng.N(maxVal)
+	if v >= cur {
+		v++
+	}
+	return v
+}
+
 func mutateChoices(parent TargetTape, mutableIdx []int, rng *rand.Rand) ([]uint64, ChoiceMove, bool) {
 	out := slices.Clone(parent.Raw)
 	roll := rng.N(100)
@@ -483,4 +545,154 @@ func mutateStructural(parent TargetTape, rng *rand.Rand, maxDraws int) ([]uint64
 		}
 	}
 	return nil, false
+}
+
+// SpliceTape combines two passing TargetTapes into a crossover candidate using Repeat-element
+// splicing when compatible RepeatMeta frames exist, or raw prefix/suffix splicing otherwise.
+// Returns (nil, false) if neither parent has spliceable choices or maxDraws < 2.
+func SpliceTape(parentA, parentB TargetTape, rng *rand.Rand, maxDraws int) ([]uint64, bool) {
+	if maxDraws <= 0 {
+		maxDraws = DefaultMaxDraws
+	}
+	if len(parentA.Raw) == 0 || len(parentB.Raw) == 0 || maxDraws < 2 {
+		return nil, false
+	}
+
+	// Prefer Repeat-level crossover when both parents have populated Repeat frames:
+	// insert a donor element from parentB into parentA's Repeat frame (preserving continue bits).
+	if len(parentA.Repeats) > 0 && len(parentB.Repeats) > 0 && rng.N(100) < 60 {
+		if out, ok := spliceRepeats(parentA, parentB, rng, maxDraws); ok {
+			return out, true
+		}
+	}
+
+	// Prefix/suffix Choice-Tape crossover (bounded strictly by maxDraws).
+	maxCutA := min(len(parentA.Raw)-1, maxDraws-1)
+	cutA := 1
+	if maxCutA > 1 {
+		cutA = 1 + rng.N(maxCutA)
+	}
+	if cutA >= maxDraws || cutA > len(parentA.Raw) {
+		return nil, false
+	}
+	cutB := rng.N(len(parentB.Raw))
+	suffix := parentB.Raw[cutB:]
+	if len(suffix) == 0 {
+		return nil, false
+	}
+	rem := maxDraws - cutA
+	if rem <= 0 {
+		return nil, false
+	}
+	if len(suffix) > rem {
+		suffix = suffix[:rem]
+	}
+	out := make([]uint64, 0, cutA+len(suffix))
+	out = append(out, parentA.Raw[:cutA]...)
+	out = append(out, suffix...)
+	return out, true
+}
+
+func spliceRepeats(parentA, parentB TargetTape, rng *rand.Rand, maxDraws int) ([]uint64, bool) {
+	nA := len(parentA.Raw)
+	nB := len(parentB.Raw)
+
+	type indexedRep struct {
+		idx int
+		rep RepeatMeta
+	}
+	var dstReps []indexedRep
+	for i, r := range parentA.Repeats {
+		if len(r.Elems) == 0 || (r.MaxLen > 0 && len(r.Elems) >= r.MaxLen) {
+			continue
+		}
+		valid := true
+		for _, e := range r.Elems {
+			if e.Start < 0 || e.End <= e.Start || e.End > nA {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			dstReps = append(dstReps, indexedRep{idx: i, rep: r})
+		}
+	}
+	if len(dstReps) == 0 {
+		return nil, false
+	}
+
+	pickDst := dstReps[rng.N(len(dstReps))]
+	dst := pickDst.rep
+
+	// Prefer donor elements from a structurally matching Repeat frame (same index or same
+	// MinLen/MaxLen bounds) before falling back to any valid Repeat frame in parentB.
+	var donorElems []RepeatElem
+	if pickDst.idx < len(parentB.Repeats) {
+		cand := parentB.Repeats[pickDst.idx]
+		if cand.MinLen == dst.MinLen && cand.MaxLen == dst.MaxLen {
+			for _, e := range cand.Elems {
+				if e.Start >= 0 && e.End > e.Start && e.End <= nB {
+					donorElems = append(donorElems, e)
+				}
+			}
+		}
+	}
+	if len(donorElems) == 0 {
+		for _, r := range parentB.Repeats {
+			if r.MinLen == dst.MinLen && r.MaxLen == dst.MaxLen {
+				for _, e := range r.Elems {
+					if e.Start >= 0 && e.End > e.Start && e.End <= nB {
+						donorElems = append(donorElems, e)
+					}
+				}
+			}
+		}
+	}
+	if len(donorElems) == 0 {
+		for _, r := range parentB.Repeats {
+			for _, e := range r.Elems {
+				if e.Start >= 0 && e.End > e.Start && e.End <= nB {
+					donorElems = append(donorElems, e)
+				}
+			}
+		}
+	}
+	if len(donorElems) == 0 {
+		return nil, false
+	}
+
+	donor := donorElems[rng.N(len(donorElems))]
+	donorSlice := parentB.Raw[donor.Start:donor.End]
+	if nA+len(donorSlice) > maxDraws {
+		return nil, false
+	}
+
+	insertIdx := rng.N(len(dst.Elems) + 1)
+	var insertPos int
+	if insertIdx < len(dst.Elems) {
+		insertPos = dst.Elems[insertIdx].Start
+	} else {
+		insertPos = dst.Elems[len(dst.Elems)-1].End
+	}
+	if insertPos < 0 || insertPos > nA {
+		return nil, false
+	}
+
+	out := make([]uint64, 0, nA+len(donorSlice))
+	out = append(out, parentA.Raw[:insertPos]...)
+	donorStart := len(out)
+	out = append(out, donorSlice...)
+	out[donorStart] = 1 // ensure inserted element continue bit is 1
+	out = append(out, parentA.Raw[insertPos:]...)
+
+	// Normalize continue bits of shifted trailing elements (mandatory elements with bit 0
+	// shifted past MinLen into optional positions must have continue bit 1).
+	shift := len(donorSlice)
+	for i := insertIdx; i < len(dst.Elems); i++ {
+		pos := dst.Elems[i].Start + shift
+		if pos >= 0 && pos < len(out) {
+			out[pos] = 1
+		}
+	}
+	return out, true
 }

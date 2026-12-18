@@ -110,3 +110,12 @@ Verify overlapping async client RPCs and indeterminate outcomes inside sequentia
   - Never return `ObserveIndeterminate` directly from sequential `Action.Invoke` (it discards the iteration); route ambiguity through `History` and return a plain `Observe`.
 - Verify once at quiescence in `stateful.Config.Final = func(t *homun.T, sut S, m M) { sut.net.Settle(); sut.h.Check(t, nil) }` (draws zero choices; rejected in `ParallelConfig`).
 - Keyed trace sections (`net.AttachTrace`, `disk.AttachTrace`, `h.Check`/`h.AttachTrace`) compose automatically into a single `homun.trace.v1` `kind: "bundle"` JSON viewable across all 4 `homun ui` tabs (`Ctrl+1..4`: DST, Linearize, Corpus, Disk) with bidirectional virtual-time cross-linking when `Now: net.Elapsed` is set. See `examples/e2e/dst_linearize_bundle_e2e_test.go`.
+
+## 6. Deterministic `net.Listener` / `net.Conn` & `net/http` Transport (`sim.Transport`)
+
+Run unmodified Go `net/http.Server`, `http.Client`, and custom TCP protocols inside `homun.SyncTest` using `sim.NewTransport(sim.TransportConfig{...})`:
+
+- Layered directly over `tr.Network()` (`*sim.Network[sim.Segment]`): every `SYN`/`SYNACK`/`DATA`/`ACK`/`FIN`/`RST` frame flows through quiescent sealing, `sim.Actions`, `AttachTrace`, and `homun ui`.
+- `tr.Listen(node, port)` returns a `net.Listener` (`*sim.Listener`); `tr.DialContext(ctx, from, to, port)` returns a `net.Conn` (`*sim.Conn` with `CloseRead`/`CloseWrite` half-close, out-of-order/duplicate byte-stream reassembly, and virtual-time `SetDeadline`/`SetReadDeadline`/`SetWriteDeadline`); `tr.Dialer(from)` plugs directly into `http.Transport.DialContext`.
+- Options: `MaxSegmentSize` (chunk writes to exercise partial reads), `RetransmitInterval` (>0 enables ACK + per-segment virtual-time retransmission with TCP `FIN_WAIT_1` linger), `ResetConn`/`ResetNodeConns` (TCP RST injection), `ActiveConns()`.
+- `OnCrash` tears down local listeners/connections with `sim.ErrNodeCrashed` BEFORE invoking user `OnCrash` so `http.Server.Serve` goroutines exit cleanly. Note that `http.Server.Close()` does not wait for in-flight handler goroutines — track and join handlers before calling `sim.Disk.PowerLoss`, stagger concurrent per-request timeouts on the same `(from, to)` link to avoid `synctest` timer ties, and close idle HTTP connections (`httpTr.CloseIdleConnections()`), `srv.Close()`, and `tr.Close()` in `CloseSUT`. See `examples/e2e/dst_http_transport_e2e_test.go`.
