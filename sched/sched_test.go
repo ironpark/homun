@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -752,4 +753,81 @@ func TestSchedSendToAndAfterFunc(t *testing.T) {
 			ht.Fatalf("expected sched.AfterFunc callback to run")
 		}
 	}, homun.WithChecks(6), homun.WithSeed(17), homun.WithNoCache())
+}
+
+// TestSchedSymbolizeUserLocationForRecvAndSendTo verifies that inlined sched.Recv and
+// curried sched.SendTo report the exact user file:line in both traces and deadlock dumps
+// (never internal sched/chan.go lines).
+func TestSchedSymbolizeUserLocationForRecvAndSendTo(t *testing.T) {
+	t.Run("trace_locations", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			rep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 64}, func(ctx context.Context) {
+				ch := make(chan int, 1)
+				sched.SendTo(ch)(42)
+				if got := sched.Recv(ch); got != 42 {
+					ht.Fatalf("got %d", got)
+				}
+			})
+			sawSend, sawRecv := false, false
+			for _, ev := range rep.Trace {
+				if ev.Kind == "send_pre" {
+					sawSend = true
+					if !strings.Contains(ev.Location, "sched_test.go:") {
+						ht.Fatalf("send_pre reported %q, want sched_test.go:<line>", ev.Location)
+					}
+				}
+				if ev.Kind == "recv_pre" {
+					sawRecv = true
+					if !strings.Contains(ev.Location, "sched_test.go:") {
+						ht.Fatalf("recv_pre reported %q, want sched_test.go:<line>", ev.Location)
+					}
+				}
+			}
+			if !sawSend || !sawRecv {
+				ht.Fatalf("expected both send_pre and recv_pre in trace: %+v", rep.Trace)
+			}
+		}, homun.WithChecks(2), homun.WithSeed(1), homun.WithNoCache())
+	})
+
+	t.Run("deadlock_recv_location", func(t *testing.T) {
+		prop := func(ht *homun.T) {
+			sched.Run(ht, sched.Config{PCTDepth: -1}, func(ctx context.Context) {
+				ch := make(chan int)
+				_ = sched.Recv(ch)
+			})
+		}
+		report, _ := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(2))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
+		}
+		if !strings.Contains(report, "sched_test.go:") || strings.Contains(report, "sched/chan.go:") {
+			t.Fatalf("expected user sched_test.go:<line> (not sched/chan.go) in deadlock dump:\n%s", report)
+		}
+	})
+}
+
+func TestSchedYieldUnboundAndRecv2Like(t *testing.T) {
+	type myFlag bool
+	ch := make(chan int, 1)
+	ch <- 7
+	var ok myFlag
+	v, ok := sched.Recv2Like(ch, &ok)
+	if v != 7 || !bool(ok) {
+		t.Fatalf("Recv2Like = (%d, %v), want (7, true)", v, ok)
+	}
+
+	// Outside sched.Run, sched.Yield() must delegate to runtime.Gosched().
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	ready := make(chan struct{})
+	go close(ready)
+	for range 1000 {
+		sched.Yield()
+		select {
+		case <-ready:
+			return
+		default:
+		}
+	}
+	t.Fatalf("unbound sched.Yield() failed to yield to runnable goroutine on GOMAXPROCS(1)")
 }

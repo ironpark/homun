@@ -378,12 +378,28 @@ func takeU64(v uint64, out chan<- uint64) { out <- v }
 func makeCtxFn(ctx context.Context, fn func()) (context.Context, func()) { return ctx, fn }
 func runCB(_ context.Context, _ int, fn func()) { fn() }
 
+type ChConstraint interface {
+	~chan int
+}
+
 func drainGeneric[C ~chan int](ch C) int {
 	sum := 0
 	for v := range ch {
 		sum += v
 	}
 	return sum
+}
+
+func drainNestedConstraint[C interface{ ChConstraint }](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
+}
+
+func chainNoSpaceSend(c chan chan int) {
+	<-c<-1
 }
 
 func recvNoSpace(ch <-chan int) int {
@@ -403,10 +419,11 @@ func nosplitHelper(x int) int {
 }
 
 // ExerciseAll verifies interface sends, hoisting of pkg vars & indexed slices, non-void/variadic
-// func literals, contextual typing (generics, untyped bool, untyped shifts), parenthesized
-// receives, token pasting, zero-width patch order, hygienic prefix collision, multiline
-// runtime.Gosched/context.AfterFunc, and EXACT in-body runtime.Caller line numbers.
-func ExerciseAll(ctx context.Context) (fast2Line, genCBLine int) {
+// func literals, contextual typing (generics, untyped bool, untyped shifts, min/max, short-circuit,
+// parent-side negative shift panic), defined-bool comma-ok, no-space <-c<-1, multiline () on Fast Path 1,
+// named embedded channel constraints, parenthesized receives, token pasting, zero-width patch order,
+// hygienic prefix collision, multiline runtime.Gosched/context.AfterFunc, and EXACT runtime.Caller lines.
+func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine int) {
 	// 1. Concrete-to-interface & defined-slice channel sends via curried SendTo.
 	errCh := make(chan error, 1)
 	anyCh := make(chan any, 1)
@@ -445,16 +462,21 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine int) {
 		panic("pkg var/index hoist mismatch")
 	}
 
-	// 3. Non-void & variadic zero-arg func literals + parenthesized func literal.
-	done3 := make(chan int, 3)
+	// 3. Non-void & variadic zero-arg func literals + parenthesized func literal + multiline ().
+	done3 := make(chan int, 4)
 	go func() int { done3 <- 1; return 99 }()
 	go func(...int) { done3 <- 2 }()
 	go (func() { done3 <- 3 })()
-	if (<-done3)+(<-done3)+(<-done3) != 6 {
+	go func() {
+		done3 <- 4
+	}(
+	)
+	if (<-done3)+(<-done3)+(<-done3)+(<-done3) != 10 {
 		panic("func literal forms mismatch")
 	}
 
-	// 4. Contextual typing: generic func arg, parenthesized generic callee, untyped bool, untyped shift.
+	// 4. Contextual typing: generic func arg, parenthesized generic callee, untyped bool,
+	//    short-circuit preservation, untyped shift (incl. min/max), and parent negative-shift panic.
 	gCh := make(chan int, 1)
 	go consumeGen(identity, gCh)
 	if <-gCh != 7 {
@@ -462,36 +484,75 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine int) {
 	}
 	go (identity[int])(1)
 
-	fCh := make(chan bool, 1)
+	fCh := make(chan bool, 2)
 	n := 5
 	go takeFlag(n > 0, fCh)
 	n = -1
-	if !<-fCh {
+	sideEffects := 0
+	sideFn := func() uint {
+		sideEffects++
+		return 1
+	}
+	go takeFlag(false && 1<<sideFn() == 1, fCh)
+	if sideEffects != 0 {
+		panic("short-circuit side effect was evaluated!")
+	}
+	b1, b2 := <-fCh, <-fCh
+	if b1 == b2 {
 		panic("untyped bool Flag mismatch")
 	}
 
-	uCh := make(chan uint64, 2)
+	uCh := make(chan uint64, 4)
 	sh := uint(40)
 	go takeU64(1<<sh, uCh)
 	go takeU64(^(1<<sh), uCh)
+	go takeU64(min(1, 2)<<sh, uCh)
+	go takeU64(max(1, 2), uCh)
 	sh = 1
-	u1, u2 := <-uCh, <-uCh
-	if u1+u2 != ^uint64(0) {
-		panic("untyped shift uint64 mismatch")
+	u1, u2, u3, u4 := <-uCh, <-uCh, <-uCh, <-uCh
+	wantU := ^uint64(0)
+	wantU += (uint64(1) << 40) + 2
+	if u1+u2+u3+u4 != wantU {
+		panic("untyped shift / min / max uint64 mismatch")
 	}
 
-	// 5. Parenthesized receives in select and comma-ok + token pasting without spaces.
-	pCh := make(chan int, 3)
+	// Parent-side negative shift panic must be recoverable in parent!
+	negRecovered := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				negRecovered = true
+			}
+		}()
+		neg := -1
+		go takeU64(1<<neg, uCh)
+	}()
+	if !negRecovered {
+		panic("negative shift panic was not raised in parent goroutine")
+	}
+
+	// 5. Parenthesized receives, defined ~bool comma-ok, no-space <-c<-1, token pasting.
+	pCh := make(chan int, 4)
 	pCh <- 11
 	pCh <- 22
 	pCh <- 33
+	pCh <- 55
 	if recvNoSpace(pCh) != 11 {
 		panic("recvNoSpace mismatch")
 	}
 	v1, ok1 := (<-pCh)
 	var v2, ok2 = (<-pCh)
-	if !ok1 || !ok2 || v1 != 22 || v2 != 33 {
-		panic("paren comma-ok mismatch")
+	var okFlag Flag
+	_, okFlag = <-pCh
+	if !ok1 || !ok2 || !bool(okFlag) || v1 != 22 || v2 != 33 {
+		panic("paren/defined-bool comma-ok mismatch")
+	}
+	cc := make(chan chan int, 1)
+	innerC := make(chan int, 1)
+	cc <- innerC
+	chainNoSpaceSend(cc)
+	if <-innerC != 1 {
+		panic("<-c<-1 chain send mismatch")
 	}
 	boolCh := make(chan bool, 1)
 	boolCh <- true
@@ -524,13 +585,20 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine int) {
 		panic("same-line select/range mismatch")
 	}
 
-	// 6. Generic channel range.
+	// 6. Generic channel range (direct & named embedded constraint).
 	gStream := make(chan int, 2)
 	gStream <- 5
 	gStream <- 6
 	close(gStream)
 	if drainGeneric(gStream) != 11 {
 		panic("drainGeneric mismatch")
+	}
+	gStream2 := make(chan int, 2)
+	gStream2 <- 7
+	gStream2 <- 8
+	close(gStream2)
+	if drainNestedConstraint(gStream2) != 15 {
+		panic("drainNestedConstraint mismatch")
 	}
 
 	// 7. Multiline runtime.Gosched + context.AfterFunc variants (including nil stopped before cancel).
@@ -581,26 +649,31 @@ multiline` + "`" + `,
 			lineCh <- ln
 		})
 	genCBLine = <-lineCh
-	return fast2Line, genCBLine
+
+	go func(n int) {
+		lineCh <- n
+	}(func() int {
+		_, _, ln, _ := runtime.Caller(0)
+		return ln
+	}())
+	iifeArgLine = <-lineCh
+	return fast2Line, genCBLine, iifeArgLine
 }
 `
 	edgesPath := filepath.Join(modDir, "edges.go")
 	mustWrite(t, edgesPath, edgesSrc)
 
-	// Compute the EXACT expected line numbers of the two `runtime.Caller(0)` calls in edges.go!
-	var wantFast2Line, wantGenCBLine int
+	// Compute the EXACT expected line numbers of the three `runtime.Caller(0)` calls in edges.go!
+	var callerLines []int
 	for idx, line := range strings.Split(edgesSrc, "\n") {
 		if strings.Contains(line, "_, _, ln, _ := runtime.Caller(0)") {
-			if wantFast2Line == 0 {
-				wantFast2Line = idx + 1
-			} else {
-				wantGenCBLine = idx + 1
-			}
+			callerLines = append(callerLines, idx+1)
 		}
 	}
-	if wantFast2Line == 0 || wantGenCBLine == 0 {
-		t.Fatalf("failed to locate runtime.Caller lines in edges.go")
+	if len(callerLines) != 3 {
+		t.Fatalf("expected 3 runtime.Caller lines in edges.go, found %d", len(callerLines))
 	}
+	wantFast2Line, wantGenCBLine, wantIIFEArgLine := callerLines[0], callerLines[1], callerLines[2]
 
 	testSrc := `package edges_test
 
@@ -615,15 +688,18 @@ import (
 
 func TestAllEdges(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
-		var l1, l2 int
+		var l1, l2, l3 int
 		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
-			l1, l2 = edges.ExerciseAll(ctx)
+			l1, l2, l3 = edges.ExerciseAll(ctx)
 		})
 		if l1 != ` + itoa(wantFast2Line) + ` {
 			ht.Fatalf("FastPath2 runtime.Caller line = %d, want exact %d", l1, ` + itoa(wantFast2Line) + `)
 		}
 		if l2 != ` + itoa(wantGenCBLine) + ` {
 			ht.Fatalf("General FuncLit arg runtime.Caller line = %d, want exact %d", l2, ` + itoa(wantGenCBLine) + `)
+		}
+		if l3 != ` + itoa(wantIIFEArgLine) + ` {
+			ht.Fatalf("Hoisted multiline IIFE arg runtime.Caller line = %d, want exact %d", l3, ` + itoa(wantIIFEArgLine) + `)
 		}
 	}, homun.WithChecks(6), homun.WithSeed(31), homun.WithNoCache())
 }

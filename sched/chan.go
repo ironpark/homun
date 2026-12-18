@@ -141,10 +141,14 @@ func Point() {
 
 // Yield yields execution and demotes the calling worker's PCT priority below all current
 // priorities so spin/polling loops cannot starve lower-priority workers into false max_steps.
-// Outside an active sched.Run bubble, Yield is a no-op.
+// Outside an active sched.Run bubble, Yield delegates directly to runtime.Gosched().
 func Yield() {
 	s, w, active := lookupCurrent("Yield")
-	if !active || w == nil {
+	if !active {
+		runtime.Gosched()
+		return
+	}
+	if w == nil {
 		return
 	}
 	pc := captureUserPC()
@@ -193,6 +197,14 @@ func Recv2[T any](ch <-chan T) (T, bool) {
 	}
 	w.leaveNativeBlock("recv_post", pc)
 	return v, ok
+}
+
+// Recv2Like performs a comma-ok receive from ch, returning ok with the defined ~bool type B
+// inferred from a pointer witness (*B, e.g. &ok or (*Flag)(nil)) without reading *witness.
+// Used by AST-injected comma-ok receives targeting defined ~bool variables (`type Flag bool`).
+func Recv2Like[T any, B ~bool](ch <-chan T, _ *B) (T, B) {
+	v, ok := Recv2(ch)
+	return v, B(ok)
 }
 
 // Send sends v on ch with controlled pre/post preemption hooks and abortable teardown.

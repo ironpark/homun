@@ -270,7 +270,10 @@ func captureUserPC() uintptr {
 	for {
 		f, more := frames.Next()
 		if !isSchedInternalFunc(f.Function) {
-			return f.PC
+			// runtime.CallersFrames.Next() decrements f.PC by 1 from the return PC;
+			// add 1 back so symbolizePC's CallersFrames call decodes the exact same frame
+			// instead of double-decrementing back into an inlined sched wrapper.
+			return f.PC + 1
 		}
 		if !more {
 			break
@@ -283,7 +286,9 @@ func symbolizePC(pc uintptr) string {
 	if pc == 0 {
 		return ""
 	}
-	frames := runtime.CallersFrames([]uintptr{pc})
+	// Pass a trailing sentinel element so Go 1.27's CallersFrames unwinds inlined frames
+	// (a 1-element slice stops after popping the sole entry without expanding inlines).
+	frames := runtime.CallersFrames([]uintptr{pc, 0})
 	var chosen runtime.Frame
 	for {
 		f, more := frames.Next()

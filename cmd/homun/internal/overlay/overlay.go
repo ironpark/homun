@@ -43,10 +43,10 @@ type Result struct {
 }
 
 const (
+	patchOrderExprClose  = -20 // Zero-width close wrapper before a following token/span (e.g. `)` before `<-` in `<-c<-1`)
 	patchOrderStmtPrefix = -10 // Statement prefix at boundary (e.g. `Point();` after `:` or `{`)
 	patchOrderExprOpen   = -5  // Expression open wrapper at expr start (e.g. `SendTo(`)
 	patchOrderDefault    = 0   // Standard span replacement (`start < end`) or import injection
-	patchOrderExprClose  = 5   // Expression close wrapper at expr end (e.g. `)`)
 )
 
 type bytePatch struct {
@@ -171,7 +171,7 @@ func Build(opts Options) (*Result, error) {
 				continue
 			}
 
-			rewritten, count, err := rewriteFile(pkg.Fset, syntaxFile, pkg.TypesInfo, absOrig, pkgUsedNames, fileOpts)
+			rewritten, count, err := rewriteFile(pkg.Fset, syntaxFile, pkg.Types, pkg.TypesInfo, absOrig, pkgUsedNames, fileOpts)
 			if err != nil {
 				return err
 			}
@@ -689,6 +689,7 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 func rewriteFile(
 	fset *token.FileSet,
 	file *ast.File,
+	typesPkg *types.Package,
 	info *types.Info,
 	origPath string,
 	pkgUsedNames map[string]bool,
@@ -820,7 +821,7 @@ func rewriteFile(
 	if opts.InjectSched {
 		var schedRewritten map[*ast.Ident]bool
 		patches, usedSyncImport, usedSchedImport, schedRewritten, err = collectSchedRewrites(
-			fset, file, info, src, tf, origPath, syncAlias, schedAlias, goVarPrefix, patches,
+			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames, syncAlias, schedAlias, goVarPrefix, patches,
 		)
 		if err != nil {
 			return nil, 0, err

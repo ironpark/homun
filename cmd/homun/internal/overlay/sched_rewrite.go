@@ -13,12 +13,17 @@ import (
 	"strings"
 )
 
+type commaOkInfo struct {
+	outer       ast.Expr
+	witnessExpr string // non-empty for defined ~bool ok targets (`&ok` or `(*Flag)(nil)`)
+}
+
 // collectSchedRewrites collects line-preserving AST byte patches for `-inject=sched`:
 //   - `sync.{Mutex,RWMutex,WaitGroup,Once,OnceFunc,OnceValue,OnceValues}` qualifier swaps
 //   - `runtime.Gosched` -> `__homun_sched.Yield`
 //   - `context.AfterFunc` -> `__homun_sched.AfterFunc`
 //   - `go func() { ... }()` and `go fn(args...)` -> `__homun_sched.Go(...)` with parent-evaluated `:=` hoisting
-//   - `<-ch`, `v, ok := <-ch`, `ch <- v` -> `__homun_sched.{Recv,Recv2,SendTo}` (excluding `select` comm ops)
+//   - `<-ch`, `v, ok := <-ch`, `ch <- v` -> `__homun_sched.{Recv,Recv2,Recv2Like,SendTo}` (excluding `select` comm ops)
 //   - `select` `CommClause` & `for range ch` body preemption points (`__homun_sched.Point();`)
 //
 // Assumes os/time qualifier patches have already been collected in `basePatches` so hoisted
@@ -26,10 +31,12 @@ import (
 func collectSchedRewrites(
 	fset *token.FileSet,
 	file *ast.File,
+	typesPkg *types.Package,
 	info *types.Info,
 	src []byte,
 	tf *token.File,
 	origPath string,
+	pkgUsedNames map[string]bool,
 	syncAlias string,
 	schedAlias string,
 	goVarPrefix string,
@@ -42,9 +49,10 @@ func collectSchedRewrites(
 	excludedFuncs := collectExcludedFuncNodes(file)
 
 	// 2. Identify `select` CommClause channel operations that must stay raw Go syntax,
-	//    and comma-ok `v, ok := <-ch` / `var v, ok = <-ch` receives (including parenthesized forms).
+	//    and comma-ok `v, ok := <-ch` / `v, ok = <-ch` / `var v, ok = <-ch` receives
+	//    (including parenthesized forms and defined ~bool targets like `type Flag bool`).
 	selectCommSkip := make(map[ast.Node]bool)
-	commaOkOuter := make(map[*ast.UnaryExpr]ast.Expr)
+	commaOkMap := make(map[*ast.UnaryExpr]commaOkInfo)
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CommClause:
@@ -68,13 +76,15 @@ func collectSchedRewrites(
 		case *ast.AssignStmt:
 			if len(node.Lhs) == 2 && len(node.Rhs) == 1 {
 				if un, ok := ast.Unparen(node.Rhs[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					commaOkOuter[un] = node.Rhs[0]
+					witness := commaOkDefinedBoolWitness(node.Lhs[1], nil, typesPkg, info, src, tf, pkgUsedNames)
+					commaOkMap[un] = commaOkInfo{outer: node.Rhs[0], witnessExpr: witness}
 				}
 			}
 		case *ast.ValueSpec:
 			if len(node.Names) == 2 && len(node.Values) == 1 {
 				if un, ok := ast.Unparen(node.Values[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					commaOkOuter[un] = node.Values[0]
+					witness := commaOkDefinedBoolWitness(node.Names[1], node.Type, typesPkg, info, src, tf, pkgUsedNames)
+					commaOkMap[un] = commaOkInfo{outer: node.Values[0], witnessExpr: witness}
 				}
 			}
 		}
@@ -179,19 +189,23 @@ func collectSchedRewrites(
 
 		case *ast.UnaryExpr:
 			if node.Op == token.ARROW && !selectCommSkip[node] {
-				outer, isCommaOk := commaOkOuter[node]
+				ck, isCommaOk := commaOkMap[node]
 				outerStart := tf.Offset(node.OpPos)
 				xStart := tf.Offset(node.X.Pos())
 				xEnd := tf.Offset(node.X.End())
 				outerEnd := xEnd
-				if isCommaOk && outer != nil {
-					outerStart = tf.Offset(outer.Pos())
-					outerEnd = tf.Offset(outer.End())
+				if isCommaOk && ck.outer != nil {
+					outerStart = tf.Offset(ck.outer.Pos())
+					outerEnd = tf.Offset(ck.outer.End())
 				}
 				if outerStart >= 0 && xStart > outerStart && xEnd >= xStart && outerEnd <= len(src) && outerEnd >= xEnd {
 					fnName := schedAlias + ".Recv("
 					if isCommaOk {
-						fnName = schedAlias + ".Recv2("
+						if ck.witnessExpr != "" {
+							fnName = schedAlias + ".Recv2Like("
+						} else {
+							fnName = schedAlias + ".Recv2("
+						}
 					}
 					lead := ""
 					if needsLeadingSpace(src, outerStart) {
@@ -203,13 +217,21 @@ func collectSchedRewrites(
 						openRepl += "/*" + strings.Repeat("\n", nlOpen) + "*/"
 					}
 					nlClose := bytes.Count(src[xEnd:outerEnd], []byte("\n"))
-					closeRepl := ")"
+					closeSuffix := ")"
+					if isCommaOk && ck.witnessExpr != "" {
+						closeSuffix = ", " + ck.witnessExpr + ")"
+					}
+					closeRepl := closeSuffix
 					if nlClose > 0 {
-						closeRepl = "/*" + strings.Repeat("\n", nlClose) + "*/)"
+						closeRepl = "/*" + strings.Repeat("\n", nlClose) + "*/" + closeSuffix
+					}
+					closeOrder := patchOrderExprClose
+					if outerEnd > xEnd {
+						closeOrder = patchOrderDefault
 					}
 					patches = append(patches,
 						bytePatch{start: outerStart, end: xStart, order: patchOrderDefault, repl: openRepl},
-						bytePatch{start: xEnd, end: outerEnd, order: patchOrderExprClose, repl: closeRepl},
+						bytePatch{start: xEnd, end: outerEnd, order: closeOrder, repl: closeRepl},
 					)
 					usedSched = true
 				}
@@ -295,13 +317,121 @@ func collectSchedRewrites(
 	// 4. Process GoStmts in post-order (innermost first) so nested `go` statements compose
 	//    cleanly without overlapping byte patches.
 	for _, gs := range goStmts {
-		if err := rewriteGoStmt(fset, gs, info, src, tf, origPath, schedAlias, goVarPrefix, &patches); err != nil {
+		if err := rewriteGoStmt(fset, gs, typesPkg, info, src, tf, origPath, pkgUsedNames, schedAlias, goVarPrefix, &patches); err != nil {
 			return nil, false, false, nil, err
 		}
 		usedSched = true
 	}
 
 	return patches, usedSync, usedSched, rewrittenIdents, nil
+}
+
+func isDefinedBoolType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if t == types.Typ[types.Bool] {
+		return false
+	}
+	if basic, ok := t.Underlying().(*types.Basic); ok && basic.Kind() == types.Bool {
+		return true
+	}
+	if tp, ok := t.(*types.TypeParam); ok {
+		if iface, ok := tp.Constraint().Underlying().(*types.Interface); ok {
+			return interfaceAllBools(iface, make(map[types.Type]bool))
+		}
+	}
+	return false
+}
+
+func interfaceAllBools(iface *types.Interface, seen map[types.Type]bool) bool {
+	if iface == nil || iface.NumEmbeddeds() == 0 || seen[iface] {
+		return false
+	}
+	seen[iface] = true
+	sawTerm := false
+	for i := range iface.NumEmbeddeds() {
+		emb := types.Unalias(iface.EmbeddedType(i))
+		switch u := emb.(type) {
+		case *types.Union:
+			for j := range u.Len() {
+				sawTerm = true
+				b, ok := types.Unalias(u.Term(j).Type()).Underlying().(*types.Basic)
+				if !ok || b.Kind() != types.Bool {
+					return false
+				}
+			}
+		case *types.Interface:
+			if !interfaceAllBools(u, seen) {
+				return false
+			}
+			sawTerm = true
+		default:
+			if sub, ok := u.Underlying().(*types.Interface); ok {
+				if !interfaceAllBools(sub, seen) {
+					return false
+				}
+				sawTerm = true
+			} else if b, ok := u.Underlying().(*types.Basic); ok && b.Kind() == types.Bool {
+				sawTerm = true
+			} else {
+				return false
+			}
+		}
+	}
+	return sawTerm
+}
+
+func commaOkDefinedBoolWitness(
+	lhsOk ast.Expr,
+	explicitSpecType ast.Expr,
+	typesPkg *types.Package,
+	info *types.Info,
+	src []byte,
+	tf *token.File,
+	pkgUsedNames map[string]bool,
+) string {
+	if lhsOk == nil {
+		return ""
+	}
+	if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok && id.Name == "_" {
+		return ""
+	}
+	var okType types.Type
+	if explicitSpecType != nil {
+		if tv, ok := info.Types[explicitSpecType]; ok {
+			okType = tv.Type
+		}
+	} else if tv, ok := info.Types[lhsOk]; ok && tv.Type != nil {
+		okType = tv.Type
+	} else if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok {
+		if obj := info.Uses[id]; obj != nil {
+			okType = obj.Type()
+		} else if obj := info.Defs[id]; obj != nil {
+			okType = obj.Type()
+		}
+	}
+	if !isDefinedBoolType(okType) {
+		return ""
+	}
+	// ValueSpec with explicit type expression (`var v, ok Flag = <-ch`): use the exact written type!
+	if explicitSpecType != nil {
+		tStart := tf.Offset(explicitSpecType.Pos())
+		tEnd := tf.Offset(explicitSpecType.End())
+		if tStart >= 0 && tEnd <= len(src) && tStart < tEnd {
+			return "(*" + strings.TrimSpace(string(src[tStart:tEnd])) + ")(nil)"
+		}
+	}
+	// Simple variable identifier (`_, ok = <-ch`): `&ok` infers B without reading ok (zero race!).
+	if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok {
+		return "&" + id.Name
+	}
+	// Fallback for non-ident LHS (e.g. `_, m[k] = <-ch` or `_, *p = <-ch`): use named type if nameable.
+	if tn, ok := nameableTypeExpr(okType, typesPkg, info, pkgUsedNames); ok {
+		return "(*" + tn + ")(nil)"
+	}
+	return ""
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {
@@ -322,16 +452,17 @@ func isChanType(t types.Type) bool {
 	}
 	if tp, ok := t.(*types.TypeParam); ok {
 		if iface, ok := tp.Constraint().Underlying().(*types.Interface); ok {
-			return interfaceAllChans(iface)
+			return interfaceAllChans(iface, make(map[types.Type]bool))
 		}
 	}
 	return false
 }
 
-func interfaceAllChans(iface *types.Interface) bool {
-	if iface == nil || iface.NumEmbeddeds() == 0 {
+func interfaceAllChans(iface *types.Interface, seen map[types.Type]bool) bool {
+	if iface == nil || iface.NumEmbeddeds() == 0 || seen[iface] {
 		return false
 	}
+	seen[iface] = true
 	sawTerm := false
 	for i := range iface.NumEmbeddeds() {
 		emb := types.Unalias(iface.EmbeddedType(i))
@@ -346,15 +477,21 @@ func interfaceAllChans(iface *types.Interface) bool {
 		case *types.Chan:
 			sawTerm = true
 		case *types.Interface:
-			if !interfaceAllChans(u) {
+			if !interfaceAllChans(u, seen) {
 				return false
 			}
 			sawTerm = true
 		default:
-			if _, ok := u.Underlying().(*types.Chan); !ok {
+			if sub, ok := u.Underlying().(*types.Interface); ok {
+				if !interfaceAllChans(sub, seen) {
+					return false
+				}
+				sawTerm = true
+			} else if _, ok := u.Underlying().(*types.Chan); ok {
+				sawTerm = true
+			} else {
 				return false
 			}
-			sawTerm = true
 		}
 	}
 	return sawTerm
@@ -442,13 +579,20 @@ type forwardedArg struct {
 	hasNL     bool
 }
 
+type hoistedDecl struct {
+	text        string
+	usedLineDir bool
+}
+
 func rewriteGoStmt(
 	fset *token.FileSet,
 	gs *ast.GoStmt,
+	typesPkg *types.Package,
 	info *types.Info,
 	src []byte,
 	tf *token.File,
 	origPath string,
+	pkgUsedNames map[string]bool,
 	schedAlias string,
 	goVarPrefix string,
 	patches *[]bytePatch,
@@ -464,6 +608,7 @@ func rewriteGoStmt(
 	if goStart < 0 || funStart < goStart || lparen < funStart || rparenEnd > len(src) {
 		return nil
 	}
+	goLine := fset.Position(gs.Go).Line
 
 	// Fast path 1: exact `go func() { body }()` (zero params, zero results, zero args).
 	// Uses two pinpoint non-overlapping patches around `go ` and `()` so every line and
@@ -479,7 +624,9 @@ func rewriteGoStmt(
 		nlClose := bytes.Count(src[lparen:rparenEnd], []byte("\n"))
 		closeRepl := ")"
 		if nlClose > 0 {
-			closeRepl = "/*" + strings.Repeat("\n", nlClose) + "*/)"
+			// Emit preserved newlines AFTER `)` so a multiline `(\n)` never puts a newline
+			// between `}` and `)` inside `__homun_sched.Go(func() { ... })`.
+			closeRepl = ")/*" + strings.Repeat("\n", nlClose) + "*/"
 		}
 		*patches = append(*patches,
 			bytePatch{start: goStart, end: funStart, order: patchOrderDefault, repl: openRepl},
@@ -491,30 +638,25 @@ func rewriteGoStmt(
 	// Fast path 2: function literal with arguments, variadic params, non-void return values,
 	// or parenthesized literal (`go (func() { ... })()`).
 	// Keep the function literal body untouched at its EXACT original line numbers by flattening
-	// hoisted arg declarations onto a single line before `func`, and preserving original
-	// newlines in the `(args...)` closing span!
+	// hoisted arg declarations onto a single line with `/*line :L:1*/` directives before `func`,
+	// restoring `/*line :<goLine>:1*/` right before `func`, and preserving original newlines in `(args...)`!
 	if _, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
-		hoistDecls, fwdArgs, err := buildHoistedArgs(call, info, src, tf, goVarPrefix, *patches)
+		hoist, fwdArgs, err := buildHoistedArgs(fset, call, goLine, typesPkg, info, src, tf, pkgUsedNames, goVarPrefix, *patches)
 		if err != nil {
 			pos := fset.Position(gs.Pos())
 			return fmt.Errorf("overlay: %s:%d: %w", origPath, pos.Line, err)
 		}
-		if hoistDecls != "" {
-			flat, ok := flattenGoExprToSingleLine(hoistDecls)
-			if !ok {
-				pos := fset.Position(gs.Pos())
-				return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for hoisted go func literal", origPath, pos.Line)
-			}
-			hoistDecls = flat
-		}
 
-		// Remove inner patches strictly inside `(args...)` (already spliced into hoistDecls/fwdArgs).
+		// Remove inner patches strictly inside `(args...)` (already spliced into hoist/fwdArgs).
 		dropPatchesInRange(patches, lparen, rparenEnd)
 
 		var openBuf strings.Builder
-		if hoistDecls != "" {
+		if hoist.text != "" {
 			openBuf.WriteString("{ ")
-			openBuf.WriteString(hoistDecls)
+			openBuf.WriteString(hoist.text)
+			if hoist.usedLineDir {
+				fmt.Fprintf(&openBuf, " /*line :%d:1*/", goLine)
+			}
 			openBuf.WriteString("; ")
 		}
 		openBuf.WriteString(schedAlias)
@@ -530,7 +672,7 @@ func rewriteGoStmt(
 		closeBuf.WriteString(")(")
 		writeAlignedArgs(&closeBuf, src, lparen, fwdArgs)
 		closeBuf.WriteString(") })")
-		if hoistDecls != "" {
+		if hoist.text != "" {
 			closeBuf.WriteString(" }")
 		}
 
@@ -555,43 +697,43 @@ func rewriteGoStmt(
 	// General case: `go fn(args...)` (including method values, func variables, indexed slices/maps,
 	// builtins, generic instantiations, multi-value `go f(g())`, and variadic `go f(s...)`).
 	funEnd := tf.Offset(call.Fun.End())
-	funText := applySubPatches(src, funStart, funEnd, *patches)
-	flatFun, ok := flattenGoExprToSingleLine(funText)
+	funLine := fset.Position(call.Fun.Pos()).Line
+	rawFunText := applySubPatches(src, funStart, funEnd, *patches)
+	funText, funUsedLine, ok := flattenGoExprWithLines(rawFunText, funLine, goLine)
 	if !ok {
 		pos := fset.Position(gs.Pos())
 		return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for go callee expression", origPath, pos.Line)
 	}
-	funText = flatFun
 
-	hoistDecls, fwdArgs, err := buildHoistedArgs(call, info, src, tf, goVarPrefix, *patches)
+	hoist, fwdArgs, err := buildHoistedArgs(fset, call, goLine, typesPkg, info, src, tf, pkgUsedNames, goVarPrefix, *patches)
 	if err != nil {
 		pos := fset.Position(gs.Pos())
 		return fmt.Errorf("overlay: %s:%d: %w", origPath, pos.Line, err)
 	}
-	if hoistDecls != "" {
-		flat, ok := flattenGoExprToSingleLine(hoistDecls)
-		if !ok {
-			pos := fset.Position(gs.Pos())
-			return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for hoisted go arguments", origPath, pos.Line)
-		}
-		hoistDecls = flat
-	}
 
 	var preStmts []string
+	usedLineDir := hoist.usedLineDir
 	callTarget := funText
 	if shouldHoistFun(call.Fun, info) {
 		fVar := goVarPrefix + "_f"
 		preStmts = append(preStmts, fVar+" := "+funText)
 		callTarget = fVar
+		usedLineDir = usedLineDir || funUsedLine
+	} else if funUsedLine {
+		// Inline multiline non-hoisted callee: restore goLine right after callTarget.
+		callTarget = funText + fmt.Sprintf(" /*line :%d:1*/", goLine)
 	}
-	if hoistDecls != "" {
-		preStmts = append(preStmts, hoistDecls)
+	if hoist.text != "" {
+		preStmts = append(preStmts, hoist.text)
 	}
 
 	var out strings.Builder
 	if len(preStmts) > 0 {
 		out.WriteString("{ ")
 		out.WriteString(strings.Join(preStmts, "; "))
+		if usedLineDir {
+			fmt.Fprintf(&out, " /*line :%d:1*/", goLine)
+		}
 		out.WriteString("; ")
 		out.WriteString(schedAlias)
 		out.WriteString(".Go(func() { ")
@@ -772,6 +914,36 @@ func isUntypedConst(e ast.Expr, info *types.Info) bool {
 	}
 }
 
+// isUntypedBuiltinCall reports whether e is a non-constant Go builtin call (`min`, `max`,
+// `complex`, `real`, `imag`) whose arguments are all untyped expressions, making its
+// intrinsic result untyped (so hoisting via `:=` without target type conversion would
+// default to `int`/`float64`/`complex128` instead of the parameter's target type).
+func isUntypedBuiltinCall(e ast.Expr, info *types.Info) bool {
+	call, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return false
+	}
+	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	b, ok := info.Uses[id].(*types.Builtin)
+	if !ok || b == nil {
+		return false
+	}
+	switch b.Name() {
+	case "min", "max", "complex", "real", "imag":
+		for _, a := range call.Args {
+			if !isUntypedConst(a, info) && !isUntypedBuiltinCall(a, info) && !needsTargetNumericContext(a, info) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // isUntypedBoolExpr reports whether e is a non-constant expression whose intrinsic Go type
 // (before call-argument contextual conversion) is untyped bool (e.g. `x > 0`, `!(a == b)`).
 func isUntypedBoolExpr(e ast.Expr, info *types.Info) bool {
@@ -799,45 +971,94 @@ func isUntypedBoolExpr(e ast.Expr, info *types.Info) bool {
 	return false
 }
 
-// needsShiftContext reports whether e is a non-constant expression whose type depends on
-// call-argument target typing because it is built from untyped-LHS shift operations
-// (e.g. `1 << s`, `^(1 << s)`, `(1 << s1) | (1 << s2)`).
-func needsShiftContext(e ast.Expr, info *types.Info) bool {
+// needsTargetNumericContext reports whether e is a non-constant numeric/bitwise expression
+// whose standalone `:=` type would lose call-argument target typing (such as `1 << s`,
+// `^(1 << s)`, `min(1, 2) << s`, or `min(1, 2)`).
+//
+// Strictly excludes comparison (`==`, `<`, ...) and logical (`&&`, `||`) operators so
+// short-circuiting expressions like `false && 1<<sideEffect() == 1` are never decomposed!
+func needsTargetNumericContext(e ast.Expr, info *types.Info) bool {
 	e = ast.Unparen(e)
 	if tv, ok := info.Types[e]; ok && tv.Value != nil {
 		return false
 	}
+	if isUntypedBuiltinCall(e, info) {
+		return true
+	}
 	switch node := e.(type) {
 	case *ast.BinaryExpr:
-		if node.Op == token.SHL || node.Op == token.SHR {
-			return isUntypedConst(node.X, info) || needsShiftContext(node.X, info)
+		switch node.Op {
+		case token.SHL, token.SHR:
+			return isUntypedConst(node.X, info) || isUntypedBuiltinCall(node.X, info) || needsTargetNumericContext(node.X, info)
+		case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
+			token.AND, token.OR, token.XOR, token.AND_NOT:
+			xUntyped := isUntypedConst(node.X, info) || isUntypedBuiltinCall(node.X, info) || needsTargetNumericContext(node.X, info)
+			yUntyped := isUntypedConst(node.Y, info) || isUntypedBuiltinCall(node.Y, info) || needsTargetNumericContext(node.Y, info)
+			return xUntyped && yUntyped && (needsTargetNumericContext(node.X, info) || needsTargetNumericContext(node.Y, info) || isUntypedBuiltinCall(node.X, info) || isUntypedBuiltinCall(node.Y, info))
+		default:
+			return false
 		}
-		xUntyped := isUntypedConst(node.X, info)
-		xShift := needsShiftContext(node.X, info)
-		yUntyped := isUntypedConst(node.Y, info)
-		yShift := needsShiftContext(node.Y, info)
-		return (xUntyped || xShift) && (yUntyped || yShift) && (xShift || yShift)
 	case *ast.UnaryExpr:
-		return needsShiftContext(node.X, info)
+		switch node.Op {
+		case token.ADD, token.SUB, token.XOR:
+			return needsTargetNumericContext(node.X, info)
+		default:
+			return false
+		}
 	}
 	return false
 }
 
-// hoistShiftOperands hoists ONLY the runtime shift-count RHS expressions inside a
-// context-typed untyped shift expression (e.g. `1 << s` -> `__a0 := s`, forwarding `1 << __a0`)
-// so both parent evaluation order and exact Go contextual parameter typing are preserved.
+// nameableTypeExpr returns a safe Go type expression for t in the current package (when t is
+// an unshadowed predeclared basic type or an unshadowed package-level defined type).
+func nameableTypeExpr(t types.Type, typesPkg *types.Package, info *types.Info, pkgUsedNames map[string]bool) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Basic:
+		if (u.Info() & types.IsUntyped) != 0 {
+			return "", false
+		}
+		name := u.Name()
+		if !pkgUsedNames[name] {
+			return name, true
+		}
+		return "", false
+	case *types.Named:
+		obj := u.Obj()
+		if obj == nil || typesPkg == nil || obj.Pkg() != typesPkg || obj.Parent() != typesPkg.Scope() || u.TypeArgs() != nil {
+			return "", false
+		}
+		// Ensure no local declaration in this file shadows the package-level type name.
+		for id, def := range info.Defs {
+			if id != nil && id.Name == obj.Name() && def != nil && def != obj {
+				return "", false
+			}
+		}
+		return obj.Name(), true
+	}
+	return "", false
+}
+
+// hoistShiftOperands is the fallback for unnameable target types (e.g. function-local or
+// unexported external defined integer types): it hoists shift-count RHS expressions in the
+// parent AND adds a parent-side negative-shift check (`_ = 1 << __a0_s0`) so negative shift
+// panics still occur in the parent goroutine before spawning the child!
 func hoistShiftOperands(
+	fset *token.FileSet,
 	arg ast.Expr,
+	goLine int,
 	info *types.Info,
 	src []byte,
 	tf *token.File,
 	allPatches []bytePatch,
 	baseName string,
-) (lhsNames []string, rhsExprs []string, rewrittenExpr string) {
+) (lhsNames []string, rhsExprs []string, guardStmts []string, rewrittenExpr string, usedLineDir bool) {
 	argStart := tf.Offset(arg.Pos())
 	argEnd := tf.Offset(arg.End())
 
-	// Collect all non-constant shift RHS expressions in source order.
 	var rhsNodes []ast.Expr
 	var collect func(e ast.Expr)
 	collect = func(e ast.Expr) {
@@ -845,17 +1066,17 @@ func hoistShiftOperands(
 		switch node := e.(type) {
 		case *ast.BinaryExpr:
 			if node.Op == token.SHL || node.Op == token.SHR {
-				if needsShiftContext(node.X, info) {
+				if needsTargetNumericContext(node.X, info) {
 					collect(node.X)
 				}
 				if tv, ok := info.Types[node.Y]; !ok || tv.Value == nil {
 					rhsNodes = append(rhsNodes, node.Y)
 				}
 			} else {
-				if needsShiftContext(node.X, info) {
+				if needsTargetNumericContext(node.X, info) {
 					collect(node.X)
 				}
-				if needsShiftContext(node.Y, info) {
+				if needsTargetNumericContext(node.Y, info) {
 					collect(node.Y)
 				}
 			}
@@ -866,17 +1087,25 @@ func hoistShiftOperands(
 	collect(arg)
 
 	if len(rhsNodes) == 0 {
-		return nil, nil, applySubPatches(src, argStart, argEnd, allPatches)
+		return nil, nil, nil, applySubPatches(src, argStart, argEnd, allPatches), false
 	}
 
 	subPatches := slices.Clone(allPatches)
 	for j, rhs := range rhsNodes {
 		rStart := tf.Offset(rhs.Pos())
 		rEnd := tf.Offset(rhs.End())
-		rhsText := applySubPatches(src, rStart, rEnd, allPatches)
+		rLine := fset.Position(rhs.Pos()).Line
+		rawRHS := applySubPatches(src, rStart, rEnd, allPatches)
+		flatRHS, ld, ok := flattenGoExprWithLines(rawRHS, rLine, goLine)
+		if ok {
+			rawRHS = flatRHS
+			usedLineDir = usedLineDir || ld
+		}
 		name := fmt.Sprintf("%s_s%d", baseName, j)
 		lhsNames = append(lhsNames, name)
-		rhsExprs = append(rhsExprs, rhsText)
+		rhsExprs = append(rhsExprs, rawRHS)
+		// Trigger negative-shift panic in the parent goroutine (matching Go's `go` spec).
+		guardStmts = append(guardStmts, "_ = 1 << "+name)
 		dropPatchesInRange(&subPatches, rStart, rEnd)
 		subPatches = append(subPatches, bytePatch{
 			start: rStart,
@@ -885,7 +1114,7 @@ func hoistShiftOperands(
 			repl:  name,
 		})
 	}
-	return lhsNames, rhsExprs, applySubPatches(src, argStart, argEnd, subPatches)
+	return lhsNames, rhsExprs, guardStmts, applySubPatches(src, argStart, argEnd, subPatches), usedLineDir
 }
 
 func shouldHoistArg(arg ast.Expr, info *types.Info) bool {
@@ -908,15 +1137,19 @@ func shouldHoistArg(arg ast.Expr, info *types.Info) bool {
 }
 
 func buildHoistedArgs(
+	fset *token.FileSet,
 	call *ast.CallExpr,
+	goLine int,
+	typesPkg *types.Package,
 	info *types.Info,
 	src []byte,
 	tf *token.File,
+	pkgUsedNames map[string]bool,
 	goVarPrefix string,
 	allPatches []bytePatch,
-) (hoistDecls string, forwarded []forwardedArg, err error) {
+) (hoist hoistedDecl, forwarded []forwardedArg, err error) {
 	if len(call.Args) == 0 {
-		return "", nil, nil
+		return hoistedDecl{}, nil, nil
 	}
 
 	// Handle multi-value call argument expansion: `go f(g())` where `g()` returns a tuple.
@@ -925,7 +1158,12 @@ func buildHoistedArgs(
 			if tup, isTup := tv.Type.(*types.Tuple); isTup && tup.Len() > 1 {
 				argStart := tf.Offset(call.Args[0].Pos())
 				argEnd := tf.Offset(call.Args[0].End())
-				argText := applySubPatches(src, argStart, argEnd, allPatches)
+				argLine := fset.Position(call.Args[0].Pos()).Line
+				rawText := applySubPatches(src, argStart, argEnd, allPatches)
+				flatText, usedLD, ok := flattenGoExprWithLines(rawText, argLine, goLine)
+				if !ok {
+					return hoistedDecl{}, nil, fmt.Errorf("unable to preserve line numbers for hoisted multi-value go argument")
+				}
 				names := make([]string, tup.Len())
 				for i := range tup.Len() {
 					names[i] = fmt.Sprintf("%s_a%d", goVarPrefix, i)
@@ -935,17 +1173,21 @@ func buildHoistedArgs(
 				if call.Ellipsis.IsValid() {
 					fwdText += "..."
 				}
-				return joined + " := " + argText, []forwardedArg{{text: fwdText, origStart: argStart}}, nil
+				return hoistedDecl{text: joined + " := " + flatText, usedLineDir: usedLD},
+					[]forwardedArg{{text: fwdText, origStart: argStart}}, nil
 			}
 		}
 	}
 
 	var lhsNames []string
 	var rhsExprs []string
+	var extraGuards []string
+	usedLineDir := false
 
 	for i, arg := range call.Args {
 		argStart := tf.Offset(arg.Pos())
 		argEnd := tf.Offset(arg.End())
+		argLine := fset.Position(arg.Pos()).Line
 		argText := applySubPatches(src, argStart, argEnd, allPatches)
 
 		isLastEllipsis := i == len(call.Args)-1 && call.Ellipsis.IsValid()
@@ -963,12 +1205,35 @@ func buildHoistedArgs(
 		}
 
 		name := fmt.Sprintf("%s_a%d", goVarPrefix, i)
-		if !isLastEllipsis && needsShiftContext(arg, info) {
-			sLHS, sRHS, rewritten := hoistShiftOperands(arg, info, src, tf, allPatches, name)
+		if !isLastEllipsis && needsTargetNumericContext(arg, info) {
+			// Prefer evaluating the ENTIRE shift/builtin expression in the parent with an
+			// explicit conversion to the exact target type (e.g. `uint64(1 << s)` or
+			// `uint64(min(1, 2) << s)`), preserving both target typing and parent-side panics!
+			if tv, ok := info.Types[arg]; ok && tv.Type != nil {
+				if typeName, canName := nameableTypeExpr(tv.Type, typesPkg, info, pkgUsedNames); canName {
+					flatArg, ld, ok := flattenGoExprWithLines(argText, argLine, goLine)
+					if !ok {
+						return hoistedDecl{}, nil, fmt.Errorf("unable to preserve line numbers for hoisted go argument")
+					}
+					usedLineDir = usedLineDir || ld
+					lhsNames = append(lhsNames, name)
+					rhsExprs = append(rhsExprs, typeName+"("+flatArg+")")
+					forwarded = append(forwarded, forwardedArg{text: name, origStart: argStart})
+					continue
+				}
+			}
+			// Fallback for unnameable target types (e.g. function-local or unexported external types):
+			// hoist shift counts + emit parent negative-shift check so panics still occur in parent.
+			sLHS, sRHS, guards, rewritten, ld := hoistShiftOperands(fset, arg, goLine, info, src, tf, allPatches, name)
+			usedLineDir = usedLineDir || ld
 			lhsNames = append(lhsNames, sLHS...)
 			rhsExprs = append(rhsExprs, sRHS...)
-			flatRewritten, ok := flattenGoExprToSingleLine(rewritten)
+			extraGuards = append(extraGuards, guards...)
+			flatRewritten, ld2, ok := flattenGoExprWithLines(rewritten, argLine, goLine)
 			if ok {
+				if ld2 {
+					flatRewritten += fmt.Sprintf(" /*line :%d:1*/", goLine)
+				}
 				rewritten = flatRewritten
 			}
 			forwarded = append(forwarded, forwardedArg{
@@ -979,8 +1244,13 @@ func buildHoistedArgs(
 			continue
 		}
 
+		flatArg, ld, ok := flattenGoExprWithLines(argText, argLine, goLine)
+		if !ok {
+			return hoistedDecl{}, nil, fmt.Errorf("unable to preserve line numbers for hoisted go argument")
+		}
+		usedLineDir = usedLineDir || ld
 		lhsNames = append(lhsNames, name)
-		rhsExprs = append(rhsExprs, argText)
+		rhsExprs = append(rhsExprs, flatArg)
 		fwdText := name
 		if isLastEllipsis {
 			fwdText += "..."
@@ -995,22 +1265,33 @@ func buildHoistedArgs(
 		})
 	}
 
+	var stmts []string
 	if len(lhsNames) > 0 {
-		hoistDecls = strings.Join(lhsNames, ", ") + " := " + strings.Join(rhsExprs, ", ")
+		stmts = append(stmts, strings.Join(lhsNames, ", ")+" := "+strings.Join(rhsExprs, ", "))
 	}
-	return hoistDecls, forwarded, nil
+	stmts = append(stmts, extraGuards...)
+	return hoistedDecl{
+		text:        strings.Join(stmts, "; "),
+		usedLineDir: usedLineDir,
+	}, forwarded, nil
 }
 
-// flattenGoExprToSingleLine converts a valid multi-line Go expression or declaration into an
-// equivalent single-line token stream using go/scanner, preserving Go's exact ASI semicolons,
-// dropping comments, and converting multi-line raw string literals to equivalent quoted strings.
-func flattenGoExprToSingleLine(code string) (string, bool) {
-	if !strings.Contains(code, "\n") {
-		return code, true
+// flattenGoExprWithLines converts a valid Go expression into an equivalent single-line token
+// stream using go/scanner, preserving Go's exact ASI semicolons, converting multi-line raw
+// string literals to equivalent quoted strings, and emitting inline `/*line :L:1*/` directives
+// whenever the snippet spans multiple lines or originates on a different line than goLine so
+// runtime.Caller and stack traces inside hoisted expressions report exact original line numbers.
+func flattenGoExprWithLines(code string, baseLine, goLine int) (flat string, usedLineDir bool, ok bool) {
+	hasNL := strings.Contains(code, "\n")
+	if !hasNL && baseLine == goLine {
+		return code, false, true
 	}
 	fset := token.NewFileSet()
 	src := []byte(code)
 	file := fset.AddFile("", fset.Base(), len(src))
+	if baseLine > 0 {
+		file.AddLineColumnInfo(0, "", baseLine, 1)
+	}
 	var s scanner.Scanner
 	hadErr := false
 	s.Init(file, src, func(token.Position, string) {
@@ -1018,12 +1299,13 @@ func flattenGoExprToSingleLine(code string) (string, bool) {
 	}, scanner.ScanComments)
 
 	type tokItem struct {
-		tok token.Token
-		val string
+		tok  token.Token
+		val  string
+		line int
 	}
 	var toks []tokItem
 	for {
-		_, tok, lit := s.Scan()
+		pos, tok, lit := s.Scan()
 		if tok == token.EOF {
 			break
 		}
@@ -1042,23 +1324,30 @@ func flattenGoExprToSingleLine(code string) (string, bool) {
 		default:
 			val = tok.String()
 		}
-		toks = append(toks, tokItem{tok: tok, val: val})
+		toks = append(toks, tokItem{tok: tok, val: val, line: fset.Position(pos).Line})
 	}
 	if hadErr {
-		return "", false
+		return "", false, false
 	}
 	// Strip implicit/trailing semicolons right at the end of the snippet.
 	for len(toks) > 0 && toks[len(toks)-1].tok == token.SEMICOLON {
 		toks = toks[:len(toks)-1]
 	}
+
 	var buf strings.Builder
+	curLine := goLine
 	for i, t := range toks {
 		if i > 0 {
 			buf.WriteByte(' ')
 		}
+		if t.tok != token.SEMICOLON && t.line > 0 && t.line != curLine {
+			fmt.Fprintf(&buf, "/*line :%d:1*/ ", t.line)
+			curLine = t.line
+			usedLineDir = true
+		}
 		buf.WriteString(t.val)
 	}
-	return buf.String(), true
+	return buf.String(), usedLineDir, true
 }
 
 func applySubPatches(src []byte, baseStart, baseEnd int, allPatches []bytePatch) string {
