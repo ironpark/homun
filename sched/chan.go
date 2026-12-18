@@ -202,13 +202,19 @@ func Send[T any](ch chan<- T, v T) {
 	completed := false
 	defer func() {
 		if !completed {
-			// If `ch <- v` panicked (e.g. send on closed channel) and user code recovers it,
-			// restore stateRunning so the worker does not remain marked stateBlockedNative.
+			// If `ch <- v` panicked (e.g. send on closed channel woken by another worker's
+			// close(ch)) and user code recovers/defers it, reacquire the single-worker token
+			// first so user recovery never runs concurrently with the closer.
 			s.mu.Lock()
-			if w.state == stateBlockedNative && s.tokenHolder == w {
+			aborted := s.aborted
+			hasToken := s.tokenHolder == w
+			if hasToken && w.state == stateBlockedNative {
 				w.state = stateRunning
 			}
 			s.mu.Unlock()
+			if !aborted && !hasToken {
+				w.ensureToken(pc)
+			}
 		}
 	}()
 	select {

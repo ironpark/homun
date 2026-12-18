@@ -577,3 +577,99 @@ func TestSchedOnceValueReuseAcrossRuns(t *testing.T) {
 		t.Fatalf("OnceValue initializer ran %d times across runs, want 1", calls.Load())
 	}
 }
+
+// TestSchedRWMutexReaderAndWriterQueuedBehindWriter verifies no false deadlock occurs when
+// both a reader and a second writer queue behind a held write lock and the writer unlocks.
+func TestSchedRWMutexReaderAndWriterQueuedBehindWriter(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		sched.Run(t, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			var rw sched.RWMutex
+			var wg sched.WaitGroup
+			var rDone, wDone atomic.Bool
+
+			rw.Lock()
+			wg.Go(func() {
+				rw.RLock()
+				rDone.Store(true)
+				rw.RUnlock()
+			})
+			wg.Go(func() {
+				rw.Lock()
+				wDone.Store(true)
+				rw.Unlock()
+			})
+			// Let both child goroutines queue behind rw.Lock().
+			sched.Sleep(time.Millisecond)
+			sched.Sleep(time.Millisecond)
+			rw.Unlock()
+			wg.Wait()
+
+			if !rDone.Load() || !wDone.Load() {
+				t.Fatalf("expected both queued reader and writer to complete: r=%v w=%v", rDone.Load(), wDone.Load())
+			}
+		})
+	}, homun.WithChecks(16), homun.WithSeed(31), homun.WithNoCache())
+}
+
+// TestSchedAfterFuncAndContextAfterFuncTracked verifies that:
+// 1. time.AfterFunc(d, sched.Tracked(wg.Done)) + wg.Wait() does not falsely deadlock at t=0.
+// 2. context.AfterFunc(ctx, sched.Tracked(fn)) runs and drains cleanly when root exits.
+func TestSchedAfterFuncAndContextAfterFuncTracked(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		var afterRan, ctxAfterRan atomic.Bool
+		sched.Run(t, sched.Config{PCTDepth: 1}, func(ctx context.Context) {
+			var wg sched.WaitGroup
+			wg.Add(1)
+			time.AfterFunc(2*time.Second, sched.Tracked(func() {
+				afterRan.Store(true)
+				wg.Done()
+			}))
+			wg.Wait()
+
+			context.AfterFunc(ctx, sched.Tracked(func() {
+				ctxAfterRan.Store(true)
+			}))
+		})
+		if !afterRan.Load() {
+			t.Fatalf("expected time.AfterFunc Tracked callback to run")
+		}
+		if !ctxAfterRan.Load() {
+			t.Fatalf("expected context.AfterFunc Tracked callback to run on root exit")
+		}
+	}, homun.WithChecks(8), homun.WithSeed(41), homun.WithNoCache())
+}
+
+// TestSchedRawSleepExceedingMaxVirtualTimeBeforeExit verifies MaxVirtualTime is enforced
+// even when the root worker calls raw time.Sleep(>MaxVirtualTime) and returns immediately.
+func TestSchedRawSleepExceedingMaxVirtualTimeBeforeExit(t *testing.T) {
+	prop := func(t *homun.T) {
+		sched.Run(t, sched.Config{PCTDepth: -1, MaxVirtualTime: 5 * time.Second}, func(ctx context.Context) {
+			time.Sleep(10 * time.Second)
+		})
+	}
+	report, _ := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(4))
+	if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+		return
+	}
+	if !strings.Contains(report, "exceeded MaxVirtualTime") {
+		t.Fatalf("expected MaxVirtualTime failure for raw sleep before exit:\n%s", report)
+	}
+}
+
+// TestSchedUnlockOfUnlockedMutexFailsCleanly verifies unlocking an unlocked sched.Mutex
+// produces a shrinkable FailureUnlockUnlocked report instead of a fatal runtime crash.
+func TestSchedUnlockOfUnlockedMutexFailsCleanly(t *testing.T) {
+	prop := func(t *homun.T) {
+		sched.Run(t, sched.Config{PCTDepth: -1}, func(ctx context.Context) {
+			var mu sched.Mutex
+			mu.Unlock()
+		})
+	}
+	report, _ := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(4))
+	if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+		return
+	}
+	if !strings.Contains(report, "Mutex.Unlock of unlocked lock") {
+		t.Fatalf("expected clean unlock_of_unlocked failure:\n%s", report)
+	}
+}

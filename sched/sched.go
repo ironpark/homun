@@ -35,6 +35,7 @@ const (
 	FailureLeak           = "sched:leak"
 	FailureUntracked      = "sched:untracked"
 	FailureSharedLock     = "sched:shared_lock"
+	FailureUnlockUnlocked = "sched:unlock_of_unlocked"
 	FailureStuck          = "sched:stuck"
 )
 
@@ -55,8 +56,9 @@ type Config struct {
 
 	// WatchdogTimeout sets a progress-based real-time safety bound started outside the
 	// synctest bubble to diagnose hangs caused by uninstrumented non-durable blocking
-	// (e.g. raw stdlib sync.Mutex held across a callback). Resets on every coordinator step
-	// so healthy slow runs do not trip it. Default 10s; set < 0 to disable.
+	// (e.g. raw stdlib sync.Mutex held across a callback). Tracks real wall-clock stall
+	// duration since the last coordinator step increment so healthy slow runs do not trip it.
+	// Default 10s; set < 0 to disable.
 	WatchdogTimeout time.Duration
 
 	// MaxTraceEvents caps retained scheduling events in Report.Trace (default 256).
@@ -140,8 +142,6 @@ type Scheduler struct {
 	plan     Schedule
 	cfg      Config
 
-	lastProgressNano atomic.Int64
-
 	mu             sync.Mutex
 	workers        []*worker
 	rootWorker     *worker
@@ -156,8 +156,8 @@ type Scheduler struct {
 	finished       bool
 	draining       bool
 
-	// Bubble-local abort channel closed during abortAndDrain so sched.Recv/Send/Sleep
-	// unwind cleanly without leaking blocked goroutines.
+	// Bubble-local abort channel closed during abortAndDrain (and on normal exit) so
+	// sched.Recv/Send/Sleep and Tracked unwind cleanly without leaking blocked goroutines.
 	abortCh   chan struct{}
 	abortOnce sync.Once
 
@@ -186,10 +186,47 @@ var (
 	activeBubbleCount atomic.Int64
 )
 
-// globalLockOwners records which bubble ID currently owns the physical sync.Mutex/sync.RWMutex
-// of a sched.Mutex / sched.RWMutex so cross-bubble contention under WithWorkers(n>1) is
-// diagnosed accurately as FailureSharedLock rather than FailureUntracked.
-var globalLockOwners sync.Map // map[any]uint64
+// globalLockMu serializes atomic physical TryLock/Unlock + per-bubble ownership tracking
+// across concurrent WithWorkers bubbles, eliminating TOCTOU windows and multi-bubble RLock
+// overwrite bugs.
+var (
+	globalLockMu     sync.Mutex
+	globalLockOwners = make(map[any]map[uint64]int) // lockPtr -> bubbleID -> hold count
+)
+
+func trackGlobalLockAcquireLocked(lockPtr any, bubbleID uint64) {
+	m := globalLockOwners[lockPtr]
+	if m == nil {
+		m = make(map[uint64]int, 1)
+		globalLockOwners[lockPtr] = m
+	}
+	m[bubbleID]++
+}
+
+func trackGlobalLockReleaseLocked(lockPtr any, bubbleID uint64) {
+	m := globalLockOwners[lockPtr]
+	if m == nil {
+		return
+	}
+	if m[bubbleID] <= 1 {
+		delete(m, bubbleID)
+	} else {
+		m[bubbleID]--
+	}
+	if len(m) == 0 {
+		delete(globalLockOwners, lockPtr)
+	}
+}
+
+func ownedByOtherBubbleLocked(lockPtr any, bubbleID uint64) bool {
+	m := globalLockOwners[lockPtr]
+	for bid, cnt := range m {
+		if bid != bubbleID && cnt > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func lookupSchedulerForBubble(bubbleID uint64) (*Scheduler, bool) {
 	if bubbleID == 0 {
@@ -295,7 +332,8 @@ func normalizeConfig(cfg Config) Config {
 //     sched.Once), cooperative channel/sleep helpers (sched.Recv, sched.Recv2, sched.Send,
 //     sched.Sleep), sched.Point, and sched.Yield hand control to the coordinator.
 //   - When fn returns, the bubble-scoped ctx passed to fn is canceled and background workers
-//     are drained; any still-blocked worker after drain fails with FailureLeak ("sched:leak").
+//     (including context.AfterFunc callbacks wrapped with sched.Tracked) are drained; any
+//     still-blocked worker after drain fails with FailureLeak ("sched:leak").
 //   - Exact lock/WaitGroup/channel deadlocks fail immediately with FailureDeadlock
 //     ("sched:deadlock") and symbolized user call sites.
 //
@@ -314,10 +352,11 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 	cfg = normalizeConfig(cfg)
 	plan := t.Draw("sched:plan", GenSchedule(cfg.PCTDepth))
 
-	// Progress-based real-time watchdog started OUTSIDE the synctest bubble so it observes
-	// true wall time only when the coordinator makes zero forward progress for WatchdogTimeout.
-	var lastProgressNano atomic.Int64
-	lastProgressNano.Store(time.Now().UnixNano())
+	// Progress-based real-time watchdog started OUTSIDE the synctest bubble.
+	// IMPORTANT: never read time.Now() inside the synctest bubble for watchdog comparison
+	// (bubble time starts at 2000-01-01!). The coordinator only bumps an atomic progress
+	// counter; the watchdog goroutine tracks exclusively real wall-clock time outside.
+	var progressSeq atomic.Uint64
 	watchdogStop := make(chan struct{})
 	if cfg.WatchdogTimeout > 0 {
 		timeout := cfg.WatchdogTimeout
@@ -327,13 +366,20 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 		go func() {
 			tk := time.NewTicker(pollInterval)
 			defer tk.Stop()
+			lastSeq := progressSeq.Load()
+			lastRealChange := time.Now()
 			for {
 				select {
 				case <-watchdogStop:
 					return
 				case now := <-tk.C:
-					stalled := time.Duration(now.UnixNano() - lastProgressNano.Load())
-					if stalled >= timeout {
+					curSeq := progressSeq.Load()
+					if curSeq != lastSeq {
+						lastSeq = curSeq
+						lastRealChange = now
+						continue
+					}
+					if now.Sub(lastRealChange) >= timeout {
 						buf := make([]byte, 64*1024)
 						n := runtime.Stack(buf, true)
 						msg := fmt.Sprintf("%s: watchdog timeout after %v without scheduler progress (%s)\n%s",
@@ -378,12 +424,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			onceModels:   make(map[*Once]*onceModel),
 			anyArrival:   make(chan struct{}, 1),
 		}
-		touchProgress := func() {
-			now := time.Now().UnixNano()
-			lastProgressNano.Store(now)
-			s.lastProgressNano.Store(now)
-		}
-		touchProgress()
+		progressSeq.Add(1)
 
 		activeBubbles.Store(s.bubbleID, s)
 		activeBubbleCount.Add(1)
@@ -392,6 +433,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			s.finished = true
 			s.sweepResidualLocksLocked()
 			s.mu.Unlock()
+			s.abortOnce.Do(func() { close(s.abortCh) })
 			activeBubbles.Delete(s.bubbleID)
 			activeBubbleCount.Add(-1)
 		}()
@@ -421,7 +463,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 		)
 
 		for {
-			touchProgress()
+			progressSeq.Add(1)
 			s.mu.Lock()
 
 			// 1. Check untracked goroutine or cross-bubble shared-lock violation.
@@ -445,22 +487,8 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 				break
 			}
 
-			// 3. Check termination & background goroutine drain / leak.
-			liveCount := s.countLiveWorkersLocked()
-			if liveCount == 0 {
-				s.mu.Unlock()
-				break
-			}
-			if s.rootWorker.state == stateExited && !s.draining {
-				s.draining = true
-				s.mu.Unlock()
-				cancelRun()
-				synctest.Wait()
-				continue
-			}
-
-			// 4. Enforce virtual-time budget on every step (so a single Sleep(10s) with
-			// MaxVirtualTime=5s is caught immediately upon wake).
+			// 3. Enforce virtual-time budget BEFORE checking liveCount == 0 so a root that
+			// calls raw time.Sleep(>MaxVirtualTime) and returns immediately is still caught.
 			if elapsed := time.Since(bubbleStart); elapsed > cfg.MaxVirtualTime {
 				if s.draining {
 					failID = FailureLeak
@@ -474,35 +502,33 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 				break
 			}
 
+			// 4. Cancel runCtx once root exits BEFORE terminating on liveCount == 0 so any
+			// context.AfterFunc(ctx, sched.Tracked(...)) callbacks execute and drain cleanly
+			// under the coordinator rather than firing during deferred cleanup after exit.
+			if s.rootWorker.state == stateExited && !s.draining {
+				s.draining = true
+				s.mu.Unlock()
+				cancelRun()
+				synctest.Wait()
+				continue
+			}
+
+			liveCount := s.countLiveWorkersLocked()
+			if liveCount == 0 {
+				s.finished = true
+				s.mu.Unlock()
+				s.abortOnce.Do(func() { close(s.abortCh) })
+				break
+			}
+
 			// 5. Collect runnable workers sorted strictly by deterministic spawn path.
 			runnable := s.collectRunnableSortedLocked()
 			if len(runnable) == 0 {
-				// 5a. If NO live worker can wake from timers/native channels (all live workers
-				// are blocked on modeled Mutex/RWMutex/WaitGroup/Once), deadlock is 100% certain
-				// immediately — no timer probe needed (and avoids false cycles when a sleeping
-				// cross-goroutine unlocker IS waiting on a timer!).
-				if !s.hasExternalBlockedWorkerLocked() {
-					reason := s.detectWaitForDeadlockLocked()
-					if reason == "" {
-						reason = fmt.Sprintf("all %d live goroutine(s) blocked on modeled synchronization primitives", liveCount)
-					}
-					if s.draining {
-						failID = FailureLeak
-						failMsg = fmt.Sprintf("sched: leaked goroutine(s) after root returned (%s)\n%s", reason, s.formatWorkerDumpLocked())
-					} else {
-						rep.Deadlock = true
-						failID = FailureDeadlock
-						deadlockDetail = fmt.Sprintf("sched: deadlock detected (%s)\n%s", reason, s.formatWorkerDumpLocked())
-					}
-					s.mu.Unlock()
-					s.abortAndDrain(cancelRun)
-					break
-				}
-
-				// 5b. At least one live worker is in stateBlockedNative / stateRunning (e.g.
-				// sleeping on a virtual timer or waiting on a native channel). Probe with a
-				// finite Go-1.27-safe duration (1<<62 ns, NOT clamped to MaxVirtualTime) so we
-				// distinguish virtual-timer wakes from true channel deadlocks!
+				// Always run the finite 1<<62 virtual-time probe before declaring deadlock so
+				// pending bubble timers (e.g. time.AfterFunc(d, sched.Tracked(wg.Done)) or a
+				// sleeping cross-goroutine unlocker) get a chance to fire in 0 real time!
+				// If no timer exists in the bubble, Go's synctest advances instantly to +1<<62
+				// and probeFired becomes true in 0 real nanoseconds.
 				select {
 				case <-s.anyArrival:
 				default:
@@ -771,6 +797,7 @@ func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
 	// Cleanly sweep any locks still held by unabortable raw-blocked workers and unbind
 	// their goregistry entries so outer/package-level locks and activeCount never leak.
 	s.mu.Lock()
+	s.finished = true
 	s.sweepResidualLocksLocked()
 	var unbinds []func()
 	for _, w := range s.workers {
@@ -792,15 +819,6 @@ func (s *Scheduler) countLiveWorkersLocked() int {
 		}
 	}
 	return n
-}
-
-func (s *Scheduler) hasExternalBlockedWorkerLocked() bool {
-	for _, w := range s.workers {
-		if w.state == stateBlockedNative || w.state == stateRunning || w.state == stateSpawning {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Scheduler) collectRunnableSortedLocked() []*worker {
@@ -949,44 +967,63 @@ func (w *worker) releaseAllHeldLocks() {
 	for m := range w.heldMutexes {
 		if lm, ok := s.mutexModels[m]; ok && lm.owner == w {
 			lm.owner = nil
-			globalLockOwners.Delete(m)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(m, s.bubbleID)
+			m.mu.Unlock()
+			globalLockMu.Unlock()
 			s.wakeAllLocked(lm.waiters)
 			lm.waiters = nil
-			m.mu.Unlock()
 		}
 		delete(w.heldMutexes, m)
 	}
 	for rw := range w.heldRWWrite {
 		if rm, ok := s.rwModels[rw]; ok && rm.writer == w {
 			rm.writer = nil
-			globalLockOwners.Delete(rw)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(rw, s.bubbleID)
 			rw.mu.Unlock()
+			globalLockMu.Unlock()
 			s.wakeRWAfterWriteUnlockLocked(rm)
 		}
 		delete(w.heldRWWrite, rw)
 	}
 	for rw, cnt := range w.heldRWReadCnt {
 		if rm, ok := s.rwModels[rw]; ok {
+			delete(rm.readerCohort, w)
 			if cur := rm.readers[w]; cur > 0 {
 				delete(rm.readers, w)
+				globalLockMu.Lock()
 				for range cur {
+					trackGlobalLockReleaseLocked(rw, s.bubbleID)
 					rw.mu.RUnlock()
 				}
+				globalLockMu.Unlock()
 				if len(rm.readers) == 0 {
-					globalLockOwners.Delete(rw)
 					s.wakeRWAfterLastRUnlockLocked(rm)
 				}
 			}
 		} else {
+			globalLockMu.Lock()
 			for range cnt {
+				trackGlobalLockReleaseLocked(rw, s.bubbleID)
 				rw.mu.RUnlock()
 			}
+			globalLockMu.Unlock()
 		}
 		delete(w.heldRWReadCnt, rw)
 	}
+	// Remove w from any readerCohort it may have been admitted to before abort.
+	for _, rm := range s.rwModels {
+		if _, in := rm.readerCohort[w]; in {
+			delete(rm.readerCohort, w)
+			if len(rm.readers) == 0 && len(rm.readerCohort) == 0 {
+				s.wakeRWAfterLastRUnlockLocked(rm)
+			}
+		}
+	}
 }
 
-// sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex still owned by
+// sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex/Once still owned by
 // this Scheduler at teardown (e.g. locks left held by a worker that exited without unlocking
 // or by an unabortable native-blocked worker) so package-level locks never stay locked across runs.
 func (s *Scheduler) sweepResidualLocksLocked() {
@@ -994,26 +1031,42 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 		if lm.owner != nil {
 			delete(lm.owner.heldMutexes, m)
 			lm.owner = nil
-			globalLockOwners.Delete(m)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(m, s.bubbleID)
 			m.mu.Unlock()
+			globalLockMu.Unlock()
 		}
 	}
 	for rw, rm := range s.rwModels {
 		if rm.writer != nil {
 			delete(rm.writer.heldRWWrite, rw)
 			rm.writer = nil
-			globalLockOwners.Delete(rw)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(rw, s.bubbleID)
 			rw.mu.Unlock()
+			globalLockMu.Unlock()
 		}
 		if len(rm.readers) > 0 {
+			globalLockMu.Lock()
 			for r, cnt := range rm.readers {
 				delete(r.heldRWReadCnt, rw)
 				for range cnt {
+					trackGlobalLockReleaseLocked(rw, s.bubbleID)
 					rw.mu.RUnlock()
 				}
 			}
+			globalLockMu.Unlock()
 			clear(rm.readers)
-			globalLockOwners.Delete(rw)
+		}
+		clear(rm.readerCohort)
+	}
+	for o, om := range s.onceModels {
+		if om.running != nil {
+			om.running = nil
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(o, s.bubbleID)
+			o.execMu.Unlock()
+			globalLockMu.Unlock()
 		}
 	}
 }

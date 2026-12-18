@@ -31,16 +31,46 @@ func (s *Scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
 	return lm
 }
 
-func (s *Scheduler) reportPhysicalLockContention(lockPtr any, pc uintptr, op string) {
-	if ownerBubble, ok := globalLockOwners.Load(lockPtr); ok && ownerBubble.(uint64) != s.bubbleID {
+func (s *Scheduler) tryAcquirePhysicalMutex(m *Mutex, pc uintptr, op string) bool {
+	globalLockMu.Lock()
+	if m.mu.TryLock() {
+		trackGlobalLockAcquireLocked(m, s.bubbleID)
+		globalLockMu.Unlock()
+		return true
+	}
+	otherBubble := ownedByOtherBubbleLocked(m, s.bubbleID)
+	globalLockMu.Unlock()
+
+	if otherBubble {
 		s.recordViolation(
 			FailureSharedLock,
 			pc,
 			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
 		)
+	} else {
+		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+	}
+	return false
+}
+
+func (s *Scheduler) reportUnlockWithNoLocalOwner(lockPtr any, pc uintptr, op string) {
+	globalLockMu.Lock()
+	otherBubble := ownedByOtherBubbleLocked(lockPtr, s.bubbleID)
+	globalLockMu.Unlock()
+
+	if otherBubble {
+		s.recordViolation(
+			FailureSharedLock,
+			pc,
+			fmt.Sprintf("sched: %s called on lock owned by another parallel WithWorkers bubble (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
+		)
 		return
 	}
-	s.recordUntracked(pc, op+" (held by untracked goroutine)")
+	s.recordViolation(
+		FailureUnlockUnlocked,
+		pc,
+		fmt.Sprintf("sched: %s of unlocked lock", op),
+	)
 }
 
 // Lock acquires m.
@@ -51,7 +81,6 @@ func (m *Mutex) Lock() {
 		return
 	}
 	if w == nil {
-		// Untracked goroutine inside controlled bubble: exit cleanly without blocking synctest.Wait().
 		runtime.Goexit()
 	}
 	pc := captureUserPC()
@@ -66,12 +95,10 @@ func (m *Mutex) Lock() {
 		}
 		lm := s.getMutexModelLocked(m)
 		if lm.owner == nil {
-			if !m.mu.TryLock() {
+			if !s.tryAcquirePhysicalMutex(m, pc, "Mutex.Lock") {
 				s.mu.Unlock()
-				s.reportPhysicalLockContention(m, pc, "Mutex.Lock")
 				panic(schedAbortSignal{})
 			}
-			globalLockOwners.Store(m, s.bubbleID)
 			lm.owner = w
 			w.heldMutexes[m] = struct{}{}
 			w.waitingLock = nil
@@ -119,12 +146,10 @@ func (m *Mutex) TryLock() bool {
 		s.mu.Unlock()
 		return false
 	}
-	if !m.mu.TryLock() {
+	if !s.tryAcquirePhysicalMutex(m, pc, "Mutex.TryLock") {
 		s.mu.Unlock()
-		s.reportPhysicalLockContention(m, pc, "Mutex.TryLock")
 		panic(schedAbortSignal{})
 	}
-	globalLockOwners.Store(m, s.bubbleID)
 	lm.owner = w
 	w.heldMutexes[m] = struct{}{}
 	s.recordTraceLocked(w.pathStr, "trylock", pc)
@@ -140,7 +165,6 @@ func (m *Mutex) Unlock() {
 		return
 	}
 	if w == nil {
-		// Untracked goroutine inside controlled bubble: do not call raw m.mu.Unlock().
 		return
 	}
 	pc := captureUserPC()
@@ -150,10 +174,12 @@ func (m *Mutex) Unlock() {
 		if lm, ok := s.mutexModels[m]; ok && lm.owner != nil {
 			delete(lm.owner.heldMutexes, m)
 			lm.owner = nil
-			globalLockOwners.Delete(m)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(m, s.bubbleID)
+			m.mu.Unlock()
+			globalLockMu.Unlock()
 			s.wakeAllLocked(lm.waiters)
 			lm.waiters = nil
-			m.mu.Unlock()
 		}
 		s.mu.Unlock()
 		return
@@ -166,14 +192,15 @@ func (m *Mutex) Unlock() {
 	lm := s.getMutexModelLocked(m)
 	if lm.owner == nil {
 		s.mu.Unlock()
-		// Let stdlib panic with "sync: unlock of unlocked mutex".
-		m.mu.Unlock()
-		return
+		s.reportUnlockWithNoLocalOwner(m, pc, "Mutex.Unlock")
+		panic(schedAbortSignal{})
 	}
 	delete(lm.owner.heldMutexes, m)
 	lm.owner = nil
-	globalLockOwners.Delete(m)
+	globalLockMu.Lock()
+	trackGlobalLockReleaseLocked(m, s.bubbleID)
 	m.mu.Unlock()
+	globalLockMu.Unlock()
 	s.wakeAllLocked(lm.waiters)
 	lm.waiters = nil
 	s.recordTraceLocked(w.pathStr, "unlock", pc)
@@ -183,7 +210,7 @@ func (m *Mutex) Unlock() {
 }
 
 // RWMutex is a zero-value-safe controlled reader/writer mutual exclusion lock modeling
-// Go's writer-pending fairness and reader-cohort wake semantics (sync/rwmutex.go) so
+// Go's writer-pending fairness and reader-cohort handoff semantics (sync/rwmutex.go) so
 // recursive-RLock deadlocks are faithfully detected without reader starvation or barging.
 type RWMutex struct {
 	mu sync.RWMutex
@@ -192,6 +219,7 @@ type RWMutex struct {
 type rwModel struct {
 	writer         *worker
 	readers        map[*worker]int
+	readerCohort   map[*worker]struct{} // readers admitted by writer Unlock; bypass writerWaiters check
 	writerWaiters  []*worker
 	readerWaiters  []*worker
 	writerReserved bool // prevents new readers from barging ahead of woken writer waiters
@@ -200,26 +228,77 @@ type rwModel struct {
 func (s *Scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
 	rm, ok := s.rwModels[rw]
 	if !ok {
-		rm = &rwModel{readers: make(map[*worker]int)}
+		rm = &rwModel{
+			readers:      make(map[*worker]int),
+			readerCohort: make(map[*worker]struct{}),
+		}
 		s.rwModels[rw] = rm
 	}
 	return rm
 }
 
+func (s *Scheduler) tryAcquirePhysicalRWWrite(rw *RWMutex, pc uintptr, op string) bool {
+	globalLockMu.Lock()
+	if rw.mu.TryLock() {
+		trackGlobalLockAcquireLocked(rw, s.bubbleID)
+		globalLockMu.Unlock()
+		return true
+	}
+	otherBubble := ownedByOtherBubbleLocked(rw, s.bubbleID)
+	globalLockMu.Unlock()
+
+	if otherBubble {
+		s.recordViolation(
+			FailureSharedLock,
+			pc,
+			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
+		)
+	} else {
+		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+	}
+	return false
+}
+
+func (s *Scheduler) tryAcquirePhysicalRWRead(rw *RWMutex, pc uintptr, op string) bool {
+	globalLockMu.Lock()
+	if rw.mu.TryRLock() {
+		trackGlobalLockAcquireLocked(rw, s.bubbleID)
+		globalLockMu.Unlock()
+		return true
+	}
+	otherBubble := ownedByOtherBubbleLocked(rw, s.bubbleID)
+	globalLockMu.Unlock()
+
+	if otherBubble {
+		s.recordViolation(
+			FailureSharedLock,
+			pc,
+			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level locks)", op),
+		)
+	} else {
+		s.recordUntracked(pc, op+" (held by untracked goroutine)")
+	}
+	return false
+}
+
 // wakeRWAfterWriteUnlockLocked mirrors Go 1.27 sync/rwmutex.go:208-219: when a writer
-// releases the lock, queued readers are unblocked first (preventing writer starvation);
-// otherwise queued writers are woken with writerReserved=true so new readers cannot barge.
+// releases the lock, queued readers are admitted as a cohort (preventing writer starvation
+// even when additional writers are also queued in writerWaiters). Otherwise queued writers
+// are woken with writerReserved=true so new readers cannot barge.
 func (s *Scheduler) wakeRWAfterWriteUnlockLocked(rm *rwModel) {
 	if rm.writer != nil {
 		return
 	}
 	if len(rm.readerWaiters) > 0 {
 		rm.writerReserved = false
+		for _, rw := range rm.readerWaiters {
+			rm.readerCohort[rw] = struct{}{}
+		}
 		s.wakeAllLocked(rm.readerWaiters)
 		rm.readerWaiters = nil
 		return
 	}
-	if len(rm.readers) == 0 && len(rm.writerWaiters) > 0 {
+	if len(rm.readers) == 0 && len(rm.readerCohort) == 0 && len(rm.writerWaiters) > 0 {
 		rm.writerReserved = true
 		s.wakeAllLocked(rm.writerWaiters)
 		rm.writerWaiters = nil
@@ -227,9 +306,9 @@ func (s *Scheduler) wakeRWAfterWriteUnlockLocked(rm *rwModel) {
 }
 
 // wakeRWAfterLastRUnlockLocked wakes queued writers (with writerReserved=true to prevent
-// reader barging) once the last active reader exits.
+// reader barging) once all active and admitted-cohort readers have finished.
 func (s *Scheduler) wakeRWAfterLastRUnlockLocked(rm *rwModel) {
-	if rm.writer != nil || len(rm.readers) > 0 {
+	if rm.writer != nil || len(rm.readers) > 0 || len(rm.readerCohort) > 0 {
 		return
 	}
 	if len(rm.writerWaiters) > 0 {
@@ -240,6 +319,9 @@ func (s *Scheduler) wakeRWAfterLastRUnlockLocked(rm *rwModel) {
 	}
 	if len(rm.readerWaiters) > 0 {
 		rm.writerReserved = false
+		for _, rw := range rm.readerWaiters {
+			rm.readerCohort[rw] = struct{}{}
+		}
 		s.wakeAllLocked(rm.readerWaiters)
 		rm.readerWaiters = nil
 	}
@@ -266,13 +348,11 @@ func (rw *RWMutex) Lock() {
 			panic(schedAbortSignal{})
 		}
 		rm := s.getRWModelLocked(rw)
-		if rm.writer == nil && len(rm.readers) == 0 {
-			if !rw.mu.TryLock() {
+		if rm.writer == nil && len(rm.readers) == 0 && len(rm.readerCohort) == 0 {
+			if !s.tryAcquirePhysicalRWWrite(rw, pc, "RWMutex.Lock") {
 				s.mu.Unlock()
-				s.reportPhysicalLockContention(rw, pc, "RWMutex.Lock")
 				panic(schedAbortSignal{})
 			}
-			globalLockOwners.Store(rw, s.bubbleID)
 			rm.writer = w
 			rm.writerReserved = false
 			w.heldRWWrite[rw] = struct{}{}
@@ -319,16 +399,14 @@ func (rw *RWMutex) TryLock() bool {
 		panic(schedAbortSignal{})
 	}
 	rm := s.getRWModelLocked(rw)
-	if rm.writer != nil || len(rm.readers) > 0 {
+	if rm.writer != nil || len(rm.readers) > 0 || len(rm.readerCohort) > 0 {
 		s.mu.Unlock()
 		return false
 	}
-	if !rw.mu.TryLock() {
+	if !s.tryAcquirePhysicalRWWrite(rw, pc, "RWMutex.TryLock") {
 		s.mu.Unlock()
-		s.reportPhysicalLockContention(rw, pc, "RWMutex.TryLock")
 		panic(schedAbortSignal{})
 	}
-	globalLockOwners.Store(rw, s.bubbleID)
 	rm.writer = w
 	rm.writerReserved = false
 	w.heldRWWrite[rw] = struct{}{}
@@ -353,8 +431,10 @@ func (rw *RWMutex) Unlock() {
 		if rm, ok := s.rwModels[rw]; ok && rm.writer != nil {
 			delete(rm.writer.heldRWWrite, rw)
 			rm.writer = nil
-			globalLockOwners.Delete(rw)
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(rw, s.bubbleID)
 			rw.mu.Unlock()
+			globalLockMu.Unlock()
 			s.wakeRWAfterWriteUnlockLocked(rm)
 		}
 		s.mu.Unlock()
@@ -368,13 +448,15 @@ func (rw *RWMutex) Unlock() {
 	rm := s.getRWModelLocked(rw)
 	if rm.writer == nil {
 		s.mu.Unlock()
-		rw.mu.Unlock()
-		return
+		s.reportUnlockWithNoLocalOwner(rw, pc, "RWMutex.Unlock")
+		panic(schedAbortSignal{})
 	}
 	delete(rm.writer.heldRWWrite, rw)
 	rm.writer = nil
-	globalLockOwners.Delete(rw)
+	globalLockMu.Lock()
+	trackGlobalLockReleaseLocked(rw, s.bubbleID)
 	rw.mu.Unlock()
+	globalLockMu.Unlock()
 	s.wakeRWAfterWriteUnlockLocked(rm)
 	s.recordTraceLocked(w.pathStr, "rwunlock", pc)
 	s.mu.Unlock()
@@ -382,7 +464,8 @@ func (rw *RWMutex) Unlock() {
 	w.parkRunnable("rwunlock_post", pc)
 }
 
-// RLock acquires rw for reading. Blocks when a writer holds rw, is pending, or is reserved.
+// RLock acquires rw for reading. Blocks when a writer holds rw, is pending, or is reserved,
+// unless w was admitted as part of a reader cohort woken by a writer's Unlock.
 func (rw *RWMutex) RLock() {
 	s, w, active := lookupCurrent("RWMutex.RLock")
 	if !active {
@@ -403,13 +486,13 @@ func (rw *RWMutex) RLock() {
 			panic(schedAbortSignal{})
 		}
 		rm := s.getRWModelLocked(rw)
-		if rm.writer == nil && len(rm.writerWaiters) == 0 && !rm.writerReserved {
-			if !rw.mu.TryRLock() {
+		_, inCohort := rm.readerCohort[w]
+		if rm.writer == nil && (inCohort || (len(rm.writerWaiters) == 0 && !rm.writerReserved)) {
+			if !s.tryAcquirePhysicalRWRead(rw, pc, "RWMutex.RLock") {
 				s.mu.Unlock()
-				s.reportPhysicalLockContention(rw, pc, "RWMutex.RLock")
 				panic(schedAbortSignal{})
 			}
-			globalLockOwners.Store(rw, s.bubbleID)
+			delete(rm.readerCohort, w)
 			rm.readers[w]++
 			w.heldRWReadCnt[rw]++
 			w.waitingLock = nil
@@ -459,12 +542,10 @@ func (rw *RWMutex) TryRLock() bool {
 		s.mu.Unlock()
 		return false
 	}
-	if !rw.mu.TryRLock() {
+	if !s.tryAcquirePhysicalRWRead(rw, pc, "RWMutex.TryRLock") {
 		s.mu.Unlock()
-		s.reportPhysicalLockContention(rw, pc, "RWMutex.TryRLock")
 		panic(schedAbortSignal{})
 	}
-	globalLockOwners.Store(rw, s.bubbleID)
 	rm.readers[w]++
 	w.heldRWReadCnt[rw]++
 	s.mu.Unlock()
@@ -511,9 +592,11 @@ func (rw *RWMutex) RUnlock() {
 	s.mu.Lock()
 	if s.aborted {
 		if rm, ok := s.rwModels[rw]; ok && releaseOneReaderLocked(rm, rw, w) {
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(rw, s.bubbleID)
 			rw.mu.RUnlock()
+			globalLockMu.Unlock()
 			if len(rm.readers) == 0 {
-				globalLockOwners.Delete(rw)
 				s.wakeRWAfterLastRUnlockLocked(rm)
 			}
 		}
@@ -528,12 +611,14 @@ func (rw *RWMutex) RUnlock() {
 	rm := s.getRWModelLocked(rw)
 	if !releaseOneReaderLocked(rm, rw, w) {
 		s.mu.Unlock()
-		rw.mu.RUnlock()
-		return
+		s.reportUnlockWithNoLocalOwner(rw, pc, "RWMutex.RUnlock")
+		panic(schedAbortSignal{})
 	}
+	globalLockMu.Lock()
+	trackGlobalLockReleaseLocked(rw, s.bubbleID)
 	rw.mu.RUnlock()
+	globalLockMu.Unlock()
 	if len(rm.readers) == 0 {
-		globalLockOwners.Delete(rw)
 		s.wakeRWAfterLastRUnlockLocked(rm)
 	}
 	s.recordTraceLocked(w.pathStr, "runlock", pc)
@@ -693,10 +778,10 @@ func (wg *WaitGroup) Go(f func()) {
 }
 
 // Once is a zero-value-safe controlled sync.Once whose completion persists across
-// controlled and uncontrolled calls.
+// controlled and uncontrolled calls, with cross-bubble mutual exclusion via execMu.
 type Once struct {
-	done atomic.Uint32
-	once sync.Once
+	done   atomic.Uint32
+	execMu sync.Mutex
 }
 
 type onceModel struct {
@@ -720,10 +805,12 @@ func (o *Once) Do(f func()) {
 	}
 	s, w, active := lookupCurrent("Once.Do")
 	if !active {
-		o.once.Do(func() {
+		o.execMu.Lock()
+		defer o.execMu.Unlock()
+		if o.done.Load() == 0 {
 			defer o.done.Store(1)
 			f()
-		})
+		}
 		return
 	}
 	if w == nil {
@@ -749,23 +836,51 @@ func (o *Once) Do(f func()) {
 			return
 		}
 		if om.running == nil {
+			globalLockMu.Lock()
+			if !o.execMu.TryLock() {
+				otherBubble := ownedByOtherBubbleLocked(o, s.bubbleID)
+				globalLockMu.Unlock()
+				s.mu.Unlock()
+				if otherBubble {
+					s.recordViolation(
+						FailureSharedLock,
+						pc,
+						"sched: Once.Do contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level Once)",
+					)
+				} else {
+					s.recordUntracked(pc, "Once.Do (running in untracked goroutine)")
+				}
+				panic(schedAbortSignal{})
+			}
+			// Re-check done after acquiring execMu in case another bubble finished just before TryLock.
+			if o.done.Load() == 1 {
+				o.execMu.Unlock()
+				globalLockMu.Unlock()
+				w.waitingLock = nil
+				s.mu.Unlock()
+				return
+			}
+			trackGlobalLockAcquireLocked(o, s.bubbleID)
+			globalLockMu.Unlock()
+
 			om.running = w
 			w.waitingLock = nil
 			s.mu.Unlock()
 
-			completed := false
 			defer func() {
 				r := recover()
 				_, isAbort := r.(schedAbortSignal)
 				if !isAbort {
-					// Mark durable completion even on user panic (matching sync.Once),
-					// but never mark done if aborted mid-init by the scheduler.
 					o.done.Store(1)
-					completed = true
 				}
-				_ = completed
 				s.mu.Lock()
-				om.running = nil
+				if om.running == w {
+					om.running = nil
+					globalLockMu.Lock()
+					trackGlobalLockReleaseLocked(o, s.bubbleID)
+					o.execMu.Unlock()
+					globalLockMu.Unlock()
+				}
 				s.wakeAllLocked(om.waiters)
 				om.waiters = nil
 				s.signalArrivalLocked()
