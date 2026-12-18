@@ -7,27 +7,28 @@ import (
 	"strings"
 )
 
-func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
-	obj := g.srcPkg.Scope().Lookup(typeName)
-	if obj == nil {
-		return fmt.Errorf("homun gen: type %q not found in package %s (note: types defined in *_test.go are not loaded)", typeName, g.srcPkg.Name())
-	}
-	tn, ok := obj.(*types.TypeName)
-	if !ok {
-		return fmt.Errorf("homun gen: %q is not a type", typeName)
-	}
-	unaliased := types.Unalias(tn.Type())
+func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
+	tn := tgt.obj
+	stem := tgt.stem
+	unaliased := types.Unalias(tgt.typ)
 	named, _ := unaliased.(*types.Named)
 	st, ok := unaliased.Underlying().(*types.Struct)
 	if !ok {
-		return fmt.Errorf("homun gen: %q is not a struct type", typeName)
+		return fmt.Errorf("homun gen: %q is not a struct type", stem)
 	}
 
-	if !tn.Exported() && !g.samePkg {
-		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", typeName, g.outPkg)
+	if !tn.Exported() && !g.isInOutPkg(tn.Pkg()) {
+		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", tn.Name(), g.outPkg)
 	}
 
-	tps, err := g.extractTypeParamsFromType(tn.Type(), typeName)
+	if tgt.fromSpec {
+		if reason, bad := hasNoCopyLock(unaliased, map[string]bool{}); bad {
+			return fmt.Errorf("homun gen: %s contains no-copy lock type (%s); value-typed homun.Gen[%s] would violate copylocks",
+				stem, reason, g.formatTypeForError(tgt.typ))
+		}
+	}
+
+	tps, err := g.extractTypeParamsFromType(tgt.typ, stem)
 	if err != nil {
 		return err
 	}
@@ -56,8 +57,8 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		srcName += "s"
 	}
 
-	typeExpr := g.namedTypeExpr(typeName, tps)
-	gensName := typeName + "Gens"
+	typeExpr := g.targetTypeExpr(tn, tps)
+	gensName := stem + "Gens"
 	if err := g.declareTopLevel(gensName); err != nil {
 		return err
 	}
@@ -70,8 +71,8 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		typeExpr      string
 		genExpr       string
 		recursive     bool
-		mutualTargets []string
-		mutualVarBy   map[string]string
+		mutualTargets []*structTarget
+		mutualVarBy   map[*structTarget]string
 	}
 
 	rootVisitKey := unaliased
@@ -82,51 +83,65 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	pkgReserved := make(map[string]bool, len(tpSet)+len(g.imports.byAlias)+16)
 	pkgReserved[recvName] = true
 	pkgReserved[srcName] = true
-	pkgReserved[typeName] = true
+	pkgReserved[stem] = true
+	pkgReserved[tn.Name()] = true
 	pkgReserved[gensName] = true
-	pkgReserved[g.srcPkg.Name()] = true
+	if g.relPkg != nil {
+		pkgReserved[g.relPkg.Name()] = true
+	}
 	for tp := range tpSet {
 		pkgReserved[tp] = true
 	}
-	for _, name := range g.srcPkg.Scope().Names() {
-		pkgReserved[name] = true
+	if g.outScope != nil {
+		for _, name := range g.outScope.Names() {
+			pkgReserved[name] = true
+		}
 	}
 	for alias := range g.imports.byAlias {
 		pkgReserved[alias] = true
 	}
 
 	subName := uniqueIdent("_sub", pkgReserved)
-	mutualSCC := g.mutualSCC[typeName]
+	mutualSCC := g.mutualSCC[tgt]
 
 	fields := make([]fieldIR, 0, st.NumFields())
 	usedFieldNames := make(map[string]bool, st.NumFields()+1)
 	usedFieldNames["Gen"] = true
 	hasRecursiveField := false
+	var skippedUnexported []string
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Name() == "_" {
 			continue // Blank padding fields cannot be addressed or initialized by name.
 		}
-		rawTag, err := LookupHomunStructTag(st.Tag(i))
+		fc, err := effectiveFieldConstraint(tgt, st, i)
 		if err != nil {
-			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+			return fmt.Errorf("homun gen: %s.%s: %w", stem, f.Name(), err)
 		}
-		ft, err := ParseFieldTag(rawTag)
-		if err != nil {
-			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
-		}
-		if ft.Ignore {
+		if fc.Ignore {
 			continue
 		}
 		if f.Name() == "Gen" {
-			return fmt.Errorf("homun gen: %s.Gen collides with generated method (%s).Gen(); mark `homun:\"-\"` or rename field", typeName, gensName)
+			return fmt.Errorf("homun gen: %s.Gen collides with generated method (%s).Gen(); mark ignored or rename field", stem, gensName)
 		}
-		if !f.Exported() && !g.samePkg {
+		if !f.Exported() && !g.isInOutPkg(f.Pkg()) {
+			if tgt.skipUnexported {
+				skippedUnexported = append(skippedUnexported, f.Name())
+				continue
+			}
+			srcPkgName := ""
+			if f.Pkg() != nil {
+				srcPkgName = f.Pkg().Name()
+			}
+			if tgt.fromSpec {
+				return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (pass spec.SkipUnexported() for plain-data structs, or declare the spec in package %s)",
+					stem, f.Name(), g.outPkg, srcPkgName)
+			}
 			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (mark `homun:\"-\"` or generate in package %s)",
-				typeName, f.Name(), g.outPkg, g.srcPkg.Name())
+				stem, f.Name(), g.outPkg, srcPkgName)
 		}
 		if err := g.checkVisibleFromOutPkg(f.Type(), map[types.Type]bool{}); err != nil {
-			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+			return fmt.Errorf("homun gen: %s.%s: %w", stem, f.Name(), err)
 		}
 
 		var tracker *mutualTracker
@@ -137,26 +152,29 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 			}
 			tracker = &mutualTracker{
 				scc:     mutualSCC,
-				varBy:   make(map[string]string),
+				varBy:   make(map[*structTarget]string),
 				reserve: reserveCopy,
 			}
 		}
 
 		selfCtx := &selfRecCtx{
-			rootName:   typeName,
+			rootTarget: tgt,
 			rootType:   unaliased,
 			rootNamed:  named,
 			rootOrigin: rootVisitKey,
 			subVar:     subName,
 			mutual:     tracker,
 		}
-		genExpr, err := g.genExprForTypeRec(f.Type(), ft, map[types.Type]bool{rootVisitKey: true}, true, selfCtx)
+		genExpr, err := g.genExprForTypeRec(f.Type(), fc, map[types.Type]bool{rootVisitKey: true}, true, selfCtx)
 		if err != nil {
-			return fmt.Errorf("homun gen: %s.%s: %w", typeName, f.Name(), err)
+			if fc.Pos.IsValid() {
+				return fmt.Errorf("homun gen: %s: %s.%s: %w", fc.Pos, stem, f.Name(), err)
+			}
+			return fmt.Errorf("homun gen: %s.%s: %w", stem, f.Name(), err)
 		}
 		usedFieldNames[f.Name()] = true
-		var mutualTargets []string
-		var mutualVarBy map[string]string
+		var mutualTargets []*structTarget
+		var mutualVarBy map[*structTarget]string
 		isRec := selfCtx.usedSelf
 		if tracker != nil && len(tracker.used) > 0 {
 			mutualTargets = tracker.used
@@ -185,13 +203,16 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		}
 	}
 
-	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, typeName)
+	fmt.Fprintf(b, "// %s holds per-field generators for %s.\n", gensName, stem)
+	if len(skippedUnexported) > 0 {
+		fmt.Fprintf(b, "// Unexported fields skipped via spec.SkipUnexported(): %s.\n", strings.Join(skippedUnexported, ", "))
+	}
 	fmt.Fprintf(b, "type %s%s struct {\n", gensName, tpDecl)
 	for _, f := range fields {
 		if mutualSCC != nil && len(f.mutualTargets) > 0 {
 			var paramTypes []string
-			for _, tgt := range f.mutualTargets {
-				paramTypes = append(paramTypes, fmt.Sprintf("%s.Gen[%s]", g.homunAlias, g.namedTypeExpr(tgt, nil)))
+			for _, mt := range f.mutualTargets {
+				paramTypes = append(paramTypes, fmt.Sprintf("%s.Gen[%s]", g.homunAlias, g.targetTypeExpr(mt.obj, nil)))
 			}
 			fmt.Fprintf(b, "\t%s func(%s) %s.Gen[%s]\n", f.name, strings.Join(paramTypes, ", "), g.homunAlias, f.typeExpr)
 		} else if f.recursive {
@@ -205,14 +226,18 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 	}
 	fmt.Fprintf(b, "}\n\n")
 
-	fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun tags.\n", gensName, typeName)
+	if tgt.fromSpec {
+		fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun specs.\n", gensName, stem)
+	} else {
+		fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun tags.\n", gensName, stem)
+	}
 	fmt.Fprintf(b, "func Default%s%s(%s) %s%s {\n", gensName, tpDecl, strings.Join(genParamDecls, ", "), gensName, tpArgs)
 	fmt.Fprintf(b, "\treturn %s%s{\n", gensName, tpArgs)
 	for _, f := range fields {
 		if mutualSCC != nil && len(f.mutualTargets) > 0 {
 			var paramDecls []string
-			for _, tgt := range f.mutualTargets {
-				paramDecls = append(paramDecls, fmt.Sprintf("%s %s.Gen[%s]", f.mutualVarBy[tgt], g.homunAlias, g.namedTypeExpr(tgt, nil)))
+			for _, mt := range f.mutualTargets {
+				paramDecls = append(paramDecls, fmt.Sprintf("%s %s.Gen[%s]", f.mutualVarBy[mt], g.homunAlias, g.targetTypeExpr(mt.obj, nil)))
 			}
 			fmt.Fprintf(b, "\t\t%s: func(%s) %s.Gen[%s] {\n", f.name, strings.Join(paramDecls, ", "), g.homunAlias, f.typeExpr)
 			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
@@ -238,7 +263,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 				fmt.Fprintf(b, "\tif %s.%s == nil {\n\t\tpanic(\"homun: %s.%s must not be nil\")\n\t}\n", recvName, f.name, gensName, f.name)
 			}
 		}
-		helperName := g.mutualHelper[typeName]
+		helperName := g.mutualHelper[tgt]
 		fmt.Fprintf(b, "\treturn %s(%s, %s.%s)\n}\n\n", helperName, recvName, recvName, depthField)
 
 		usedLocals := make(map[string]bool, len(pkgReserved)+len(g.imports.byAlias)+4)
@@ -263,16 +288,16 @@ func (g *generator) emitStruct(b *bytes.Buffer, typeName string) error {
 		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t}\n")
 		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
 		fmt.Fprintf(b, "\t\tvar %s %s\n", outVar, typeExpr)
-		fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, typeName)
+		fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, tgt.nodeLabel)
 		fmt.Fprintf(b, "\t\t\t%s = %s{\n", outVar, typeExpr)
 		for _, f := range fields {
 			if len(f.mutualTargets) > 0 {
 				var callArgs []string
-				for _, tgt := range f.mutualTargets {
-					if tgt == typeName {
+				for _, mt := range f.mutualTargets {
+					if mt == tgt {
 						callArgs = append(callArgs, fmt.Sprintf("%s(%s, %s-1)", helperName, recvName, depthVar))
 					} else {
-						callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[tgt], tgt, depthVar))
+						callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[mt], mt.stem, depthVar))
 					}
 				}
 				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s(%s)),\n", f.name, srcName, recvName, f.name, strings.Join(callArgs, ", "))

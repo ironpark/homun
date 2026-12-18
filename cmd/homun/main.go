@@ -147,6 +147,8 @@ Usage:
   homun version
 
 gen Flags:
+  (no -type/-stateful)       Auto-discover github.com/ironpark/homun/spec declarations in *_test.go
+                             and emit gen_homun_test.go / ext_gen_homun_test.go
   -type=TypeA,TypeB          Generate struct Gens & Default<Type>Gens()
   -stateful=IfaceA,IfaceB    Generate interface stateful Model, Actions & SuiteBuilder
   -skip-methods=M1,I.M2      Skip stateful interface methods (unqualified only with one -stateful)

@@ -13,16 +13,26 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+func hasLegacyGeneratedHeader(src []byte) bool {
+	return hasHeaderLine(src, generatedHeader)
+}
+
 func hasGeneratedHeader(src []byte) bool {
-	if bytes.HasPrefix(src, []byte(generatedHeader)) {
-		return true
-	}
-	// Also recognize files with a leading //go:build constraint line followed by generatedHeader.
+	return hasHeaderLine(src, generatedHeader) || hasHeaderLine(src, specGeneratedHeader)
+}
+
+func hasSpecGeneratedHeader(src []byte) bool {
+	return hasHeaderLine(src, specGeneratedHeader)
+}
+
+func hasHeaderLine(src []byte, header string) bool {
+	// Only match an exact whole header line (after optional leading //go:build or // +build
+	// preamble lines), never a prefix match on a modified/hand-written first line.
 	rest := src
 	for range 4 {
 		line, after, found := bytes.Cut(rest, []byte("\n"))
 		trimmed := bytes.TrimSpace(line)
-		if bytes.Equal(trimmed, []byte(generatedHeader)) {
+		if bytes.Equal(trimmed, []byte(header)) {
 			return true
 		}
 		if len(trimmed) > 0 && !bytes.HasPrefix(trimmed, []byte("//go:build ")) && !bytes.HasPrefix(trimmed, []byte("// +build ")) {
@@ -83,6 +93,14 @@ func parsePackageClause(src []byte) string {
 // validateGeneratedWithTypes type-checks the freshly generated file in memory against
 // the target package (including its *_test.go files) before writing anything to disk.
 func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, buildFlags []string, customFns map[string]bool, strictCustom bool) error {
+	return validateOutputsWithTypes(absDir, map[string][]byte{absOutPath: formatted}, buildFlags, customFns, strictCustom, false)
+}
+
+// validateOutputsWithTypes type-checks one or more freshly generated files simultaneously
+// in memory via packages.Config.Overlay. When checkAllPackageErrors is true (spec mode),
+// any remaining compile/type error in the affected compilation units (including ordinary
+// test files and spec declarations) fails validation.
+func validateOutputsWithTypes(absDir string, overlays map[string][]byte, buildFlags []string, customFns map[string]bool, strictCustom, checkAllPackageErrors bool) error {
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedFiles |
@@ -93,46 +111,78 @@ func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, bui
 		Dir:        absDir,
 		BuildFlags: buildFlags,
 		Tests:      true,
-		Overlay: map[string][]byte{
-			absOutPath: formatted,
-		},
+		Overlay:    overlays,
 	}
 	pkgs, err := packages.Load(cfg, ".")
 	if err != nil {
 		return fmt.Errorf("homun gen: type-check load failed: %w", err)
 	}
 
-	cleanOut := filepath.Clean(absOutPath)
-	base := filepath.Base(cleanOut)
-	foundInCompiled := false
+	expected := make(map[string]string, len(overlays))
+	found := make(map[string]bool, len(overlays))
+	for p := range overlays {
+		clean := filepath.Clean(p)
+		expected[clean] = filepath.Base(clean)
+	}
+
 	var genErrs []string
+	seenErr := make(map[string]bool)
+	recordErr := func(pos, msg string) {
+		line := fmt.Sprintf("%s: %s", pos, msg)
+		if pos == "" {
+			line = msg
+		}
+		if !seenErr[line] {
+			seenErr[line] = true
+			genErrs = append(genErrs, line)
+		}
+	}
 
 	for _, p := range pkgs {
-		containsOut := false
+		containsAny := false
 		for _, f := range p.CompiledGoFiles {
-			if filepath.Clean(f) == cleanOut {
-				containsOut = true
-				foundInCompiled = true
-				break
+			cf := filepath.Clean(f)
+			if _, ok := expected[cf]; ok {
+				containsAny = true
+				found[cf] = true
 			}
 		}
-		if !containsOut {
+		if !checkAllPackageErrors && !containsAny {
 			continue
 		}
 		for _, e := range p.Errors {
-			if !errorBelongsToFile(e.Pos, cleanOut, base) {
+			belongsToGenerated := false
+			for cleanOut, base := range expected {
+				if errorBelongsToFile(e.Pos, cleanOut, base) {
+					belongsToGenerated = true
+					break
+				}
+			}
+			if !checkAllPackageErrors && !belongsToGenerated {
 				continue
 			}
-			// Allow undefined custom=<fn> when scaffolding before the user writes their test helper,
-			// except in strict `-check` mode where the codebase must already compile cleanly.
-			if !strictCustom && isUnwrittenCustomFnError(e.Msg, customFns) {
+			// Allow undefined custom=<fn> in legacy scaffolding mode before the user writes their
+			// test helper, except in strict `-check` or spec mode where the package must compile cleanly.
+			if !strictCustom && !checkAllPackageErrors && isUnwrittenCustomFnError(e.Msg, customFns) {
 				continue
 			}
-			genErrs = append(genErrs, fmt.Sprintf("%s: %s", e.Pos, e.Msg))
+			recordErr(e.Pos, e.Msg)
 		}
 	}
-	if !foundInCompiled {
-		return fmt.Errorf("homun gen: generated file %s was not included in package compilation unit", base)
+	if checkAllPackageErrors {
+		// Also check transitive imported dependencies so a broken production dependency
+		// cannot slip past Pass 2.
+		packages.Visit(pkgs, func(p *packages.Package) bool {
+			for _, e := range p.Errors {
+				recordErr(e.Pos, e.Msg)
+			}
+			return true
+		}, nil)
+	}
+	for cleanOut, base := range expected {
+		if !found[cleanOut] {
+			return fmt.Errorf("homun gen: generated file %s was not included in package compilation unit", base)
+		}
 	}
 	if len(genErrs) > 0 {
 		return fmt.Errorf("homun gen: generated code failed go/types validation:\n  %s", strings.Join(genErrs, "\n  "))

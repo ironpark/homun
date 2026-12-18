@@ -14,7 +14,7 @@ func (g *generator) typeString(t types.Type) string {
 		if other == nil {
 			return ""
 		}
-		if g.samePkg && other.Path() == g.srcPkg.Path() {
+		if g.isInOutPkg(other) {
 			return ""
 		}
 		return g.imports.add(other.Path(), other.Name())
@@ -23,7 +23,7 @@ func (g *generator) typeString(t types.Type) string {
 
 // formatTypeForError formats t for diagnostic error messages without mutating g.imports.
 func (g *generator) formatTypeForError(t types.Type) string {
-	return types.TypeString(t, types.RelativeTo(g.srcPkg))
+	return types.TypeString(t, types.RelativeTo(g.relPkg))
 }
 
 type importSpec struct {

@@ -22,7 +22,7 @@
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, 정규식·재귀·표준 타입 생성기, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step 규칙, 병렬 `RunParallel` 선형화, `UseSyncTest`, [실전 레시피](examples/stateful/recipes_test.go) |
 | **[실전 엔드-투-엔드 예제](examples/e2e/)** | 7개 풀스택 예제: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP 세션 게이트웨이](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft 리스 DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [크래시 일관성 Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+선형화 번들](examples/e2e/dst_linearize_bundle_e2e_test.go), [실제 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [노드별 Clock 리스 DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무의존 구조체(태그·제네릭·재귀) 및 상태 인터페이스(`ArgsGens`, strict·`?` 혼합 `-bundle`) |
+| **[정적 코드 생성 예제](examples/codegen/)** · **[Spec 모드](examples/codegen_spec/)** | `*_test.go` 선언형 `homun/spec`([`examples/codegen_spec/`](examples/codegen_spec/)) 또는 구조체 태그([`examples/codegen/`](examples/codegen/)) 기반 구조체·상태 인터페이스 생성 |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI & 코드젠](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비: [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(**99.5%**) · [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(**100.0%**) |
 | **[AI 에이전트 스킬](.agents/skills/homun/SKILL.md)** | 공용 Agent Skills (`agy`·Codex·Claude Code): `npx skills add ironpark/homun` |
@@ -54,7 +54,7 @@ Go 1.27 `testing/synctest` 버블 안에서 다중 노드 분산 시스템을 �
 - **비동기 DST 선형화 (`stateful.History[M]`)**: `RunParallel` 없이도 `Config.Final`에서 중첩 클라이언트 RPC 히스토리를 선형화 검증.
 
 ### Zero-Leak 코드 생성 & 시각화 디버깅
-- **Production Zero-Leak `homun gen`**: 구조체(태그·제네릭·자기/상호 재귀)와 인터페이스(`ArgsGens`, strict·`?` 혼합 `-bundle`)에서 `*_homun_test.go`만 생성하며 프로덕션 코드는 `homun`을 전혀 import하지 않습니다.
+- **Production Zero-Leak `homun gen` & `homun/spec`**: `*_test.go`에서 `github.com/ironpark/homun/spec`으로 프로덕션 파일 수정 없이(태그·`//go:generate` 0개, 컴파일 타임 검증·IDE 리팩토링 지원) 선언하거나 기존 구조체 태그로 `*_homun_test.go`만 생성합니다. 프로덕션 코드는 `homun`을 전혀 import하지 않습니다.
 - **GPU 트레이스 인스펙터 (`homun ui`)**: 통합 `HOMUN_TRACE_JSON` 번들(`DST Sequence`·클러스터 토폴로지·가상 시간 크로스링크 `Linearize Timeline`·`Disk Trace`·`Corpus Explorer`)을 `CGO_ENABLED=0` 단일 앱으로 분석합니다.
 
 ---

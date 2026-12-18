@@ -37,7 +37,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Crash-consistent virtual disk & per-node clock DST | `sim.NewDisk` / `sim.DiskActions` / `CrashStates` & `sim.NewClock` / `sim.ClockActions` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak stdlib `os`/`time`/`sched` injection | `homun test -inject=os,time,sched [-inject-deps]` + `sim.MountDisk` / `BindClock` / `sched.Run` | [references/dst-sim.md](references/dst-sim.md) |
-| Zero-leak struct & interface codegen | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
+| Zero-leak struct & interface codegen | `//go:generate homun gen` + `homun/spec` in `*_test.go` (or legacy `-type`/`-stateful`/`-bundle`) | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
 
@@ -56,7 +56,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 8. **`UseSyncTest` & `sim.Network` bubble contracts**: Join all goroutines in `CloseSUT` and `OnCrash`; never hold `sync.Mutex` across `time.Sleep`/channel waits (use a 1-buffered channel semaphore); drive `sim.Network` only from sequential `stateful.Property` inside `homun.SyncTest` (never `RunParallel`) and protect state read by `CheckInvariant` with a short `sync.Mutex`.
 
 ### Codegen, Replay & Visual Traces
-9. **Production zero-leak**: Never import `homun` in production `.go` files; emit `homun gen` output strictly into `*_homun_test.go`.
+9. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; prefer `homun/spec` declarations in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`) or emit flag-mode output strictly into `*_homun_test.go`.
 10. **`-bundle` strict vs `?` mixed handles**: `-bundle=Pool:Method.param` rejects `With<Method>Args` in `Validate()`. Append `?` (`-bundle=Pool:Method.param?`) for mixed live+synthetic `Bundle.GenOr` (no `Pre` `Contains` gate, customizable via `With<Method>MixedProb` and `With<Method>UnboundArgs`).
 11. **Replay & corpus hygiene**: Never hand-edit `.replay` tokens. Set `homun.WithPropID("stable_id")` in multi-`Check` tests or when sharing corpora with `homun.Fuzz`.
 

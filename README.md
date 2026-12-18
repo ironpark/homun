@@ -22,7 +22,7 @@ English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文]
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, regex/recursive/stdlib generators, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, Call/Step rules, concurrent `RunParallel` linearizability, `UseSyncTest`, and [recipes](examples/stateful/recipes_test.go) |
 | **[End-to-End Showcases](examples/e2e/)** | 7 full-stack tests: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP Session Gateway](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft Lease DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [Crash-Consistent Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+Linearize Bundle](examples/e2e/dst_linearize_bundle_e2e_test.go), [Real `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [Per-Node Clock Lease DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[Codegen Examples](examples/codegen/)** | Zero-leak structs (tags, generics, recursion) & stateful interfaces (`ArgsGens`, strict & `?` mixed `-bundle`) |
+| **[Codegen Examples](examples/codegen/)** · **[Spec Mode](examples/codegen_spec/)** | Zero-leak structs & stateful interfaces via programmatic `homun/spec` in `*_test.go` (`examples/codegen_spec/`) or struct tags (`examples/codegen/`) |
 | **[Architecture & Design](docs/DESIGN.md)** | [Core & Choice-Tape](docs/DESIGN.md) · [Generators & Targeting](docs/GENERATORS.md) · [Stateful & Linearize](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI & Codegen](docs/CODEGEN.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | vs `rapid v1.3.0`: [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (**99.5%**) & [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (**100.0%**) |
 | **[AI Agent Skill](.agents/skills/homun/SKILL.md)** | Cross-agent skill (`agy`, Codex, Claude Code): `npx skills add ironpark/homun` |
@@ -54,7 +54,7 @@ Run multi-node distributed systems in milliseconds inside Go 1.27 `testing/synct
 - **Async DST Linearizability (`stateful.History[M]`)**: Verify overlapping client RPCs at quiescence inside `Config.Final` without `RunParallel`.
 
 ### Zero-Leak Codegen & Visual Debugging
-- **Production Zero-Leak `homun gen`**: Generates `*_homun_test.go` from structs (tags, generics, self & mutual recursion) and interfaces (`ArgsGens`, strict & `?` mixed `-bundle` pools). Production code never imports `homun`.
+- **Production Zero-Leak `homun gen` & `homun/spec`**: Declare struct/stateful specs programmatically in `*_test.go` via `github.com/ironpark/homun/spec` (zero tags, zero `//go:generate` in production files, full compile-time checks & IDE rename) or via legacy struct tags. Generates `*_homun_test.go` for structs (generics, self & mutual recursion) and interfaces (`ArgsGens`, strict & `?` mixed bundles). Production code never imports `homun`.
 - **GPU Trace Inspector (`homun ui`)**: Inspect unified `HOMUN_TRACE_JSON` bundles (`DST Sequence` + cluster topology, `Linearize Timeline` with virtual-time cross-linking, `Disk Trace`, and `Corpus Explorer`) in one `CGO_ENABLED=0` app.
 
 ---
