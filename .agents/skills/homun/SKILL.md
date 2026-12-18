@@ -9,11 +9,13 @@ description: >-
   homun.Fuzz, homun.SyncTest, t.Target, t.Cover, stateful.Run, stateful.RunParallel
   (StaticRule, Rule, BundleRule, Bundle, IndeterminateResult, UseSyncTest),
   sim.Network / sim.Transport / sim.Actions / sim.Disk / sim.DiskActions /
-  sim.Clock / sim.ClockActions / stateful.History / AttachTrace, running homun
-  gen with github.com/ironpark/homun/spec (spec.Struct, spec.Stateful,
-  spec.Bundle / BindMixed, spec.Elem / NullElem, spec.ComplexRange, mutual
-  recursion), inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in homun ui,
-  or reproducing failures with HOMUN_REPLAY, homun replay, and homun corpus.
+  sim.Clock / sim.ClockActions / sim.MountDisk / sim.BindDisk / sim.BindClock /
+  stateful.History / AttachTrace, sched.Run / homun test -inject=os,time,sched,
+  gen.ComplexRange / gen.SQLNull, running homun gen with
+  github.com/ironpark/homun/spec (spec.Struct, spec.Stateful, spec.Bundle /
+  BindMixed, spec.Elem / NullElem, spec.ComplexRange, mutual recursion),
+  inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in homun ui, or reproducing
+  failures with HOMUN_REPLAY, homun replay, and homun corpus.
 license: MIT
 compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally github.com/ironpark/homun/cmd/homun CLI).
 ---
@@ -37,7 +39,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Deterministic network/HTTP/TCP DST | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.NewTransport` (`net.Conn`/`net.Listener`) / `sim.Actions` | [references/dst-sim.md](references/dst-sim.md) |
 | Crash-consistent virtual disk & per-node clock DST | `sim.NewDisk` / `sim.DiskActions` / `CrashStates` & `sim.NewClock` / `sim.ClockActions` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
-| Zero-leak stdlib `os`/`time`/`sched` injection | `homun test -inject=os,time,sched [-inject-deps]` + `sim.MountDisk` / `BindClock` / `sched.Run` | [references/dst-sim.md](references/dst-sim.md) |
+| Zero-leak stdlib `os`/`time`/`sched` injection | `homun test -inject=os,time,sched [-inject-deps]` + `sim.MountDisk` / `BindClock` / `sched.Run` | [references/sched-inject.md](references/sched-inject.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen` + `github.com/ironpark/homun/spec` in `*_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
@@ -55,17 +57,19 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 6. **Prefer Call/Step rules over manual `Action` structs**: Use `stateful.StaticRule`, `Rule`, and `BundleRule`; use `gen.Const(struct{}{})` for 0-arg rules and implement `stateful.IndeterminateResult` (`IsIndeterminate() bool`) for ambiguous timeouts.
 7. **Parallel total operations & `FinalSnapshot`**: Worker steps are not re-gated by `Pre` during linearizer DFS — handle concurrent deletion/expiry in `step`. Always set `EqualModel` + `HashModel`, and always `m := cloneModel(finalM)` before mutating inside `FinalSnapshot` closures.
 8. **`UseSyncTest` & `sim.Network` bubble contracts**: Join all goroutines in `CloseSUT` and `OnCrash`; never hold `sync.Mutex` across `time.Sleep`/channel waits (use a 1-buffered channel semaphore); drive `sim.Network` only from sequential `stateful.Property` inside `homun.SyncTest` (never `RunParallel`) and protect state read by `CheckInvariant` with a short `sync.Mutex`.
+9. **`homun test -inject` & `sched.Run` contracts**: Always pin `homun.WithWorkers(1)` when using global `sim.MountDisk` / `BindDisk` / `BindClock` or package-level locks inside `sched.Run`; wrap external spawners (e.g., `errgroup`) with `sched.Tracked(fn)` and run native `go test -race` alongside `-inject=sched`.
 
 ### Codegen, Replay & Visual Traces
-9. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; declare all codegen specs in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`).
-10. **`spec.Bundle` strict vs `BindMixed` handles**: `pool.Bind(s.M, "p")` rejects `With<M>Args` in `Validate()`. Use `pool.BindMixed(s.M, "p")` for mixed live+synthetic `Bundle.GenOr` (no `Pre` `Contains` gate, customizable via `With<M>MixedProb` and `With<M>UnboundArgs`).
-11. **Replay & corpus hygiene**: Never hand-edit `.replay` tokens. Set `homun.WithPropID("stable_id")` in multi-`Check` tests or when sharing corpora with `homun.Fuzz`.
+10. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; declare all codegen specs in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`).
+11. **`spec.Bundle` strict vs `BindMixed` handles**: `pool.Bind(s.M, "p")` rejects `With<M>Args` in `Validate()`. Use `pool.BindMixed(s.M, "p")` for mixed live+synthetic `Bundle.GenOr` (no `Pre` `Contains` gate, customizable via `With<M>MixedProb` and `With<M>UnboundArgs`).
+12. **Replay & corpus hygiene**: Never hand-edit `.replay` tokens. Set `homun.WithPropID("stable_id")` in multi-`Check` tests or when sharing corpora with `homun.Fuzz`.
 
 ## 3. References (Load Only What You Need)
 
 - **[references/generators.md](references/generators.md)** — `homun/gen` catalog, Choice-Tape shrinking, `Custom`, `Cover`, `Target`, `WithSwarm`, `WithCoverageGuided`.
 - **[references/stateful-parallel.md](references/stateful-parallel.md)** — `StaticRule`/`Rule`/`BundleRule`/`Bundle[T]`, `RunParallel`, `BestPrefix`/`Blocked`, `UseSyncTest`, `FinalSnapshot`.
-- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), `homun/sched` controlled concurrency, `homun test -inject=os,time,sched`, async `stateful.History`, `AttachTrace`, `homun ui`.
+- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), async `stateful.History`, `AttachTrace`, `homun ui`.
+- **[references/sched-inject.md](references/sched-inject.md)** — `homun/sched` controlled concurrency (`sched.Run`, `Config`, `FailureID`s), `homun test -inject=os,time,sched`, `sim.MountDisk`/`BindDisk`/`BindClock`, closed-world rules.
 - **[references/cli-codegen-debug.md](references/cli-codegen-debug.md)** — `homun gen` (`homun/spec`, generics, mutual recursion, `spec.Bundle`, `spec.Elem`/`NullElem`, `spec.ComplexRange`), `CheckDiff`, `Fuzz`, `SyncTest`, `homun ui`/`replay`/`corpus`, `HOMUN_*` env vars.
 - **[references/migration-triage.md](references/migration-triage.md)** — Failure symptom → root cause → fix playbook and `pgregory.net/rapid` / `testing/quick` migration map.
 

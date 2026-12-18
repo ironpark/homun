@@ -432,8 +432,39 @@ homun gen -dir=./shop -check
 
 ---
 
+## 8장: 결정론적 시뮬레이션(`sim`), 오버레이 주입(`homun test -inject`) & `homun ui`
+
+프로덕션 코드를 수정하지 않고도 분산 프로토콜, 크래시 일관성 스토리지 엔진, 미묘한 동시성 인터리빙을 밀리초 단위로 검증하고 `v1:` 토큰으로 엄격히 재현할 수 있습니다.
+
+1. **결정론적 네트워크·HTTP·디스크·시계 (`homun/sim`)**:
+   - `homun.SyncTest(t, stateful.Property(cfg))` 안에서 `sim.New` + `sim.Actions`(파티션·비대칭 지연·드롭·크래시/재시작), `sim.NewTransport`(무수정 `net/http.Server`/`http.Client`), `sim.NewDisk` + `sim.DiskActions`(`PowerLoss`, `ArmPowerLoss`, `CrashStates`), `sim.NewClock` + `sim.ClockActions`(드리프트·NTP 점프)을 조합합니다.
+   - `net.AttachTrace(t, "Title")` 및 `disk.AttachTrace(t, node)`(그리고 `Config.Final` 안의 `stateful.History`)를 연결해 두면 실패 시 통합 `homun.trace.v1` 번들 JSON을 내보내 `homun ui`에서 시각화할 수 있습니다.
+     ```bash
+     HOMUN_TRACE_JSON=/tmp/trace.json go test -run '^TestMyDST$' ./...
+     homun ui /tmp/trace.json
+     ```
+2. **무침투 표준 라이브러리 오버레이 (`homun test -inject=os,time,sched`)**:
+   - 프로덕션 패키지는 100% stdlib(`os`, `time`, `sync`, `go`, 채널)만 유지하고, 테스트에서 `sim.MountDisk` / `sim.BindClock` / `sched.Run`을 바인딩합니다.
+     ```go
+     func TestUnmodifiedCache(t *testing.T) {
+     	homun.Check(t, func(t *homun.T) {
+     		disk := sim.NewDisk(sim.DiskConfig{})
+     		defer sim.MountDisk("/data", disk)()
+     		sched.Run(t, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+     			// os.WriteFile, sync.Mutex, go 등을 사용하는 무수정 프로덕션 코드 호출
+     		})
+     	}, homun.WithWorkers(1)) // 전역 MountDisk/BindClock 사용 시 필수
+     }
+     ```
+   - 실행 커맨드:
+     ```bash
+     homun test -inject=os,time,sched -v ./...
+     ```
+
+---
+
 ## 다음 단계
 
-- 바로 실행 가능한 예제: [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), [`examples/codegen`](../examples/codegen/)
-- 주제별 아키텍처 설계 문서: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & 축소기), [`docs/GENERATORS.md`](GENERATORS.md) (생성기 분포 & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & 선형화), [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI)
+- 바로 실행 가능한 예제: [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), [`examples/e2e`](../examples/e2e/), [`examples/codegen`](../examples/codegen/)
+- 주제별 아키텍처 설계 문서: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & 축소기), [`docs/GENERATORS.md`](GENERATORS.md) (생성기 분포 & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & 선형화), [`docs/DST.md`](DST.md) (`sim` 네트워크/전송/디스크/시계), [`docs/SCHED.md`](SCHED.md) (`sched` & `-inject`), [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI)
 - 축소 품질 벤치마크 리포트: [`bench/shrinking/REPORT.md`](../bench/shrinking/REPORT.md), [`bench/shrinking/REPORT-quality.md`](../bench/shrinking/REPORT-quality.md)

@@ -432,8 +432,39 @@ homun gen -dir=./shop -check
 
 ---
 
+## Part 8: Deterministic Simulation (`sim`), Overlay Injection (`homun test -inject`) & `homun ui`
+
+Test distributed protocols, crash-consistent storage engines, and subtle concurrency interleavings in milliseconds with strict `v1:` replay — without changing production code:
+
+1. **Deterministic Network / HTTP / Disk / Clock (`homun/sim`)**:
+   - Wrap a sequential `stateful.Property(cfg)` inside `homun.SyncTest(t, ...)` and combine `sim.New` + `sim.Actions` (partitions, asymmetric delays, drops, crash/restart), `sim.NewTransport` (unmodified `net/http.Server` / `http.Client`), `sim.NewDisk` + `sim.DiskActions` (`PowerLoss`, `ArmPowerLoss`, `CrashStates`), and `sim.NewClock` + `sim.ClockActions` (drift rates, NTP jumps).
+   - Call `net.AttachTrace(t, "Title")` and `disk.AttachTrace(t, node)` (plus `stateful.History` inside `Config.Final`) so any failing run emits a unified `homun.trace.v1` bundle:
+     ```bash
+     HOMUN_TRACE_JSON=/tmp/trace.json go test -run '^TestMyDST$' ./...
+     homun ui /tmp/trace.json
+     ```
+2. **Zero-Leak Stdlib Overlay (`homun test -inject=os,time,sched`)**:
+   - Keep production packages 100% stdlib (`os`, `time`, `sync`, `go`, channels) and bind `sim.MountDisk` / `sim.BindClock` / `sched.Run` in tests:
+     ```go
+     func TestUnmodifiedCache(t *testing.T) {
+     	homun.Check(t, func(t *homun.T) {
+     		disk := sim.NewDisk(sim.DiskConfig{})
+     		defer sim.MountDisk("/data", disk)()
+     		sched.Run(t, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+     			// Calls unmodified production code using os.WriteFile, sync.Mutex, go ...
+     		})
+     	}, homun.WithWorkers(1)) // required when using global MountDisk/BindClock
+     }
+     ```
+   - Execute via:
+     ```bash
+     homun test -inject=os,time,sched -v ./...
+     ```
+
+---
+
 ## Next Steps
 
-- Explore the runnable examples in [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), and [`examples/codegen`](../examples/codegen/).
-- Dive into the modular architecture specs: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & Shrinker), [`docs/GENERATORS.md`](GENERATORS.md) (Distributions & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & Linearizability), and [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI).
+- Explore the runnable examples in [`examples/basic`](../examples/basic/basic_test.go), [`examples/stateful`](../examples/stateful/), [`examples/e2e`](../examples/e2e/), and [`examples/codegen`](../examples/codegen/).
+- Dive into the modular architecture specs: [`docs/DESIGN.md`](DESIGN.md) (Choice-Tape & Shrinker), [`docs/GENERATORS.md`](GENERATORS.md) (Distributions & Targeted PBT), [`docs/STATEFUL.md`](STATEFUL.md) (`Bundle[T]` & Linearizability), [`docs/DST.md`](DST.md) (`sim` Network/Transport/Disk/Clock), [`docs/SCHED.md`](SCHED.md) (`sched` & `-inject`), and [`docs/CODEGEN.md`](CODEGEN.md) (`homun` CLI).
 - Inspect shrinking quality benchmarks in [`bench/shrinking/REPORT.md`](../bench/shrinking/REPORT.md) and [`bench/shrinking/REPORT-quality.md`](../bench/shrinking/REPORT-quality.md).

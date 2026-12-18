@@ -1,6 +1,6 @@
 # homun — CLI & Static Code Generation (`cmd/homun`)
 
-`cmd/homun` is an isolated nested Go module (`github.com/ironpark/homun/cmd/homun`) providing static code generation (`homun gen`), replay diagnostics (`homun replay`), corpus maintenance (`homun corpus`), an interactive GPU trace inspector (`homun ui`), and version reporting (`homun version`). Because it is a separate module, neither `golang.org/x/tools` nor `github.com/ironpark/ggui` ever enters user application `go.mod` files.
+`cmd/homun` is an isolated nested Go module (`github.com/ironpark/homun/cmd/homun`) providing static code generation (`homun gen`), zero-leak compiler overlay testing (`homun test`), replay diagnostics (`homun replay`), corpus maintenance (`homun corpus`), an interactive GPU trace inspector (`homun ui`), and version reporting (`homun version`). Because it is a separate module, neither `golang.org/x/tools` nor `github.com/ironpark/ggui` ever enters user application `go.mod` files.
 
 ```bash
 go install github.com/ironpark/homun/cmd/homun@latest
@@ -96,7 +96,7 @@ func _(s SessionStore) {
   - `spec.Regex(&x.F, pattern)` — `gen.StringRegex` (raw Go string literals supported directly).
   - `spec.OneOf(&x.F, vals...)` — `gen.OneOf` over strings (including literal `|`), signed/unsigned integers, or `time.Duration` (including named types).
   - `spec.Custom(&x.F, fn)` — calls package-level or imported `fn() homun.Gen[FieldType]` (supports explicit and inferred generic functions).
-  - `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` — target the inner element of a `*T` pointer field or `sql.Null[T]` field for any constraint (`Range`, `Len`, `Regex`, `OneOf`, `TimeRange`, `ComplexRange`, `Custom`), preserving `PtrOrNil` / `NullOf` wrapping.
+  - `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` — target the inner element of a `*T` pointer field or `sql.Null[T]` field for any constraint (`Range`, `Len`, `Regex`, `OneOf`, `TimeRange`, `ComplexRange`, `Custom`), preserving `PtrOrNil` / `SQLNull` wrapping.
 
 ### 1.4 Generated Stateful Suites (`spec.Stateful`)
 
@@ -153,7 +153,31 @@ func _(s SessionStore) {
 
 ---
 
-## 2. `homun replay` — Failure Diagnostics & Execution
+## 2. `homun test` — Zero-Leak Overlay Injection (`-inject=os,time,sched`)
+
+Runs unmodified Go packages (importing standard `os`, `time`, `sync`, `runtime`, and native channels/`go`) against `sim.Disk`, `sim.NodeClock`, and `sched.Run` via a temporary `go test -overlay` file without modifying source files on disk:
+
+```bash
+homun test -inject=os,time,sched -v -race ./...
+homun test -inject=sched -inject-pkg=./internal/cache -inject-deps -v ./...
+homun test -inject=all -dry-run ./...
+```
+
+| Flag | Description |
+| --- | --- |
+| `-inject=<targets>` | Required comma-separated targets: `os`, `time`, `sched`, or `all` |
+| `-inject-pkg=<patterns>` | Package patterns to instrument (repeatable or comma-separated; defaults to the tested package arguments) |
+| `-inject-deps` | Also instrument transitive same-module dependencies imported by target packages |
+| `-keep-overlay` | Retain the temporary overlay directory after `go test` exits and print its path for inspection |
+| `-dry-run` | Build, type-check, and print the overlay mapping without invoking `go test` |
+| `--` / `[go test flags...]` | Remaining flags and package arguments are forwarded to `go test`; build-affecting flags (`-race`, `-msan`, `-asan`, `-tags`, `-mod`, `-modfile`) are automatically mirrored into `go/packages` analysis (`-overlay` and `-C` are rejected explicitly) |
+
+- Every rewritten package (including in-package `*_test.go` files under `-inject=sched`) is re-typechecked in memory before invoking `go test`, reporting closed-world bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and boundary escapes at original `file:line` positions.
+- See [`docs/SCHED.md`](SCHED.md) and [`docs/DST.md` §9](DST.md#9-zero-leak-overlay-injection-homun-test--injectostimesched) for binding APIs (`sim.MountDisk`, `sim.BindDisk`, `sim.BindClock`, `sched.Run`) and failure diagnostics.
+
+---
+
+## 3. `homun replay` — Failure Diagnostics & Execution
 
 ```bash
 homun replay <token-or-file>                                  # Inspect metadata & decoded choice values
@@ -169,7 +193,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Execute isolated
 
 ---
 
-## 3. `homun corpus` & `homun version`
+## 4. `homun corpus` & `homun version`
 
 - `homun corpus list [-dir=testdata/homun]`: Lists committed `.replay` entries, distinguishing valid `v1`, corrupt `v1`, unsupported versions (`v2+`), foreign files, and symlinks.
 - `homun corpus prune [-dir=testdata/homun] [-dry-run]`: Safely removes only confirmed corrupt `v1` files and duplicate tokens inside `os.Root` confinement (preserving `v2+`, foreign files, symlinks, and pre-existing empty directories).

@@ -20,7 +20,7 @@
 | **[基本 PBT・ファジング例](examples/basic/basic_test.go)** | `homun.Check`、正規表現・再帰・標準型ジェネレータ、`t.Cover` & `WithStats`、縮小デモ、`homun.Fuzz` |
 | **[Stateful・並列線形化例](examples/stateful/)** | 逐次 `stateful.Run`、Call/Step ルール、並列 `RunParallel` 線形化検証、`UseSyncTest`、[実践レシピ](examples/stateful/recipes_test.go) |
 | **[エンドツーエンド実例](examples/e2e/)** | 7つのフルスタック例: [WAL KV](examples/e2e/wal_kv_e2e_test.go)、[HTTP セッションゲートウェイ](examples/e2e/http_session_server_e2e_test.go)、[Mini-Raft リース DST](examples/e2e/dst_leader_lease_kv_e2e_test.go)、[クラッシュ整合 Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go)、[DST+Disk+線形化バンドル](examples/e2e/dst_linearize_bundle_e2e_test.go)、[実 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go)、[ノード別 Clock リース DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[静的コード生成例](examples/codegen/)** | プロダクション無依存の構造体（タグ・ジェネリクス・再帰）および状態インタフェース（`ArgsGens`、strict・`?` 混合 `-bundle`） |
+| **[静的コード生成例](examples/codegen/)** | プロダクション無改変の構造体（ジェネリクス・再帰・標準ドメイン型）および状態インタフェース（`ArgsGens`、strict・混合 `spec.Bundle`）— `homun/spec` |
 | **[アーキテクチャ設計書](docs/DESIGN.md)** | [コア＆Choice-Tape](docs/DESIGN.md) · [ジェネレータ＆ターゲット探索](docs/GENERATORS.md) · [Stateful＆線形化](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI＆コード生成](docs/CODEGEN.md) |
 | **[縮小品質ベンチマーク](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 比較: [jlink/shrinking-challenge](bench/shrinking/REPORT.md)（**99.5%**） · [Hypothesis 品質スイート](bench/shrinking/REPORT-quality.md)（**100.0%**） |
 | **[AI エージェントスキル](.agents/skills/homun/SKILL.md)** | 共通 Agent Skills パッケージ（`agy`, Codex, Claude Code）: `npx skills add ironpark/homun` |
@@ -242,6 +242,7 @@ func _(c Cache) { spec.Stateful(c) }
 ```
 
 ```bash
+homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 無改変の stdlib os/time/sync/go を -overlay で sim・sched 実行
 homun replay <token-or-file>                                  # リプレイメタデータと選択値の確認
 homun replay -snippet=TestSortRegression <token-or-file>      # homun.Replay 回帰テストコード出力
 homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # go test 経由で厳密リプレイ実行
@@ -256,10 +257,10 @@ homun ui [-corpus=testdata/homun] [trace.json]                # GPU トレース
 
 - **プリミティブ**: `Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
 - **整数**: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
-- **浮動小数点**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
+- **浮動小数点・複素数**: `Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`, `Complex64`, `Complex128`, `ComplexRange`
 - **文字列・バイト列**: `String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
 - **コレクション・コンビネータ**: `SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **標準ライブラリ型**: `UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr`, `IPPrefix`, `AddrPort`, `URL`, `JSONValue`
+- **標準ライブラリ型**: `UUIDv4`, `UUIDv7`, `Time`, `TimeZone`, `TimeWithZone`, `Duration`, `SQLNull` (`sql.Null[T]`), `BigInt`, `BigIntRange`, `BigRat` (`math/big`), `IPAddr`, `IPPrefix`, `AddrPort`, `NetIP`, `NetIPNet`, `MACAddr`, `URL`, `ParsedURL`, `URLValues`, `JSONValue`, `JSONRawMessage`, `JSONTextValue`, `FSPath`, `FileMode`, `HTTPMethod`, `HTTPHeader`, `HTTPCookie`, `Email`, `MailAddress`
 
 ---
 
@@ -310,4 +311,4 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
   - [`dst_clock_lease_e2e_test.go`](examples/e2e/dst_clock_lease_e2e_test.go) — ノード別 `sim.Clock` + `sim.ClockActions` による NTP wall ジャンプおよび単調クロックドリフト Split-Brain 検出
 - [`examples/codegen/`](examples/codegen/) — Production Zero-Leak 構造体および状態インタフェース（`Cache`, `Repository[K, V]`, `BlobStore`, `SessionStore`）
 
-詳細は [`docs/TUTORIAL.md`](docs/TUTORIAL.md) およびアーキテクチャ設計書（[`docs/DESIGN.md`](docs/DESIGN.md), [`docs/GENERATORS.md`](docs/GENERATORS.md), [`docs/STATEFUL.md`](docs/STATEFUL.md), [`docs/DST.md`](docs/DST.md), [`docs/CODEGEN.md`](docs/CODEGEN.md)）をご参照ください。
+詳細は [`docs/TUTORIAL.md`](docs/TUTORIAL.md) およびアーキテクチャ設計書（[`docs/DESIGN.md`](docs/DESIGN.md), [`docs/GENERATORS.md`](docs/GENERATORS.md), [`docs/STATEFUL.md`](docs/STATEFUL.md), [`docs/DST.md`](docs/DST.md), [`docs/SCHED.md`](docs/SCHED.md), [`docs/CODEGEN.md`](docs/CODEGEN.md)）をご参照ください。

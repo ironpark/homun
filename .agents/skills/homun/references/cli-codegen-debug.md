@@ -45,6 +45,11 @@ func _(s SessionStore) {
   - Rules: `Ignore`, `Range`/`Min`/`Max` (numeric + `time.Duration`), `ComplexRange`, `TimeRange`/`TimeMin`/`TimeMax` (RFC3339/`YYYY-MM-DD` UTC), `Len`/`MinLen`/`MaxLen`, `Regex`, `OneOf` (string/int/uint/`time.Duration`), `Custom` (package-level/imported func, inferred/explicit generic helpers), `Elem` (`*T`), `NullElem` (`sql.Null[T]`).
 - **Stateful specs (`spec.Stateful`)**: Generates `<Stem>Model`, `<Stem><Method>Args`, `<Stem><Method>ArgsGens`, `Default<Stem><Method>ArgsGens(...)`, and `New<Stem>Suite` (supports generic interfaces with `WithClone<T>`/`NoClone<T>`).
   - Rules: `spec.Skip(s.M)`, `spec.CustomArgs(s.M)` (adds `Prepare<M>` per-retry hook), `pool := spec.Bundle("Pool")` + `pool.Bind(s.M, "param")` / `pool.BindMixed(s.M, "param")` (rejects non-value-comparable handle types; preserves pointer `==` identity; `BindMixed` emits `With<M>MixedProb` and `With<M>UnboundArgs`; strict `Bind` methods fail `Validate()` if `With<M>Args` is also called).
+- **Common `homun/spec` pitfalls to avoid**:
+  - Always take a pointer parameter for structs (`func _(o *Order)` — value receiver `Order` is rejected) and value interface parameter for stateful (`func _(s Store)`).
+  - Always assign `pool := spec.Bundle("Name")` to a local variable before calling `pool.Bind(...)` / `pool.BindMixed(...)` (direct chaining `spec.Bundle("Name").Bind(...)` is rejected).
+  - Never reference generated `Default<Type>Gens()` inside a `func _` spec body (breaks Pass 1 bootstrap); put composition inside a named helper function and reference it via `spec.Custom(&o.F, myHelper)`.
+  - Zero-argument stdlib string domain generators (`gen.Email`, `gen.HTTPMethod`, `gen.URL`) can be passed directly to `spec.Custom(&o.Email, gen.Email)` (or `spec.Custom(spec.Elem(&o.OptEmail), gen.Email)`).
 
 ## 2. Differential Testing, Fuzzing, `SyncTest` & `T` Helpers
 

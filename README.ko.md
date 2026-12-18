@@ -21,7 +21,7 @@
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step 규칙, 병렬 `RunParallel` 선형화, `UseSyncTest`, [실전 레시피](examples/stateful/recipes_test.go) |
 | **[실전 엔드-투-엔드 예제](examples/e2e/)** | 7개 풀스택 예제: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP 세션 게이트웨이](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft 리스 DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [크래시 일관성 Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+선형화 번들](examples/e2e/dst_linearize_bundle_e2e_test.go), [실제 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [노드별 Clock 리스 DST](examples/e2e/dst_clock_lease_e2e_test.go) |
 | **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무수정 구조체(제네릭·재귀·stdlib 도메인 타입) 및 상태 인터페이스(`ArgsGens`, strict/혼합 `spec.Bundle`) — `homun/spec` 기반 |
-| **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI & 코드젠](docs/CODEGEN.md) |
+| **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [제어 동시성 (`sched`)](docs/SCHED.md) · [CLI & 코드젠](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비: [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(**99.5%**) · [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(**100.0%**) |
 | **[AI 에이전트 스킬](.agents/skills/homun/SKILL.md)** | 공용 Agent Skills (`agy`·Codex·Claude Code): `npx skills add ironpark/homun` |
 | **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 변경 사항 및 Choice-Tape 스키마 호환성 안내 |

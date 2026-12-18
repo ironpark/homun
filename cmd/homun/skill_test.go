@@ -44,6 +44,9 @@ func TestSkillIntegrity(t *testing.T) {
 		"homun.Check",
 		"WithWorkers",
 		"sim.Network",
+		"sched.Run",
+		"homun test -inject",
+		"github.com/ironpark/homun/spec",
 		"homun ui",
 		"HOMUN_TRACE_JSON",
 		"rapid",
@@ -168,6 +171,36 @@ func TestSkillIntegrity(t *testing.T) {
 			if !uiFlags[fm[1]] {
 				t.Errorf("skill references unknown `homun ui` flag -%s (valid: %v)", fm[1], sortedKeys(uiFlags))
 			}
+		}
+	}
+
+	// 6. Verify homun test flags from test.go stay documented in the skill.
+	testGo, err := os.ReadFile("test.go")
+	if err != nil {
+		t.Fatalf("read test.go: %v", err)
+	}
+	testFlagCaseRe := regexp.MustCompile(`case\s+"([a-z][a-z0-9-]*)"\s*:`)
+	for _, m := range testFlagCaseRe.FindAllStringSubmatch(string(testGo), -1) {
+		flagName := m[1]
+		switch flagName {
+		case "os", "time", "sched", "all":
+			continue // -inject target values, not CLI flags
+		}
+		if !strings.Contains(allSkillText, "-"+flagName) {
+			t.Errorf("homun test flag -%s from test.go is missing from .agents/skills/homun/", flagName)
+		}
+	}
+
+	// 7. Verify exported spec marker functions from spec/spec.go stay documented in the skill.
+	specGo, err := os.ReadFile(filepath.Join("..", "..", "spec", "spec.go"))
+	if err != nil {
+		t.Fatalf("read ../../spec/spec.go: %v", err)
+	}
+	specFuncRe := regexp.MustCompile(`(?m)^func (?:\([^)]+\) )?([A-Z][A-Za-z0-9_]*)[\[(]`)
+	for _, m := range specFuncRe.FindAllStringSubmatch(string(specGo), -1) {
+		fnName := m[1]
+		if !strings.Contains(allSkillText, fnName) {
+			t.Errorf("exported spec helper %s from spec/spec.go is missing from .agents/skills/homun/", fnName)
 		}
 	}
 }

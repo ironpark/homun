@@ -1,0 +1,107 @@
+# homun — Controlled Concurrency (`sched`) & Overlay Injection (`homun test -inject`)
+
+`github.com/ironpark/homun/sched` is a 100%-stdlib deterministic concurrency scheduler layered on Go 1.27 `testing/synctest` and `homun`'s Choice-Tape engine. Paired with `homun test -inject=os,time,sched`, it explores deterministic goroutine interleavings, virtual filesystems, and virtual clocks on unmodified production Go packages with strict `v1:` replay.
+
+---
+
+## 1. Quick Start
+
+### Direct Mode (`sched` Primitives)
+
+```go
+func TestCounterRace(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		sched.Run(t, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			var mu sched.Mutex
+			count := 0
+			var wg sched.WaitGroup
+			for range 2 {
+				wg.Go(func() {
+					mu.Lock()
+					v := count
+					mu.Unlock()
+					sched.Point() // explicit scheduling yield point
+					mu.Lock()
+					count = v + 1
+					mu.Unlock()
+				})
+			}
+			wg.Wait()
+			if count != 2 {
+				t.Fatalf("lost update: count=%d, want 2", count)
+			}
+		})
+	})
+}
+```
+
+### Zero-Leak Overlay Mode (`homun test -inject=sched`)
+
+Keep production code 100% standard library (`sync.Mutex`, `sync.WaitGroup`, `go`, `<-ch`, `ch <- v`, `runtime.Gosched()`), wrap the test body in `sched.Run`, and invoke:
+
+```bash
+homun test -inject=sched -v ./...
+homun test -inject=os,time,sched -inject-deps -v -race ./...
+```
+
+---
+
+## 2. `sched.Config` & `sched.Report`
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `PCTDepth` | `2` | Maximum deletable PCT priority-change points drawn upfront via `sched.GenSchedule` (`< 0` disables priority drops; clamped to `8`). All-zero tape yields equal priorities with zero preemptions (canonical spawn-path order). |
+| `MaxSteps` | `10_000` | Maximum scheduling dispatches per run. Exceeding fails with `sched:max_steps` (possible livelock). |
+| `MaxVirtualTime` | `1h` | Virtual-time cap across timer wakes inside the bubble. Exceeding fails with `sched:max_virtual_time`. |
+| `WatchdogTimeout` | `10s` | Real-time progress-based stall watchdog outside the bubble (`< 0` disables). Tracks wall time since the last coordinator step increment to diagnose uninstrumented blocking (`sched:stuck`) without penalizing healthy long runs. |
+| `MaxTraceEvents` | `256` | Ring-buffer cap for symbolized `Report.Trace` events (`Step`, `Worker`, `Kind`, `Location`). |
+
+`sched.Run` returns a `sched.Report` containing `Steps`, `Preemptions`, `Goroutines`, `Deadlock`, `Schedule`, and `Trace`.
+
+---
+
+## 3. Modeled Primitives & Tracking Rules
+
+| Primitive | Behavior |
+| --- | --- |
+| `sched.Go(fn)` / `(*sched.WaitGroup).Go(fn)` | Spawns a tracked worker with deterministic spawn-path identity (`parentPath.childIdx`, never raw runtime GID). |
+| `sched.Tracked(fn)` | Wraps a callback passed to external spawners (e.g., `errgroup.Group.Go(sched.Tracked(fn))`) so the spawned goroutine registers cleanly. |
+| `sched.AfterFunc(ctx, fn)` | Tracks `context.AfterFunc` callbacks inside the controlled bubble. |
+| `sched.Point()` / `sched.Yield()` | Preemption point (`Yield` also demotes the caller's priority so polling loops do not starve lower-priority workers). |
+| `sched.Recv(ch)` / `sched.Recv2(ch)` / `sched.Send(ch, v)` | Expression-level channel wrappers preserving exact Go evaluation order and arrival registration. |
+| `sched.Sleep(d)` | Controlled bubble sleep advancing virtual time deterministically. |
+| `sched.Mutex` / `sched.RWMutex` | Per-run lock models with writer-pending `RWMutex` fairness (catches recursive `RLock` deadlocks) and cross-bubble contention checks. Outside a `sched.Run` bubble, transparently delegates to `sync.Mutex`/`sync.RWMutex`. |
+| `sched.WaitGroup` | Modeled wait queue (safe even for package-level `var wg sync.WaitGroup`). |
+| `sched.Once` / `OnceFunc` / `OnceValue` / `OnceValues` | Modeled single-execution gate with panic/abort propagation. |
+
+### Overlay Instrumentation Scope (`homun test -inject=sched`)
+
+- **In-package `*_test.go` vs external `package foo_test`**: Under `-inject=sched`, in-package `*_test.go` files of instrumented packages are also rewritten so tests sharing `sync` types or spawning goroutines inside `sched.Run` remain tracked. External `package foo_test` files stay uninstrumented (use `sched.Go` / `sched.Tracked` when spawning directly from external tests).
+- **`go` statement hoisting**: Parent evaluation order (receivers, call arguments, generic instantiations, shift operands) is preserved via `:=`-hoisted blocks while maintaining original line numbers.
+- **`select` and `for range ch`**: Native `select` with multiple simultaneously ready cases still uses Go runtime pseudo-random selection, and `for range ch` receives stay raw with a `sched.Point()` hook at loop-body entry.
+- **Native `-race` remains complementary**: Because cooperative token serialization can mask low-level unsynchronized memory races, run regular `go test -race ./...` alongside `homun test -inject=sched`.
+
+---
+
+## 4. Failure Diagnostics (`FailureID`)
+
+Every failure class assigns a distinct `t.FailureID(...)` so Choice-Tape shrinking never swaps one bug class for another:
+
+| `FailureID` | Cause | Typical Fix |
+| --- | --- | --- |
+| `sched:deadlock` | All tracked workers are durably blocked (lock wait-for cycle, channel deadlock, `WaitGroup`, forgotten `Unlock`) with no pending timer | Inspect symbolized worker dump & lock order; fix missing `Unlock`, channel close, or lock-order cycle |
+| `sched:leak` | Root `fn` returned and `ctx` was canceled, but tracked background workers remained blocked or exceeded teardown budgets | Cancel and join all background goroutines before `fn` returns (or respect `ctx.Done()`) |
+| `sched:untracked` | A goroutine inside the bubble hit a `sched` hook without being spawned via a tracked entrypoint | Spawn via `sched.Go`, `wg.Go`, `sched.AfterFunc`, `sched.Tracked(fn)`, or pass `-inject-deps` if spawned in a dependency |
+| `sched:shared_lock` | Two parallel `WithWorkers(n > 1)` bubbles contended on the same package-level lock or `Once` | Pin `homun.WithWorkers(1)` on tests touching package-level locks/globals, or isolate state per iteration |
+| `sched:unlock_of_unlocked` | `Unlock`/`RUnlock` called on an unlocked mutex or by a non-holder | Fix double-unlock or mismatched lock/unlock path |
+| `sched:max_steps` | Exceeded `Config.MaxSteps` (spin loop / livelock) | Ensure polling loops call `runtime.Gosched()` (`sched.Yield()`) or block on a channel/condition, or raise `MaxSteps` |
+| `sched:max_virtual_time` | Exceeded `Config.MaxVirtualTime` (unbounded ticker/sleep loop) | Bound virtual time or stop tickers/timers before exit |
+| `sched:stuck` | Real-time `WatchdogTimeout` fired because an uninstrumented blocking op (e.g., raw stdlib `sync.Mutex` held across a callback into instrumented code) stalled `synctest.Wait()` | Pass `-inject-deps` to instrument the intermediate package, or remove lock-across-callback |
+
+---
+
+## 5. Binding `sim.Disk` and `sim.Clock` with `-inject=os,time`
+
+- **Multi-node / parallel disk mounts**: `defer sim.MountDisk(absDir, disk)()` routes paths under disjoint clean absolute prefixes to `disk` (longest-prefix match; `..` escape returns `sim.ErrMountEscape`; cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`). Call `sim.SetStrictDiskMount(true)` to reject unmounted paths with `sim.ErrUnmountedPath`.
+- **Single-node disk/clock binds**: `defer sim.BindDisk(disk)()` (panics on nested bind) and `defer sim.BindClock(clk.Node("n0"))()` mutate process-wide bindings — always pin `homun.WithWorkers(1)` on tests using `BindDisk`, `BindClock`, `MountDisk`, or `SetStrictDiskMount`.
+- **Closed-world guard**: Silent bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and cross-package `*os.File` / `*time.Timer` / `*sync.*` escapes fail upfront during overlay re-typecheck.

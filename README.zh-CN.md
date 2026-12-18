@@ -20,7 +20,7 @@
 | **[基础 PBT 与模糊测试示例](examples/basic/basic_test.go)** | `homun.Check`、正则／递归／标准类型生成器、`t.Cover` 与 `WithStats`、缩减演示、`homun.Fuzz` |
 | **[状态机与并发线性化示例](examples/stateful/)** | 顺序 `stateful.Run`、Call/Step 规则、并发 `RunParallel` 线性化校验、`UseSyncTest` 及 [实战配方](examples/stateful/recipes_test.go) |
 | **[端到端实战案例](examples/e2e/)** | 7 个完整系统案例：[WAL KV](examples/e2e/wal_kv_e2e_test.go)、[HTTP 会话网关](examples/e2e/http_session_server_e2e_test.go)、[Mini-Raft 租约 DST](examples/e2e/dst_leader_lease_kv_e2e_test.go)、[崩溃一致虚拟盘 WAL](examples/e2e/dst_wal_disk_e2e_test.go)、[DST+磁盘+线性化聚合包](examples/e2e/dst_linearize_bundle_e2e_test.go)、[真实 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go)、[按节点虚拟时钟租约 DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[静态代码生成示例](examples/codegen/)** | 生产代码零侵入的结构体（标签、泛型、递归）与状态接口（`ArgsGens`、严格与 `?` 混合 `-bundle`） |
+| **[静态代码生成示例](examples/codegen/)** | 生产代码零改动的结构体（泛型、递归、标准库领域类型）与状态接口（`ArgsGens`、严格与混合 `spec.Bundle`）— `homun/spec` |
 | **[架构与设计文档](docs/DESIGN.md)** | [核心与 Choice-Tape](docs/DESIGN.md) · [生成器与定向探索](docs/GENERATORS.md) · [状态机与线性化](docs/STATEFUL.md) · [确定性仿真 (`sim`)](docs/DST.md) · [CLI 与代码生成](docs/CODEGEN.md) |
 | **[缩减质量基准测试](bench/shrinking/REPORT.md)** | 对比 `rapid v1.3.0`：[jlink/shrinking-challenge](bench/shrinking/REPORT.md)（**99.5%**） · [Hypothesis 质量套件](bench/shrinking/REPORT-quality.md)（**100.0%**） |
 | **[AI 代理技能包](.agents/skills/homun/SKILL.md)** | 跨代理 Agent Skills（`agy`, Codex, Claude Code）：`npx skills add ironpark/homun` |
@@ -242,6 +242,7 @@ func _(c Cache) { spec.Stateful(c) }
 ```
 
 ```bash
+homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 通过 -overlay 将零修改 stdlib os/time/sync/go 接入 sim 与 sched
 homun replay <token-or-file>                                  # 解析并查看重放元数据与选择值
 homun replay -snippet=TestSortRegression <token-or-file>      # 生成可直接粘贴的 homun.Replay 回归测试
 homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 通过 go test 执行隔离的严格重放
@@ -256,10 +257,10 @@ homun ui [-corpus=testdata/homun] [trace.json]                # 启动 GPU 轨�
 
 - **基础类型**：`Bool`, `Byte`, `Rune`, `RuneFrom`, `ASCII`, `AlphaNumRune`
 - **整型**：`Int`, `Int8`, `Int16`, `Int32`, `Int64`, `IntRange`, `IntMin`, `IntMax`, `Uint`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Uintptr`, `UintRange`, `UintMin`, `UintMax`
-- **浮点型**：`Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`
+- **浮点与复数**：`Float32`, `Float64` (`WithSpecialFloats()`), `FloatRange`, `Complex64`, `Complex128`, `ComplexRange`
 - **字符串与字节**：`String`, `StringN`, `StringOf`, `StringAlphaNum`, `StringUTF8`, `StringUTF8Edge`, `StringRegex`, `Bytes`, `BytesRegex`
 - **集合与组合子**：`SliceOf`, `SortedSliceOf`, `UniqueSliceOf`, `UniqueSliceBy`, `Permutation`, `MapOf`, `MapOfValues`, `PtrOrNil`, `Const`, `OneOf`, `OneOfGen`, `Weighted` (`Weight`), `Recursive`
-- **标准库领域类型**：`UUIDv4`, `UUIDv7`, `Time`, `Duration`, `IPAddr`, `IPPrefix`, `AddrPort`, `URL`, `JSONValue`
+- **标准库领域类型**：`UUIDv4`, `UUIDv7`, `Time`, `TimeZone`, `TimeWithZone`, `Duration`, `SQLNull` (`sql.Null[T]`), `BigInt`, `BigIntRange`, `BigRat` (`math/big`), `IPAddr`, `IPPrefix`, `AddrPort`, `NetIP`, `NetIPNet`, `MACAddr`, `URL`, `ParsedURL`, `URLValues`, `JSONValue`, `JSONRawMessage`, `JSONTextValue`, `FSPath`, `FileMode`, `HTTPMethod`, `HTTPHeader`, `HTTPCookie`, `Email`, `MailAddress`
 
 ---
 
@@ -310,4 +311,4 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
   - [`dst_clock_lease_e2e_test.go`](examples/e2e/dst_clock_lease_e2e_test.go) — 按节点 `sim.Clock` + `sim.ClockActions` 捕获 NTP 墙钟跳变与单调时钟漂移脑裂缺陷
 - [`examples/codegen/`](examples/codegen/) — 生产零侵入结构体与状态接口（`Cache`、`Repository[K, V]`、`BlobStore`、`SessionStore`）
 
-更多细节请参阅 [`docs/TUTORIAL.md`](docs/TUTORIAL.md) 及模块化架构文档（[`docs/DESIGN.md`](docs/DESIGN.md)、[`docs/GENERATORS.md`](docs/GENERATORS.md)、[`docs/STATEFUL.md`](docs/STATEFUL.md)、[`docs/DST.md`](docs/DST.md)、[`docs/CODEGEN.md`](docs/CODEGEN.md)）。
+更多细节请参阅 [`docs/TUTORIAL.md`](docs/TUTORIAL.md) 及模块化架构文档（[`docs/DESIGN.md`](docs/DESIGN.md)、[`docs/GENERATORS.md`](docs/GENERATORS.md)、[`docs/STATEFUL.md`](docs/STATEFUL.md)、[`docs/DST.md`](docs/DST.md)、[`docs/SCHED.md`](docs/SCHED.md)、[`docs/CODEGEN.md`](docs/CODEGEN.md)）。
