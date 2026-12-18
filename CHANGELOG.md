@@ -4,6 +4,18 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-19
+
+### Changed
+- **`homun gen` Performance Optimization (`cmd/homun/internal/codegen`)**:
+  - Removed `packages.NeedDeps` from Pass 1 discovery (`spec_runner.go`) so Go stdlib and external module dependencies load from cached export data instead of re-parsing full transitive ASTs and `TypesInfo` from source on every invocation (ignoring redundant `# <pkg>` `go list -export` summaries in Pass 1 when `go/types` populated `Syntax`/`TypesInfo`/`TypeErrors`).
+  - Replaced Pass 2 overlay validation (`validate.go`) with `go list -overlay=... -compiled -test -export -e -json`, leveraging Go's incremental `GOCACHE` while preserving full multi-file compilation-unit and transitive-dependency error checks (~5–10× faster `homun gen` and `-race` CI execution).
+- **Documentation & Agent Skill**:
+  - Added [`docs/SCHED.md`](docs/SCHED.md), expanded [`docs/GENERATORS.md`](docs/GENERATORS.md), [`docs/CODEGEN.md`](docs/CODEGEN.md), [`docs/TUTORIAL.md`](docs/TUTORIAL.md), [`docs/TUTORIAL.ko.md`](docs/TUTORIAL.ko.md), [`README.ja.md`](README.ja.md), and [`README.zh-CN.md`](README.zh-CN.md) for `v0.11.0` features, split `.agents/skills/homun/references/sched-inject.md`, and extended `TestSkillIntegrity` to verify `homun test` flags and `spec` helpers.
+
+### Fixed
+- Updated `.github/workflows/ci.yml` codegen drift check to invoke `homun gen -dir=../../examples/codegen -check` (matching the unified `homun/spec` CLI).
+
 ## [0.11.0] - 2026-12-18
 
 ### Added
