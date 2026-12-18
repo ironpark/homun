@@ -77,9 +77,57 @@ To achieve deterministic shrinking and strict `homun.Replay` under `-race` (when
 
 ---
 
-## 4. Runnable Flagship Example
+## 4. Runnable Network DST Showcase
 
 See [`examples/e2e/dst_leader_lease_kv_e2e_test.go`](../examples/e2e/dst_leader_lease_kv_e2e_test.go) for a complete 3-node Mini-Raft Leader-Lease Replicated KV simulation (`[]dstLogEntry`, `PrevLogIndex`/`PrevLogTerm`, `nextIndex`/`matchIndex`, current-term no-op barrier & commit rule, and `sim.Config.Clone` deep-copying) that:
 - Runs heartbeats, staggered election timeouts, asymmetric partitions, link delays, and crash/restarts inside `homun.SyncTest(t, stateful.Property(cfg))` with `t.TargetNamed` and `HOMUN_STATS=1`.
 - Verifies the fixed cluster (lease anchored to heartbeat `SentAt`, follower durable lease promise, and Raft Figure 2 / §5.4.1 / §5.4.2 / §8 rules) passes directed regression schedules and randomized DST under `-race`.
 - Automatically discovers, shrinks (`status=converged` to a minimal fault sequence), prints a full `sim.FormatTrace()`, exports HTML (`HOMUN_HTML_TIMELINE=1`) and JSON (`HOMUN_TRACE_JSON=1`, viewable in `homun ui`) traces via `net.AttachTrace(t, ...)`, and strictly replays (`homun.Replay`) a split-brain dual-lease bug caused by extending leases on heartbeat ACK receipt time.
+
+---
+
+## 5. Deterministic Virtual Disk (`sim.Disk`)
+
+`sim.Disk` models a deterministic, zero-dependency, POSIX-like crash-consistency filesystem in memory. Unlike `sim.Network`, `sim.NewDisk` does **not** require a `testing/synctest` bubble and can be used standalone in storage engine tests or paired with `sim.Network` (one disk per node, joined in `OnCrash` before calling `PowerLoss`).
+
+### Two-Plane CoW Model & Journal Semantics
+
+`sim.Disk` separates storage into three deterministic layers:
+
+1. **Volatile plane** (OS page cache): served immediately to live reads/writes and validated against real `os` via differential tests (`testing/fstest.TestFS` and `homun.CheckDiff`).
+2. **Durable plane** (stable media): keyed by stable `inodeID` (not path) with Copy-on-Write sector slices (`SectorSize` bytes, default 4096; configurable down to small powers of two like 16–64 for testing sector-boundary torn writes on tiny payloads). Keying by inode ensures that `Rename` over an existing file preserves the victim's durable sectors until post-recovery garbage collection, so crashing before `SyncDir` restores the old durable file intact.
+3. **Ordered dirty journal**: every mutating operation appends a logical record (`Create`, `Mkdir`, `Write`, `Truncate`, `Remove`, `Rename`) with a monotonic sequence number.
+
+Key POSIX crash-consistency rules enforced by `sim.Disk`:
+- **`file.Sync()` persists file data/size only — never the file's directory entry.** Persisting `Create`, `Mkdir`, `Remove`, or `Rename` requires `disk.SyncDir(dir)` (or the standard `os` idiom `dirFile.Sync()` on an opened directory).
+- **`Rename` is one atomic journal record** referencing both source and destination parent directories, preventing impossible half-persisted renames.
+- **Metadata closure**: persisting a directory op pulls in all earlier directory ops sharing its `(dir, name)` keys or creating ancestor directories. After replay, unreachable inodes and subtrees are garbage-collected.
+- **Truncate-generation fencing**: in-order replay and dependency checks ensure older writes can never resurrect past a later `Truncate`, and re-extending a truncated file reads zeros.
+- **Strict `os` flags**: `OpenFile` uses `os.O_*` constants and explicitly rejects unsupported flags (such as `os.O_SYNC`) instead of silently ignoring them. `WriteAt` on an `os.O_APPEND` handle returns an error, matching `os.File`.
+- **Single pure projection**: `PowerLoss`, `ArmPowerLoss`/`Reboot`, `CloneAfterPowerLoss`, and `CrashStates` all share the exact same pure projection over `(durable, journal, CrashPlan)` — never mutating the live disk during cloning or oracle inspection.
+
+### Crash Plans, Mid-Operation Power Loss & Crash-State Oracle
+
+| API | Purpose |
+| --- | --- |
+| `sim.NewDisk(sim.DiskConfig{...})` | Creates an empty root disk (`SectorSize`, `CapacityBytes`, `MaxFiles`, `FsyncFailMode`, `MaxTraceEvents`). |
+| `sim.CrashPlan{Keep, Skip, Torn}` | Monotone shrink-friendly crash descriptor. Zero value is `DropAllDirty` (`Keep=0, Skip=0, Torn=0`); `Keep` persists the first `min(Keep, n)` journal records; `Skip` omits kept record `(Skip-1)%Keep` and its dependents; `Torn` partially persists the first eligible unkept data record's size and leading sectors/bytes. |
+| `disk.PowerLoss(plan) CrashReport` | Atomically projects `(durable, journal, plan)` into the new disk state, bumps boot generation (invalidating all previously opened `*sim.File` handles with `ErrFileClosed`), clears armed faults, and returns a deterministic `CrashReport` (or installs the captured armed image without double-counting if already dead). |
+| `disk.ArmPowerLoss(after, plan)` / `disk.Reboot()` | Triggers power loss after `after` mutating calls (`after=0` = very next mutation), capturing the crash image and returning `sim.ErrPowerLoss` on all subsequent calls until `Reboot()` installs the image. Catches intra-operation ordering bugs (e.g., truncating WAL before `SyncDir` inside `Checkpoint`). |
+| `disk.CloneAfterPowerLoss(plan) (*Disk, CrashReport)` | Pure read-only clone of what recovery would observe under `plan`; consumes no faults and emits no live trace/stats. |
+| `disk.CrashStates(maxStates) iter.Seq2[CrashPlan, *Disk]` | Tape-free iterator yielding bounded-exhaustive journal prefix and torn-write crash images (`0..n`) for use inside `stateful.Config.CheckInvariant` with zero shrinking overhead. |
+| `disk.AsFS() fs.FS` | Read-only `io/fs.FS` view compatible with `testing/fstest.TestFS`. |
+
+### Runtime I/O Faults & `FsyncFailMode`
+
+- **`FsyncClearDirty` (default, Linux 4.13+ semantics)**: a failed `file.Sync()` or `SyncDir()` returns `sim.ErrIO` and discards those dirty journal records without committing them to the durable plane, while live page-cache reads still see the volatile bytes. A subsequent `Sync()` will **not** resurrect the discarded pages — catching engines that ignore fsync errors or continue appending to a poisoned WAL.
+- **`FsyncKeepDirty`**: retains dirty records in the journal so a later `Sync()` retries committing them.
+- **Fault injectors**: `SetReadOnly(bool)`, `SetCapacity(bytes)` (enforces `ErrNoSpace` with short writes across sector boundaries; overwrites of already-allocated sectors succeed at capacity), `FailNextWrite(afterN, tornBytes, err)`, `FailNextSync(afterN, err)`, `FailNextRead(afterN, err)`, `CorruptByte(path, offset, mask)`, and `ClearFaults()`.
+
+### `sim.DiskActions` & Storage E2E Showcase
+
+`sim.DiskActions(hooks, sim.DefaultDiskFaultConfig())` generates shrink-friendly `stateful.ActionSpec[S, Model]` rules (`sim:DiskClearFaults`, `sim:DiskSetReadOnly`, `sim:DiskSetENOSPC`, `sim:DiskFailNextWrite`, `sim:DiskFailNextSync`, `sim:DiskArmPowerLoss`, `sim:DiskPowerLoss`, and opt-in `sim:DiskSyncAll` / `sim:DiskFailNextRead` / `sim:DiskCorruptByte`). Because `PowerLoss` requires reopening the storage engine and updating model state, `DiskActionHooks` takes explicit `OnPowerLoss` and optional `OnModelEvent` callbacks rather than assuming no-op model transitions.
+
+See [`examples/e2e/dst_wal_disk_e2e_test.go`](../examples/e2e/dst_wal_disk_e2e_test.go) for a complete zero-leak WAL + atomic checkpoint KV engine tested with `sim.DiskActions` and `disk.CrashStates(32)`:
+- Production engine depends only on tiny local `kvDisk`/`kvFile` interfaces (zero `homun` imports) bound by a ~30-line test adapter.
+- Verified against all default disk faults + bounded-exhaustive crash-state inspection under `-race`, and proves 4 realistic seeded bugs (`missing_syncdir_after_rename`, `rename_before_fsync_tmp`, `ignored_fsync_error_clear_dirty`, and `intra_op_truncate_before_syncdir`) each converge (`status=converged`) and strictly replay via `homun.Replay`.

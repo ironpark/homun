@@ -83,3 +83,17 @@ homun.Check(t, func(t *homun.T) {
   homun ui /tmp/dst.json
   ```
 - Inspect causal `SEND`/`DELIVER`/`DROP`/`DUP` arcs, click steps to view live cluster topology (cuts, delays, crashed nodes), and copy the embedded `HOMUN_REPLAY` command.
+
+## 4. Deterministic Virtual Disk (`sim.Disk` & `sim.DiskActions`)
+
+Use `sim.NewDisk(sim.DiskConfig{...})` (does **not** require `homun.SyncTest`) to test WAL, checkpoint, and crash-consistency storage engines without real filesystem flakiness.
+
+- **Two-plane + journal model**: writes go to the volatile page cache and append to an ordered journal. `file.Sync()` persists only that inode's data/size — **never** its directory entry (`Create`/`Mkdir`/`Remove`/`Rename` require `disk.SyncDir(dir)` or `dirFile.Sync()`).
+- **Production zero-leak**: define a tiny local filesystem interface in production code and wrap `*sim.Disk`/`*sim.File` in a ~30-line test adapter (see `examples/e2e/dst_wal_disk_e2e_test.go`).
+- **Crash injection & oracle**:
+  - `sim.CrashPlan{Keep, Skip, Torn}`: zero value is `DropAllDirty`; monotone fields shrink cleanly.
+  - `disk.PowerLoss(plan)`: installs projected crash image and invalidates all open `*sim.File` handles (`sim.ErrFileClosed`).
+  - `disk.ArmPowerLoss(after, plan)` + `disk.Reboot()`: triggers after `after` mutating ops (`after=0` = very next mutation) and fails subsequent ops with `sim.ErrPowerLoss` to catch intra-operation ordering bugs (e.g., truncating WAL before `SyncDir`).
+  - `disk.CrashStates(maxStates)`: tape-free `iter.Seq2[sim.CrashPlan, *sim.Disk]` iterator for bounded-exhaustive crash-recovery checks inside `stateful.Config.CheckInvariant` with zero shrink impact.
+- **Linux `fsync` semantics & I/O faults**: default `sim.FsyncClearDirty` discards failed dirty journal records without committing (so a later `Sync()` will not resurrect failed pages); `SetReadOnly(bool)`, `SetCapacity(bytes)` (`ErrNoSpace`), `FailNextWrite`, `FailNextSync`, `FailNextRead`, `CorruptByte`.
+- **Stateful rules**: pass `sim.DiskActionHooks[S, Model]{Disk, OnPowerLoss, OnModelEvent}` to `sim.DiskActions(hooks, sim.DefaultDiskFaultConfig())`. On `sim.ErrPowerLoss` inside SUT actions, call `disk.Reboot()` and reopen the storage engine. Use `disk.Stats()` / `disk.FormatTrace()` for diagnostics (do not use `sim.Disk` with concurrent `RunParallel` writers — keep one writer goroutine per disk and join before `PowerLoss`).
