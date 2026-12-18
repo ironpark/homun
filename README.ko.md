@@ -8,7 +8,7 @@
 
 [English](README.md) | 한국어
 
-**Zero-reflection, Go 1.27+ 속성 기반(PBT)·상태 기반(Stateful)·병렬 선형화(Linearizability)·결정론적 시뮬레이션(DST) 테스팅 프레임워크.**
+**생성·축소 경로 무리플렉션 기반 Go 1.27+ 속성 기반(PBT)·상태 기반(Stateful)·병렬 선형화(Linearizability)·결정론적 시뮬레이션(DST) 테스팅 프레임워크.**
 
 `homun`은 단일 Choice-Tape 축소 엔진, 결정론적 멀티코어 탐색(`WithWorkers`), 모델 기반 상태 테스트, 병렬 선형화 검증, Go 1.27 `testing/synctest` 기반 결정론적 네트워크·장애 시뮬레이션(`homun/sim`), 네이티브 `testing.F` 퍼징 브릿지, `go generate` 정적 코드 생성, GPU 인터랙티브 트레이스 인스펙터(`homun ui`)를 **외부 런타임 의존성 0개**로 제공하는 Go 테스팅 프레임워크입니다.
 
@@ -33,7 +33,7 @@
 ## 주요 특징
 
 - **외부 런타임 의존성 0개**: 루트 모듈 `github.com/ironpark/homun`(`gen`, `stateful`, `sim` 포함)은 Go 표준 라이브러리만 사용합니다. CLI는 별도 모듈(`cmd/homun`)로 격리되어 있어 `golang.org/x/tools`나 `ggui`가 애플리케이션 `go.mod`에 유입되지 않습니다.
-- **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 런타임 리플렉션을 전혀 사용하지 않습니다.
+- **Go 1.27+ 인체공학적 API**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`)를 활용하며 생성·축소 핫패스에서 런타임 리플렉션을 사용하지 않습니다(`reflect`는 실패 리포트 포매팅·diff와 규칙 검증 경계에만 한정).
 - **통합 Choice-Tape 엔진, 멀티코어 탐색, Targeted PBT & 차등 테스트**: 하나의 선택 테이프 표현으로 `Check`(결정론적 멀티코어 `WithWorkers` / `HOMUN_WORKERS` 포함), `CheckDiff`(`DiffSpec` / `DiffProperty` 경로 단위 구조적 diff 출력), `Fuzz`(비퍼징 모드 `HOMUN_SAVE_CORPUS=1` 및 `WithPropID` 코퍼스 공유), 엄격한 `Replay`, 로컬 실패 캐시, 영구 회귀 코퍼스, Choice-Tape 힐클라이밍(`t.Target` / `t.TargetNamed`)을 모두 구동합니다. 2단계 shortlex 축소기가 스칼라, 재귀 트리/JSON, 중첩 구조체, 타깃 탐색, 차등 테스트, 상태 기반 및 DST 테스트 전체에 일관되게 동작합니다.
 - **순차 & 병렬 선형화 테스트**: `stateful.StaticRule` / `Rule` / `BundleRule`(일반 경로에서 명시적 타입 파라미터 불필요) 또는 커스텀 `Action` / `Observation`으로 한 번만 명세하면 순차 모델 기반 테스트(`stateful.Run`)와 병렬 선형화 검증(`stateful.RunParallel`, `stateful.Bundle[T]` 동적 리소스 풀 및 재시도 핸들 재바인딩, `ObserveIndeterminate` 미완료 연산 탐색, `BestPrefix`/`Blocked` 실패 위치 진단, `HOMUN_STATS=1` 자동 `action:<name>` 실행 라벨, Go 1.27 `testing/synctest` 가상 시간 버블, `HOMUN_HTML_TIMELINE` / `HOMUN_TRACE_JSON` 출력 지원)을 모두 실행할 수 있습니다.
 - **결정론적 시뮬레이션(DST, `homun/sim`) & GPU 트레이스 인스펙터(`homun ui`)**: Go 1.27 `testing/synctest` 버블 위에서 정지점 봉인, 비대칭 파티션, 지연, 메시지 드롭·복제, 크래시/재시작을 밀리초 단위로 시뮬레이션(`sim.Network[M]`, `sim.Actions`, `AttachTrace`)하고, 결정론적 POSIX 크래시 일관성 가상 디스크(`sim.Disk`, `sim.DiskActions`, `ArmPowerLoss`, `CrashStates`, Linux `FsyncClearDirty`, torn write, `ENOSPC`)와 비동기 중첩 DST 선형화 검증(`stateful.History[M]` + `Config.Final`)을 통합 지원합니다. 통합 `kind: "bundle"` 트레이스(DST 시퀀스·클러스터 토폴로지·가상 시간 양방향 크로스링크 선형화 스윔레인·디스크 트레이스·`.replay` 코퍼스)를 `homun ui`(`CGO_ENABLED=0`, Linux/macOS/Windows 지원)에서 한 화면으로 분석할 수 있습니다.
@@ -281,7 +281,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
-homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 인스펙터 실행
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 / 디스크 인스펙터 실행
 ```
 
 ---

@@ -87,6 +87,18 @@ func TestRingBufferOrderAndEviction(t *testing.T) {
 	if !slices.Equal(iterated, []int{3, 4, 5}) {
 		t.Fatalf("ForEach = %v, want [3 4 5]", iterated)
 	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		r.Push(6, 5)
+	}()
+	if !panicked {
+		t.Fatal("expected panic when RingBuffer.Push limit changes after earlier positive Push")
+	}
 }
 
 func TestSetOperations(t *testing.T) {

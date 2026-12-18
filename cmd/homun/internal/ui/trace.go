@@ -249,9 +249,13 @@ func LoadFile(path string) (*Document, error) {
 		doc.DST = env.DST
 		doc.Linearize = env.Linearize
 		doc.Disks = env.Disks
+		fallbackTitle := env.Title
+		if fallbackTitle == "" {
+			fallbackTitle = filepath.Base(path)
+		}
 		if doc.DST != nil {
 			if doc.DST.Title == "" {
-				doc.DST.Title = env.Title
+				doc.DST.Title = fallbackTitle
 			}
 			if doc.DST.ReplayToken == "" {
 				doc.DST.ReplayToken = env.ReplayToken
@@ -262,7 +266,7 @@ func LoadFile(path string) (*Document, error) {
 		}
 		if doc.Linearize != nil {
 			if doc.Linearize.Title == "" {
-				doc.Linearize.Title = env.Title
+				doc.Linearize.Title = fallbackTitle
 			}
 			if doc.Linearize.ReplayToken == "" {
 				doc.Linearize.ReplayToken = env.ReplayToken
@@ -273,7 +277,7 @@ func LoadFile(path string) (*Document, error) {
 		}
 		for i := range doc.Disks {
 			if doc.Disks[i].Title == "" {
-				doc.Disks[i].Title = env.Title
+				doc.Disks[i].Title = fallbackTitle
 			}
 			if doc.Disks[i].ReplayToken == "" {
 				doc.Disks[i].ReplayToken = env.ReplayToken

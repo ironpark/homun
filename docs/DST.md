@@ -110,7 +110,7 @@ Key POSIX crash-consistency rules enforced by `sim.Disk`:
 
 | API | Purpose |
 | --- | --- |
-| `sim.NewDisk(sim.DiskConfig{...})` | Creates an empty root disk (`SectorSize`, `CapacityBytes`, `MaxFiles`, `FsyncFailMode`, `MaxTraceEvents`). |
+| `sim.NewDisk(sim.DiskConfig{...})` | Creates an empty root disk (`SectorSize`, `CapacityBytes`, `MaxFiles`, `FsyncFailMode`, `MaxTraceEvents`, `Clock`). |
 | `sim.CrashPlan{Keep, Skip, Torn}` | Monotone shrink-friendly crash descriptor. Zero value is `DropAllDirty` (`Keep=0, Skip=0, Torn=0`); `Keep` persists the first `min(Keep, n)` journal records; `Skip` omits kept record `(Skip-1)%Keep` and its dependents; `Torn` partially persists the first eligible unkept data record's size and leading sectors/bytes. |
 | `disk.PowerLoss(plan) CrashReport` | Atomically projects `(durable, journal, plan)` into the new disk state, bumps boot generation (invalidating all previously opened `*sim.File` handles with `ErrFileClosed`), clears armed faults, and returns a deterministic `CrashReport` (or installs the captured armed image without double-counting if already dead). |
 | `disk.ArmPowerLoss(after, plan)` / `disk.Reboot()` | Triggers power loss after `after` mutating calls (`after=0` = very next mutation), capturing the crash image and returning `sim.ErrPowerLoss` on all subsequent calls until `Reboot()` installs the image. Catches intra-operation ordering bugs (e.g., truncating WAL before `SyncDir` inside `Checkpoint`). |

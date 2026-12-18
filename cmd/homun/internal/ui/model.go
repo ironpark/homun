@@ -218,12 +218,29 @@ func (m *model) moveDiskEvent(u ggui.UI, delta int) {
 	}
 	pos := slices.Index(rows, u.Peek(m.SelectedDiskEvent))
 	if pos < 0 {
-		pos = 0
+		if delta > 0 {
+			pos = min(len(rows)-1, delta)
+		} else {
+			pos = 0
+		}
 	} else {
 		pos = max(0, min(len(rows)-1, pos+delta))
 	}
 	u.Set(m.SelectedDiskEvent, rows[pos])
-	u.Set(m.DiskOffset, max(0, float64(pos-5)*32))
+	u.Set(m.DiskOffset, max(0, float64(pos-5)*diskRowH))
+}
+
+func (m *model) moveDiskEventToEdge(u ggui.UI, first bool) {
+	rows := u.Peek(m.VisibleDiskIndices)
+	if len(rows) == 0 {
+		return
+	}
+	pos := 0
+	if !first {
+		pos = len(rows) - 1
+	}
+	u.Set(m.SelectedDiskEvent, rows[pos])
+	u.Set(m.DiskOffset, max(0, float64(pos-5)*diskRowH))
 }
 
 func (m *model) setPrefixStep(u ggui.UI, step int) {

@@ -217,8 +217,10 @@ func (t *T) AttachHTMLTimeline(render func(title string) string) {
 func (t *T) attachHTMLTimelineWithPriority(priority int, render func(title, replayToken, failure string) string) {
 	t.mu.Lock()
 	if render == nil {
-		t.htmlTimeline = nil
-		t.htmlTimelinePriority = 0
+		if priority >= t.htmlTimelinePriority {
+			t.htmlTimeline = nil
+			t.htmlTimelinePriority = 0
+		}
 	} else if t.htmlTimeline == nil || priority >= t.htmlTimelinePriority {
 		t.htmlTimeline = render
 		t.htmlTimelinePriority = priority

@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
-
 	"github.com/ironpark/homun/internal/valfmt"
 )
 

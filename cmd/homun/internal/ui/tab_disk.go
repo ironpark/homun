@@ -5,8 +5,11 @@ import (
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui"
+	"github.com/ironpark/ggui/ui/theme"
 	"github.com/ironpark/ggui/widget"
 )
+
+const diskRowH = 36.0
 
 type diskRow struct {
 	Idx      int
@@ -31,7 +34,12 @@ func buildDiskTab(m *model) ggui.Widget {
 		})
 		nodeButtons = append(nodeButtons, ui.Button(label, func(u ggui.UI) {
 			u.Set(m.SelectedDisk, idx)
-			u.Set(m.SelectedDiskEvent, 0)
+			rows := u.Peek(m.VisibleDiskIndices)
+			if len(rows) > 0 {
+				u.Set(m.SelectedDiskEvent, rows[0])
+			} else {
+				u.Set(m.SelectedDiskEvent, -1)
+			}
 			u.Set(m.DiskOffset, 0)
 		}).BindVariant(variant).Pad(4, 10))
 	}
@@ -101,7 +109,7 @@ func buildDiskTab(m *model) ggui.Widget {
 		ui.TextCol("Detail", func(r diskRow) string { return r.Event.Detail }).Grow(2),
 	).BindSelected(m.SelectedDiskEvent).RowName(func(r diskRow) string {
 		return fmt.Sprintf("#%04d %s %s", r.Event.Seq, r.Event.Kind, r.Event.Path)
-	}).RowHeight(36)
+	}).RowHeight(diskRowH)
 
 	selectedRow := ggui.Combine(rowsSrc, m.SelectedDiskEvent, func(rows []diskRow, idx int) diskRow {
 		for _, r := range rows {
@@ -141,7 +149,13 @@ func buildDiskTab(m *model) ggui.Widget {
 		return "go test ./..."
 	})
 
-	inspector := widget.Column(
+	inspectorBody := widget.Column(
+		ggui.View(diskStatsSrc, func(d DiskTrace) ggui.Widget {
+			if d.Title == "" {
+				return nil
+			}
+			return ui.Caption(d.Title)
+		}),
 		widget.Row(
 			ui.Heading("Disk Inspector"),
 			widget.Spacer(),
@@ -178,9 +192,26 @@ func buildDiskTab(m *model) ggui.Widget {
 		ui.CodeBlockOf(reproSrc).Header("Reproduce").Language("sh").Small().Wrap(true).Height(96),
 	).Gap(10).Stretch()
 
+	inspector := widget.Column(
+		ggui.View(diskStatsSrc, func(d DiskTrace) ggui.Widget {
+			if d.Failure == "" {
+				return nil
+			}
+			return ggui.View(appTheme(m), func(t *theme.Theme) ggui.Widget {
+				red := t.Destructive
+				body := widget.Column(ui.Heading("Failure").Size(13).Color(red), widget.Text(d.Failure).Size(13)).Gap(4).Stretch()
+				tint := widget.Box(body).Pad(12).Fill(withAlpha(red, 22))
+				return widget.Box(widget.Box(tint).Fill(t.Bg)).Pad(0, 0, 0, 3).Fill(red).Radius(4).Clip()
+			})
+		}),
+		inspectorBody,
+	).Gap(12).Stretch()
+
 	hasRows := ggui.Map(rowsSrc, func(rows []diskRow) bool { return len(rows) > 0 })
-	left := ggui.If(hasRows, func() ggui.Widget { return widget.Padding(table, 0, 8) }).Else(func() ggui.Widget {
+	left := ggui.If(hasRows, func() ggui.Widget {
+		return widget.Scroll(widget.Padding(table, 0, 8)).BindOffset(m.DiskOffset)
+	}).Else(func() ggui.Widget {
 		return ui.EmptyState("No matching disk events", "Try switching filter to All or selecting another node.")
 	})
-	return endpoints(workspace(m, toolbar, left, inspector), func(u ggui.UI) { m.moveDiskEvent(u, -100000) }, func(u ggui.UI) { m.moveDiskEvent(u, 100000) })
+	return endpoints(workspace(m, toolbar, left, inspector), func(u ggui.UI) { m.moveDiskEventToEdge(u, true) }, func(u ggui.UI) { m.moveDiskEventToEdge(u, false) })
 }

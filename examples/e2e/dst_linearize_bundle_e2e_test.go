@@ -117,6 +117,7 @@ type repNode struct {
 	reqKey    map[int]string
 	reqVal    map[int]int
 	reqIndex  map[int]int // logIndex -> reqID
+	seenReq   map[int]bool
 	ackedReq  map[int]bool
 	pendingRd map[int]struct {
 		client int
@@ -174,6 +175,7 @@ func (n *repNode) recoverFromDisk() {
 	n.reqKey = make(map[int]string)
 	n.reqVal = make(map[int]int)
 	n.reqIndex = make(map[int]int)
+	n.seenReq = make(map[int]bool)
 	n.ackedReq = make(map[int]bool)
 	n.pendingRd = make(map[int]struct {
 		client int
@@ -192,6 +194,7 @@ func (n *repNode) recoverFromDisk() {
 	for _, e := range entries {
 		if e.Index == len(n.log)+1 {
 			n.log = append(n.log, e)
+			n.seenReq[e.ReqID] = true
 		}
 	}
 	// Apply persisted log entries up to previously durable commit marker if present.
@@ -203,6 +206,7 @@ func (n *repNode) recoverFromDisk() {
 		n.commitIdx = cm
 		for i := 0; i < cm; i++ {
 			n.state[n.log[i].Key] = n.log[i].Val
+			n.ackedReq[n.log[i].ReqID] = true
 		}
 	}
 }
@@ -413,15 +417,19 @@ func (c *repCluster) onDeliver(env sim.Envelope[repMsg]) {
 			c.net.Send(env.To, "client", repMsg{Kind: repClientWriteResp, ReqID: msg.ReqID, OK: false})
 			return
 		}
-		// Deduplicate retransmitted client write by reqID.
+		// Deduplicate retransmitted/duplicated client writes by reqID (both committed and in-flight).
 		if nd.ackedReq[msg.ReqID] {
 			c.net.Send("n0", "client", repMsg{Kind: repClientWriteResp, ReqID: msg.ReqID, OK: true})
+			return
+		}
+		if nd.seenReq[msg.ReqID] {
 			return
 		}
 		e := repLogEntry{Index: len(nd.log) + 1, ReqID: msg.ReqID, Key: msg.Key, Val: msg.Val}
 		if !nd.persistLogEntry(e) {
 			return
 		}
+		nd.seenReq[msg.ReqID] = true
 		nd.log = append(nd.log, e)
 		nd.acks[e.Index] = map[sim.NodeID]bool{"n0": true}
 		nd.reqClient[msg.ReqID] = msg.Client
@@ -645,6 +653,39 @@ func buildRepClusterConfig(bugStaleFollower bool) stateful.Config[*repCluster, s
 }
 
 func TestE2E_DSTLinearizeBundle_FixedPasses(t *testing.T) {
+	// 1. Direct regression for in-flight DuplicateLink client write deduplication:
+	//    duplicating ReqID=1 before commit and delivering it after ReqID=2 must never re-append ReqID=1.
+	homun.Check(t, func(ht *homun.T) {
+		homun.SyncTest(ht, func(ht *homun.T) {
+			c := newRepCluster(false)
+			c.submitWrite(0, "k1", 1) // ReqID=1 queued on client->n0
+			envs := c.net.PendingOnLink("client", "n0")
+			if len(envs) != 1 {
+				ht.Fatalf("expected 1 pending msg on client->n0, got %d", len(envs))
+			}
+			dupEnv, ok := c.net.Duplicate(envs[0].ID)
+			if !ok {
+				ht.Fatal("Duplicate failed")
+			}
+			c.net.Deliver(envs[0].ID) // n0 appends Index 1 (ReqID=1, k1=1); not committed yet
+			c.submitWrite(1, "k1", 2) // ReqID=2 queued on client->n0
+			// Deliver ReqID=2 first, then deliver the duplicate of ReqID=1 while ReqID=1 is still in-flight!
+			for _, e := range c.net.DeliverableOnLink("client", "n0") {
+				if e.ID != dupEnv.ID {
+					c.net.Deliver(e.ID)
+				}
+			}
+			c.net.Deliver(dupEnv.ID)
+			c.net.DeliverDue(64)
+			c.submitRead(2, "n0", "k1")
+			c.net.DeliverDue(64)
+			c.submitRead(2, "n0", "k1")
+			c.net.DeliverDue(64)
+			c.history.Check(ht, nil)
+		})
+	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
+
+	// 2. Randomized DST + linearizability + non-vacuous coverage.
 	cfg := buildRepClusterConfig(false)
 	baseFinal := cfg.Final
 	cfg.Final = func(ht *homun.T, c *repCluster, m struct{}) {

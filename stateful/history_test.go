@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -326,5 +329,83 @@ func TestHistoryResetRejectsStaleOpIDAndRemapsPanicReason(t *testing.T) {
 	}
 	if !strings.Contains(res.Reason, "op 1 (panic-op)") {
 		t.Fatalf("expected remapped op 1 in Reason, got %q", res.Reason)
+	}
+
+	// 3. Return with panicking Observation.String() must leave entry unmutated so a valid Return can still run.
+	h3 := newRegHistory(nil, 0)
+	id3 := h3.Call(0, "Put(1)", func(m *regModel) error { m.val = 1; return nil })
+	func() {
+		defer func() { _ = recover() }()
+		h3.Return(id3, panickingObs{})
+	}()
+	h3.Return(id3, stateful.Observe("ok", func(m *regModel) error { m.val = 1; return nil }))
+	if r := h3.Verify(nil); r.Verdict != stateful.VerdictLinearizable {
+		t.Fatalf("expected valid Return after panicking obs.String(), got %s", r.Verdict)
+	}
+}
+
+type panickingObs struct{}
+
+func (panickingObs) String() string       { panic("obs string boom") }
+func (panickingObs) Step(*regModel) error { return nil }
+
+func TestHistoryAttachTraceSurvivesCleanupResetAndMidRunPassingCheck(t *testing.T) {
+	if mode := os.Getenv("HOMUN_HISTORY_TRACE_SUBPROC"); mode != "" {
+		homun.Check(t, func(ht *homun.T) {
+			h := newRegHistory(nil, 0)
+			if mode == "cleanup_reset" {
+				// Register CloseSUT-like cleanup BEFORE AttachTrace (LIFO means AttachTrace's freezer runs first!).
+				ht.Cleanup(func() { h.Reset() })
+				h.AttachTrace(ht, "Cleanup Reset Test")
+				h.Record(0, stateful.Observe("Put(1)", func(m *regModel) error { m.val = 1; return nil }))
+				ht.Fatalf("invariant failed before Check")
+			}
+			if mode == "midrun_check" {
+				h.AttachTrace(ht, "Mid-Run Checkpoint")
+				h.Record(0, stateful.Observe("Put(1)", func(m *regModel) error { m.val = 1; return nil }))
+				h.Check(ht, nil) // passes; must NOT freeze out later ops!
+				h.Record(1, stateful.Observe("Put(2)", func(m *regModel) error { m.val = 2; return nil }))
+				ht.Fatalf("failed after second op")
+			}
+		}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache(), homun.WithPropID("hist_trace_"+mode))
+		return
+	}
+
+	runCase := func(mode string) string {
+		t.Helper()
+		dir := t.TempDir()
+		jsonPath := filepath.Join(dir, mode+".json")
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestHistoryAttachTraceSurvivesCleanupResetAndMidRunPassingCheck$")
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "HOMUN_") || strings.HasPrefix(kv, "CI=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env,
+			"HOMUN_HISTORY_TRACE_SUBPROC="+mode,
+			"HOMUN_TRACE_JSON="+jsonPath,
+			"CI=true",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("%s: expected subprocess failure, got pass:\n%s", mode, string(out))
+		}
+		raw, rerr := os.ReadFile(jsonPath)
+		if rerr != nil {
+			t.Fatalf("%s: read trace JSON: %v\n%s", mode, rerr, string(out))
+		}
+		return string(raw)
+	}
+
+	rawCleanup := runCase("cleanup_reset")
+	if !strings.Contains(rawCleanup, "Put(1)") || !strings.Contains(rawCleanup, `"verdict": "not-checked"`) {
+		t.Fatalf("cleanup_reset lost trace ops:\n%s", rawCleanup)
+	}
+
+	rawMid := runCase("midrun_check")
+	if !strings.Contains(rawMid, "Put(1)") || !strings.Contains(rawMid, "Put(2)") || !strings.Contains(rawMid, `"verdict": "not-checked"`) {
+		t.Fatalf("midrun_check clobbered subsequent op Put(2):\n%s", rawMid)
 	}
 }

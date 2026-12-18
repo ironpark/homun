@@ -317,14 +317,14 @@ func TestBundleDiskTabAndBidirectionalCrossLinking(t *testing.T) {
 		t.Fatalf("expected reverse jump to Tab=1 Op=1, got tab=%d op=%d", p.Read(m.Tab), p.Read(m.SelectedOp))
 	}
 
-	// Switch to Disk Trace tab (Ctrl+4 -> index 3), verify node switching & PowerLoss filter.
+	// Switch to Disk Trace tab (Ctrl+4 -> index 3), verify Failure banner, node switching & filtered End navigation.
 	p.Key("ctrl+4")
 	p.Frame()
 	if p.Read(m.Tab) != 3 {
 		t.Fatalf("expected Disk Trace tab 3 on ctrl+4, got %d", p.Read(m.Tab))
 	}
-	if sem := p.Semantics().String(); !strings.Contains(sem, "Disk Inspector") || !strings.Contains(sem, "POWERLOSS") {
-		t.Fatalf("expected Disk Inspector and POWERLOSS in Disk tab semantics:\n%s", sem)
+	if sem := p.Semantics().String(); !strings.Contains(sem, "Disk Inspector") || !strings.Contains(sem, "POWERLOSS") || !strings.Contains(sem, "stale read detected") {
+		t.Fatalf("expected Disk Inspector, POWERLOSS, and Failure banner in Disk tab semantics:\n%s", sem)
 	}
 	p.Set(m.DiskFilter, "PowerLoss")
 	p.Frame()
@@ -333,8 +333,22 @@ func TestBundleDiskTabAndBidirectionalCrossLinking(t *testing.T) {
 	}
 	p.Tap("n1 (1)")
 	p.Frame()
-	if p.Read(m.SelectedDisk) != 1 {
-		t.Fatalf("expected SelectedDisk=1 after tapping n1, got %d", p.Read(m.SelectedDisk))
+	if p.Read(m.SelectedDisk) != 1 || p.Read(m.SelectedDiskEvent) != -1 {
+		t.Fatalf("expected SelectedDisk=1 SelectedDiskEvent=-1 (no PowerLoss on n1), got disk=%d ev=%d", p.Read(m.SelectedDisk), p.Read(m.SelectedDiskEvent))
+	}
+	// Switch back to n0 under PowerLoss filter -> SelectedDiskEvent must sync to matching row #2, not 0!
+	p.Tap("n0 (3)")
+	p.Frame()
+	if p.Read(m.SelectedDisk) != 0 || p.Read(m.SelectedDiskEvent) != 2 {
+		t.Fatalf("expected SelectedDisk=0 SelectedDiskEvent=2 under PowerLoss filter, got disk=%d ev=%d", p.Read(m.SelectedDisk), p.Read(m.SelectedDiskEvent))
+	}
+	// Switch filter to All and press End -> SelectedDiskEvent jumps to last event (2).
+	p.Set(m.DiskFilter, "All")
+	p.Frame()
+	p.Key("end")
+	p.Frame()
+	if p.Read(m.SelectedDiskEvent) != 2 {
+		t.Fatalf("expected End to select last disk event 2, got %d", p.Read(m.SelectedDiskEvent))
 	}
 
 	// 3. Disk-only bundle opens directly to Tab 3 (Disk Trace), and non-virtual traces disable cross-link.

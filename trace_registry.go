@@ -102,6 +102,9 @@ func composeTraceSections(sections map[string]TraceRenderer) TraceRenderer {
 			if err != nil {
 				return nil, err
 			}
+			if len(raw) == 0 {
+				continue
+			}
 			env.Disks = append(env.Disks, json.RawMessage(raw))
 		}
 		return json.MarshalIndent(env, "", "  ")

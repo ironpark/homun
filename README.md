@@ -8,7 +8,7 @@
 
 English | [한국어](README.ko.md)
 
-**Zero-reflection, Go 1.27+ Property-Based, Stateful, Linearizability, and Deterministic Simulation Testing (DST) Framework.**
+**Go 1.27+ Property-Based, Stateful, Linearizability, and Deterministic Simulation Testing (DST) Framework with zero-reflection generation & shrinking.**
 
 `homun` brings unified Choice-Tape shrinking, deterministic multi-core property exploration, model-based stateful testing, concurrent linearizability verification, Go 1.27 `testing/synctest` deterministic network/fault simulation (`homun/sim`), native `testing.F` fuzzing integration, `go generate` static code generation, and a GPU interactive trace inspector (`homun ui`) to Go — with **zero external runtime dependencies**.
 
@@ -33,7 +33,7 @@ English | [한국어](README.ko.md)
 ## Highlights
 
 - **Zero External Runtime Dependencies**: `github.com/ironpark/homun` (including `gen`, `stateful`, and `sim`) depends exclusively on the Go standard library. The CLI lives in an isolated module (`cmd/homun`) so `golang.org/x/tools` and `ggui` never enter your application's `go.mod`.
-- **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection.
+- **Go 1.27+ Ergonomics**: Generic methods on concrete types (`t.Draw("xs", gen.SliceOf(...))`, `g.Map(...)`, `g.FlatMap(...)`, `g.Filter(...)`) with zero runtime reflection in generation and shrinking (`reflect` is confined to failure-report formatting/diffs and static rule validation).
 - **Unified Choice-Tape Engine, Multi-Core Exploration, Targeted PBT & Differential Testing**: One representation drives `Check` (with deterministic multi-core `WithWorkers` / `HOMUN_WORKERS`), `CheckDiff` (`DiffSpec` / `DiffProperty` with structural path-level diffs), `Fuzz` (`HOMUN_SAVE_CORPUS=1` + `WithPropID` corpus sharing), strict `Replay`, local failure caching, permanent regression corpora, and Choice-Tape hill-climbing (`t.Target` / `t.TargetNamed`). A two-stage shortlex shrinker (`ddmin`, `SpanNode` subtree unwrap, clean decimal float shrinking, binary value reduction, span merge/reindex/reorder, coupled delta lowering, and value redistribution) works uniformly across scalar, recursive tree/JSON, nested struct, targeted, differential, stateful, and DST tests.
 - **Sequential & Concurrent Stateful Linearizability**: Write Call/Step rules once with `stateful.StaticRule` / `Rule` / `BundleRule` (zero explicit type parameters on the common path) or custom `Action` / `Observation` types, and run both sequential model-based tests (`stateful.Run`) and concurrent linearizability checks (`stateful.RunParallel`, with `stateful.Bundle[T]` dynamic resource pools & retry handle re-binding, `ObserveIndeterminate` in-flight op exploration, `BestPrefix`/`Blocked` failure localization, automatic `action:<name>` execution labels under `HOMUN_STATS=1`, Go 1.27 `testing/synctest` virtual-time bubbles, and `HOMUN_HTML_TIMELINE` / `HOMUN_TRACE_JSON` export).
 - **Deterministic Simulation Testing (`homun/sim`) & GPU Trace Inspector (`homun ui`)**: Simulate multi-node distributed protocols in milliseconds using Go 1.27 `testing/synctest` bubbles with quiescent sealing, asymmetric partitions, delays, message drops/duplications, and crash/restarts (`sim.Network[M]`, `sim.Actions`, `AttachTrace`), deterministic POSIX crash-consistency virtual disks (`sim.Disk`, `sim.DiskActions`, `ArmPowerLoss`, `CrashStates`, Linux `FsyncClearDirty`, torn writes, `ENOSPC`), and async overlapping DST linearizability (`stateful.History[M]` + `Config.Final`). Inspect unified `kind: "bundle"` traces (DST sequence, cluster topology, linearizability swimlanes with bidirectional virtual-time cross-linking, disk traces, and `.replay` corpora) interactively in `homun ui` (`CGO_ENABLED=0` across Linux/macOS/Windows).
@@ -281,7 +281,7 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
-homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus inspector
+homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk inspector
 ```
 
 ---

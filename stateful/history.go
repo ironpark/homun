@@ -2,6 +2,8 @@ package stateful
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -95,13 +97,16 @@ type History[M any] struct {
 	now        func() time.Duration
 
 	inDriver atomic.Bool
+	mu       sync.Mutex
 
-	seq     int64
-	gen     uint64
-	idBase  int
-	ops     []historyEntry[M]
-	horizon time.Duration
-	title   string
+	seq         int64
+	gen         uint64
+	idBase      int
+	ops         []historyEntry[M]
+	horizon     time.Duration
+	title       string
+	attachedT   *homun.T
+	attachedBox *historyTraceBox[M]
 
 	hasChecked    bool
 	checkedGen    uint64
@@ -155,6 +160,8 @@ func (h *History[M]) sampleNow() time.Duration {
 // Len returns the total number of operations currently recorded (completed + in-flight).
 func (h *History[M]) Len() int {
 	defer h.enterDriver("Len")()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return len(h.ops)
 }
 
@@ -170,6 +177,8 @@ func (h *History[M]) Call(client int, desc string, ifLost func(*M) error) OpID {
 		panic("stateful.History.Call: client must not be negative")
 	}
 	defer h.enterDriver("Call")()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
 	h.seq++
 	callSeq := h.seq
@@ -202,6 +211,18 @@ func (h *History[M]) Return(id OpID, obs Observation[M]) {
 	}
 	defer h.enterDriver("Return")()
 
+	if id < 0 {
+		panic(fmt.Sprintf("stateful.History.Return: invalid or stale OpID %d", id))
+	}
+	// Evaluate obs.String() before mutating h.seq or ent so a panicking String() leaves History intact.
+	obsStr := obs.String()
+	isIndet := false
+	if ic, ok := obs.(indeterminateChecker); ok {
+		isIndet = ic.isIndeterminate()
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	idx := int(id) - h.idBase
 	if idx < 0 || idx >= len(h.ops) {
 		panic(fmt.Sprintf("stateful.History.Return: invalid or stale OpID %d", id))
@@ -214,14 +235,10 @@ func (h *History[M]) Return(id OpID, obs Observation[M]) {
 	h.seq++
 	retSeq := h.seq
 	at := h.sampleNow()
-	isIndet := false
-	if ic, ok := obs.(indeterminateChecker); ok {
-		isIndet = ic.isIndeterminate()
-	}
 	ent.returned = true
 	ent.op.ReturnSeq = retSeq
 	ent.op.ReturnAt = at
-	ent.op.Desc = formatStep(ent.op.Desc, obs.String())
+	ent.op.Desc = formatStep(ent.op.Desc, obsStr)
 	ent.op.Step = obs.Step
 	ent.op.Incomplete = isIndet
 	h.gen++
@@ -240,10 +257,13 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 	}
 	defer h.enterDriver("Record")()
 
+	obsStr := obs.String()
 	isIndet := false
 	if ic, ok := obs.(indeterminateChecker); ok {
 		isIndet = ic.isIndeterminate()
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.seq++
 	callSeq := h.seq
 	at := h.sampleNow()
@@ -262,7 +282,7 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 			CallAt:     at,
 			ReturnAt:   at,
 			Incomplete: isIndet,
-			Desc:       obs.String(),
+			Desc:       obsStr,
 			Step:       obs.Step,
 		},
 		returned: true,
@@ -312,8 +332,12 @@ func (h *History[M]) verifyLocked(final func(M) error) ([]linearize.Op[M], linea
 	if res.ModelPanicOp >= 0 && res.ModelPanicOp < proj.Len() {
 		res.ModelPanicOp = proj.OriginalIndex(res.ModelPanicOp)
 		if res.ModelPanic != nil {
-			res.Reason = fmt.Sprintf("model panic in op %d (%s) Step: %v",
-				res.ModelPanicOp, fullOps[res.ModelPanicOp].Desc, res.ModelPanic)
+			where := "Step"
+			if strings.Contains(res.Reason, "error.Error") {
+				where = "Step error.Error"
+			}
+			res.Reason = fmt.Sprintf("model panic in op %d (%s) %s: %v",
+				res.ModelPanicOp, fullOps[res.ModelPanicOp].Desc, where, res.ModelPanic)
 		}
 	}
 
@@ -344,7 +368,9 @@ func mapVerdict(v linearize.Verdict) HistoryVerdict {
 // (must be a pure predicate over a frozen snapshot; it may run multiple times during DFS).
 func (h *History[M]) Verify(final func(M) error) HistoryResult {
 	defer h.enterDriver("Verify")()
+	h.mu.Lock()
 	_, res, timeline, _ := h.verifyLocked(final)
+	h.mu.Unlock()
 	return HistoryResult{
 		Verdict:    mapVerdict(res.Verdict),
 		Reason:     res.Reason,
@@ -394,43 +420,109 @@ func (h *History[M]) attachFrozenTrace(t *homun.T, title string, ops []linearize
 	}
 }
 
+type historyTraceBox[M any] struct {
+	mu       sync.Mutex
+	title    string
+	frozen   bool
+	ops      []linearize.Op[M]
+	checked  bool
+	res      linearize.Result[M]
+	hasClock bool
+	horizon  time.Duration
+}
+
+func (b *historyTraceBox[M]) freezeFrom(h *History[M]) {
+	ops, checked, res, hasClock, horizon := h.snapshotForTrace()
+	b.mu.Lock()
+	b.frozen = true
+	b.ops = ops
+	b.checked = checked
+	b.res = res
+	b.hasClock = hasClock
+	b.horizon = horizon
+	b.mu.Unlock()
+}
+
+func (b *historyTraceBox[M]) read(h *History[M]) (string, []linearize.Op[M], bool, linearize.Result[M], bool, time.Duration) {
+	b.mu.Lock()
+	if b.frozen {
+		title, ops, checked, res, hasClock, horizon := b.title, b.ops, b.checked, b.res, b.hasClock, b.horizon
+		b.mu.Unlock()
+		return title, ops, checked, res, hasClock, horizon
+	}
+	title := b.title
+	b.mu.Unlock()
+	ops, checked, res, hasClock, horizon := h.snapshotForTrace()
+	return title, ops, checked, res, hasClock, horizon
+}
+
+func (h *History[M]) snapshotForTrace() ([]linearize.Op[M], bool, linearize.Result[M], bool, time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hasChecked && h.checkedGen == h.gen {
+		return h.cachedOps, true, h.cachedRes, h.now != nil, h.cachedHorizon
+	}
+	ops := make([]linearize.Op[M], len(h.ops))
+	for i, ent := range h.ops {
+		ops[i] = ent.op
+	}
+	return ops, false, linearize.Result[M]{}, h.now != nil, h.horizon
+}
+
 // AttachTrace registers lazy HTML (HOMUN_HTML_TIMELINE) and JSON (HOMUN_TRACE_JSON) trace
 // exporters on t for this History. Call AttachTrace once (e.g. in AfterStep) so failures
 // before Check still include the recorded operation history in homun ui bundles.
+// On failing iterations, a t.Cleanup hook freezes the history snapshot before CloseSUT or
+// subsequent shrink probes can Reset/mutate History; passing iterations incur zero copy cost.
 // The lazy exporter reads only cached/recorded state and never invokes Verify, Step, or Now.
 func (h *History[M]) AttachTrace(t *homun.T, title string) {
 	if t == nil || h == nil {
 		return
 	}
+	defer h.enterDriver("AttachTrace")()
+
+	h.mu.Lock()
 	if title != "" {
 		h.title = title
 	}
-	snapshot := func() ([]linearize.Op[M], bool, linearize.Result[M], bool, time.Duration) {
-		if h.hasChecked && h.checkedGen == h.gen {
-			return h.cachedOps, true, h.cachedRes, h.now != nil, h.cachedHorizon
+	effectiveTitle := h.title
+	if h.attachedT == t && h.attachedBox != nil {
+		box := h.attachedBox
+		h.mu.Unlock()
+		box.mu.Lock()
+		if effectiveTitle != "" {
+			box.title = effectiveTitle
 		}
-		ops := make([]linearize.Op[M], len(h.ops))
-		for i, ent := range h.ops {
-			ops[i] = ent.op
-		}
-		return ops, false, linearize.Result[M]{}, h.now != nil, h.horizon
+		box.mu.Unlock()
+		return
 	}
+	box := &historyTraceBox[M]{title: effectiveTitle}
+	h.attachedT = t
+	h.attachedBox = box
+	h.mu.Unlock()
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			box.freezeFrom(h)
+		}
+	})
+
 	if tape.AttachHTMLTimelineWithPriority != nil {
 		tape.AttachHTMLTimelineWithPriority(t, 20, func(propTitle, _, _ string) string {
-			effective := title
+			boxTitle, ops, checked, res, _, _ := box.read(h)
+			effective := boxTitle
 			if effective == "" {
 				effective = propTitle
 			}
-			ops, checked, res, _, _ := snapshot()
 			return linearize.FormatHTMLTimeline(effective, nil, ops, checked, res)
 		})
 	}
 	renderJSON := func(propTitle, replayToken, failure string) ([]byte, error) {
-		effective := title
+		boxTitle, ops, checked, res, hasClock, horizon := box.read(h)
+		effective := boxTitle
 		if effective == "" {
 			effective = propTitle
 		}
-		ops, checked, res, hasClock, horizon := snapshot()
 		opts := linearize.TraceJSONOptions{}
 		if hasClock {
 			opts.Clock = "virtual"
@@ -450,12 +542,13 @@ func (h *History[M]) AttachTrace(t *homun.T, title string) {
 // are also attached).
 //
 // Outcome handling:
-//   - Linearizable: returns cleanly.
-//   - NonLinearizable: sets FailureID("stateful:history:non_linearizable") and fails t with the
-//     annotated BestPrefix/Blocked ASCII timeline.
-//   - Model panic: sets FailureID("stateful:history:model_panic") and fails t as a harness error.
-//   - Budget exhausted (Unknown): records t.Label("history:unknown") and discards via t.Assume(false)
-//     so shrinking never swaps a linearizability violation for a budget exhaustion.
+//   - Linearizable: keeps trace attachment live for subsequent operations and returns cleanly.
+//   - NonLinearizable: freezes the failing snapshot, sets FailureID("stateful:history:non_linearizable"),
+//     and fails t with the annotated BestPrefix/Blocked ASCII timeline.
+//   - Model panic: freezes the failing snapshot, sets FailureID("stateful:history:model_panic"),
+//     and fails t as a harness error.
+//   - Budget exhausted (Unknown): discards the iteration via t.Assume(false) so shrinking never
+//     swaps a linearizability violation for a budget exhaustion.
 func (h *History[M]) Check(t *homun.T, final func(M) error) {
 	t.Helper()
 	var (
@@ -464,27 +557,32 @@ func (h *History[M]) Check(t *homun.T, final func(M) error) {
 		timeline string
 		horizon  time.Duration
 		hasClock bool
+		title    string
 	)
 	func() {
 		defer h.enterDriver("Check")()
+		h.mu.Lock()
 		fullOps, res, timeline, horizon = h.verifyLocked(final)
 		hasClock = h.now != nil
+		title = h.title
+		h.mu.Unlock()
 	}()
-
-	h.attachFrozenTrace(t, h.title, fullOps, true, res, hasClock, horizon)
 
 	switch res.Verdict {
 	case linearize.Linearizable:
+		// Keep trace attachment live (do not freeze mid-run checkpoints so later ops remain visible).
+		h.AttachTrace(t, title)
 		return
 	case linearize.Unknown:
 		if res.ModelPanic != nil {
+			h.attachFrozenTrace(t, title, fullOps, true, res, hasClock, horizon)
 			t.FailureID("stateful:history:model_panic")
 			t.Fatalf("stateful history model/harness panic: %s", res.Reason)
 			return
 		}
-		t.Label("history:unknown")
 		t.Assume(false)
 	case linearize.NonLinearizable:
+		h.attachFrozenTrace(t, title, fullOps, true, res, hasClock, horizon)
 		t.FailureID("stateful:history:non_linearizable")
 		t.Fatalf("stateful history linearizability violation (%s, nodes=%d):\n%s",
 			res.Reason, res.Nodes, timeline)
@@ -495,6 +593,8 @@ func (h *History[M]) Check(t *homun.T, final func(M) error) {
 // BestPrefix and Blocked diagnostics if Verify/Check was called after the latest mutation.
 func (h *History[M]) FormatTimeline() string {
 	defer h.enterDriver("FormatTimeline")()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.hasChecked && h.checkedGen == h.gen {
 		return linearize.FormatTimelineWithResult(h.cachedOps, h.cachedRes)
 	}
@@ -509,6 +609,8 @@ func (h *History[M]) FormatTimeline() string {
 // into homun.trace.v1 JSON.
 func (h *History[M]) MarshalTraceJSON(title, replayToken, failure string) ([]byte, error) {
 	defer h.enterDriver("MarshalTraceJSON")()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	opts := linearize.TraceJSONOptions{}
 	if h.now != nil {
 		opts.Clock = "virtual"
@@ -529,6 +631,8 @@ func (h *History[M]) MarshalTraceJSON(title, replayToken, failure string) ([]byt
 // OpIDs continue monotonically across Reset so stale handles from prior generations are rejected.
 func (h *History[M]) Reset() {
 	defer h.enterDriver("Reset")()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.idBase += len(h.ops)
 	h.seq = 0
 	h.gen++
@@ -538,4 +642,6 @@ func (h *History[M]) Reset() {
 	h.cachedOps = nil
 	h.cachedRes = linearize.Result[M]{}
 	h.cachedHorizon = 0
+	h.attachedT = nil
+	h.attachedBox = nil
 }

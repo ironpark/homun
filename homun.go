@@ -1,5 +1,6 @@
-// Package homun provides a zero-reflection, Go 1.27+ property-based, differential,
-// stateful, and concurrent linearizability testing framework.
+// Package homun provides a Go 1.27+ property-based, differential, stateful,
+// concurrent linearizability, and deterministic simulation testing framework
+// with zero-reflection generation and shrinking.
 //
 // Core design:
 //   - Unified Choice-Tape engine driving random exploration (Check), differential testing

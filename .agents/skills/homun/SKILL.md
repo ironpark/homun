@@ -18,7 +18,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 # homun — Go 1.27+ PBT, Stateful, Linearizability & DST Testing
 
-`homun` is a zero-reflection, stdlib-only Go 1.27+ testing framework built on a unified Choice-Tape engine. Follow the decision table, strict invariants, and verification loop below; load only the reference file needed for the current task.
+`homun` is a stdlib-only Go 1.27+ testing framework with zero-reflection generation & shrinking built on a unified Choice-Tape engine. Follow the decision table, strict invariants, and verification loop below; load only the reference file needed for the current task.
 
 ## 1. Pick the Right API
 

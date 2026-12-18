@@ -11,7 +11,7 @@ import (
 
 func runUI(args []string) error {
 	fs := flag.NewFlagSet("homun ui", flag.ContinueOnError)
-	demoFlag := fs.Bool("demo", false, "load built-in DST, linearizability, and corpus demo traces")
+	demoFlag := fs.Bool("demo", false, "load built-in DST, linearizability, corpus, and disk demo traces")
 	corpusDir := fs.String("corpus", "testdata/homun", "directory to scan for v1: *.replay corpus files")
 	renderPNG := fs.String("render-png", "", "render all UI tabs offscreen to PNG files in this directory, then exit")
 

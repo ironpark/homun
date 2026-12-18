@@ -8,7 +8,7 @@ import (
 )
 
 func BenchmarkShrinkSumThreshold(b *testing.B) {
-	// 20 elements each with continue bit + value 50 => sum 1000 >= 100; shrinks to [1, 50, 1, 50, 0].
+	// 20 elements each with continue bit + value 50 => sum 1000 >= 100; shrinks to [1, 100, 0].
 	var initial []uint64
 	for range 20 {
 		initial = append(initial, 1, 50)
