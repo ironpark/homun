@@ -407,6 +407,16 @@ func Probe(w any) bool { _, ok := w.(*os.File); return ok }
 			wantErrSub: "type assertion/switch on os.File is unsupported",
 		},
 		{
+			name: "type alias assertion on *os.File rejected",
+			prodSrc: `package bad
+import "os"
+type F = *os.File
+func Probe(w any) bool { _, ok := w.(F); return ok }
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.File is unsupported",
+		},
+		{
 			name: "type switch on *os.File rejected",
 			prodSrc: `package bad
 import "os"
@@ -643,5 +653,55 @@ func Pure(p string) ([]byte, error) { return os.ReadFile(p) }
 	}
 	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "skipping cgo package") {
 		t.Fatalf("expected cgo skip warning, got %v", res.Warnings)
+	}
+}
+
+func TestOverlayScopedInjectPkgWithInjectDepsAndDotTestModule(t *testing.T) {
+	// 1. Scoped -inject-pkg=./wal with -inject-deps and TestPkgs=./... must NOT instrument unrelated ./other.
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.test") // Also tests real module ending in ".test"!
+
+	mustWrite(t, filepath.Join(modDir, "wal", "wal.go"), `package wal
+import "os"
+func Write(p, v string) error { return os.WriteFile(p, []byte(v), 0o644) }
+`)
+	// Unrelated package uses unsupported os.DirFS; must NOT be instrumented when -inject-pkg=./wal!
+	mustWrite(t, filepath.Join(modDir, "other", "other.go"), `package other
+import "os"
+func FS() any { return os.DirFS(".") }
+`)
+	mustWrite(t, filepath.Join(modDir, "main.go"), `package main
+import "os"
+func Read(p string) ([]byte, error) { return os.ReadFile(p) }
+func main() {}
+`)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:        modDir,
+		Packages:   []string{"./wal"},
+		TestPkgs:   []string{"./..."},
+		InjectOS:   true,
+		InjectDeps: true,
+		OutDir:     filepath.Join(t.TempDir(), "out1"),
+	})
+	if err != nil {
+		t.Fatalf("scoped -inject-pkg=./wal with -inject-deps failed: %v", err)
+	}
+	if len(res.Replaced) != 1 {
+		t.Fatalf("expected only wal.go to be instrumented, got %v", res.Replaced)
+	}
+
+	// 2. Module named `example.test` with package main at root must NOT be misclassified as a synthetic .test binary!
+	res2, err := overlay.Build(overlay.Options{
+		Dir:      modDir,
+		Packages: []string{"."},
+		InjectOS: true,
+		OutDir:   filepath.Join(t.TempDir(), "out2"),
+	})
+	if err != nil {
+		t.Fatalf("module example.test root package build failed: %v", err)
+	}
+	if len(res2.Replaced) != 1 {
+		t.Fatalf("expected main.go in module example.test to be instrumented, got %v", res2.Replaced)
 	}
 }

@@ -219,6 +219,62 @@ func TestDiskChmodAndDeterministicTemp(t *testing.T) {
 		t.Fatalf("post-SyncAll mode = %v err=%v, want 0640|sticky", cInfo2.Mode(), err)
 	}
 
+	// Regression 1: Rename followed by Chmod + File.Sync + SyncDir must NOT revert mode to stale jRename targetMode.
+	dR := NewDisk(DiskConfig{})
+	rf0, err := dR.OpenFile("a", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile a: %v", err)
+	}
+	if err := rf0.Sync(); err != nil {
+		t.Fatalf("Sync a: %v", err)
+	}
+	if err := dR.SyncDir("."); err != nil {
+		t.Fatalf("SyncDir initial: %v", err)
+	}
+	if err := dR.Rename("a", "b"); err != nil {
+		t.Fatalf("Rename a->b: %v", err)
+	}
+	if err := rf0.Chmod(0o600); err != nil {
+		t.Fatalf("rf0.Chmod: %v", err)
+	}
+	if err := rf0.Sync(); err != nil {
+		t.Fatalf("rf0.Sync: %v", err)
+	}
+	_ = rf0.Close()
+	if err := dR.SyncDir("."); err != nil {
+		t.Fatalf("SyncDir after rename: %v", err)
+	}
+	dR.PowerLoss(CrashPlan{})
+	bInfo, err := dR.Stat("b")
+	if err != nil || bInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("post-rename+chmod mode = %o err=%v, want 0600", bInfo.Mode().Perm(), err)
+	}
+
+	// Regression 2: Chmod(".") before child SyncDir (which bumps "." modSeq) must still persist on SyncDir(".").
+	dM := NewDisk(DiskConfig{})
+	if err := dM.Chmod(".", 0o700); err != nil {
+		t.Fatalf("Chmod .: %v", err)
+	}
+	if err := dM.Mkdir("sub", 0o755); err != nil {
+		t.Fatalf("Mkdir sub: %v", err)
+	}
+	sf, err := dM.OpenFile("sub/f", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile sub/f: %v", err)
+	}
+	_ = sf.Close()
+	if err := dM.SyncDir("sub"); err != nil {
+		t.Fatalf("SyncDir sub: %v", err)
+	}
+	if err := dM.SyncDir("."); err != nil {
+		t.Fatalf("SyncDir .: %v", err)
+	}
+	dM.PowerLoss(CrashPlan{})
+	rootInfo, err := dM.Stat(".")
+	if err != nil || rootInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("post-crash root mode = %o err=%v, want 0700", rootInfo.Mode().Perm(), err)
+	}
+
 	// ReadDir(math.MaxInt) must not integer-overflow after reading 1 entry; Readdirnames on
 	// empty dir returns non-nil empty slice.
 	if err := dC.Mkdir("empty", 0o755); err != nil {

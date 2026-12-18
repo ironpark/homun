@@ -90,6 +90,7 @@ type diskInode struct {
 	sectors  map[int64][]byte  // sectorIdx -> CoW slice of length sectorSize
 	entries  map[string]uint64 // dir child name -> child inodeID
 	modSeq   uint64
+	modeSeq  uint64
 	truncGen uint64
 }
 
@@ -100,6 +101,7 @@ func (in *diskInode) cloneShallow() *diskInode {
 		mode:     in.mode,
 		size:     in.size,
 		modSeq:   in.modSeq,
+		modeSeq:  in.modeSeq,
 		truncGen: in.truncGen,
 	}
 	if len(in.sectors) > 0 {
@@ -540,9 +542,10 @@ func (d *Disk) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 	newID := d.nextInodeID
 	d.nextInodeID++
 	newIn := &diskInode{
-		id:     newID,
-		mode:   mode,
-		modSeq: seq,
+		id:      newID,
+		mode:    mode,
+		modSeq:  seq,
+		modeSeq: seq,
 	}
 	d.volatile.inodes[newID] = newIn
 	if parentIn.entries == nil {
@@ -643,6 +646,7 @@ func (d *Disk) mkdirOneLocked(parentID uint64, parentIn *diskInode, base string,
 		mode:    mode,
 		entries: make(map[string]uint64),
 		modSeq:  seq,
+		modeSeq: seq,
 	}
 	if parentIn.entries == nil {
 		parentIn.entries = make(map[string]uint64)
@@ -970,6 +974,7 @@ func (d *Disk) Chmod(name string, mode fs.FileMode) error {
 	}
 	seq := d.nextSeqLocked()
 	in.modSeq = seq
+	in.modeSeq = seq
 	d.journal = append(d.journal, journalRec{
 		seq:         seq,
 		kind:        jChmod,
@@ -1726,6 +1731,7 @@ func (fl *File) Chmod(mode fs.FileMode) error {
 	}
 	seq := fl.disk.nextSeqLocked()
 	in.modSeq = seq
+	in.modeSeq = seq
 	fl.disk.journal = append(fl.disk.journal, journalRec{
 		seq:         seq,
 		kind:        jChmod,

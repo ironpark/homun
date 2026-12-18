@@ -28,7 +28,7 @@ func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		var ec *exitCodeError
-		if errors.As(err, &ec) && ec.code != 0 {
+		if errors.As(err, &ec) && ec.code > 0 {
 			os.Exit(ec.code)
 		}
 		os.Exit(1)

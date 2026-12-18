@@ -315,7 +315,7 @@ func Rename(oldpath, newpath string) error {
 				if errors.As(err, &le) {
 					return &stdos.LinkError{Op: le.Op, Old: oldpath, New: newpath, Err: le.Err}
 				}
-				return remapPathErr(err, oldpath)
+				return &stdos.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
 			}
 			return nil
 		}

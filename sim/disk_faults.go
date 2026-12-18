@@ -244,11 +244,15 @@ func (d *Disk) flushInodeDataJournalLocked(liveIn *diskInode) {
 		if liveIn.modSeq > durIn.modSeq {
 			durIn.modSeq = liveIn.modSeq
 		}
+		if liveIn.modeSeq > durIn.modeSeq {
+			durIn.modeSeq = liveIn.modeSeq
+		}
 	} else if !flushed {
 		d.durable.inodes[liveIn.id] = &diskInode{
-			id:     liveIn.id,
-			mode:   liveIn.mode,
-			modSeq: liveIn.modSeq,
+			id:      liveIn.id,
+			mode:    liveIn.mode,
+			modSeq:  liveIn.modSeq,
+			modeSeq: liveIn.modeSeq,
 		}
 	}
 }
@@ -311,9 +315,12 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 		}
 	case jChmod:
 		in := ensureInode(rec.inodeID, rec.targetIsDir, rec.targetMode)
-		if rec.seq >= in.modSeq {
+		if rec.seq >= in.modeSeq {
 			in.mode = rec.targetMode
-			in.modSeq = rec.seq
+			in.modeSeq = rec.seq
+			if rec.seq > in.modSeq {
+				in.modSeq = rec.seq
+			}
 		}
 	case jCreate:
 		parent := st.inodes[rec.parentID]
@@ -321,8 +328,9 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 			return
 		}
 		in := ensureInode(rec.targetID, false, rec.targetMode)
-		if rec.targetMode != 0 && (in.modSeq == 0 || rec.seq >= in.modSeq) {
+		if rec.targetMode != 0 && (in.modeSeq == 0 || rec.seq >= in.modeSeq) {
 			in.mode = rec.targetMode
+			in.modeSeq = rec.seq
 			if rec.seq > in.modSeq {
 				in.modSeq = rec.seq
 			}
@@ -338,8 +346,9 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 			return
 		}
 		in := ensureInode(rec.targetID, true, rec.targetMode)
-		if rec.targetMode != 0 && (in.modSeq == 0 || rec.seq >= in.modSeq) {
+		if rec.targetMode != 0 && (in.modeSeq == 0 || rec.seq >= in.modeSeq) {
 			in.mode = rec.targetMode
+			in.modeSeq = rec.seq
 			if rec.seq > in.modSeq {
 				in.modSeq = rec.seq
 			}
@@ -372,7 +381,7 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 			return
 		}
 		in := ensureInode(rec.targetID, rec.targetIsDir, rec.targetMode)
-		if rec.targetMode != 0 {
+		if rec.targetMode != 0 && in.modeSeq == 0 {
 			in.mode = rec.targetMode
 		}
 		delete(srcParent.entries, rec.name)
