@@ -318,7 +318,7 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 }
 
 func (g *generator) isFieldAccessible(f *types.Var) bool {
-	return f.Exported() || (g.samePkg && f.Pkg() != nil && f.Pkg().Path() == g.srcPkg.Path())
+	return f.Exported() || g.isInOutPkg(f.Pkg())
 }
 
 // isConcreteMutableType reports whether t is definitely mutable without counting generic type parameters.
@@ -469,7 +469,7 @@ func (g *generator) deepCloneExpr(expr string, t types.Type, depth int, actRecv 
 			if f.Name() == "_" {
 				continue
 			}
-			if !f.Exported() && (!g.samePkg || f.Pkg() == nil || f.Pkg().Path() != g.srcPkg.Path()) {
+			if !f.Exported() && !g.isInOutPkg(f.Pkg()) {
 				continue
 			}
 			if g.isMutableType(f.Type(), map[types.Type]bool{}) {

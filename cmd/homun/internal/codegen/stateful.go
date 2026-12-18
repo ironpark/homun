@@ -79,16 +79,10 @@ func (m methodIR) hasFallbackArgsGens() bool {
 	return m.hasUnboundParams() || m.hasMixedBundles()
 }
 
-func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
-	obj := g.srcPkg.Scope().Lookup(ifaceName)
-	if obj == nil {
-		return fmt.Errorf("homun gen: interface %q not found in package %s (note: types defined in *_test.go are not loaded)", ifaceName, g.srcPkg.Name())
-	}
-	tn, ok := obj.(*types.TypeName)
-	if !ok {
-		return fmt.Errorf("homun gen: %q is not a type", ifaceName)
-	}
-	unaliased := types.Unalias(tn.Type())
+func (g *generator) emitStateful(b *bytes.Buffer, tgt *statefulTarget) error {
+	tn := tgt.obj
+	ifaceName := tgt.stem
+	unaliased := types.Unalias(tgt.typ)
 	iface, ok := unaliased.Underlying().(*types.Interface)
 	if !ok {
 		return fmt.Errorf("homun gen: %q is not an interface type", ifaceName)
@@ -99,11 +93,11 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	if iface.NumMethods() == 0 {
 		return fmt.Errorf("homun gen: interface %q has no methods", ifaceName)
 	}
-	if !tn.Exported() && !g.samePkg {
-		return fmt.Errorf("homun gen: interface %q is unexported and cannot be generated into package %s", ifaceName, g.outPkg)
+	if !tn.Exported() && !g.isInOutPkg(tn.Pkg()) {
+		return fmt.Errorf("homun gen: interface %q is unexported and cannot be generated into package %s", tn.Name(), g.outPkg)
 	}
 
-	tps, err := g.extractTypeParamsFromType(tn.Type(), ifaceName)
+	tps, err := g.extractTypeParamsFromType(tgt.typ, ifaceName)
 	if err != nil {
 		return err
 	}
@@ -131,9 +125,9 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	defer func() { g.typeParamGenVars = nil }()
 
 	// Validate -skip-methods, -custom-args, and -bundle entries against the actual interface method set.
-	skipSet := g.skipMethods[ifaceName]
-	customSet := g.customArgs[ifaceName]
-	rawBundles := g.bundles[ifaceName]
+	skipSet := tgt.skipMethods
+	customSet := tgt.customArgs
+	rawBundles := tgt.bundles
 	ifaceMethodNames := make(map[string]bool, iface.NumMethods())
 	for fn := range iface.Methods() {
 		ifaceMethodNames[fn.Name()] = true
@@ -206,7 +200,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 	allDecl := formatTypeParamDeclWithExtra(tps, modelTP+" any")
 	allArgs := formatTypeParamArgsWithExtra(tps, modelTP)
 
-	ifaceExpr := g.namedTypeExpr(ifaceName, tps)
+	ifaceExpr := g.targetTypeExpr(tn, tps)
 	statefulAlias := g.imports.add("github.com/ironpark/homun/stateful", "stateful")
 
 	methods := make([]methodIR, 0, iface.NumMethods())
@@ -216,12 +210,12 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 		if skipSet[fn.Name()] {
 			continue
 		}
-		if !fn.Exported() && !g.samePkg {
+		if !fn.Exported() && !g.isInOutPkg(fn.Pkg()) {
 			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be invoked from package %s", ifaceName, fn.Name(), g.outPkg)
 		}
 		sig := fn.Type().(*types.Signature)
 		if sig.Variadic() {
-			return fmt.Errorf("homun gen: %s.%s: variadic methods are not supported (skip with -skip-methods=%s)", ifaceName, fn.Name(), fn.Name())
+			return fmt.Errorf("homun gen: %s.%s: variadic methods are not supported (skip with %s)", ifaceName, fn.Name(), g.skipMethodHint(fn.Name()))
 		}
 
 		isCustom := customSet[fn.Name()]
@@ -461,7 +455,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 					p.cloneable = true
 				}
 				var err error
-				p.genExpr, err = g.genExprForType(p.rawType, FieldTag{}, map[types.Type]bool{}, false)
+				p.genExpr, err = g.genExprForType(p.rawType, FieldConstraint{}, map[types.Type]bool{}, false)
 				if err != nil {
 					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use -custom-args=%s / -skip-methods=%s)",
 						ifaceName, m.name, p.name, err, m.name, m.name)

@@ -7,41 +7,45 @@ import (
 )
 
 // analyzeSiblingSCCs analyzes sibling struct dependencies using Tarjan's strongly connected
-// components (SCC) algorithm, stopping at `homun:"-"` and `homun:"custom=..."`.
+// components (SCC) algorithm, stopping at ignored and custom-generated fields.
 //   - Size-1 canonical SCCs (non-recursive structs, direct self-recursion, and alias pairs like
 //     `type NodeAlias = Node`) keep the existing non-recursive / gen.Recursive codegen path.
 //   - Size >= 2 canonical SCCs (mutual recursion like `Expr <-> CallExpr`) are registered in
 //     g.mutualSCC and emitted via shared depth-bounded helpers using Source.Node, provided all
 //     cycle edges are guarded (pointer, slice/map with min_len=0, or array of guarded types)
 //     and non-generic.
-func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
-	adj := make(map[string][]string, len(typeNames))
-	canonicalKey := make(map[string]types.Type, len(typeNames))
-	var keyOrder []types.Type
-	seenKey := make(map[types.Type]bool, len(typeNames))
-	keyMembers := make(map[types.Type][]string, len(typeNames))
+func canonicalSCCKey(t types.Type) string {
+	u := types.Unalias(t)
+	if named, ok := u.(*types.Named); ok {
+		if named.TypeArgs() == nil || named.TypeArgs().Len() == 0 {
+			orig := named.Origin()
+			if orig.Obj().Pkg() != nil {
+				return orig.Obj().Pkg().Path() + "." + orig.Obj().Name()
+			}
+			return orig.Obj().Name()
+		}
+	}
+	return types.TypeString(u, nil)
+}
 
-	for _, tname := range typeNames {
-		obj := g.srcPkg.Scope().Lookup(tname)
-		if obj == nil {
+func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
+	adj := make(map[*structTarget][]*structTarget, len(targets))
+	canonicalKey := make(map[*structTarget]string, len(targets))
+	var keyOrder []string
+	seenKey := make(map[string]bool, len(targets))
+
+	for _, tgt := range targets {
+		if tgt == nil || tgt.obj == nil {
 			continue
 		}
-		tn, ok := obj.(*types.TypeName)
-		if !ok {
-			continue
-		}
-		unaliased := types.Unalias(tn.Type())
-		var ck types.Type = unaliased
-		if named, ok := unaliased.(*types.Named); ok {
-			ck = named.Origin()
-		}
-		canonicalKey[tname] = ck
+		ck := canonicalSCCKey(tgt.typ)
+		canonicalKey[tgt] = ck
 		if !seenKey[ck] {
 			seenKey[ck] = true
 			keyOrder = append(keyOrder, ck)
 		}
-		keyMembers[ck] = append(keyMembers[ck], tname)
 
+		unaliased := types.Unalias(tgt.typ)
 		st, ok := unaliased.Underlying().(*types.Struct)
 		if !ok {
 			continue
@@ -51,35 +55,37 @@ func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 			if f.Name() == "_" {
 				continue
 			}
-			rawTag, err := LookupHomunStructTag(st.Tag(i))
-			if err != nil {
-				return fmt.Errorf("homun gen: %s.%s: %w", tname, f.Name(), err)
-			}
-			ft, err := ParseFieldTag(rawTag)
-			if err != nil || ft.Ignore || ft.Custom != "" {
+			if !f.Exported() && !g.isInOutPkg(f.Pkg()) && tgt.skipUnexported {
 				continue
 			}
-			g.collectSiblingRefs(f.Type(), map[types.Type]bool{}, func(ref string) {
-				adj[tname] = append(adj[tname], ref)
+			fc, err := effectiveFieldConstraint(tgt, st, i)
+			if err != nil {
+				return fmt.Errorf("homun gen: %s.%s: %w", tgt.stem, f.Name(), err)
+			}
+			if fc.Ignore || fc.CustomIdent != "" {
+				continue
+			}
+			g.collectSiblingRefs(f.Type(), map[types.Type]bool{}, func(ref *structTarget) {
+				adj[tgt] = append(adj[tgt], ref)
 			})
 		}
 	}
 
 	// Build directed graph over canonical keys (ignoring self-loops).
-	keyAdj := make(map[types.Type][]types.Type, len(keyOrder))
-	keyEdgeSeen := make(map[types.Type]map[types.Type]bool, len(keyOrder))
-	for _, u := range typeNames {
+	keyAdj := make(map[string][]string, len(keyOrder))
+	keyEdgeSeen := make(map[string]map[string]bool, len(keyOrder))
+	for _, u := range targets {
 		uk := canonicalKey[u]
-		if uk == nil {
+		if uk == "" {
 			continue
 		}
 		for _, v := range adj[u] {
 			vk := canonicalKey[v]
-			if vk == nil || vk == uk {
+			if vk == "" || vk == uk {
 				continue
 			}
 			if keyEdgeSeen[uk] == nil {
-				keyEdgeSeen[uk] = make(map[types.Type]bool)
+				keyEdgeSeen[uk] = make(map[string]bool)
 			}
 			if !keyEdgeSeen[uk][vk] {
 				keyEdgeSeen[uk][vk] = true
@@ -90,14 +96,14 @@ func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 
 	// Tarjan's SCC algorithm over keyOrder.
 	index := 0
-	indices := make(map[types.Type]int, len(keyOrder))
-	lowlink := make(map[types.Type]int, len(keyOrder))
-	onStack := make(map[types.Type]bool, len(keyOrder))
-	var stack []types.Type
-	var mutualSCCs [][]types.Type
+	indices := make(map[string]int, len(keyOrder))
+	lowlink := make(map[string]int, len(keyOrder))
+	onStack := make(map[string]bool, len(keyOrder))
+	var stack []string
+	var mutualSCCs [][]string
 
-	var strongConnect func(v types.Type)
-	strongConnect = func(v types.Type) {
+	var strongConnect func(v string)
+	strongConnect = func(v string) {
 		index++
 		indices[v] = index
 		lowlink[v] = index
@@ -118,7 +124,7 @@ func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 		}
 
 		if lowlink[v] == indices[v] {
-			var comp []types.Type
+			var comp []string
 			for {
 				w := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
@@ -145,41 +151,42 @@ func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 
 	// Reserve existing package-level identifiers so helper names never collide.
 	usedHelpers := make(map[string]bool)
-	for _, name := range g.srcPkg.Scope().Names() {
-		usedHelpers[name] = true
+	if g.outScope != nil {
+		for _, name := range g.outScope.Names() {
+			usedHelpers[name] = true
+		}
 	}
 	for name := range g.declared {
 		usedHelpers[name] = true
 	}
 
 	for _, compKeys := range mutualSCCs {
-		keySet := make(map[types.Type]bool, len(compKeys))
+		keySet := make(map[string]bool, len(compKeys))
 		for _, k := range compKeys {
 			keySet[k] = true
 		}
-		// Collect members in deterministic -type order.
-		var members []string
-		for _, tname := range typeNames {
-			if keySet[canonicalKey[tname]] {
-				members = append(members, tname)
+		// Collect members in deterministic target order.
+		var members []*structTarget
+		var memberNames []string
+		for _, tgt := range targets {
+			if keySet[canonicalKey[tgt]] {
+				members = append(members, tgt)
+				memberNames = append(memberNames, tgt.stem)
 			}
 		}
 		for _, m := range members {
-			obj := g.srcPkg.Scope().Lookup(m)
-			if tn, ok := obj.(*types.TypeName); ok {
-				if tps := typeParamsOf(tn.Type()); tps != nil && tps.Len() > 0 {
-					return fmt.Errorf("homun gen: generic mutually recursive struct cycle detected (%s); break the cycle with `homun:\"custom=<fn>\"` or `homun:\"-\"`",
-						strings.Join(members, " <-> "))
-				}
+			if tps := typeParamsOf(m.typ); tps != nil && tps.Len() > 0 {
+				return fmt.Errorf("homun gen: generic mutually recursive struct cycle detected (%s); break the cycle with %s or %s",
+					strings.Join(memberNames, " <-> "), g.customHint(), g.ignoreHint())
 			}
 		}
-		sccSet := make(map[string]bool, len(members))
+		sccSet := make(map[*structTarget]bool, len(members))
 		for _, m := range members {
 			sccSet[m] = true
 		}
 		for _, m := range members {
 			g.mutualSCC[m] = sccSet
-			hName := uniqueIdent("_homunGenDepth"+m, usedHelpers)
+			hName := uniqueIdent("_homunGenDepth"+m.stem, usedHelpers)
 			if err := g.declareTopLevel(hName); err != nil {
 				return err
 			}
@@ -189,7 +196,7 @@ func (g *generator) analyzeSiblingSCCs(typeNames []string) error {
 	return nil
 }
 
-func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, emit func(string)) {
+func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, emit func(*structTarget)) {
 	if t == nil {
 		return
 	}
@@ -201,8 +208,8 @@ func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, e
 		if !ok {
 			break
 		}
-		if alias.Obj().Pkg() != nil && alias.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[alias.Obj().Name()] {
-			emit(alias.Obj().Name())
+		if sib := g.lookupSiblingObj(alias.Obj()); sib != nil {
+			emit(sib)
 			if targs := alias.TypeArgs(); targs != nil {
 				for ta := range targs.Types() {
 					g.collectSiblingRefs(ta, seen, emit)
@@ -218,8 +225,8 @@ func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, e
 	}
 	if named, ok := u.(*types.Named); ok {
 		orig := named.Origin()
-		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == g.srcPkg.Path() && g.siblings[named.Obj().Name()] {
-			emit(named.Obj().Name())
+		if sib := g.lookupSiblingNamed(named); sib != nil {
+			emit(sib)
 			if targs := named.TypeArgs(); targs != nil {
 				for ta := range targs.Types() {
 					g.collectSiblingRefs(ta, seen, emit)
