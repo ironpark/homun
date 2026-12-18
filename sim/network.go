@@ -203,7 +203,7 @@ func New[M any](cfg Config[M]) *Network[M] {
 	}
 
 	nodes := canonicalNodes("sim.New: Config.Nodes", cfg.Nodes)
-	verifyInBubble()
+	verifyInBubble("sim.New")
 
 	maxPending := cfg.MaxPending
 	if maxPending == 0 {
@@ -242,12 +242,12 @@ func New[M any](cfg Config[M]) *Network[M] {
 	}
 }
 
-func verifyInBubble() {
+func verifyInBubble(caller string) {
 	defer func() {
 		if r := recover(); r != nil {
 			msg := fmt.Sprint(r)
 			if strings.Contains(msg, "bubble") {
-				panic("sim.New: must be called inside homun.SyncTest or testing/synctest.Test")
+				panic(caller + ": must be called inside homun.SyncTest or testing/synctest.Test")
 			}
 			panic(r)
 		}

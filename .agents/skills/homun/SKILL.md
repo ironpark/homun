@@ -33,7 +33,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Sequential / parallel linearizability | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Dynamic handles & ambiguous timeouts | `stateful.Bundle[T]`, `BundleRule`, `stateful.IndeterminateResult` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Deterministic network/HTTP/TCP DST | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.NewTransport` (`net.Conn`/`net.Listener`) / `sim.Actions` | [references/dst-sim.md](references/dst-sim.md) |
-| Crash-consistent virtual disk DST | `sim.NewDisk` / `sim.DiskActions` / `ArmPowerLoss` / `CrashStates` | [references/dst-sim.md](references/dst-sim.md) |
+| Crash-consistent virtual disk & per-node clock DST | `sim.NewDisk` / `sim.DiskActions` / `CrashStates` & `sim.NewClock` / `sim.ClockActions` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |

@@ -187,3 +187,15 @@ See [`examples/e2e/dst_linearize_bundle_e2e_test.go`](../examples/e2e/dst_linear
 - Set `MaxSegmentSize` to force deterministic chunking/partial reads, and optional `RetransmitInterval > 0` for ACK + per-segment virtual-time retransmission recovery (including TCP `FIN_WAIT_1` linger on `Close()`).
 - **Determinism & crash hygiene**: `http.Server.Close()` does not wait for active HTTP handler goroutines — track and join handlers before calling `sim.Disk.PowerLoss` inside `OnCrash`, and stagger per-request timeouts across concurrent client goroutines on the same link so simultaneous timeouts do not tie inside `synctest`.
 - See [`examples/e2e/dst_http_transport_e2e_test.go`](../examples/e2e/dst_http_transport_e2e_test.go) for a production-style `net/http` payment ledger service backed by `sim.Disk` and verified with `stateful.History` linearizability under retries, timeouts, and network partitions.
+
+## 8. Per-Node Virtual Clocks (`sim.Clock` & `sim.ClockActions`)
+
+Go's `testing/synctest` bubble shares one global virtual clock across all goroutines. `sim.NewClock(sim.ClockConfig{...})` layers independent per-node piecewise-linear virtual clocks (exact integer PPM scaling) on top of that single bubble so distributed protocols can be tested under realistic clock faults without losing `synctest.Wait()` determinism:
+
+- **Dual wall + monotonic clocks per node (`clk.Node(id)`)**:
+  - `nc.Now()` returns the node's wall clock (stripped of Go's hidden bubble monotonic reading via `.Round(0)` so wall-clock arithmetic reflects `InitialOffsets`, `SetRate` drift, and forward/backward NTP `JumpWall`).
+  - `nc.Mono()` / `nc.SinceMono(start)` return the node's strictly non-decreasing monotonic elapsed time (immune to `JumpWall`, affected by `SetRate` drift and forward `JumpMono`).
+  - `nc.NewTimer(d)` / `nc.After(d)` / `nc.Sleep(d)` / `nc.SleepContext(ctx, d)` dynamically re-arm when `clk.SetRate` or `clk.JumpMono` alters the node's clock.
+- **Fault injection & shrink-friendly rules**: `clk.SetRate(id, rate)` (`[0.1, 10.0]`), `clk.JumpWall(id, delta)` (positive or negative NTP step), `clk.JumpMono(id, delta)` (forward VM jump), `clk.ResetNode(id)`, `clk.ResetAll()`, and `sim.ClockActions(getClock, sim.DefaultClockFaultConfig(nodes, jumpStep))`.
+- **Production zero-leak**: inject a tiny local `Clock` interface (`Now`, `Mono`, `NewTimer`/`Sleep`) into production code and bind `*sim.NodeClock` in tests.
+- See [`examples/e2e/dst_clock_lease_e2e_test.go`](../examples/e2e/dst_clock_lease_e2e_test.go) for an E2E showcase catching both wall-clock NTP backward-jump split-brain and monotonic clock-drift lease overlap split-brain with 3x strict `homun.Replay`.

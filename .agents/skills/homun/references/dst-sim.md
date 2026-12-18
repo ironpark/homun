@@ -119,3 +119,11 @@ Run unmodified Go `net/http.Server`, `http.Client`, and custom TCP protocols ins
 - `tr.Listen(node, port)` returns a `net.Listener` (`*sim.Listener`); `tr.DialContext(ctx, from, to, port)` returns a `net.Conn` (`*sim.Conn` with `CloseRead`/`CloseWrite` half-close, out-of-order/duplicate byte-stream reassembly, and virtual-time `SetDeadline`/`SetReadDeadline`/`SetWriteDeadline`); `tr.Dialer(from)` plugs directly into `http.Transport.DialContext`.
 - Options: `MaxSegmentSize` (chunk writes to exercise partial reads), `RetransmitInterval` (>0 enables ACK + per-segment virtual-time retransmission with TCP `FIN_WAIT_1` linger), `ResetConn`/`ResetNodeConns` (TCP RST injection), `ActiveConns()`.
 - `OnCrash` tears down local listeners/connections with `sim.ErrNodeCrashed` BEFORE invoking user `OnCrash` so `http.Server.Serve` goroutines exit cleanly. Note that `http.Server.Close()` does not wait for in-flight handler goroutines — track and join handlers before calling `sim.Disk.PowerLoss`, stagger concurrent per-request timeouts on the same `(from, to)` link to avoid `synctest` timer ties, and close idle HTTP connections (`httpTr.CloseIdleConnections()`), `srv.Close()`, and `tr.Close()` in `CloseSUT`. See `examples/e2e/dst_http_transport_e2e_test.go`.
+
+## 7. Per-Node Virtual Clocks (`sim.Clock` & `sim.ClockActions`)
+
+Simulate clock skew, drift rates, and NTP step jumps across cluster nodes inside a single `homun.SyncTest` bubble using `sim.NewClock(sim.ClockConfig{Nodes, BaseTime, InitialOffsets, InitialRates})`:
+
+- Each node handle `nc := clk.Node(id)` provides dual clocks: `nc.Now()` (wall clock with hidden monotonic reading stripped so `JumpWall` affects wall comparisons), `nc.Mono()` / `nc.SinceMono(start)` (monotonic clock immune to `JumpWall`), and rate-aware `nc.NewTimer(d)` / `nc.After(d)` / `nc.Sleep(d)` / `nc.SleepContext(ctx, d)`.
+- Driver faults (sequential on the bubble root goroutine): `clk.SetRate(id, rate)` (`[0.1, 10.0]`, re-arms active timers), `clk.JumpWall(id, delta)` (forward/backward NTP jump), `clk.JumpMono(id, delta)` (forward jump firing newly due timers), `clk.ResetNode(id)`, `clk.ResetAll()`, and `sim.ClockActions(getClock, sim.DefaultClockFaultConfig(nodes, jumpStep))`.
+- Always call `clk.Close()` in `CloseSUT`. See `examples/e2e/dst_clock_lease_e2e_test.go`.
