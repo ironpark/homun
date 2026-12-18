@@ -417,6 +417,34 @@ func Probe(w any) bool { _, ok := w.(F); return ok }
 			wantErrSub: "type assertion/switch on os.File is unsupported",
 		},
 		{
+			name: "inline interface assertion mentioning *os.File rejected",
+			prodSrc: `package bad
+import "os"
+func Probe(w any) bool { _, ok := w.(interface{ File() (*os.File, error) }); return ok }
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.File is unsupported",
+		},
+		{
+			name: "named interface assertion mentioning *os.File rejected",
+			prodSrc: `package bad
+import "os"
+type Filer interface{ File() (*os.File, error) }
+func Probe(w any) bool { _, ok := w.(Filer); return ok }
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.File is unsupported",
+		},
+		{
+			name: "constrained generic type assertion mentioning *os.File rejected",
+			prodSrc: `package bad
+import "os"
+func Probe[T *os.File | int](w any) bool { _, ok := w.(T); return ok }
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.File is unsupported",
+		},
+		{
 			name: "type switch on *os.File rejected",
 			prodSrc: `package bad
 import "os"
