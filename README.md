@@ -1,3 +1,5 @@
+![homun](docs/assets/banner.webp)
+
 # homun
 
 [![CI](https://github.com/ironpark/homun/actions/workflows/ci.yml/badge.svg)](https://github.com/ironpark/homun/actions/workflows/ci.yml)
