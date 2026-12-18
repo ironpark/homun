@@ -418,17 +418,20 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 	}
 	// Format keys inside a dedicated bounded scratch state (sharing st.active for cycle safety)
 	// so wide compound-key maps cannot exhaust st's main budget during randomized MapRange order.
+	// Check budget AFTER each key as well so whether we fall back to {len=N, ...} never depends
+	// on whether a large key happened to be visited last by MapRange.
 	keySt := &fmtState{active: st.active}
 	keys := make([]mapKeyEntry, 0, total)
 	iter := rv.MapRange()
 	for iter.Next() {
+		k := iter.Key()
+		v := iter.Value()
+		keyStr := keySt.format(k, depth+1, unexported)
 		if keySt.budgetExceeded() {
 			return st.charge(fmt.Sprintf("%s{len=%d, ...}", rv.Type().String(), total))
 		}
-		k := iter.Key()
-		v := iter.Value()
 		keys = append(keys, mapKeyEntry{
-			keyStr: keySt.format(k, depth+1, unexported),
+			keyStr: keyStr,
 			keyVal: k,
 			valVal: v,
 		})
@@ -441,26 +444,19 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) stri
 	}
 	// Use a dedicated bounded scratch state (sharing st.active for cycle safety) for tie-break
 	// sorting so wide colliding maps do not exhaust the main output budget before emitting entries.
+	// Check budget AFTER each tie-break value and fall back to {len=N, ...} if exhausted so
+	// colliding entries can never be emitted in randomized MapRange order.
 	var tieSt *fmtState
-	tieExhausted := false
 	for i := range keys {
 		if keyCounts[keys[i].keyStr] > 1 {
 			if tieSt == nil {
 				tieSt = &fmtState{active: st.active}
 			}
-			if tieSt.budgetExceeded() {
-				tieExhausted = true
-				break
-			}
 			keys[i].valStr = tieSt.format(keys[i].valVal, depth+1, unexported)
+			if tieSt.budgetExceeded() {
+				return st.charge(fmt.Sprintf("%s{len=%d, ...}", rv.Type().String(), total))
+			}
 			keys[i].hasVal = true
-		}
-	}
-	if tieExhausted {
-		// Drop partial tie-break strings so sort order never depends on MapRange order.
-		for i := range keys {
-			keys[i].valStr = ""
-			keys[i].hasVal = false
 		}
 	}
 	slices.SortFunc(keys, func(a, b mapKeyEntry) int {

@@ -119,8 +119,23 @@ func computeTypeSetOf(t types.Type, tilde bool, memo map[types.Type]*normTypeSet
 	}
 }
 
+func isComparableTypeSet(ts normTypeSet) bool {
+	if ts.all {
+		return ts.comparable
+	}
+	if ts.comparable {
+		return true
+	}
+	for _, term := range ts.terms {
+		if !types.Comparable(term.typ) {
+			return false
+		}
+	}
+	return true
+}
+
 func unionTypeSets(a, b normTypeSet) normTypeSet {
-	comp := a.comparable && b.comparable
+	comp := isComparableTypeSet(a) && isComparableTypeSet(b)
 	if a.all || b.all {
 		return normTypeSet{all: true, comparable: comp}
 	}

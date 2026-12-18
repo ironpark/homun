@@ -595,11 +595,11 @@ func (st *diffState) largeMapsEqual(r, c reflect.Value, depth int, unexported bo
 		}
 		sub.diff("", rv, cv, depth+1, unexported)
 		st.nodes = sub.nodes
-		if len(sub.lines) > 0 || sub.truncated {
+		if len(sub.lines) > 0 || sub.truncated || st.nodes >= maxDiffNodes {
 			return false
 		}
 	}
-	return true
+	return st.nodes < maxDiffNodes
 }
 
 func safeEqualValues(r, c reflect.Value) (eq bool, ok bool) {
