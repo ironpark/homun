@@ -326,11 +326,18 @@ func TestOverlaySchedEdgeCasesAndExactLineNumbers(t *testing.T) {
 	modDir := t.TempDir()
 	writeGoMod(t, modDir, "example.com/schededges")
 
-	// Helper subpackage with package-level func variables and indexed handler slices.
+	// Helper subpackage with package-level func variables, indexed slices, imported Flag,
+	// and an unexported integer type (to exercise unnameable-type shift fallback + line restore!).
 	depSrc := `package dep
+
+type Flag bool
+type hiddenU64 uint64
 
 var Hook func(int)
 var Handlers []func(int)
+
+func TakeHidden(v hiddenU64, out chan<- uint64) { out <- uint64(v) }
+func TakeHiddenBoth(_ func(), v hiddenU64, out chan<- uint64) { out <- uint64(v) }
 `
 	mustWrite(t, filepath.Join(modDir, "dep", "dep.go"), depSrc)
 
@@ -398,6 +405,39 @@ func drainNestedConstraint[C interface{ ChConstraint }](ch C) int {
 	return sum
 }
 
+func drainIntersectionConstraint[C interface {
+	ChConstraint
+	comparable
+}](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
+}
+
+type B1 interface{ ~bool }
+type B2 interface{ B1 }
+type B3 interface{ B1 }
+type BDiamond interface {
+	B2
+	B3
+	comparable
+}
+
+func recvGenericBool[B BDiamond](ch <-chan int, p *B) (int, B) {
+	var b B
+	v, b := <-ch
+	_, *p = <-ch
+	return v, b
+}
+
+// deepExprs tests O(N) memoization on 35 chained additions and 35 nested min calls.
+func deepExprs(s uint, x int) {
+	go func(int) {}((1 << s) + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1)
+	go func(int) {}(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(min(x, 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1), 1))
+}
+
 func chainNoSpaceSend(c chan chan int) {
 	<-c<-1
 }
@@ -423,7 +463,7 @@ func nosplitHelper(x int) int {
 // parent-side negative shift panic), defined-bool comma-ok, no-space <-c<-1, multiline () on Fast Path 1,
 // named embedded channel constraints, parenthesized receives, token pasting, zero-width patch order,
 // hygienic prefix collision, multiline runtime.Gosched/context.AfterFunc, and EXACT runtime.Caller lines.
-func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine int) {
+func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterFallbackLine int) {
 	// 1. Concrete-to-interface & defined-slice channel sends via curried SendTo.
 	errCh := make(chan error, 1)
 	anyCh := make(chan any, 1)
@@ -516,27 +556,59 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine int) {
 		panic("untyped shift / min / max uint64 mismatch")
 	}
 
-	// Parent-side negative shift panic must be recoverable in parent!
-	negRecovered := false
-	func() {
-		defer func() {
-			if recover() != nil {
-				negRecovered = true
-			}
+	// Parent-side negative shift & divide-by-zero panics (incl. min(1<<s, 4) and 1/(1<<s))
+	// must all be recoverable in the parent goroutine!
+	assertParentPanic := func(label string, fn func()) {
+		recovered := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					recovered = true
+				}
+			}()
+			fn()
 		}()
+		if !recovered {
+			panic("expected parent panic for " + label)
+		}
+	}
+	assertParentPanic("1<<-1", func() {
 		neg := -1
 		go takeU64(1<<neg, uCh)
-	}()
-	if !negRecovered {
-		panic("negative shift panic was not raised in parent goroutine")
+	})
+	assertParentPanic("min(1<<-1,4)", func() {
+		neg := -1
+		go func(int) {}(min(1<<neg, 4))
+	})
+	assertParentPanic("1/(1<<64)", func() {
+		big := uint(64)
+		go func(uint64) {}(1 / (1 << big))
+	})
+
+	// min(100, 2<<sh) must hoist sh in parent (no data race or stale value).
+	minCh := make(chan int, 1)
+	shMin := uint(1)
+	go func(v int) { minCh <- v }(min(100, 2<<shMin))
+	shMin = 10
+	if got := <-minCh; got != 4 {
+		panic("min(100, 2<<sh) did not evaluate in parent")
 	}
 
-	// 5. Parenthesized receives, defined ~bool comma-ok, no-space <-c<-1, token pasting.
-	pCh := make(chan int, 4)
+	// O(N) deep chained addition + nested min calls.
+	deepExprs(1, 2)
+
+	// 5. Parenthesized receives, defined ~bool comma-ok (var v, _ Flag; local array; imported;
+	//    generic diamond+comparable; shadowed nil), no-space <-c<-1, token pasting.
+	pCh := make(chan int, 9)
 	pCh <- 11
 	pCh <- 22
 	pCh <- 33
 	pCh <- 55
+	pCh <- 66
+	pCh <- 77
+	pCh <- 88
+	pCh <- 99
+	pCh <- 100
 	if recvNoSpace(pCh) != 11 {
 		panic("recvNoSpace mismatch")
 	}
@@ -546,6 +618,33 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine int) {
 	_, okFlag = <-pCh
 	if !ok1 || !ok2 || !bool(okFlag) || v1 != 22 || v2 != 33 {
 		panic("paren/defined-bool comma-ok mismatch")
+	}
+	// var v, _ Flag = <-ch (explicit ValueSpec type with blank second name)
+	flagCh := make(chan Flag, 1)
+	flagCh <- Flag(true)
+	var vf, _ Flag = <-flagCh
+	if !bool(vf) {
+		panic("var v, _ Flag mismatch")
+	}
+	// Function-local Flag array & pointer + imported dep.Flag + shadowed (nil := 1)!
+	func() {
+		nil := 1
+		_ = nil
+		type localFlag bool
+		var arr [1]localFlag
+		_, arr[0] = <-pCh
+		var st struct{ ok dep.Flag }
+		_, st.ok = <-pCh
+		var pkgArr [1]Flag
+		_, pkgArr[0] = <-pCh
+		if !bool(arr[0]) || !bool(st.ok) || !bool(pkgArr[0]) {
+			panic("local/imported/shadowed-nil defined-bool mismatch")
+		}
+	}()
+	// Generic diamond + comparable ~bool constraint.
+	var genFlag Flag
+	if gv, gb := recvGenericBool(pCh, &genFlag); gv != 99 || !bool(gb) || !bool(genFlag) {
+		panic("recvGenericBool mismatch")
 	}
 	cc := make(chan chan int, 1)
 	innerC := make(chan int, 1)
@@ -599,6 +698,13 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine int) {
 	close(gStream2)
 	if drainNestedConstraint(gStream2) != 15 {
 		panic("drainNestedConstraint mismatch")
+	}
+	gStream3 := make(chan int, 2)
+	gStream3 <- 9
+	gStream3 <- 10
+	close(gStream3)
+	if drainIntersectionConstraint(gStream3) != 19 {
+		panic("drainIntersectionConstraint mismatch")
 	}
 
 	// 7. Multiline runtime.Gosched + context.AfterFunc variants (including nil stopped before cancel).
@@ -657,23 +763,36 @@ multiline` + "`" + `,
 		return ln
 	}())
 	iifeArgLine = <-lineCh
-	return fast2Line, genCBLine, iifeArgLine
+
+	// Verify unnameable external unexported integer fallback does NOT shift subsequent file lines!
+	hidCh := make(chan uint64, 1)
+	shHid := uint(3)
+	go dep.TakeHiddenBoth(
+		func() { _ = 1 },
+		1<<shHid,
+		hidCh,
+	)
+	if <-hidCh != 8 {
+		panic("TakeHiddenBoth mismatch")
+	}
+	_, _, afterFallbackLine, _ = runtime.Caller(0)
+	return fast2Line, genCBLine, iifeArgLine, afterFallbackLine
 }
 `
 	edgesPath := filepath.Join(modDir, "edges.go")
 	mustWrite(t, edgesPath, edgesSrc)
 
-	// Compute the EXACT expected line numbers of the three `runtime.Caller(0)` calls in edges.go!
+	// Compute the EXACT expected line numbers of the four `runtime.Caller(0)` calls in edges.go!
 	var callerLines []int
 	for idx, line := range strings.Split(edgesSrc, "\n") {
-		if strings.Contains(line, "_, _, ln, _ := runtime.Caller(0)") {
+		if strings.Contains(line, "runtime.Caller(0)") {
 			callerLines = append(callerLines, idx+1)
 		}
 	}
-	if len(callerLines) != 3 {
-		t.Fatalf("expected 3 runtime.Caller lines in edges.go, found %d", len(callerLines))
+	if len(callerLines) != 4 {
+		t.Fatalf("expected 4 runtime.Caller lines in edges.go, found %d", len(callerLines))
 	}
-	wantFast2Line, wantGenCBLine, wantIIFEArgLine := callerLines[0], callerLines[1], callerLines[2]
+	wantFast2Line, wantGenCBLine, wantIIFEArgLine, wantAfterFallbackLine := callerLines[0], callerLines[1], callerLines[2], callerLines[3]
 
 	testSrc := `package edges_test
 
@@ -688,9 +807,9 @@ import (
 
 func TestAllEdges(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
-		var l1, l2, l3 int
+		var l1, l2, l3, l4 int
 		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
-			l1, l2, l3 = edges.ExerciseAll(ctx)
+			l1, l2, l3, l4 = edges.ExerciseAll(ctx)
 		})
 		if l1 != ` + itoa(wantFast2Line) + ` {
 			ht.Fatalf("FastPath2 runtime.Caller line = %d, want exact %d", l1, ` + itoa(wantFast2Line) + `)
@@ -700,6 +819,9 @@ func TestAllEdges(t *testing.T) {
 		}
 		if l3 != ` + itoa(wantIIFEArgLine) + ` {
 			ht.Fatalf("Hoisted multiline IIFE arg runtime.Caller line = %d, want exact %d", l3, ` + itoa(wantIIFEArgLine) + `)
+		}
+		if l4 != ` + itoa(wantAfterFallbackLine) + ` {
+			ht.Fatalf("Post-fallback runtime.Caller line = %d, want exact %d", l4, ` + itoa(wantAfterFallbackLine) + `)
 		}
 	}, homun.WithChecks(6), homun.WithSeed(31), homun.WithNoCache())
 }
