@@ -409,6 +409,18 @@ func (t *T) Output() io.Writer {
 	return &tbLogWriter{h: t}
 }
 
+// TempDir returns a temporary directory scoped to the current property iteration.
+// The directory is automatically removed via t.Cleanup when the iteration finishes
+// (including across shrinking and replay).
+func (t *T) TempDir() string {
+	dir, err := os.MkdirTemp("", "homun-*")
+	if err != nil {
+		t.Fatalf("homun: TempDir failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func outerBaseContext(tb testing.TB) (ctx context.Context) {
 	if tb == nil {
 		return context.Background()
@@ -640,12 +652,7 @@ func (a *tbAdapter) Output() io.Writer {
 }
 
 func (a *tbAdapter) TempDir() string {
-	dir, err := os.MkdirTemp("", "homun-*")
-	if err != nil {
-		a.h.Fatalf("homun: TempDir failed: %v", err)
-	}
-	a.h.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return a.h.TempDir()
 }
 
 func (a *tbAdapter) Attr(key, value string) {

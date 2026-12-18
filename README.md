@@ -324,6 +324,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_STATS=1` | Log sorted `Label` (including automatic stateful `action:<name>` labels) / `Classify` / `Cover` / `Target` distribution table via `t.Logf` (visible with `go test -v` or on failure; `Cover` threshold failures always print the table automatically) |
 | `HOMUN_MAX_SHRINKS=<n>` | Override maximum shrink evaluations (default `1000`) |
 | `HOMUN_MAX_DRAWS=<n>` | Override maximum choice draws per property iteration (default `100000`) |
+| `HOMUN_MAX_FAILURES=<n>` | Collect and independently shrink up to `n` distinct failure signatures per run (`homun.WithMaxFailures(n)`, default `1`) |
 | `HOMUN_SHRINK=any` | Allow shrinking across different failure signatures (default preserves original signature) |
 
 ---

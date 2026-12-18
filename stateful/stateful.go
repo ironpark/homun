@@ -147,6 +147,11 @@ type Config[S any, M any] struct {
 	// Use it for t.Target / t.TargetNamed / t.Classify / t.Cover observations.
 	// In RunParallel, AfterStep runs during Attempt 0's sequential prefix only (never concurrently).
 	AfterStep func(t *homun.T, sut S, m M)
+	// UseSyncTest runs each sequential iteration inside a Go 1.27 testing/synctest virtual-time
+	// bubble via homun.SyncTest. CloseSUT must stop and join all background goroutines created by
+	// the SUT before returning so the bubble exits cleanly. Requires *testing.T (stateful.Run,
+	// homun.Check, homun.Fuzz, or homun.Replay; fails with a panic inside homun.Run).
+	UseSyncTest bool
 }
 
 type validatedConfig[S any, M any] struct {
@@ -287,7 +292,7 @@ func drawStep[S any, M any](
 func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 	vc := validateConfig(cfg)
 
-	return func(t *homun.T) {
+	runBody := func(t *homun.T) {
 		sut := cfg.NewSUT()
 		if cfg.CloseSUT != nil {
 			t.Cleanup(func() { cfg.CloseSUT(sut) })
@@ -401,6 +406,13 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			t.Label("stateful:all_pre_skipped")
 		}
 	}
+
+	if cfg.UseSyncTest {
+		return func(t *homun.T) {
+			homun.SyncTest(t, runBody)
+		}
+	}
+	return runBody
 }
 
 // Run executes a sequential stateful property test via homun.Check.

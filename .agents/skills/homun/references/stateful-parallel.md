@@ -96,8 +96,8 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 
 ### Critical Parallel Contracts
 - **Retry handle rebinding**: On retries (`attempt >= 1`), `RunParallel` re-draws prefix and worker sub-tapes via `NewExactReplaySource` so `Bundle[T]` ordinal indices re-bind to each retry's newly allocated SUT handles.
-- **`UseSyncTest: true` virtual time**:
-  - `time.Sleep(15 * time.Minute)` and `time.NewTicker(time.Minute)` advance in microseconds when all bubble goroutines are durably blocked.
+- **`UseSyncTest: true` virtual time (supported on both `stateful.Config` and `ParallelConfig`)**:
+  - Use `homun.Advance(15 * time.Minute)` in sequential steps (single goroutine per bubble — `synctest.Wait` panics if called concurrently) and `time.Sleep` (or channel-serialized `homun.Advance`) inside concurrent `RunParallel` workers, plus `time.NewTicker(time.Minute)` to advance virtual time in microseconds when all bubble goroutines are durably blocked.
   - Never hold a `sync.Mutex` across `time.Sleep` or channel waits (mutex lock is not durably blocked in `synctest`). Serialize concurrent virtual-time sleeps with a 1-buffered channel semaphore (`clockGate := make(chan struct{}, 1)`).
   - Invoke `http.Handler` in-process via `httptest.NewRequest` / `httptest.NewRecorder` (avoid OS sockets inside bubbles).
 - **Quiescent crash-recovery in `FinalSnapshot`**:

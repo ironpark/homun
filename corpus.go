@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -42,19 +43,38 @@ func resolveCachePath(cfg config, propID string) string {
 	return filepath.Join(baseDir, key[:2], key+".replay")
 }
 
-func loadCachedReplay(path string) (string, bool) {
+func loadCachedReplay(path string) (replay string, sig string, ok bool) {
 	if path == "" {
-		return "", false
+		return "", "", false
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	s := strings.TrimSpace(string(b))
-	if s == "" {
-		return "", false
+	raw := strings.TrimSpace(string(b))
+	if raw == "" {
+		return "", "", false
 	}
-	return s, true
+	line1, rest, hasRest := strings.Cut(raw, "\n")
+	replay = strings.TrimSpace(line1)
+	if replay == "" {
+		return "", "", false
+	}
+	if hasRest {
+		for line := range strings.SplitSeq(rest, "\n") {
+			line = strings.TrimSpace(line)
+			if s, found := strings.CutPrefix(line, "sig="); found {
+				s = strings.TrimSpace(s)
+				if u, err := strconv.Unquote(s); err == nil {
+					sig = u
+				} else {
+					sig = s
+				}
+				break
+			}
+		}
+	}
+	return replay, sig, true
 }
 
 // writeFileAtomic writes content + newline atomically using temp file + rename.
@@ -89,13 +109,17 @@ func writeFileAtomic(path, content string) error {
 	return nil
 }
 
-// saveCachedReplay atomically writes replay to the out-of-tree local cache directory.
-// Best-effort: any filesystem error (sandbox, read-only home, concurrent rename) is silently ignored.
-func saveCachedReplay(path, replay string) {
+// saveCachedReplay atomically writes replay (and optional FailureSig metadata) to the
+// out-of-tree local cache directory. Best-effort: filesystem errors are silently ignored.
+func saveCachedReplay(path, replay, sig string) {
 	if path == "" || replay == "" {
 		return
 	}
-	_ = writeFileAtomic(path, replay)
+	content := replay
+	if sig != "" {
+		content = replay + "\nsig=" + strconv.Quote(sig)
+	}
+	_ = writeFileAtomic(path, content)
 }
 
 func removeCachedReplay(path string) {

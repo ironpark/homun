@@ -69,7 +69,11 @@ type ParallelConfig[S any, M any] struct {
 	AttemptTimeout    time.Duration               // Optional: non-synctest worker deadlock watchdog timeout (default 5s; <0 disables).
 	AbortSUT          func(sut S)                 // Optional: concurrency-safe hook invoked on AttemptTimeout to unblock stuck workers before joining & CloseSUT.
 	MaxUnknownRatio   float64                     // Optional: RunParallel fails if unknown/total attempts exceeds this ratio in (0, 1].
-	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble.
+	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble (also honored when set on embedded Config.UseSyncTest).
+}
+
+func (cfg ParallelConfig[S, M]) useSyncTest() bool {
+	return cfg.UseSyncTest || cfg.Config.UseSyncTest
 }
 
 type validatedParallelConfig[S any, M any] struct {
@@ -210,7 +214,7 @@ func RunParallel[S any, M any](t *testing.T, cfg ParallelConfig[S, M], opts ...h
 // Note: ParallelConfig.MaxUnknownRatio is enforced by RunParallel only.
 // When UseSyncTest is true, use ParallelPropertyWithT(t, cfg) or RunParallel(t, cfg, opts...).
 func ParallelProperty[S any, M any](cfg ParallelConfig[S, M]) func(t *homun.T) {
-	if cfg.UseSyncTest {
+	if cfg.useSyncTest() {
 		panic("stateful.ParallelProperty: UseSyncTest requires ParallelPropertyWithT(t, cfg) or RunParallel(t, cfg, ...)")
 	}
 	return parallelProperty(nil, cfg, nil)
@@ -307,7 +311,7 @@ func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut boo
 
 func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M], stats *parallelStats) func(t *homun.T) {
 	vpc := validateParallelConfig(cfg)
-	if cfg.UseSyncTest && outerT == nil {
+	if cfg.useSyncTest() && outerT == nil {
 		panic("stateful: ParallelConfig.UseSyncTest requires a non-nil *testing.T")
 	}
 
@@ -452,7 +456,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			runWorkersAndCheck(cfg, vpc.attemptTimeout, sut, model, workerPlans, inSyncTest, &activeState0, &attempt0)
 		}
 
-		if cfg.UseSyncTest {
+		if cfg.useSyncTest() {
 			runInSyncTestBubble(outerT, &activeState0, &attempt0, func() {
 				runAttempt0(true)
 			})
@@ -689,7 +693,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					res         parallelAttempt[M]
 					activeState *workerRunState[M]
 				)
-				if cfg.UseSyncTest {
+				if cfg.useSyncTest() {
 					runInSyncTestBubble(outerT, &activeState, &res, func() {
 						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, prefixPlan, workerPlans, true, &activeState, &res)
 					})

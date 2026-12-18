@@ -4,6 +4,25 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- **Direct `(*homun.T).TempDir()` Helper (`homun`)**:
+  - Promoted iteration-scoped `t.TempDir()` directly onto `*homun.T` alongside `t.Context()` and `t.Output()` (automatically cleaned up via `t.Cleanup` after every iteration, including shrinking and replay).
+- **Virtual-Time Helper `homun.Advance(d)` (`homun`)**:
+  - Added `homun.Advance(d time.Duration)` wrapping Go 1.27's `synctest.Sleep(d)` (and `synctest.Wait()` for `d == 0`) with immediate bubble-membership verification so virtual-time advancement inside `homun.SyncTest` avoids real-time `time.Sleep` lint false positives and panics immediately in O(1) if called outside a bubble or with `d < 0` (single goroutine per bubble; use `time.Sleep` or channel serialization inside concurrent `RunParallel` workers).
+- **Symmetric `stateful.Config.UseSyncTest` (`stateful`)**:
+  - Added `UseSyncTest bool` to sequential `stateful.Config[S, M]` (automatically wrapping `stateful.Property(cfg)` in `homun.SyncTest` without manual boilerplate) while preserving 100% compatibility with `ParallelConfig.UseSyncTest` (`ParallelConfig` honors `cfg.UseSyncTest || cfg.Config.UseSyncTest`).
+- **Multi-Failure Collection Mode (`homun.WithMaxFailures`, `HOMUN_MAX_FAILURES`)**:
+  - Added `homun.WithMaxFailures(n int)`, `HOMUN_MAX_FAILURES=<n>`, `homun.FailureSummary`, and `Result.Failures` to discover and independently shrink up to `n` distinct `FailureSig` counterexamples in a single sequential or `WithWorkers` run (default `1` preserves fail-fast behavior; non-discard iterations are bounded by `WithChecks` and already-collected failures are preserved even if `WithMaxDiscards` is later reached).
+
+### Changed
+- **Readable Formatting & Diffs for Unexported Well-Known Stdlib Types (`internal/valfmt`, `cmd/homun`)**:
+  - `valfmt.Format` and `valfmt.Diff` now cleanly format and atomically diff `netip.AddrPort`, `netip.Addr`, `netip.Prefix`, `time.Time`, `time.Duration`, and `uuid.UUID` even inside unexported struct fields (including nested structs, arrays, slices, pointers, interfaces, and maps) without dumping internal `uint128`/`unique.Handle`/`wall` fields and without invoking arbitrary user `String()`/`Error()`/`MarshalText()` methods on unexported values.
+  - Generated `Action.String()` in `homun gen -stateful` now formats well-known immutable stdlib types (`time.Duration`, `time.Time`, `netip.*`, `uuid.UUID`) with `%v` instead of `%#v`.
+- **Smart Local Failure Cache Invalidation (`homun`)**:
+  - Local out-of-tree failure cache files now store the shrunk `FailureSig` (quoted safely for multiline IDs) alongside the `v1:` replay token (backward compatible with legacy 1-line cache files). When a cached tape still fails with the exact same schema and signature, `Check` reports the fast cache hit as before; if a still-failing cached tape shifted to a different failure signature or generator schema after model/test edits, `Check` never silently skips the failure — it automatically re-shrinks to the new minimal counterexample and updates the cache; if a stale tape passes or overruns under a new schema, the cache is removed cleanly for fresh exploration.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

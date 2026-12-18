@@ -632,7 +632,11 @@ func (g *generator) emitStateful(b *bytes.Buffer, ifaceName string) error {
 					placeholders = append(placeholders, "<func>")
 					continue
 				}
-				placeholders = append(placeholders, "%#v")
+				if isWellKnownImmutable(p.rawType) {
+					placeholders = append(placeholders, "%v")
+				} else {
+					placeholders = append(placeholders, "%#v")
+				}
 				vals = append(vals, actRecv+".args."+p.fieldName)
 			}
 			if m.hasStrictBundles() {

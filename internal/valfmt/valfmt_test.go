@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/ironpark/homun/internal/valfmt"
 )
@@ -372,4 +373,161 @@ func TestFormatNestedErrorsPointersAndPanics(t *testing.T) {
 	if gotSimple := valfmt.Format(errors.New("plain err")); gotSimple != `error("plain err")` {
 		t.Fatalf("Format(errors.New) = %q", gotSimple)
 	}
+}
+
+func TestFormatAndDiffUnexportedWellKnownStdlibTypes(t *testing.T) {
+	type unexportedStdlib struct {
+		ep   netip.AddrPort
+		addr netip.Addr
+		pfx  netip.Prefix
+		at   time.Time
+		ttl  time.Duration
+		id   uuid.UUID
+	}
+	type nestedWrap struct {
+		inner unexportedStdlib
+	}
+
+	u1 := uuid.UUID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x47, 0x08, 0x89, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+	u2 := uuid.UUID{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x40, 0x11, 0x82, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	v1 := unexportedStdlib{
+		ep:   netip.MustParseAddrPort("127.0.0.1:8080"),
+		addr: netip.MustParseAddr("10.0.0.1"),
+		pfx:  netip.MustParsePrefix("192.168.1.0/24"),
+		at:   time.Date(2026, 12, 18, 1, 2, 3, 0, time.UTC),
+		ttl:  5 * time.Second,
+		id:   u1,
+	}
+	v2 := unexportedStdlib{
+		ep:   netip.MustParseAddrPort("127.0.0.1:9090"),
+		addr: netip.MustParseAddr("10.0.0.2"),
+		pfx:  netip.MustParsePrefix("192.168.2.0/24"),
+		at:   time.Date(2026, 12, 18, 4, 5, 6, 0, time.UTC),
+		ttl:  10 * time.Second,
+		id:   u2,
+	}
+
+	// Both value and pointer, nested structs, and arrays must format cleanly with zero internal leaks.
+	for _, sample := range []any{v1, &v1, nestedWrap{inner: v1}, [1]unexportedStdlib{v1}} {
+		got := valfmt.Format(sample)
+		for _, want := range []string{
+			"127.0.0.1:8080 (netip.AddrPort)",
+			"10.0.0.1 (netip.Addr)",
+			"192.168.1.0/24 (netip.Prefix)",
+			"2026-12-18T01:02:03Z",
+			"5s (time.Duration)",
+			u1.String() + " (uuid.UUID)",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("Format(%T) missing %q:\n  got=%s", sample, want, got)
+			}
+		}
+		for _, forbid := range []string{"uint128", "unique.Handle", "0x"} {
+			if strings.Contains(got, forbid) {
+				t.Fatalf("Format(%T) leaked internal detail %q:\n  got=%s", sample, forbid, got)
+			}
+		}
+	}
+
+	// Equal structs with unexported well-known fields must diff to "".
+	if d := valfmt.Diff(v1, v1); d != "" {
+		t.Fatalf("expected empty Diff for equal unexported stdlib structs, got:\n%s", d)
+	}
+	// Differing unexported well-known fields must produce concise atomic field lines.
+	diffOut := valfmt.Diff(v1, v2)
+	for _, want := range []string{
+		".ep: 127.0.0.1:8080 (netip.AddrPort) != 127.0.0.1:9090 (netip.AddrPort)",
+		".addr: 10.0.0.1 (netip.Addr) != 10.0.0.2 (netip.Addr)",
+		".pfx: 192.168.1.0/24 (netip.Prefix) != 192.168.2.0/24 (netip.Prefix)",
+		".at: 2026-12-18T01:02:03Z != 2026-12-18T04:05:06Z",
+		".ttl: 5s (time.Duration) != 10s (time.Duration)",
+		".id: " + u1.String() + " (uuid.UUID) != " + u2.String() + " (uuid.UUID)",
+	} {
+		if !strings.Contains(diffOut, want) {
+			t.Fatalf("Diff missing %q:\n%s", want, diffOut)
+		}
+	}
+	if strings.Contains(diffOut, "uint128") || strings.Contains(diffOut, "unique.Handle") {
+		t.Fatalf("Diff leaked internal netip representation:\n%s", diffOut)
+	}
+
+	// Unexported interface (any) and map containers holding well-known stdlib types must also
+	// format and diff cleanly without leaking internal fields.
+	type unexportedContainers struct {
+		i any
+		m map[netip.Addr]unexportedStdlib
+	}
+	c1 := unexportedContainers{
+		i: v1,
+		m: map[netip.Addr]unexportedStdlib{v1.addr: v1},
+	}
+	c2 := unexportedContainers{
+		i: v2,
+		m: map[netip.Addr]unexportedStdlib{v1.addr: v2},
+	}
+	gotC := valfmt.Format(c1)
+	for _, want := range []string{"127.0.0.1:8080 (netip.AddrPort)", "10.0.0.1 (netip.Addr)", "2026-12-18T01:02:03Z"} {
+		if !strings.Contains(gotC, want) {
+			t.Fatalf("Format(unexportedContainers) missing %q:\n  got=%s", want, gotC)
+		}
+	}
+	for _, forbid := range []string{"uint128", "unique.Handle", "wall:", "0x"} {
+		if strings.Contains(gotC, forbid) {
+			t.Fatalf("Format(unexportedContainers) leaked %q:\n  got=%s", forbid, gotC)
+		}
+	}
+	diffC := valfmt.Diff(c1, c2)
+	for _, want := range []string{
+		".i.ep: 127.0.0.1:8080 (netip.AddrPort) != 127.0.0.1:9090 (netip.AddrPort)",
+		".m[10.0.0.1 (netip.Addr)].at: 2026-12-18T01:02:03Z != 2026-12-18T04:05:06Z",
+	} {
+		if !strings.Contains(diffC, want) {
+			t.Fatalf("Diff(unexportedContainers) missing %q:\n%s", want, diffC)
+		}
+	}
+	for _, forbid := range []string{"uint128", "unique.Handle", "wall:", "0x"} {
+		if strings.Contains(diffC, forbid) {
+			t.Fatalf("Diff(unexportedContainers) leaked %q:\n%s", forbid, diffC)
+		}
+	}
+
+	// Regression guard: descending through unexported struct fields MUST NOT invoke arbitrary
+	// user String()/Error()/MarshalText() methods.
+	var called int
+	type outerWithPrivateUser struct {
+		u privateUserStringer
+		a any
+	}
+	priv := outerWithPrivateUser{
+		u: privateUserStringer{calls: &called, tag: "secret"},
+		a: privateUserStringer{calls: &called, tag: "secret2"},
+	}
+	_ = valfmt.Format(priv)
+	_ = valfmt.Diff(priv, outerWithPrivateUser{
+		u: privateUserStringer{calls: &called, tag: "other"},
+		a: privateUserStringer{calls: &called, tag: "other2"},
+	})
+	if called != 0 {
+		t.Fatalf("unexported user Stringer was invoked %d times (must remain 0)", called)
+	}
+}
+
+type privateUserStringer struct {
+	calls *int
+	tag   string
+}
+
+func (p privateUserStringer) String() string {
+	if p.calls != nil {
+		*p.calls++
+	}
+	return "SHOULD_NOT_CALL:" + p.tag
+}
+
+func (p privateUserStringer) Error() string {
+	return p.String()
+}
+
+func (p privateUserStringer) MarshalText() ([]byte, error) {
+	return []byte(p.String()), nil
 }

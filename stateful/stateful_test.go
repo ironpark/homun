@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
@@ -351,4 +353,129 @@ func (a goodPut) String() string { return fmt.Sprintf("Put(%q)", a.k) }
 func (a goodPut) Invoke(s map[string]int64) stateful.Observation[kvModel] {
 	s[a.k] = 1
 	return stateful.Observe("ok", func(m *kvModel) error { (*m)[a.k] = 1; return nil })
+}
+
+func TestSequentialConfigUseSyncTestAndParallelMerge(t *testing.T) {
+	type ttlStore struct {
+		mu      sync.Mutex
+		expires time.Time
+		value   int
+	}
+	type ttlModel struct {
+		expires time.Time
+		value   int
+	}
+	type getRes struct {
+		val int
+		now time.Time
+	}
+
+	// 1. Sequential stateful.Config{UseSyncTest: true} runs inside a synctest bubble
+	//    and advances multi-minute virtual time via homun.Advance in milliseconds.
+	cfg := stateful.Config[*ttlStore, ttlModel]{
+		MaxSteps:    12,
+		UseSyncTest: true,
+		NewSUT:      func() *ttlStore { return &ttlStore{} },
+		NewModel:    func() ttlModel { return ttlModel{} },
+		Actions: []stateful.ActionSpec[*ttlStore, ttlModel]{
+			stateful.StaticRule("Set", 2, gen.IntRange(1, 5),
+				func(s *ttlStore, v int) time.Time {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.value = v
+					s.expires = time.Now().Add(5 * time.Minute)
+					return s.expires
+				},
+				func(m *ttlModel, v int, exp time.Time) error {
+					m.value = v
+					m.expires = exp
+					return nil
+				},
+			),
+			stateful.StaticRule("Advance", 2, gen.IntRange(1, 6),
+				func(_ *ttlStore, mins int) struct{} {
+					homun.Advance(time.Duration(mins) * time.Minute)
+					return struct{}{}
+				},
+				func(_ *ttlModel, _ int, _ struct{}) error { return nil },
+			),
+			stateful.StaticRule("Get", 2, gen.Const(struct{}{}),
+				func(s *ttlStore, _ struct{}) getRes {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					now := time.Now()
+					if !now.Before(s.expires) {
+						return getRes{val: 0, now: now}
+					}
+					return getRes{val: s.value, now: now}
+				},
+				func(m *ttlModel, _ struct{}, got getRes) error {
+					want := m.value
+					if !got.now.Before(m.expires) {
+						want = 0
+					}
+					if got.val != want {
+						return fmt.Errorf("Get got %d want %d", got.val, want)
+					}
+					return nil
+				},
+			),
+		},
+	}
+	stateful.Run(t, cfg, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+
+	// 2. ParallelConfig inherits embedded Config.UseSyncTest: true cleanly (without setting outer UseSyncTest).
+	parCfg := stateful.Config[*ttlStore, ttlModel]{
+		MaxSteps:    6,
+		UseSyncTest: true,
+		NewSUT:      func() *ttlStore { return &ttlStore{} },
+		NewModel:    func() ttlModel { return ttlModel{} },
+		Actions: []stateful.ActionSpec[*ttlStore, ttlModel]{
+			stateful.StaticRule("Set", 2, gen.IntRange(1, 5),
+				func(s *ttlStore, v int) time.Time {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.value = v
+					s.expires = time.Now().Add(5 * time.Minute)
+					return s.expires
+				},
+				func(m *ttlModel, v int, exp time.Time) error {
+					m.value = v
+					m.expires = exp
+					return nil
+				},
+			),
+			stateful.StaticRule("Get", 2, gen.Const(struct{}{}),
+				func(s *ttlStore, _ struct{}) getRes {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					now := time.Now()
+					if !now.Before(s.expires) {
+						return getRes{val: 0, now: now}
+					}
+					return getRes{val: s.value, now: now}
+				},
+				func(m *ttlModel, _ struct{}, got getRes) error {
+					want := m.value
+					if !got.now.Before(m.expires) {
+						want = 0
+					}
+					if got.val != want {
+						return fmt.Errorf("Get got %d want %d", got.val, want)
+					}
+					return nil
+				},
+			),
+		},
+	}
+	pCfg := stateful.ParallelConfig[*ttlStore, ttlModel]{
+		Config:           parCfg,
+		Workers:          2,
+		MaxPrefixSteps:   2,
+		MaxParallelSteps: 3,
+		ParallelRetries:  2,
+		CloneModel:       func(m ttlModel) ttlModel { return m },
+		EqualModel:       func(a, b ttlModel) bool { return a == b },
+	}
+	stateful.RunParallel(t, pCfg, homun.WithChecks(10), homun.WithSeed(2), homun.WithNoCache())
 }

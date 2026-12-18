@@ -6,12 +6,14 @@ import (
 	"cmp"
 	"encoding"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 )
 
 const (
@@ -22,9 +24,59 @@ const (
 )
 
 var (
-	byteSliceType = reflect.TypeFor[[]byte]()
-	timeType      = reflect.TypeFor[time.Time]()
+	byteSliceType     = reflect.TypeFor[[]byte]()
+	timeType          = reflect.TypeFor[time.Time]()
+	durationType      = reflect.TypeFor[time.Duration]()
+	netipAddrType     = reflect.TypeFor[netip.Addr]()
+	netipAddrPortType = reflect.TypeFor[netip.AddrPort]()
+	netipPrefixType   = reflect.TypeFor[netip.Prefix]()
+	uuidType          = reflect.TypeFor[uuid.UUID]()
 )
+
+func isWellKnownStdlibType(t reflect.Type) bool {
+	switch t {
+	case timeType, durationType, netipAddrType, netipAddrPortType, netipPrefixType, uuidType:
+		return true
+	default:
+		return false
+	}
+}
+
+// readWellKnownStdlib safely extracts an immutable stdlib value even from an unexported
+// struct field (when addressable or primitive/array-backed), without ever invoking arbitrary
+// user methods on unexported types.
+func readWellKnownStdlib(rv reflect.Value) (any, bool) {
+	if !rv.IsValid() || !isWellKnownStdlibType(rv.Type()) {
+		return nil, false
+	}
+	if rv.CanInterface() {
+		return rv.Interface(), true
+	}
+	switch rv.Type() {
+	case durationType:
+		return time.Duration(rv.Int()), true
+	case uuidType:
+		var u uuid.UUID
+		for i := range len(u) {
+			u[i] = byte(rv.Index(i).Uint())
+		}
+		return u, true
+	case timeType, netipAddrType, netipAddrPortType, netipPrefixType:
+		if rv.CanAddr() {
+			return reflect.NewAt(rv.Type(), rv.Addr().UnsafePointer()).Elem().Interface(), true
+		}
+	}
+	return nil, false
+}
+
+func makeAddressableCopy(rv reflect.Value) reflect.Value {
+	if rv.CanAddr() || !rv.CanInterface() {
+		return rv
+	}
+	cp := reflect.New(rv.Type()).Elem()
+	cp.Set(rv)
+	return cp
+}
 
 type visitKey struct {
 	typ    reflect.Type
@@ -59,13 +111,17 @@ func Format(v any) string {
 }
 
 func formatValue(rv reflect.Value) string {
+	return formatValueScoped(rv, false)
+}
+
+func formatValueScoped(rv reflect.Value, unexported bool) string {
 	if !rv.IsValid() {
 		return "<nil>"
 	}
 	st := &fmtState{
 		active: make(map[visitKey]bool),
 	}
-	return st.format(rv, 0)
+	return st.format(rv, 0, unexported)
 }
 
 func truncateUTF8(s string, limit int) string {
@@ -107,7 +163,7 @@ func safeCallString(fn func() string) (out string, panicked bool) {
 	return truncateUserString(fn()), false
 }
 
-func (st *fmtState) format(rv reflect.Value, depth int) string {
+func (st *fmtState) format(rv reflect.Value, depth int, unexported bool) string {
 	if !rv.IsValid() {
 		return st.charge("<nil>")
 	}
@@ -123,7 +179,7 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		if rv.IsNil() {
 			return st.charge("<nil>")
 		}
-		return st.format(rv.Elem(), depth)
+		return st.format(rv.Elem(), depth, unexported)
 	}
 
 	// Handle nil pointers before interface assertions (typed-nil pointers can panic in String/Error).
@@ -131,8 +187,22 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		return st.charge(fmt.Sprintf("(%s)(nil)", rv.Type().String()))
 	}
 
-	// Interface-based formatting for exported / interfaceable values.
-	if rv.CanInterface() {
+	// Handle well-known immutable stdlib value types even inside unexported struct/interface/map fields
+	// so netip.AddrPort, netip.Addr, netip.Prefix, time.Time, time.Duration, and uuid.UUID
+	// never dump internal uint128 / unique.Handle / wall-clock fields.
+	if wv, ok := readWellKnownStdlib(rv); ok {
+		if tm, isTime := wv.(time.Time); isTime {
+			return st.charge(tm.Format(time.RFC3339Nano))
+		}
+		if s, isStr := wv.(fmt.Stringer); isStr {
+			str, _ := safeCallString(s.String)
+			return st.charge(fmt.Sprintf("%s (%s)", str, rv.Type().String()))
+		}
+	}
+
+	// Interface-based formatting for exported / interfaceable values ONLY (never invoke arbitrary
+	// user String/Error/TextMarshaler methods on values reached through an unexported struct field).
+	if !unexported && rv.CanInterface() {
 		v := rv.Interface()
 
 		if rv.Type() == timeType {
@@ -197,7 +267,7 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		}
 		st.active[key] = true
 		defer delete(st.active, key)
-		return st.charge("&") + st.format(rv.Elem(), depth+1)
+		return st.charge("&") + st.format(rv.Elem(), depth+1, unexported)
 
 	case reflect.Func:
 		return st.charge("<func>")
@@ -249,13 +319,13 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		} else if depth >= maxDepth {
 			return st.charge(fmt.Sprintf("%s{...}", rv.Type().String()))
 		}
-		return st.formatSequence(rv, depth)
+		return st.formatSequence(rv, depth, unexported)
 
 	case reflect.Array:
 		if depth >= maxDepth {
 			return st.charge(fmt.Sprintf("%s{...}", rv.Type().String()))
 		}
-		return st.formatSequence(rv, depth)
+		return st.formatSequence(rv, depth, unexported)
 
 	case reflect.Map:
 		if rv.IsNil() {
@@ -270,20 +340,23 @@ func (st *fmtState) format(rv reflect.Value, depth int) string {
 		}
 		st.active[key] = true
 		defer delete(st.active, key)
-		return st.formatMap(rv, depth)
+		return st.formatMap(rv, depth, unexported)
 
 	case reflect.Struct:
 		if depth >= maxDepth {
 			return st.charge(fmt.Sprintf("%s{...}", rv.Type().String()))
 		}
-		return st.formatStruct(rv, depth)
+		return st.formatStruct(rv, depth, unexported)
 
 	default:
 		return st.charge(fmt.Sprintf("<%s>", rv.Type().String()))
 	}
 }
 
-func (st *fmtState) formatSequence(rv reflect.Value, depth int) string {
+func (st *fmtState) formatSequence(rv reflect.Value, depth int, unexported bool) string {
+	if rv.Kind() == reflect.Array {
+		rv = makeAddressableCopy(rv)
+	}
 	var b strings.Builder
 	b.WriteString(rv.Type().String())
 	b.WriteByte('{')
@@ -300,7 +373,7 @@ func (st *fmtState) formatSequence(rv reflect.Value, depth int) string {
 			b.WriteString(", ")
 			st.bytes += 2
 		}
-		b.WriteString(st.format(rv.Index(i), depth+1))
+		b.WriteString(st.format(rv.Index(i), depth+1, unexported))
 	}
 	if truncated {
 		if b.Len() > len(rv.Type().String())+1 {
@@ -322,7 +395,7 @@ type mapKeyEntry struct {
 	keyVal reflect.Value
 }
 
-func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
+func (st *fmtState) formatMap(rv reflect.Value, depth int, unexported bool) string {
 	const maxSortScan = maxCollectionElems * 2
 	total := rv.Len()
 	if total > maxSortScan {
@@ -338,7 +411,7 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 		}
 		k := iter.Key()
 		keys = append(keys, mapKeyEntry{
-			keyStr: st.format(k, depth+1),
+			keyStr: st.format(k, depth+1, unexported),
 			keyVal: k,
 		})
 	}
@@ -361,7 +434,7 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 				tieExhausted = true
 				break
 			}
-			keys[i].valStr = tieSt.format(rv.MapIndex(keys[i].keyVal), depth+1)
+			keys[i].valStr = tieSt.format(rv.MapIndex(keys[i].keyVal), depth+1, unexported)
 			keys[i].hasVal = true
 		}
 	}
@@ -402,7 +475,7 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 			st.nodes++
 			b.WriteString(st.charge(keys[i].valStr))
 		} else {
-			b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1))
+			b.WriteString(st.format(rv.MapIndex(keys[i].keyVal), depth+1, unexported))
 		}
 		wroteAny = true
 	}
@@ -419,7 +492,8 @@ func (st *fmtState) formatMap(rv reflect.Value, depth int) string {
 	return b.String()
 }
 
-func (st *fmtState) formatStruct(rv reflect.Value, depth int) string {
+func (st *fmtState) formatStruct(rv reflect.Value, depth int, unexported bool) string {
+	rv = makeAddressableCopy(rv)
 	rt := rv.Type()
 	var b strings.Builder
 	b.WriteString(rt.String())
@@ -436,11 +510,20 @@ func (st *fmtState) formatStruct(rv reflect.Value, depth int) string {
 			b.WriteString(", ")
 			st.bytes += 2
 		}
-		name := rt.Field(i).Name
+		sf := rt.Field(i)
+		name := sf.Name
 		b.WriteString(name)
 		b.WriteByte(':')
 		st.bytes += len(name) + 1
-		b.WriteString(st.format(rv.Field(i), depth+1))
+		fv := rv.Field(i)
+		fieldUnexported := unexported || !sf.IsExported()
+		if fieldUnexported && !fv.CanInterface() && fv.CanAddr() {
+			// Obtain a readable view strictly for traversing containers (interface/map/struct)
+			// to reach well-known stdlib value types; fieldUnexported=true guarantees arbitrary
+			// user String/Error/TextMarshaler methods are NEVER invoked on unexported fields.
+			fv = reflect.NewAt(fv.Type(), fv.Addr().UnsafePointer()).Elem()
+		}
+		b.WriteString(st.format(fv, depth+1, fieldUnexported))
 		wroteAny = true
 	}
 	if truncated {

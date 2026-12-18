@@ -324,6 +324,7 @@ HOMUN_REPLAY='v1:<propHash>:<count>:<schemaHash>:<hex>' go test -run '^TestMyPro
 | `HOMUN_STATS=1` | `Label`(상태 테스트 자동 `action:<name>` 라벨 포함) / `Classify` / `Cover` / `Target` 분포 통계 표를 `t.Logf`로 출력 (`go test -v` 또는 실패 시 확인; `Cover` 임계값 미달 표는 옵션 없이도 자동 표시) |
 | `HOMUN_MAX_SHRINKS=<n>` | 최대 축소 평가 횟수 재정의 (기본값 `1000`) |
 | `HOMUN_MAX_DRAWS=<n>` | 단일 반복당 최대 choice draw 수 재정의 (기본값 `100000`) |
+| `HOMUN_MAX_FAILURES=<n>` | 단일 실행에서 서로 다른 실패 시그니처를 최대 `n`건까지 각각 축소·수집 (`homun.WithMaxFailures(n)`, 기본값 `1`) |
 | `HOMUN_SHRINK=any` | 다른 실패 시그니처로 바뀌더라도 축소 허용 (기본값은 최초 시그니처 보존) |
 
 ---

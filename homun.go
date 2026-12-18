@@ -110,6 +110,7 @@ type config struct {
 	noTarget        bool
 	workers         int
 	workersSet      bool
+	maxFailures     int
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -118,6 +119,7 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 		maxShrinks:    1000,
 		shrinkTimeout: 10 * time.Second,
 		maxDraws:      tape.DefaultMaxDraws,
+		maxFailures:   1,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -176,6 +178,11 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.workers = n
 			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_MAX_FAILURES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.maxFailures = n
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE")); v != "" {
@@ -368,6 +375,22 @@ func WithWorkers(n int) Option {
 			c.workers = n
 		} else {
 			c.workers = 1
+		}
+	}
+}
+
+// WithMaxFailures collects up to n distinct FailureSig counterexamples (each independently
+// shrunk) in a single Check/Run execution before failing (default 1 = fail fast).
+//
+// In multi-failure mode (n > 1), total non-discard iterations (passes + failures) are bounded
+// by WithChecks so properties that always fail with a single signature still terminate cleanly.
+// Can also be set via HOMUN_MAX_FAILURES=n.
+func WithMaxFailures(n int) Option {
+	return func(c *config) {
+		if n > 1 {
+			c.maxFailures = n
+		} else {
+			c.maxFailures = 1
 		}
 	}
 }
@@ -686,6 +709,11 @@ func shrinkFailure(
 	})
 }
 
+type collectedFailure struct {
+	origOut   runOutcome
+	shrinkRes tape.ShrinkResult
+}
+
 type checkExecution struct {
 	passed      bool
 	gaveUp      bool
@@ -702,6 +730,7 @@ type checkExecution struct {
 	discards    int
 	origOut     runOutcome
 	shrinkRes   tape.ShrinkResult
+	failures    []collectedFailure
 }
 
 // wilsonUpperBound computes the one-sided 99.95% Wilson score upper confidence bound (z ≈ 3.2905)
@@ -896,6 +925,17 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 	}
 
 	consecDiscards := 0
+	multiFail := cfg.maxFailures > 1
+	failedAttempts := 0
+	var (
+		seenOrigSigs map[string]bool
+		reportedSigs map[string]bool
+		collected    []collectedFailure
+	)
+	if multiFail {
+		seenOrigSigs = make(map[string]bool, cfg.maxFailures)
+		reportedSigs = make(map[string]bool, cfg.maxFailures)
+	}
 	if cfg.workers > 1 && cfg.checks > 1 {
 		// Deterministic parallel ModeCheck phase:
 		// Each logical attempt index gets an independent deterministic PRNG and size, and
@@ -967,6 +1007,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 
 		var (
 			failOut           *runOutcome
+			pendingOrigFails  []runOutcome
 			otherOut          *runOutcome
 			gaveUp            bool
 			goexitedCommitted bool
@@ -1064,7 +1105,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 								stopDispatch = true
 							}
 						}
-						if passed >= cfg.checks {
+						if passed+failedAttempts >= cfg.checks {
 							doneCommit = true
 							stopDispatch = true
 						}
@@ -1077,10 +1118,24 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 							stopDispatch = true
 						}
 					case tape.OutcomeFail:
-						o := out
-						failOut = &o
-						doneCommit = true
-						stopDispatch = true
+						if multiFail {
+							failedAttempts++
+							consecDiscards = 0
+							sigKey := out.sig.String()
+							if !seenOrigSigs[sigKey] {
+								seenOrigSigs[sigKey] = true
+								pendingOrigFails = append(pendingOrigFails, out)
+							}
+							if len(pendingOrigFails) >= cfg.maxFailures || passed+failedAttempts >= cfg.checks {
+								doneCommit = true
+								stopDispatch = true
+							}
+						} else {
+							o := out
+							failOut = &o
+							doneCommit = true
+							stopDispatch = true
+						}
 					default:
 						o := out
 						otherOut = &o
@@ -1110,6 +1165,34 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		}
 		wg.Wait()
 
+		if len(pendingOrigFails) > 0 {
+			for _, orig := range pendingOrigFails {
+				sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, orig, prop)
+				bestKey := sRes.BestSig.String()
+				if reportedSigs[bestKey] {
+					continue
+				}
+				reportedSigs[bestKey] = true
+				collected = append(collected, collectedFailure{origOut: orig, shrinkRes: sRes})
+			}
+			if len(collected) > 0 && (!handoffTarget || len(collected) >= cfg.maxFailures || passed+failedAttempts >= cfg.checks) {
+				_, cHits, cDenom, _ := effectiveCoverStats()
+				return checkExecution{
+					passed:      false,
+					seed:        cfg.seed,
+					checks:      passed,
+					discards:    discards,
+					origOut:     collected[0].origOut,
+					shrinkRes:   collected[0].shrinkRes,
+					failures:    collected,
+					labelCounts: labelHits,
+					coverCounts: cHits,
+					coverChecks: cDenom,
+					targetBest:  snapshotTargetBest(),
+					statsReport: buildStatsReport(),
+				}
+			}
+		}
 		if failOut != nil {
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, *failOut, prop)
 			_, cHits, cDenom, _ := effectiveCoverStats()
@@ -1120,6 +1203,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				discards:    discards,
 				origOut:     *failOut,
 				shrinkRes:   sRes,
+				failures:    []collectedFailure{{origOut: *failOut, shrinkRes: sRes}},
 				labelCounts: labelHits,
 				coverCounts: cHits,
 				coverChecks: cDenom,
@@ -1175,10 +1259,11 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		_ = handoffTarget
 	}
 
-	for passed < cfg.checks {
+seqLoop:
+	for passed+failedAttempts < cfg.checks {
 		size := 0.0
 		if cfg.checks > 1 {
-			size = float64(passed) / float64(cfg.checks-1)
+			size = float64(passed+failedAttempts) / float64(cfg.checks-1)
 		}
 		if consecDiscards >= 3 {
 			// When consecutive Assume/Filter discards stall progress (whether rejecting
@@ -1193,13 +1278,14 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		isMutated := false
 		isUnbiasedPostWarmup := false
 		hasCover := len(coverReqs) > 0 || len(unbiasedCoverReqs) > 0
+		remaining := max(cfg.checks-(passed+failedAttempts), 1)
 		var (
 			activeLabel string
 			activeMove  tape.ChoiceMove
 			src         *tape.Source
 		)
-		if te != nil && te.shouldMutate(passed, cfg.checks-passed, hasCover, unbiasedPostWarmup) {
-			if lbl, seedVals, mv, ok := te.propose(cfg.checks - passed); ok {
+		if te != nil && te.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup) {
+			if lbl, seedVals, mv, ok := te.propose(remaining); ok {
 				isMutated = true
 				activeLabel = lbl
 				activeMove = mv
@@ -1272,7 +1358,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				}
 			}
 			if isMutated {
-				te.observeMutationPass(activeLabel, activeMove, out, cfg.checks-passed)
+				te.observeMutationPass(activeLabel, activeMove, out, max(cfg.checks-(passed+failedAttempts), 0))
 			} else if len(out.payload.targets) > 0 {
 				if cfg.noTarget {
 					if passiveTargetBest == nil {
@@ -1292,12 +1378,15 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			}
 		case tape.OutcomeDiscard:
 			if isMutated {
-				te.observeMutationDiscard(activeLabel, cfg.checks-passed)
+				te.observeMutationDiscard(activeLabel, max(cfg.checks-(passed+failedAttempts), 0))
 				continue
 			}
 			discards++
 			consecDiscards++
 			if discards > cfg.maxDiscards {
+				if len(collected) > 0 {
+					break seqLoop
+				}
 				_, cHits, cDenom, _ := effectiveCoverStats()
 				return checkExecution{
 					passed:      false,
@@ -1313,6 +1402,24 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				}
 			}
 		case tape.OutcomeFail:
+			if multiFail {
+				failedAttempts++
+				consecDiscards = 0
+				sigKey := out.sig.String()
+				if !seenOrigSigs[sigKey] && !reportedSigs[sigKey] {
+					seenOrigSigs[sigKey] = true
+					sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
+					bestKey := sRes.BestSig.String()
+					if !reportedSigs[bestKey] {
+						reportedSigs[bestKey] = true
+						collected = append(collected, collectedFailure{origOut: out, shrinkRes: sRes})
+					}
+					if len(collected) >= cfg.maxFailures {
+						break seqLoop
+					}
+				}
+				continue
+			}
 			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
 			_, cHits, cDenom, _ := effectiveCoverStats()
 			return checkExecution{
@@ -1322,6 +1429,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				discards:    discards,
 				origOut:     out,
 				shrinkRes:   sRes,
+				failures:    []collectedFailure{{origOut: out, shrinkRes: sRes}},
 				labelCounts: labelHits,
 				coverCounts: cHits,
 				coverChecks: cDenom,
@@ -1329,6 +1437,9 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				statsReport: buildStatsReport(),
 			}
 		default:
+			if len(collected) > 0 {
+				break seqLoop
+			}
 			_, cHits, cDenom, _ := effectiveCoverStats()
 			return checkExecution{
 				passed:      false,
@@ -1341,6 +1452,24 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				coverChecks: cDenom,
 				targetBest:  snapshotTargetBest(),
 			}
+		}
+	}
+
+	if len(collected) > 0 {
+		_, cHits, cDenom, _ := effectiveCoverStats()
+		return checkExecution{
+			passed:      false,
+			seed:        cfg.seed,
+			checks:      passed,
+			discards:    discards,
+			origOut:     collected[0].origOut,
+			shrinkRes:   collected[0].shrinkRes,
+			failures:    collected,
+			labelCounts: labelHits,
+			coverCounts: cHits,
+			coverChecks: cDenom,
+			targetBest:  snapshotTargetBest(),
+			statsReport: buildStatsReport(),
 		}
 	}
 
@@ -1378,6 +1507,20 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 	return exec
 }
 
+// FailureSummary holds the shrunk diagnostics for a single distinct failure signature
+// collected during a property run (populated in Result.Failures).
+type FailureSummary struct {
+	FailureSig      string
+	FailureReport   string
+	ShrinkStatus    string
+	ShrinkRuns      int
+	OrigChoices     int
+	MinChoices      int
+	Replay          string
+	AlsoFoundReplay string
+	Logs            []string
+}
+
 // Result holds structured diagnostics returned by Run.
 // Most tests should call Check(t, prop, opts...) directly.
 type Result struct {
@@ -1399,6 +1542,7 @@ type Result struct {
 	StatsReport     string             // Formatted distribution/target table when WithStats() is enabled.
 	Replay          string
 	AlsoFoundReplay string
+	Failures        []FailureSummary // All distinct shrunk failures collected (len == 1 in default mode; up to WithMaxFailures(n) when n > 1).
 }
 
 // Run executes a property check without a *testing.T and returns structured results.
@@ -1468,32 +1612,52 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			StatsReport:   execRes.statsReport,
 		}
 	}
-	sRes := execRes.shrinkRes
-	res := Result{
-		Passed:        false,
-		Seed:          execRes.seed,
-		Checks:        execRes.checks,
-		Discards:      execRes.discards,
-		ShrinkStatus:  sRes.Status.String(),
-		ShrinkRuns:    sRes.Runs,
-		OrigChoices:   len(execRes.origOut.canonical),
-		MinChoices:    len(sRes.Best),
-		FailureSig:    sRes.BestSig.String(),
-		FailureReport: formatFailureReport(propID, propName, execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &sRes),
-		LabelCounts:   execRes.labelCounts,
-		CoverCounts:   execRes.coverCounts,
-		CoverChecks:   execRes.coverChecks,
-		TargetBest:    execRes.targetBest,
-		StatsReport:   execRes.statsReport,
-		Replay:        tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans),
+	failures := execRes.failures
+	if len(failures) == 0 {
+		failures = []collectedFailure{{origOut: execRes.origOut, shrinkRes: execRes.shrinkRes}}
 	}
-	if p, ok := sRes.BestPayload.(runPayload); ok {
-		res.Logs = p.logs
+	summaries := make([]FailureSummary, 0, len(failures))
+	for _, f := range failures {
+		sr := f.shrinkRes
+		sum := FailureSummary{
+			FailureSig:    sr.BestSig.String(),
+			FailureReport: formatFailureReport(propID, propName, execRes.seed, len(f.origOut.canonical), f.origOut, &sr),
+			ShrinkStatus:  sr.Status.String(),
+			ShrinkRuns:    sr.Runs,
+			OrigChoices:   len(f.origOut.canonical),
+			MinChoices:    len(sr.Best),
+			Replay:        tape.EncodeReplay(propID, sr.BestChoices, sr.BestSpans),
+		}
+		if p, ok := sr.BestPayload.(runPayload); ok {
+			sum.Logs = p.logs
+		}
+		if sr.AlsoFound != nil {
+			sum.AlsoFoundReplay = tape.EncodeReplay(propID, sr.AlsoFound.Choices, sr.AlsoFound.Spans)
+		}
+		summaries = append(summaries, sum)
 	}
-	if sRes.AlsoFound != nil {
-		res.AlsoFoundReplay = tape.EncodeReplay(propID, sRes.AlsoFound.Choices, sRes.AlsoFound.Spans)
+	first := summaries[0]
+	return Result{
+		Passed:          false,
+		Seed:            execRes.seed,
+		Checks:          execRes.checks,
+		Discards:        execRes.discards,
+		ShrinkStatus:    first.ShrinkStatus,
+		ShrinkRuns:      first.ShrinkRuns,
+		OrigChoices:     first.OrigChoices,
+		MinChoices:      first.MinChoices,
+		FailureSig:      first.FailureSig,
+		FailureReport:   formatMultiFailureReport(propID, propName, execRes.seed, failures),
+		Logs:            first.Logs,
+		LabelCounts:     execRes.labelCounts,
+		CoverCounts:     execRes.coverCounts,
+		CoverChecks:     execRes.coverChecks,
+		TargetBest:      execRes.targetBest,
+		StatsReport:     execRes.statsReport,
+		Replay:          first.Replay,
+		AlsoFoundReplay: first.AlsoFoundReplay,
+		Failures:        summaries,
 	}
-	return res
 }
 
 // Check runs prop repeatedly against generated inputs, shrinking any counterexample
@@ -1659,37 +1823,69 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 
 	// Phase 0b (Local Failure Cache): replay the last cached failing counterexample first (outside Checks budget).
 	cachePath := resolveCachePath(cfg, propID)
-	if cached, ok := loadCachedReplay(cachePath); ok {
-		if rd, err := tape.DecodeReplay(cached, cfg.maxDraws); err != nil || rd.PropHash != tape.PropHash(propID) {
-			removeCachedReplay(cachePath)
-		} else {
-			cSrc := tape.NewReplaySource(rd.Values, limits)
-			cOut := runSingle(t, propID, cSrc, prop, nil)
-			schemaOK := cSrc.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomePass
-			switch {
-			case cOut.outcome == tape.OutcomeFail:
-				// Never silently skip a real reproduced failure! Also honor HOMUN_SAVE_CORPUS=1 on cache hit.
-				freshReplay := cached
-				if !schemaOK {
-					freshReplay = tape.EncodeReplay(propID, cOut.choices, cOut.spans)
-					saveCachedReplay(cachePath, freshReplay)
-				}
-				saveNote := ""
-				if savedPath, saveErr := saveCorpusEntry(cfg, propID, freshReplay); saveErr != nil {
-					saveNote = fmt.Sprintf("\ncorpus save error: %v", saveErr)
-				} else if savedPath != "" {
-					saveNote = fmt.Sprintf("\nsaved corpus: %s", savedPath)
-				}
-				htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
-				jsonNote := maybeWriteTraceJSON(t, propID, cfg, freshReplay, cOut.payload)
-				t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
-					cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, jsonNote, freshReplay, t.Name())
-				return
-			case cOut.outcome == tape.OutcomePass && schemaOK:
+	if cfg.maxFailures <= 1 {
+		if cached, cachedSig, ok := loadCachedReplay(cachePath); ok {
+			if rd, err := tape.DecodeReplay(cached, cfg.maxDraws); err != nil || rd.PropHash != tape.PropHash(propID) {
 				removeCachedReplay(cachePath)
-			default:
-				t.Logf("homun: skipping stale cached failure for %s (%s)", propID, cOut.outcome)
-				removeCachedReplay(cachePath)
+			} else {
+				cSrc := tape.NewReplaySource(rd.Values, limits)
+				cOut := runSingle(t, propID, cSrc, prop, nil)
+				schemaOK := cSrc.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomePass
+				sigMatches := cachedSig == "" || cOut.sig.String() == cachedSig
+				switch {
+				case cOut.outcome == tape.OutcomeFail && schemaOK && sigMatches:
+					// Exact same failure & schema still reproduces. Honor HOMUN_SAVE_CORPUS=1 on cache hit.
+					saveNote := ""
+					if savedPath, saveErr := saveCorpusEntry(cfg, propID, cached); saveErr != nil {
+						saveNote = fmt.Sprintf("\ncorpus save error: %v", saveErr)
+					} else if savedPath != "" {
+						saveNote = fmt.Sprintf("\nsaved corpus: %s", savedPath)
+					}
+					htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, cOut.payload)
+					jsonNote := maybeWriteTraceJSON(t, propID, cfg, cached, cOut.payload)
+					t.Fatalf("homun: cached failure still reproduces (%s)\n%s\ncache: %s (disable with HOMUN_NO_CACHE=1)%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=^%s$",
+						cOut.sig, formatPayloadDetails(cOut.payload), cachePath, saveNote, htmlNote, jsonNote, cached, t.Name())
+					return
+				case cOut.outcome == tape.OutcomeFail && (!schemaOK || !sigMatches):
+					// A reproduced failure MUST NEVER be silently skipped even when the generator
+					// schema or failure signature changed after test/model edits. Re-shrink this
+					// failure under the current schema/signature so the user gets a minimal
+					// counterexample and an up-to-date cache entry.
+					switch {
+					case !schemaOK && !sigMatches:
+						t.Logf("homun: cached failure schema and signature changed for %s (%s -> %s); re-shrinking", propID, cachedSig, cOut.sig)
+					case !schemaOK:
+						t.Logf("homun: cached failure schema changed for %s; re-shrinking under current schema", propID)
+					default:
+						t.Logf("homun: cached failure signature changed for %s (%s -> %s); re-shrinking", propID, cachedSig, cOut.sig)
+					}
+					removeCachedReplay(cachePath)
+					sRes := shrinkFailure(t, propID, t.Name(), cfg.seed, cfg, cOut, prop)
+					bestReplay := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
+					if sRes.Status != tape.ShrinkFlaky {
+						saveCachedReplay(cachePath, bestReplay, sRes.BestSig.String())
+						if savedPath, err := saveCorpusEntry(cfg, propID, bestReplay); err != nil {
+							t.Logf("homun: failed to save regression corpus entry: %v", err)
+						} else if savedPath != "" {
+							t.Logf("homun: saved regression corpus entry to %s", savedPath)
+						}
+					}
+					if bestPayload, ok := sRes.BestPayload.(runPayload); ok {
+						if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
+							t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
+						}
+						if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
+							t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
+						}
+					}
+					t.Fatalf("%s", formatFailureReport(propID, t.Name(), cfg.seed, len(cOut.canonical), cOut, &sRes))
+					return
+				case cOut.outcome == tape.OutcomePass && schemaOK:
+					removeCachedReplay(cachePath)
+				default:
+					t.Logf("homun: skipping stale cached failure for %s (%s)", propID, cOut.outcome)
+					removeCachedReplay(cachePath)
+				}
 			}
 		}
 	}
@@ -1720,16 +1916,26 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			execRes.discards, execRes.checks, execRes.seed)
 		return
 	}
-	bestReplay := tape.EncodeReplay(propID, execRes.shrinkRes.BestChoices, execRes.shrinkRes.BestSpans)
-	if execRes.shrinkRes.Status != tape.ShrinkFlaky {
-		saveCachedReplay(cachePath, bestReplay)
-		if savedPath, err := saveCorpusEntry(cfg, propID, bestReplay); err != nil {
+	failures := execRes.failures
+	if len(failures) == 0 {
+		failures = []collectedFailure{{origOut: execRes.origOut, shrinkRes: execRes.shrinkRes}}
+	}
+	bestReplay := tape.EncodeReplay(propID, failures[0].shrinkRes.BestChoices, failures[0].shrinkRes.BestSpans)
+	if failures[0].shrinkRes.Status != tape.ShrinkFlaky {
+		saveCachedReplay(cachePath, bestReplay, failures[0].shrinkRes.BestSig.String())
+	}
+	for _, f := range failures {
+		if f.shrinkRes.Status == tape.ShrinkFlaky {
+			continue
+		}
+		rep := tape.EncodeReplay(propID, f.shrinkRes.BestChoices, f.shrinkRes.BestSpans)
+		if savedPath, err := saveCorpusEntry(cfg, propID, rep); err != nil {
 			t.Logf("homun: failed to save regression corpus entry: %v", err)
 		} else if savedPath != "" {
 			t.Logf("homun: saved regression corpus entry to %s", savedPath)
 		}
 	}
-	if bestPayload, ok := execRes.shrinkRes.BestPayload.(runPayload); ok {
+	if bestPayload, ok := failures[0].shrinkRes.BestPayload.(runPayload); ok {
 		if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestPayload); htmlNote != "" {
 			t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
 		}
@@ -1737,7 +1943,24 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
 		}
 	}
-	t.Fatalf("%s", formatFailureReport(propID, t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
+	t.Fatalf("%s", formatMultiFailureReport(propID, t.Name(), execRes.seed, failures))
+}
+
+func formatMultiFailureReport(propID, testName string, seed uint64, failures []collectedFailure) string {
+	if len(failures) == 1 {
+		f := failures[0]
+		return formatFailureReport(propID, testName, seed, len(f.origOut.canonical), f.origOut, &f.shrinkRes)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "homun: collected %d distinct failures for %s (seed=%d)\n", len(failures), testName, seed)
+	for i, f := range failures {
+		fmt.Fprintf(&b, "\n--- failure %d/%d (%s) ---\n", i+1, len(failures), f.shrinkRes.BestSig)
+		b.WriteString(formatFailureReport(propID, testName, seed, len(f.origOut.canonical), f.origOut, &f.shrinkRes))
+		if i+1 < len(failures) {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
 }
 
 func isArtifactsEnabled() bool {

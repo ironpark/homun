@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/ironpark/homun/internal/tape"
 )
@@ -199,5 +200,37 @@ func SyncTest(t *T, fn func(t *T)) {
 			location:  cleanupOut.panicLoc,
 			stack:     cleanupOut.panicStack,
 		})
+	}
+}
+
+// Advance advances the current testing/synctest bubble's virtual clock by d and waits
+// until all other goroutines in the bubble are durably blocked (wrapping Go 1.27's
+// synctest.Sleep). Passing d == 0 settles the bubble without advancing virtual time.
+//
+// Using Advance inside homun.SyncTest makes virtual-time advancement explicit and avoids
+// real-time time.Sleep lint false positives. Advance panics immediately if d < 0 or if
+// called outside a homun.SyncTest / testing/synctest.Test bubble.
+//
+// Concurrency contract: because Go's synctest.Wait forbids concurrent calls inside the same
+// bubble ("wait already in progress"), do not invoke Advance concurrently from multiple
+// goroutines in the same bubble. In concurrent RunParallel workers with UseSyncTest: true,
+// use time.Sleep(d) directly or serialize Advance calls with a 1-buffered channel semaphore.
+func Advance(d time.Duration) {
+	if d < 0 {
+		panic(fmt.Sprintf("homun.Advance: duration (%v) must be >= 0", d))
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if strings.Contains(fmt.Sprint(r), "not in a bubble") {
+				panic("homun.Advance: must be called inside homun.SyncTest or testing/synctest.Test")
+			}
+			panic(r)
+		}
+	}()
+	// Always verify bubble membership immediately via Wait before sleeping so calling Advance
+	// outside a bubble panics in O(1) without ever sleeping in real time.
+	synctest.Wait()
+	if d > 0 {
+		synctest.Sleep(d)
 	}
 }

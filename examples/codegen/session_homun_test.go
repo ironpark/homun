@@ -239,7 +239,7 @@ func (a SessionStoreTouchAction[M]) String() string {
 	if a.emptyBundle {
 		return "<empty bundle>"
 	}
-	return fmt.Sprintf("Touch(%#v, %#v)", a.args.Id, a.args.Ttl)
+	return fmt.Sprintf("Touch(%#v, %v)", a.args.Id, a.args.Ttl)
 }
 
 func (a SessionStoreTouchAction[M]) Pre(m M) bool {

@@ -46,13 +46,14 @@ func FuzzParser(f *testing.F) {
 	}, homun.WithPropID("parser_roundtrip"))
 }
 
-// Standalone virtual-time property with bubble-scoped t.Context() & t.Cleanup
+// Standalone virtual-time property with bubble-scoped t.Context(), t.TempDir() & homun.Advance
 homun.Check(t, func(t *homun.T) {
 	secs := t.Draw("secs", gen.IntRange(1, 3600))
+	dir := t.TempDir() // iteration-scoped temp dir cleaned up via t.Cleanup
 	homun.SyncTest(t, func(t *homun.T) {
 		ctx := t.Context() // derived from synctest st.Context(), canceled before bubble cleanups
-		fmt.Fprintln(t.Output(), "virtual sleep", secs)
-		time.Sleep(time.Duration(secs) * time.Second)
+		fmt.Fprintln(t.Output(), "virtual sleep", secs, dir)
+		homun.Advance(time.Duration(secs) * time.Second) // wraps synctest.Sleep; settles at d==0
 		_ = ctx
 	})
 })
@@ -90,4 +91,5 @@ homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU inter
 | `HOMUN_NO_TARGET=1` / `WithNoTargeting()` | Disable targeted hill-climbing while keeping score validation |
 | `HOMUN_MAX_SHRINKS=<n>` / `WithMaxShrinks(n)` | Max shrink evaluations (default `1000`) |
 | `HOMUN_MAX_DRAWS=<n>` / `WithMaxDraws(n)` | Max choices per iteration (default `100000`) |
+| `HOMUN_MAX_FAILURES=<n>` / `WithMaxFailures(n)` | Collect & independently shrink up to `n` distinct failure signatures per run (default `1`) |
 | `HOMUN_SHRINK=any` / `WithShrinkAnyFailure()` | Allow shrinking across different failure signatures |
