@@ -132,6 +132,36 @@ func buildLinearizeTab(m *model) ggui.Widget {
 		}
 	}
 
+	var dstWindowSection ggui.Widget = ggui.Empty()
+	if m.canCrossLink() {
+		dstWindowSection = ggui.View(m.SelectedOp, func(id int) ggui.Widget {
+			op, ok := ops[id]
+			if !ok || op.CallAt == nil || op.ReturnAt == nil {
+				return nil
+			}
+			start, end := *op.CallAt, *op.ReturnAt
+			matches := 0
+			for _, ev := range m.doc.DST.Events {
+				if ev.At >= start && ev.At <= end {
+					matches++
+				}
+			}
+			note := fmt.Sprintf("Virtual time +%s .. +%s · %d retained DST event(s)", start, end, matches)
+			if m.doc.DST.OmittedEvents > 0 {
+				note += fmt.Sprintf(" (%d earlier DST events omitted)", m.doc.DST.OmittedEvents)
+			}
+			selectedOp := op
+			return widget.Column(
+				ui.Divider(),
+				ui.Heading("DST Virtual-Time Window"),
+				ui.Caption(note),
+				ui.Button("Inspect DST Window", func(u ggui.UI) {
+					m.jumpToDSTWindow(u, selectedOp)
+				}).Secondary(),
+			).Gap(8).Stretch()
+		})
+	}
+
 	inspectorBody := widget.Column(
 		widget.Row(
 			ui.Heading("Operation Inspector"),
@@ -143,6 +173,7 @@ func buildLinearizeTab(m *model) ggui.Widget {
 		kvRow("Status", opStatus),
 		ui.Caption("Call & Observation"),
 		ui.CodeBlockOf(opLabelCode).Small().Wrap(true).Height(62),
+		dstWindowSection,
 		ui.Divider(),
 		ui.Heading(frontier), widget.Wrap(jumps...).Gap(8).RunGap(8), ui.Caption(linSummary),
 		ggui.If(ggui.Map(opBlockedErr, func(s string) bool { return s != "" }), func() ggui.Widget { return ui.CodeBlockOf(opBlockedErr).Destructive().Small().Wrap(true).Height(114) }),

@@ -36,7 +36,17 @@ func init() {
 	}
 	tape.AttachHTMLTimelineWithMeta = func(t any, render func(title, replayToken, failure string) string) {
 		if ht, ok := t.(*T); ok && ht != nil {
-			ht.attachHTMLTimelineWithMeta(render)
+			ht.attachHTMLTimelineWithPriority(100, render)
+		}
+	}
+	tape.AttachHTMLTimelineWithPriority = func(t any, priority int, render func(title, replayToken, failure string) string) {
+		if ht, ok := t.(*T); ok && ht != nil {
+			ht.attachHTMLTimelineWithPriority(priority, render)
+		}
+	}
+	tape.AttachTraceSection = func(t any, key string, render func(title, replayToken, failure string) ([]byte, error)) {
+		if ht, ok := t.(*T); ok && ht != nil {
+			ht.attachTraceSection(key, render)
 		}
 	}
 }

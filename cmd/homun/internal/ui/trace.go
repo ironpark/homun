@@ -55,12 +55,14 @@ type DSTTrace struct {
 
 // LinearizeOp represents a single concurrent operation interval.
 type LinearizeOp struct {
-	Idx        int           `json:"idx"`
-	Worker     int           `json:"worker"`
-	Call       time.Duration `json:"call"`
-	Return     time.Duration `json:"return"`
-	Label      string        `json:"label"`
-	Incomplete bool          `json:"incomplete,omitempty"`
+	Idx        int            `json:"idx"`
+	Worker     int            `json:"worker"`
+	Call       time.Duration  `json:"call"`
+	Return     time.Duration  `json:"return"`
+	CallAt     *time.Duration `json:"call_at,omitempty"`
+	ReturnAt   *time.Duration `json:"return_at,omitempty"`
+	Label      string         `json:"label"`
+	Incomplete bool           `json:"incomplete,omitempty"`
 }
 
 // BlockedOp records an eligible next completed operation whose model Step failed at BestPrefix.
@@ -69,8 +71,9 @@ type BlockedOp struct {
 	Err   string `json:"err"`
 }
 
-// LinearizeTrace represents a stateful.RunParallel linearizability diagnostic snapshot.
+// LinearizeTrace represents a stateful.RunParallel or stateful.History linearizability diagnostic snapshot.
 type LinearizeTrace struct {
+	Clock       string        `json:"clock,omitempty"`
 	Title       string        `json:"title,omitempty"`
 	Verdict     string        `json:"verdict"`
 	Reason      string        `json:"reason,omitempty"`
@@ -80,6 +83,45 @@ type LinearizeTrace struct {
 	Operations  []LinearizeOp `json:"operations"`
 	BestPrefix  []int         `json:"best_prefix"`
 	Blocked     []BlockedOp   `json:"blocked"`
+}
+
+// DiskStats mirrors sim.DiskStats in homun.trace.v1 bundle JSON files.
+type DiskStats struct {
+	Reads           int   `json:"Reads"`
+	Writes          int   `json:"Writes"`
+	Syncs           int   `json:"Syncs"`
+	DirSyncs        int   `json:"DirSyncs"`
+	BytesWritten    int64 `json:"BytesWritten"`
+	PowerLosses     int   `json:"PowerLosses"`
+	TornWrites      int   `json:"TornWrites"`
+	InjectedErrors  int   `json:"InjectedErrors"`
+	Corruptions     int   `json:"Corruptions"`
+	DroppedDirtyOps int   `json:"DroppedDirtyOps"`
+	NoOps           int   `json:"NoOps"`
+}
+
+// DiskEvent mirrors sim.DiskTraceEvent in homun.trace.v1 bundle JSON files.
+type DiskEvent struct {
+	Seq    uint64        `json:"Seq"`
+	Boot   uint64        `json:"Boot"`
+	At     time.Duration `json:"At"`
+	Kind   string        `json:"Kind"`
+	Path   string        `json:"Path"`
+	Detail string        `json:"Detail"`
+}
+
+// DiskTrace mirrors sim.DiskTraceSnapshot in homun.trace.v1 bundle JSON files.
+type DiskTrace struct {
+	Node          string      `json:"node"`
+	SectorSize    int         `json:"sector_size"`
+	HasClock      bool        `json:"has_clock,omitempty"`
+	Stats         DiskStats   `json:"stats"`
+	Events        []DiskEvent `json:"events"`
+	OmittedEvents int         `json:"omitted_events,omitempty"`
+	// Propagated from enclosing bundle envelope when present.
+	Title       string `json:"title,omitempty"`
+	Failure     string `json:"failure,omitempty"`
+	ReplayToken string `json:"replay_token,omitempty"`
 }
 
 // CorpusEntry represents a parsed v1: replay token discovered in a corpus directory.
@@ -98,6 +140,7 @@ type Document struct {
 	Source    string
 	DST       *DSTTrace
 	Linearize *LinearizeTrace
+	Disks     []DiskTrace
 	Corpus    []CorpusEntry
 }
 
@@ -164,8 +207,12 @@ func TopologyAt(dst *DSTTrace, eventIdx int) TopologySnapshot {
 type rawTraceEnvelope struct {
 	SchemaVersion int             `json:"schema_version"`
 	Kind          string          `json:"kind"`
+	Title         string          `json:"title,omitempty"`
+	ReplayToken   string          `json:"replay_token,omitempty"`
+	Failure       string          `json:"failure,omitempty"`
 	DST           *DSTTrace       `json:"dst,omitempty"`
 	Linearize     *LinearizeTrace `json:"linearize,omitempty"`
+	Disks         []DiskTrace     `json:"disks,omitempty"`
 }
 
 // LoadFile loads a homun.trace.v1 JSON file ("dst", "linearize", or "bundle").
@@ -201,6 +248,40 @@ func LoadFile(path string) (*Document, error) {
 	case "bundle":
 		doc.DST = env.DST
 		doc.Linearize = env.Linearize
+		doc.Disks = env.Disks
+		if doc.DST != nil {
+			if doc.DST.Title == "" {
+				doc.DST.Title = env.Title
+			}
+			if doc.DST.ReplayToken == "" {
+				doc.DST.ReplayToken = env.ReplayToken
+			}
+			if doc.DST.Failure == "" {
+				doc.DST.Failure = env.Failure
+			}
+		}
+		if doc.Linearize != nil {
+			if doc.Linearize.Title == "" {
+				doc.Linearize.Title = env.Title
+			}
+			if doc.Linearize.ReplayToken == "" {
+				doc.Linearize.ReplayToken = env.ReplayToken
+			}
+			if doc.Linearize.Failure == "" {
+				doc.Linearize.Failure = env.Failure
+			}
+		}
+		for i := range doc.Disks {
+			if doc.Disks[i].Title == "" {
+				doc.Disks[i].Title = env.Title
+			}
+			if doc.Disks[i].ReplayToken == "" {
+				doc.Disks[i].ReplayToken = env.ReplayToken
+			}
+			if doc.Disks[i].Failure == "" {
+				doc.Disks[i].Failure = env.Failure
+			}
+		}
 	default:
 		return nil, fmt.Errorf("homun ui: unsupported trace kind %q in %s", env.Kind, path)
 	}
@@ -315,6 +396,32 @@ func DemoDocument() *Document {
 				{Idx: 5, Worker: 1, Call: ms(88), Return: ms(116), Label: `Withdraw(s1, 80) -> 200 OK (bal=20)`},
 				{Idx: 6, Worker: 0, Call: ms(92), Return: ms(124), Label: `Balance(s1) -> 20`},
 				{Idx: 7, Worker: 3, Call: ms(126), Return: ms(146), Label: `Revoke(s1) -> ok`},
+			},
+		},
+		Disks: []DiskTrace{
+			{
+				Node:        "n0",
+				SectorSize:  16,
+				HasClock:    true,
+				Title:       "Mini-Raft Leader-Lease KV — Node n0 WAL Disk",
+				ReplayToken: "v1:9ee8f7d7:16:2b51e07be041112d:01020000010102010800010001070100",
+				Stats: DiskStats{
+					Reads:           2,
+					Writes:          3,
+					Syncs:           2,
+					DirSyncs:        1,
+					BytesWritten:    64,
+					PowerLosses:     1,
+					DroppedDirtyOps: 1,
+				},
+				Events: []DiskEvent{
+					{Seq: 1, Boot: 1, At: ms(0), Kind: "CREATE", Path: "wal.log", Detail: "ino=2"},
+					{Seq: 2, Boot: 1, At: ms(0), Kind: "WRITE", Path: "wal.log", Detail: "off=0 len=24 size=24"},
+					{Seq: 3, Boot: 1, At: ms(0), Kind: "SYNC", Path: "wal.log", Detail: "ino=2 size=24"},
+					{Seq: 4, Boot: 1, At: ms(0), Kind: "DIRSYNC", Path: ".", Detail: "ino=1"},
+					{Seq: 5, Boot: 1, At: ms(200), Kind: "WRITE", Path: "wal.log", Detail: "off=24 len=20 size=44"},
+					{Seq: 6, Boot: 2, At: ms(800), Kind: "POWERLOSS", Path: ".", Detail: "drop-all-dirty (kept 0/1)"},
+				},
 			},
 		},
 		Corpus: []CorpusEntry{

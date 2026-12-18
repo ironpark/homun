@@ -3,6 +3,7 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/ggui"
@@ -201,5 +202,158 @@ func TestCausalityAndConcurrency(t *testing.T) {
 	ops := DemoDocument().Linearize.Operations
 	if !overlaps(ops[5], ops[6]) || overlaps(ops[5], ops[4]) {
 		t.Fatal("incorrect overlap")
+	}
+}
+
+func TestBundleDiskTabAndBidirectionalCrossLinking(t *testing.T) {
+	// 1. Golden producer-compatible homun.trace.v1 kind="bundle" JSON with dst + linearize (clock="virtual") + disks.
+	dir := t.TempDir()
+	bundlePath := filepath.Join(dir, "bundle.json")
+	golden := `{
+  "schema_version": 1,
+  "kind": "bundle",
+  "title": "Replicated KV Bundle",
+  "replay_token": "v1:deadbeef:4:0123456789abcdef:01020304",
+  "failure": "stale read detected",
+  "dst": {
+    "schema_version": 1,
+    "kind": "dst",
+    "nodes": ["client", "n0", "n1"],
+    "stats": {"Sent": 2, "Delivered": 2},
+    "events": [
+      {"At": 0, "Kind": "SEND", "ID": 1, "From": "client", "To": "n0", "LinkSeq": 1, "Detail": "Put(k1,1)"},
+      {"At": 25000000, "Kind": "DELIVER", "ID": 1, "From": "client", "To": "n0", "LinkSeq": 1, "Detail": "Put(k1,1)"},
+      {"At": 50000000, "Kind": "SEND", "ID": 2, "From": "client", "To": "n1", "LinkSeq": 1, "Detail": "Get(k1)"},
+      {"At": 75000000, "Kind": "DELIVER", "ID": 2, "From": "client", "To": "n1", "LinkSeq": 1, "Detail": "Get(k1)->0"}
+    ]
+  },
+  "linearize": {
+    "schema_version": 1,
+    "kind": "linearize",
+    "clock": "virtual",
+    "verdict": "non-linearizable",
+    "reason": "stale read",
+    "workers": 2,
+    "operations": [
+      {"idx": 0, "worker": 0, "call": 0, "return": 1000000, "call_at": 0, "return_at": 25000000, "label": "Put(k1,1) -> ok"},
+      {"idx": 1, "worker": 1, "call": 2000000, "return": 3000000, "call_at": 50000000, "return_at": 75000000, "label": "Get(k1) -> 0"}
+    ],
+    "best_prefix": [0],
+    "blocked": [{"op_idx": 1, "err": "stale read: got 0 want 1"}]
+  },
+  "disks": [
+    {
+      "node": "n0",
+      "sector_size": 16,
+      "has_clock": true,
+      "stats": {"Writes": 2, "Syncs": 1, "DirSyncs": 1, "BytesWritten": 40, "PowerLosses": 1, "DroppedDirtyOps": 1},
+      "events": [
+        {"Seq": 1, "Boot": 1, "At": 25000000, "Kind": "WRITE", "Path": "wal.log", "Detail": "off=0 len=20 size=20"},
+        {"Seq": 2, "Boot": 1, "At": 25000000, "Kind": "SYNC", "Path": "wal.log", "Detail": "ino=2 size=20"},
+        {"Seq": 3, "Boot": 2, "At": 60000000, "Kind": "POWERLOSS", "Path": ".", "Detail": "drop-all-dirty"}
+      ]
+    },
+    {
+      "node": "n1",
+      "sector_size": 16,
+      "has_clock": true,
+      "stats": {"Reads": 1},
+      "events": [
+        {"Seq": 1, "Boot": 1, "At": 75000000, "Kind": "CREATE", "Path": "wal.log", "Detail": "ino=2"}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(bundlePath, []byte(golden), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := LoadFile(bundlePath)
+	if err != nil {
+		t.Fatalf("LoadFile bundle: %v", err)
+	}
+	if doc.DST == nil || doc.Linearize == nil || len(doc.Disks) != 2 {
+		t.Fatalf("expected dst + linearize + 2 disks, got dst=%v lin=%v disks=%d", doc.DST != nil, doc.Linearize != nil, len(doc.Disks))
+	}
+	// Verify envelope metadata propagated cleanly to inner traces.
+	if doc.DST.ReplayToken != "v1:deadbeef:4:0123456789abcdef:01020304" || doc.Disks[0].ReplayToken != doc.DST.ReplayToken {
+		t.Fatalf("expected envelope replay_token propagation, got dst=%q disk=%q", doc.DST.ReplayToken, doc.Disks[0].ReplayToken)
+	}
+	if doc.Linearize.Clock != "virtual" || doc.Linearize.Operations[1].CallAt == nil || doc.Disks[0].Events[2].Boot != 2 {
+		t.Fatalf("unexpected parsed virtual clock or disk boot: lin=%+v disk0=%+v", doc.Linearize, doc.Disks[0])
+	}
+
+	// 2. Headless Probe: bidirectional cross-linking + Disk Trace tab (Ctrl+4).
+	var m *model
+	p := ggui.ProbeBuilder(func() ggui.Widget {
+		m = newModel(doc)
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+	}, ggui.Sz(1280, 900))
+	defer p.Close()
+	p.Frame()
+
+	// Set a restrictive DST filter first, switch to Linearize (Ctrl+2), and click "Inspect DST Window".
+	p.Set(m.DSTFilter, "Faults")
+	p.Key("ctrl+2")
+	p.Frame()
+	if p.Read(m.Tab) != 1 || p.Read(m.SelectedOp) != 1 {
+		t.Fatalf("expected Tab=1 SelectedOp=1 (blocked), got tab=%d op=%d", p.Read(m.Tab), p.Read(m.SelectedOp))
+	}
+	p.Tap("Inspect DST Window")
+	p.Frame()
+	if p.Read(m.Tab) != 0 {
+		t.Fatalf("expected jump to DST tab 0, got %d", p.Read(m.Tab))
+	}
+	if p.Read(m.DSTFilter) != "All" {
+		t.Fatalf("expected DSTFilter reset to All on cross-link jump, got %q", p.Read(m.DSTFilter))
+	}
+	if !p.Read(m.HighlightRange).Active || p.Read(m.SelectedEvent) != 2 {
+		t.Fatalf("expected HighlightRange active and SelectedEvent=2 (+50ms), got hl=%+v ev=%d", p.Read(m.HighlightRange), p.Read(m.SelectedEvent))
+	}
+
+	// Reverse cross-link: click coincident op pill "Op #1 · W1" in DST Event Inspector -> jumps back to Linearize tab!
+	p.Tap("Op #1 · W1")
+	p.Frame()
+	if p.Read(m.Tab) != 1 || p.Read(m.SelectedOp) != 1 {
+		t.Fatalf("expected reverse jump to Tab=1 Op=1, got tab=%d op=%d", p.Read(m.Tab), p.Read(m.SelectedOp))
+	}
+
+	// Switch to Disk Trace tab (Ctrl+4 -> index 3), verify node switching & PowerLoss filter.
+	p.Key("ctrl+4")
+	p.Frame()
+	if p.Read(m.Tab) != 3 {
+		t.Fatalf("expected Disk Trace tab 3 on ctrl+4, got %d", p.Read(m.Tab))
+	}
+	if sem := p.Semantics().String(); !strings.Contains(sem, "Disk Inspector") || !strings.Contains(sem, "POWERLOSS") {
+		t.Fatalf("expected Disk Inspector and POWERLOSS in Disk tab semantics:\n%s", sem)
+	}
+	p.Set(m.DiskFilter, "PowerLoss")
+	p.Frame()
+	if rows := p.Read(m.VisibleDiskIndices); len(rows) != 1 || rows[0] != 2 {
+		t.Fatalf("expected PowerLoss filter to show only event #2, got %v", rows)
+	}
+	p.Tap("n1 (1)")
+	p.Frame()
+	if p.Read(m.SelectedDisk) != 1 {
+		t.Fatalf("expected SelectedDisk=1 after tapping n1, got %d", p.Read(m.SelectedDisk))
+	}
+
+	// 3. Disk-only bundle opens directly to Tab 3 (Disk Trace), and non-virtual traces disable cross-link.
+	diskOnlyPath := filepath.Join(dir, "disk_only.json")
+	if err := os.WriteFile(diskOnlyPath, []byte(`{"schema_version":1,"kind":"bundle","disks":[{"node":"solo","sector_size":16,"events":[]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diskOnlyDoc, err := LoadFile(diskOnlyPath)
+	if err != nil {
+		t.Fatalf("LoadFile disk_only: %v", err)
+	}
+	diskOnlyModel := newModel(diskOnlyDoc)
+	if diskOnlyModel.canCrossLink() {
+		t.Fatal("disk-only bundle must not enable cross-link")
+	}
+	if DemoDocument().Linearize.Clock != "" {
+		t.Fatal("expected non-virtual demo linearize trace to keep Clock empty")
+	}
+	if newModel(DemoDocument()).canCrossLink() {
+		t.Fatal("legacy RunParallel demo without clock=virtual must not enable cross-link")
 	}
 }

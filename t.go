@@ -42,26 +42,27 @@ type T struct {
 	propName string
 	src      *Source
 
-	mu                sync.Mutex
-	drawn             []drawnEntry
-	logs              []string
-	labels            map[string]int
-	covers            map[string]coverEntry
-	targets           map[string]float64
-	cleanups          []func()
-	cleanupsStarted   bool
-	failed            bool
-	skipped           bool
-	failureID         string
-	failLoc           string
-	failMsgs          []string
-	bubbleCleanupErrs []any
-	helpers           map[string]struct{}
-	baseCtx           context.Context
-	ctx               context.Context
-	cancelCtx         context.CancelFunc
-	htmlTimeline      func(title, replayToken, failure string) string
-	traceJSON         func(title, replayToken, failure string) ([]byte, error)
+	mu                   sync.Mutex
+	drawn                []drawnEntry
+	logs                 []string
+	labels               map[string]int
+	covers               map[string]coverEntry
+	targets              map[string]float64
+	cleanups             []func()
+	cleanupsStarted      bool
+	failed               bool
+	skipped              bool
+	failureID            string
+	failLoc              string
+	failMsgs             []string
+	bubbleCleanupErrs    []any
+	helpers              map[string]struct{}
+	baseCtx              context.Context
+	ctx                  context.Context
+	cancelCtx            context.CancelFunc
+	htmlTimeline         func(title, replayToken, failure string) string
+	htmlTimelinePriority int
+	traces               traceRegistry
 }
 
 func newT(outer testing.TB, propName string, src *tape.Source) *T {
@@ -205,17 +206,29 @@ func (t *T) FailureID(id string) {
 // homun invokes render ONCE on the final shrunk failure reported to *testing.T (never during shrinking).
 func (t *T) AttachHTMLTimeline(render func(title string) string) {
 	if render == nil {
-		t.attachHTMLTimelineWithMeta(nil)
+		t.attachHTMLTimelineWithPriority(100, nil)
 		return
 	}
-	t.attachHTMLTimelineWithMeta(func(title, _, _ string) string {
+	t.attachHTMLTimelineWithPriority(100, func(title, _, _ string) string {
 		return render(title)
 	})
 }
 
-func (t *T) attachHTMLTimelineWithMeta(render func(title, replayToken, failure string) string) {
+func (t *T) attachHTMLTimelineWithPriority(priority int, render func(title, replayToken, failure string) string) {
 	t.mu.Lock()
-	t.htmlTimeline = render
+	if render == nil {
+		t.htmlTimeline = nil
+		t.htmlTimelinePriority = 0
+	} else if t.htmlTimeline == nil || priority >= t.htmlTimelinePriority {
+		t.htmlTimeline = render
+		t.htmlTimelinePriority = priority
+	}
+	t.mu.Unlock()
+}
+
+func (t *T) attachTraceSection(key string, render TraceRenderer) {
+	t.mu.Lock()
+	t.traces.register(key, render)
 	t.mu.Unlock()
 }
 
@@ -226,7 +239,7 @@ func (t *T) attachHTMLTimelineWithMeta(render func(title, replayToken, failure s
 // replay token, and failure summary so tools such as `homun ui` can open it directly.
 func (t *T) AttachTraceJSON(render func(title, replayToken, failure string) ([]byte, error)) {
 	t.mu.Lock()
-	t.traceJSON = render
+	t.traces.setOverride(render)
 	t.mu.Unlock()
 }
 
@@ -593,7 +606,7 @@ func (t *T) takeSnapshot() tSnapshot {
 		failID:       t.failureID,
 		failLoc:      t.failLoc,
 		htmlTimeline: t.htmlTimeline,
-		traceJSON:    t.traceJSON,
+		traceJSON:    t.traces.snapshot(),
 	}
 	t.drawn = nil
 	t.logs = nil

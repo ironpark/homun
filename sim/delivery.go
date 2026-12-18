@@ -82,7 +82,7 @@ func (n *Network[M]) sealLocked() {
 					},
 				})
 			}
-			ring.ring.forEach(appendEv)
+			ring.ring.ForEach(appendEv)
 		}
 		clear(n.unsealedDrops)
 	}

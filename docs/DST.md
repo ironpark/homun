@@ -123,6 +123,7 @@ Key POSIX crash-consistency rules enforced by `sim.Disk`:
 - **`FsyncClearDirty` (default, Linux 4.13+ semantics)**: a failed `file.Sync()` or `SyncDir()` returns `sim.ErrIO` and discards those dirty journal records without committing them to the durable plane, while live page-cache reads still see the volatile bytes. A subsequent `Sync()` will **not** resurrect the discarded pages — catching engines that ignore fsync errors or continue appending to a poisoned WAL.
 - **`FsyncKeepDirty`**: retains dirty records in the journal so a later `Sync()` retries committing them.
 - **Fault injectors**: `SetReadOnly(bool)`, `SetCapacity(bytes)` (enforces `ErrNoSpace` with short writes across sector boundaries; overwrites of already-allocated sectors succeed at capacity), `FailNextWrite(afterN, tornBytes, err)`, `FailNextSync(afterN, err)`, `FailNextRead(afterN, err)`, `CorruptByte(path, offset, mask)`, and `ClearFaults()`.
+- **Trace & virtual clock**: set `DiskConfig.Clock: net.Elapsed` to stamp `DiskTraceEvent.At` with simulation virtual time, and call `disk.AttachTrace(t, nodeName)` to include the disk trace inside `homun.trace.v1` `kind: "bundle"` JSON files for `homun ui`.
 
 ### `sim.DiskActions` & Storage E2E Showcase
 
@@ -131,3 +132,48 @@ Key POSIX crash-consistency rules enforced by `sim.Disk`:
 See [`examples/e2e/dst_wal_disk_e2e_test.go`](../examples/e2e/dst_wal_disk_e2e_test.go) for a complete zero-leak WAL + atomic checkpoint KV engine tested with `sim.DiskActions` and `disk.CrashStates(32)`:
 - Production engine depends only on tiny local `kvDisk`/`kvFile` interfaces (zero `homun` imports) bound by a ~30-line test adapter.
 - Verified against all default disk faults + bounded-exhaustive crash-state inspection under `-race`, and proves 4 realistic seeded bugs (`missing_syncdir_after_rename`, `rename_before_fsync_tmp`, `ignored_fsync_error_clear_dirty`, and `intra_op_truncate_before_syncdir`) each converge (`status=converged`) and strictly replay via `homun.Replay`.
+
+---
+
+## 6. Deterministic Linearizability for DST (`stateful.History[M]`, `Config.Final` & `homun ui` Bundles)
+
+While `stateful.RunParallel` verifies multi-goroutine OS concurrency against a single SUT, distributed protocols running under `sim.Network` and `sim.Disk` require a single sequential driver. **`stateful.History[M]`** bridges sequential DST directly to `homun`'s backtracking linearizability checker (`internal/linearize`), enabling overlapping async client RPCs and indeterminate failures ("Deterministic Jepsen") with 100% deterministic shrinking and strict `homun.Replay`.
+
+### API & Single-Driver Contract
+
+```go
+h := stateful.NewHistory(stateful.HistoryConfig[MyModel]{
+    InitModel:  newMyModel(),
+    CloneModel: cloneMyModel,
+    EqualModel: equalMyModel,
+    HashModel:  hashMyModel,
+    MaxNodes:   200_000,     // deterministic search budget (no wall-clock Timeout)
+    Now:        net.Elapsed, // optional virtual clock for homun ui cross-linking only
+})
+
+// On async client submission (driver goroutine):
+opID := h.Call(clientID, "Put(k1,1)", applyPut) // nil ifLost for read-only calls
+
+// On client response delivery (driver goroutine / Config.Deliver):
+h.Return(opID, stateful.Observe("ok", applyPut))
+// Or for proven non-applied rejections:
+h.Return(opID, stateful.Observe[MyModel]("ErrNotLeader", nil))
+// Or for synchronous calls (e.g. disk writes, or ObserveIndeterminate on ErrPowerLoss):
+h.Record(clientID, stateful.Observe("Get(k1)->1", checkGet))
+```
+
+- **Driver-only recording**: Call `History` methods strictly on the single DST driver goroutine (guarded by an atomic CAS check that panics on concurrent/re-entrant misuse). Do **not** return `stateful.ObserveIndeterminate` directly from a sequential `Action.Invoke` (which discards the iteration); record ambiguous outcomes in `History` via `Call`/`Return`/`Record` and return a normal `Observe` to the sequential driver.
+- **Unresolved calls**: An in-flight `Call` with non-nil `ifLost` explores both applied and unapplied branches; an unresolved read-only `Call` (`ifLost == nil`) is cleanly omitted from search while remaining in traces with remapped `BestPrefix`/`Blocked` indices.
+- **Quiescent checking via `stateful.Config.Final`**: Use `Config.Final = func(t *homun.T, sut S, m M) { sut.net.Settle(); sut.history.Check(t, nil) }` to verify linearizability once per iteration after all steps complete (draws zero choices; `ParallelConfig` rejects `Config.Final` in favor of `FinalSnapshot`).
+- **Deterministic verdict handling**: `History.Check(t, final)` uses a fixed `MaxNodes` budget (no wall-clock timeout), sets distinct failure IDs (`stateful:history:non_linearizable`, `stateful:history:model_panic`), and discards budget-exhausted runs via `t.Label("history:unknown")` + `t.Assume(false)` so shrinking never swaps failure classes. Use `History.Verify(final)` for non-fatal checks in unit tests.
+
+### Unified `kind: "bundle"` Traces & `homun ui`
+
+Calling `net.AttachTrace(t, ...)`, `disk.AttachTrace(t, node)`, and `h.Check(t, ...)` / `h.AttachTrace(t, ...)` registers keyed lazy trace sections (`"dst"`, `"disk:<node>"`, `"linearize"`) on `*homun.T`:
+- Single `"dst"` or `"linearize"` sections still emit flat `homun.trace.v1` JSON (100% backward compatible).
+- Multiple sections or any disk section automatically compose a **`kind: "bundle"`** JSON document containing `dst`, `linearize` (with `"clock": "virtual"`, `call_at`, `return_at` when `Now` is set), and sorted `disks`. A late `net.AttachTrace` never overwrites `linearize` or `disks`.
+- Open the exported file in `homun ui trace.json` to inspect all four tabs (`Ctrl+1` DST Sequence, `Ctrl+2` Linearize Timeline, `Ctrl+3` Corpus Explorer, `Ctrl+4` Disk Trace) with bidirectional virtual-time cross-linking (`Inspect DST Window` ↔ coincident `LinearizeOp` pills).
+
+### Runnable Full-Stack Bundle Showcase
+
+See [`examples/e2e/dst_linearize_bundle_e2e_test.go`](../examples/e2e/dst_linearize_bundle_e2e_test.go) for a complete 3-replica KV cluster combining `sim.Network`, per-node `sim.Disk` WAL durability (`Clock: net.Elapsed`), overlapping async multi-client requests checked solely by `stateful.History` inside `Config.Final`, automatic `kind: "bundle"` JSON export, 3x strict replay stability verification, and fixed-cluster replay pass.

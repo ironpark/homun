@@ -22,7 +22,7 @@ var activeTab = ui.NewVariant("active-tab", func(t *theme.Theme) ui.ButtonStyle 
 
 func buildView(m *model) ggui.Widget {
 	header := []ggui.Widget{ui.Title("homun").Size(20)}
-	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer"} {
+	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace"} {
 		variant := ggui.Map(m.Tab, func(tab int) *ui.ButtonVariant {
 			if tab == i {
 				return activeTab
@@ -40,12 +40,14 @@ func buildView(m *model) ggui.Widget {
 		return ui.Tooltip(button, hint)
 	}))
 	content := ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 0 }), func() ggui.Widget { return buildDSTTab(m) }).Else(func() ggui.Widget {
-		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget { return buildCorpusTab(m) })
+		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget {
+			return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 2 }), func() ggui.Widget { return buildCorpusTab(m) }).Else(func() ggui.Widget { return buildDiskTab(m) })
+		})
 	})
 	hint := func(key, action string) ggui.Widget {
 		return widget.Row(ui.Kbd(key), ui.Caption(action)).Gap(6).Align(widget.AlignCenter)
 	}
-	footer := widget.Row(ui.Caption(m.doc.Source), widget.Spacer(), hint("Ctrl 1/2/3", "Switch view"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
+	footer := widget.Row(ui.Caption(m.doc.Source), widget.Spacer(), hint("Ctrl 1..4", "Switch view"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
 	return widget.Column(widget.Padding(widget.Row(header...).Gap(8).Align(widget.AlignCenter), 8, 16), ui.Divider(), widget.Expanded(content), ui.Divider(), widget.Padding(footer, 8, 16)).Stretch()
 }
 
@@ -106,7 +108,11 @@ func RenderPNG(doc *Document, dir string) error {
 			{0, true, "dst-sequence.png"},
 			{0, false, "dst-sequence-light.png"},
 			{1, true, "linearize-timeline.png"},
-			{1, false, "linearize-timeline-light.png"}, {2, false, "corpus-explorer-light.png"}, {2, true, "corpus-explorer.png"},
+			{1, false, "linearize-timeline-light.png"},
+			{2, false, "corpus-explorer-light.png"},
+			{2, true, "corpus-explorer.png"},
+			{3, true, "disk-trace.png"},
+			{3, false, "disk-trace-light.png"},
 		}
 		for _, shot := range shots {
 			p.Set(m.Dark, shot.dark)

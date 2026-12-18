@@ -56,7 +56,7 @@ func BenchmarkShrinkSumThreshold(b *testing.B) {
 	}
 
 	initRes := eval(initial)
-	want := []uint64{1, 50, 1, 50, 0}
+	want := []uint64{1, 100, 0}
 	b.ResetTimer()
 	for range b.N {
 		res := tape.Shrink(initRes, tape.ShrinkConfig{MaxRuns: 1000}, eval)

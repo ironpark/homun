@@ -96,4 +96,17 @@ Use `sim.NewDisk(sim.DiskConfig{...})` (does **not** require `homun.SyncTest`) t
   - `disk.ArmPowerLoss(after, plan)` + `disk.Reboot()`: triggers after `after` mutating ops (`after=0` = very next mutation) and fails subsequent ops with `sim.ErrPowerLoss` to catch intra-operation ordering bugs (e.g., truncating WAL before `SyncDir`).
   - `disk.CrashStates(maxStates)`: tape-free `iter.Seq2[sim.CrashPlan, *sim.Disk]` iterator for bounded-exhaustive crash-recovery checks inside `stateful.Config.CheckInvariant` with zero shrink impact.
 - **Linux `fsync` semantics & I/O faults**: default `sim.FsyncClearDirty` discards failed dirty journal records without committing (so a later `Sync()` will not resurrect failed pages); `SetReadOnly(bool)`, `SetCapacity(bytes)` (`ErrNoSpace`), `FailNextWrite`, `FailNextSync`, `FailNextRead`, `CorruptByte`.
-- **Stateful rules**: pass `sim.DiskActionHooks[S, Model]{Disk, OnPowerLoss, OnModelEvent}` to `sim.DiskActions(hooks, sim.DefaultDiskFaultConfig())`. On `sim.ErrPowerLoss` inside SUT actions, call `disk.Reboot()` and reopen the storage engine. Use `disk.Stats()` / `disk.FormatTrace()` for diagnostics (do not use `sim.Disk` with concurrent `RunParallel` writers — keep one writer goroutine per disk and join before `PowerLoss`).
+- **Stateful rules**: pass `sim.DiskActionHooks[S, Model]{Disk, OnPowerLoss, OnModelEvent}` to `sim.DiskActions(hooks, sim.DefaultDiskFaultConfig())`. On `sim.ErrPowerLoss` inside SUT actions, call `disk.Reboot()` and reopen the storage engine. Set `DiskConfig.Clock: net.Elapsed` and call `disk.AttachTrace(t, node)` to include disk traces in `homun ui` bundles (keep one writer goroutine per disk and join before `PowerLoss`).
+
+## 5. Async DST Linearizability (`stateful.History[M]` & `homun ui` Bundles)
+
+Verify overlapping async client RPCs and indeterminate outcomes inside sequential DST (without `stateful.RunParallel`):
+
+- Create `h := stateful.NewHistory(stateful.HistoryConfig[M]{InitModel, CloneModel, EqualModel, HashModel, MaxNodes, Now: net.Elapsed})`.
+- Record strictly on the single DST driver goroutine (CAS-guarded):
+  - `id := h.Call(client, desc, ifLost)` (`ifLost == nil` for read-only calls whose lost replies should be omitted from DFS with remapped indices).
+  - `h.Return(id, stateful.Observe(desc, step))` (pass `Observe[M](desc, nil)` for proven no-op rejections; `ObserveIndeterminate` keeps it open).
+  - `h.Record(client, obs)` for synchronous calls (including `ObserveIndeterminate` on `ErrPowerLoss`).
+  - Never return `ObserveIndeterminate` directly from sequential `Action.Invoke` (it discards the iteration); route ambiguity through `History` and return a plain `Observe`.
+- Verify once at quiescence in `stateful.Config.Final = func(t *homun.T, sut S, m M) { sut.net.Settle(); sut.h.Check(t, nil) }` (draws zero choices; rejected in `ParallelConfig`).
+- Keyed trace sections (`net.AttachTrace`, `disk.AttachTrace`, `h.Check`/`h.AttachTrace`) compose automatically into a single `homun.trace.v1` `kind: "bundle"` JSON viewable across all 4 `homun ui` tabs (`Ctrl+1..4`: DST, Linearize, Corpus, Disk) with bidirectional virtual-time cross-linking when `Now: net.Elapsed` is set. See `examples/e2e/dst_linearize_bundle_e2e_test.go`.

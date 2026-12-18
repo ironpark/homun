@@ -147,6 +147,12 @@ type Config[S any, M any] struct {
 	// Use it for t.Target / t.TargetNamed / t.Classify / t.Cover observations.
 	// In RunParallel, AfterStep runs during Attempt 0's sequential prefix only (never concurrently).
 	AfterStep func(t *homun.T, sut S, m M)
+	// Final is an optional hook invoked ONCE after all generated sequential steps complete
+	// (including empty 0-step plans), before CloseSUT, drawing zero choices.
+	// Ideal for settling a DST network and calling history.Check(t, finalCheck) or exhaustive
+	// disk.CrashStates verification without paying O(steps * DFS) per step.
+	// Not supported in ParallelConfig (panics; use ParallelConfig.FinalSnapshot instead).
+	Final func(t *homun.T, sut S, m M)
 	// UseSyncTest runs each sequential iteration inside a Go 1.27 testing/synctest virtual-time
 	// bubble via homun.SyncTest. CloseSUT must stop and join all background goroutines created by
 	// the SUT before returning so the bubble exits cleanly. Requires *testing.T (stateful.Run,
@@ -388,6 +394,12 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			}
 			return true
 		})
+
+		if cfg.Final != nil {
+			callModelGuard(t, "stateful:model_panic:Final", "Config.Final", func() {
+				cfg.Final(t, sut, model)
+			})
+		}
 
 		for i, ran := range executed {
 			if ran {

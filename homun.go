@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ironpark/homun/internal/collections"
 	"github.com/ironpark/homun/internal/tape"
 )
 
@@ -333,9 +334,8 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 			out      runOutcome
 			goexited bool
 		}
-		completed := make(map[int]completedEntry, maxWindow)
+		completed := collections.NewReorderBuffer[completedEntry](maxWindow)
 		nextDispatch := 0
-		nextCommit := 0
 		inFlight := 0
 		activeWorkers := numWorkers
 		stopDispatch := false
@@ -353,7 +353,7 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 		)
 
 		dispatchMore := func() {
-			for !stopDispatch && inFlight < maxInFlight && nextDispatch-nextCommit < maxWindow {
+			for !stopDispatch && inFlight < maxInFlight && nextDispatch-completed.Next() < maxWindow {
 				jobsCh <- nextDispatch
 				nextDispatch++
 				inFlight++
@@ -378,14 +378,12 @@ func executeCheck(outer testing.TB, propID, testName string, cfg config, prop fu
 				}
 			}
 			if !doneCommit {
-				completed[wr.idx] = completedEntry{out: wr.out, goexited: wr.goexited}
+				completed.Put(wr.idx, completedEntry{out: wr.out, goexited: wr.goexited})
 				for {
-					entry, ok := completed[nextCommit]
+					entry, ok := completed.Pop()
 					if !ok {
 						break
 					}
-					delete(completed, nextCommit)
-					nextCommit++
 
 					if entry.goexited {
 						goexitedCommitted = true

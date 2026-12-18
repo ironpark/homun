@@ -239,10 +239,9 @@ func shrinkWithBudget(
 		if !ShortlexLess(cand, res.Best) {
 			return false
 		}
-		if seen.has(cand) {
+		if seen.SeenOrAdd(cand) {
 			return false
 		}
-		seen.add(cand)
 
 		if !budget.canRun() {
 			budgetHit = true

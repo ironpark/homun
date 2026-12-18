@@ -7,10 +7,11 @@ description: >-
   writing homun.Check, homun.WithWorkers / HOMUN_WORKERS, homun.CheckDiff,
   homun.Fuzz, homun.SyncTest, t.Target, t.Cover, stateful.Run, stateful.RunParallel
   (StaticRule, Rule, BundleRule, Bundle, IndeterminateResult, UseSyncTest),
-  sim.Network / sim.Actions / sim.Disk / sim.DiskActions / AttachTrace, running
-  homun gen (-type, -stateful, -bundle including '?' GenOr, mutual recursion,
-  homun struct tags), inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in
-  homun ui, or reproducing failures with HOMUN_REPLAY, homun replay, and homun corpus.
+  sim.Network / sim.Actions / sim.Disk / sim.DiskActions / stateful.History /
+  AttachTrace, running homun gen (-type, -stateful, -bundle including '?' GenOr,
+  mutual recursion, homun struct tags), inspecting HOMUN_TRACE_JSON /
+  HOMUN_HTML_TIMELINE in homun ui, or reproducing failures with HOMUN_REPLAY,
+  homun replay, and homun corpus.
 license: MIT
 compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally github.com/ironpark/homun/cmd/homun CLI).
 ---
@@ -33,6 +34,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Dynamic handles & ambiguous timeouts | `stateful.Bundle[T]`, `BundleRule`, `stateful.IndeterminateResult` | [references/stateful-parallel.md](references/stateful-parallel.md) |
 | Deterministic network/fault sim (DST) | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.Actions` / `AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Crash-consistent virtual disk DST | `sim.NewDisk` / `sim.DiskActions` / `ArmPowerLoss` / `CrashStates` | [references/dst-sim.md](references/dst-sim.md) |
+| Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |

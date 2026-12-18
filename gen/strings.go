@@ -10,7 +10,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/collections"
 	"github.com/ironpark/homun/internal/regexgen"
+	"github.com/ironpark/homun/internal/runeset"
 )
 
 const (
@@ -151,62 +153,24 @@ func StringOf(runeGen homun.Gen[rune], minRunes, maxRunes int) homun.Gen[string]
 	return stringOfRune(runeGen, minRunes, maxRunes)
 }
 
-type runeInterval struct {
-	lo  rune
-	hi  rune
-	cum uint64
-}
-
-func isValidScalarRune(r rune) bool {
-	return r >= 0 && r <= utf8.MaxRune && !(r >= 0xD800 && r <= 0xDFFF)
-}
-
-func appendValidRuneRange(dst []runeInterval, lo, hi rune) []runeInterval {
-	if hi < 0 || lo > utf8.MaxRune || lo > hi {
-		return dst
-	}
-	if lo < 0 {
-		lo = 0
-	}
-	if hi > utf8.MaxRune {
-		hi = utf8.MaxRune
-	}
-	// Exclude UTF-16 surrogates [0xD800, 0xDFFF].
-	const surLo, surHi rune = 0xD800, 0xDFFF
-	if hi < surLo || lo > surHi {
-		return append(dst, runeInterval{lo: lo, hi: hi})
-	}
-	if lo < surLo {
-		dst = append(dst, runeInterval{lo: lo, hi: surLo - 1})
-	}
-	if hi > surHi {
-		dst = append(dst, runeInterval{lo: surHi + 1, hi: hi})
-	}
-	return dst
-}
-
 // RuneFrom generates valid Unicode scalar runes drawn uniformly from the union of explicit
 // runes and unicode.RangeTables (excluding invalid/surrogate codepoints). When explicit
 // runes are provided, the first valid rune in runes has rank 0 (minimal shrink target);
 // otherwise the lowest codepoint in tables has rank 0. Panics if the resulting set is empty.
 func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
-	var spans []runeInterval
-	explicitSet := make(map[rune]struct{}, len(runes))
+	var spans []runeset.Interval
+	explicitSet := collections.NewSet[rune](len(runes))
 	var explicitSorted []rune
 	for _, r := range runes {
-		if !isValidScalarRune(r) {
+		if !runeset.IsValidScalar(r) || !explicitSet.Add(r) {
 			continue
 		}
-		if _, dup := explicitSet[r]; dup {
-			continue
-		}
-		explicitSet[r] = struct{}{}
 		explicitSorted = append(explicitSorted, r)
-		spans = append(spans, runeInterval{lo: r, hi: r})
+		spans = append(spans, runeset.Interval{Lo: r, Hi: r})
 	}
 	slices.Sort(explicitSorted)
 
-	var rawTableSpans []runeInterval
+	var rawTableSpans []runeset.Interval
 	for _, tbl := range tables {
 		if tbl == nil {
 			continue
@@ -216,11 +180,11 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 				panic(fmt.Sprintf("gen.RuneFrom: invalid unicode.Range16 {Lo:%#x, Hi:%#x, Stride:%d}", r16.Lo, r16.Hi, r16.Stride))
 			}
 			if r16.Stride == 1 {
-				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r16.Lo), rune(r16.Hi))
+				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(r16.Lo), rune(r16.Hi))
 				continue
 			}
 			for c := uint32(r16.Lo); c <= uint32(r16.Hi); {
-				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(c), rune(c))
+				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(c), rune(c))
 				if c > uint32(r16.Hi)-uint32(r16.Stride) {
 					break
 				}
@@ -236,11 +200,11 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			}
 			hi := min(r32.Hi, uint32(utf8.MaxRune))
 			if r32.Stride == 1 {
-				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(r32.Lo), rune(hi))
+				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(r32.Lo), rune(hi))
 				continue
 			}
 			for c := r32.Lo; c <= hi; {
-				rawTableSpans = appendValidRuneRange(rawTableSpans, rune(c), rune(c))
+				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(c), rune(c))
 				if c > hi-r32.Stride {
 					break
 				}
@@ -250,58 +214,46 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 	}
 
 	if len(rawTableSpans) > 0 {
-		slices.SortFunc(rawTableSpans, func(a, b runeInterval) int {
-			if c := cmp.Compare(a.lo, b.lo); c != 0 {
+		slices.SortFunc(rawTableSpans, func(a, b runeset.Interval) int {
+			if c := cmp.Compare(a.Lo, b.Lo); c != 0 {
 				return c
 			}
-			return cmp.Compare(a.hi, b.hi)
+			return cmp.Compare(a.Hi, b.Hi)
 		})
-		merged := make([]runeInterval, 0, len(rawTableSpans))
+		merged := make([]runeset.Interval, 0, len(rawTableSpans))
 		for _, iv := range rawTableSpans {
-			if len(merged) == 0 || iv.lo > merged[len(merged)-1].hi+1 {
+			if len(merged) == 0 || iv.Lo > merged[len(merged)-1].Hi+1 {
 				merged = append(merged, iv)
-			} else if iv.hi > merged[len(merged)-1].hi {
-				merged[len(merged)-1].hi = iv.hi
+			} else if iv.Hi > merged[len(merged)-1].Hi {
+				merged[len(merged)-1].Hi = iv.Hi
 			}
 		}
 		// Subtract any explicit runes so every rune in the union has equal weight 1.
 		for _, iv := range merged {
-			curLo := iv.lo
+			curLo := iv.Lo
 			startIdx := sort.Search(len(explicitSorted), func(i int) bool {
 				return explicitSorted[i] >= curLo
 			})
-			for i := startIdx; i < len(explicitSorted) && explicitSorted[i] <= iv.hi; i++ {
+			for i := startIdx; i < len(explicitSorted) && explicitSorted[i] <= iv.Hi; i++ {
 				ex := explicitSorted[i]
 				if curLo < ex {
-					spans = append(spans, runeInterval{lo: curLo, hi: ex - 1})
+					spans = append(spans, runeset.Interval{Lo: curLo, Hi: ex - 1})
 				}
 				curLo = ex + 1
 			}
-			if curLo <= iv.hi {
-				spans = append(spans, runeInterval{lo: curLo, hi: iv.hi})
+			if curLo <= iv.Hi {
+				spans = append(spans, runeset.Interval{Lo: curLo, Hi: iv.Hi})
 			}
 		}
 	}
 
-	var total uint64
-	for i := range spans {
-		total += uint64(spans[i].hi-spans[i].lo) + 1
-		spans[i].cum = total
-	}
+	total := runeset.BuildCumulative(spans)
 	if total == 0 {
 		panic("gen.RuneFrom: rune set must not be empty")
 	}
 
 	return homun.Custom(func(s *homun.Source) rune {
-		idx := s.DrawUint64(total - 1)
-		pos := sort.Search(len(spans), func(i int) bool {
-			return spans[i].cum > idx
-		})
-		var prev uint64
-		if pos > 0 {
-			prev = spans[pos-1].cum
-		}
-		return spans[pos].lo + rune(idx-prev)
+		return runeset.At(spans, s.DrawUint64(total-1))
 	})
 }
 

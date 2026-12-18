@@ -49,6 +49,8 @@ type Op[M any] struct {
 	Worker     int
 	CallSeq    int64            // Monotonic logical call timestamp (shared atomic counter).
 	ReturnSeq  int64            // Monotonic logical return timestamp (shared atomic counter).
+	CallAt     time.Duration    // Optional virtual elapsed timestamp at Call (trace alignment only; never affects verdict).
+	ReturnAt   time.Duration    // Optional virtual elapsed timestamp at Return (trace alignment only; never affects verdict).
 	Incomplete bool             // True if the operation never returned cleanly (e.g. panicked or indeterminate).
 	Desc       string           // Human-readable description for timeline output.
 	Step       func(m *M) error // Reference model transition; nil == legal, error == illegal.

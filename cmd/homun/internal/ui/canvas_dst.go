@@ -168,8 +168,9 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 	t := &d.theme
 	rows := pc.Get(d.indices)
 	selectedOrig := pc.Get(d.selected)
+	hl := pc.Get(d.model.HighlightRange)
 
-	colEmerald, _, _, colCrimson, colViolet, _ := palette(t)
+	colEmerald, colSky, _, colCrimson, colViolet, _ := palette(t)
 	dst.FillRect(r, t.Card)
 	clipped := dst.Clip(r)
 	st := d.dst.Stats
@@ -235,6 +236,12 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		y0 := r.Origin.Y + dstTopH + float64(rowIdx)*dstRowH
 		cy := y0 + dstRowH/2
 		rowR := ggui.Rct(ggui.Pt(r.Origin.X+1, y0), ggui.Sz(r.Size.W-2, dstRowH))
+
+		inWindow := hl.Active && ev.At >= hl.Start && ev.At <= hl.End
+		if inWindow && origIdx != selectedOrig {
+			clipped.FillRect(rowR, withAlpha(colSky, 26))
+			clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, y0), ggui.Sz(3, dstRowH)), colSky)
+		}
 
 		paired := family[ev.ID]
 		if origIdx == selectedOrig || paired || rowIdx == d.hovered {

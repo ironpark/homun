@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ironpark/homun/internal/collections"
 )
 
 const (
@@ -73,6 +75,11 @@ type DiskConfig struct {
 
 	// FsyncFailMode controls dirty-record handling after a failed File.Sync (default FsyncClearDirty).
 	FsyncFailMode FsyncFailMode
+
+	// Clock optionally supplies virtual elapsed timestamps (e.g. net.Elapsed) attached to
+	// DiskTraceEvent.At for alignment with sim.Network and stateful.History in homun ui.
+	// Leave nil for standalone disk tests (At stays 0 and text output omits timestamps).
+	Clock func() time.Duration
 }
 
 type diskInode struct {
@@ -188,6 +195,7 @@ type Disk struct {
 	maxFiles       int
 	maxTraceEvents int
 	fsyncFailMode  FsyncFailMode
+	clock          func() time.Duration
 
 	mu            sync.Mutex
 	bootGen       uint64
@@ -208,7 +216,7 @@ type Disk struct {
 	failSync      *oneShotFault
 	failRead      *oneShotFault
 
-	traceRing    ringBuffer[DiskTraceEvent]
+	traceRing    collections.RingBuffer[DiskTraceEvent]
 	droppedTrace int
 	stats        DiskStats
 }
@@ -241,6 +249,7 @@ func NewDisk(cfg DiskConfig) *Disk {
 		maxFiles:       cfg.MaxFiles,
 		maxTraceEvents: maxTrace,
 		fsyncFailMode:  cfg.FsyncFailMode,
+		clock:          cfg.Clock,
 		bootGen:        1,
 		nextInodeID:    rootInodeID + 1,
 		durable:        newDiskState(),

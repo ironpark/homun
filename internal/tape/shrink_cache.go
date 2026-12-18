@@ -29,28 +29,24 @@ func hashTape(vals []uint64) uint64 {
 	return h
 }
 
-func (c *tapeCache) has(vals []uint64) bool {
+func (c *tapeCache) add(vals []uint64) {
+	_ = c.SeenOrAdd(vals)
+}
+
+// SeenOrAdd checks whether vals is already cached and inserts a clone if not (subject to
+// maxSize and maxBytes caps), computing the FNV-1a hash only once. Returns true if already seen.
+func (c *tapeCache) SeenOrAdd(vals []uint64) bool {
 	h := hashTape(vals)
 	for _, existing := range c.buckets[h] {
 		if slices.Equal(existing, vals) {
 			return true
 		}
 	}
-	return false
-}
-
-func (c *tapeCache) add(vals []uint64) {
 	entryBytes := len(vals)*8 + 24
-	if c.count >= c.maxSize || c.bytes+entryBytes > c.maxBytes {
-		return
+	if c.count < c.maxSize && c.bytes+entryBytes <= c.maxBytes {
+		c.buckets[h] = append(c.buckets[h], slices.Clone(vals))
+		c.count++
+		c.bytes += entryBytes
 	}
-	h := hashTape(vals)
-	for _, existing := range c.buckets[h] {
-		if slices.Equal(existing, vals) {
-			return
-		}
-	}
-	c.buckets[h] = append(c.buckets[h], slices.Clone(vals))
-	c.count++
-	c.bytes += entryBytes
+	return false
 }

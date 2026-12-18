@@ -85,6 +85,9 @@ type validatedParallelConfig[S any, M any] struct {
 
 func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedParallelConfig[S, M] {
 	vc := validateConfig(cfg.Config)
+	if cfg.Config.Final != nil {
+		panic("stateful: ParallelConfig does not support Config.Final (use ParallelConfig.FinalSnapshot instead)")
+	}
 	if cfg.CloneModel == nil {
 		panic("stateful: ParallelConfig.CloneModel must not be nil")
 	}

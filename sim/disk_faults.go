@@ -615,6 +615,8 @@ func (d *Disk) Reboot() {
 
 // CloneAfterPowerLoss returns a brand-new, fully isolated Disk representing the exact post-crash
 // image produced by plan without mutating the live Disk, consuming faults, or recording stats/traces.
+// The returned clone intentionally clears Clock (clock = nil) so recovery inspection on clones is
+// fully isolated from the live simulation's virtual clock and safe to inspect after bubble exit.
 func (d *Disk) CloneAfterPowerLoss(plan CrashPlan) (*Disk, CrashReport) {
 	d.mu.Lock()
 	var (
@@ -628,29 +630,27 @@ func (d *Disk) CloneAfterPowerLoss(plan CrashPlan) (*Disk, CrashReport) {
 	} else {
 		projected, rep = projectState(d.durable, d.journal, d.sectorSize, plan)
 	}
-	sec := d.sectorSize
-	maxFiles := d.maxFiles
-	maxTrace := d.maxTraceEvents
-	fsyncMode := d.fsyncFailMode
-	nextIno := d.nextInodeID
-	opSeq := d.opSeq
-	capBytes := d.capacityBytes
+	clone := newIsolatedDiskClone(projected, d.sectorSize, d.maxFiles, d.maxTraceEvents, d.fsyncFailMode, d.opSeq, d.nextInodeID, d.capacityBytes)
 	d.mu.Unlock()
+	return clone, rep
+}
 
-	clone := &Disk{
+func newIsolatedDiskClone(projected diskState, sec, maxFiles, maxTrace int, fsyncMode FsyncFailMode, opSeq, nextIno uint64, capBytes int64) *Disk {
+	return &Disk{
 		sectorSize:     sec,
 		maxFiles:       maxFiles,
 		maxTraceEvents: maxTrace,
 		fsyncFailMode:  fsyncMode,
-		bootGen:        1,
-		opSeq:          opSeq,
-		nextInodeID:    nextIno,
-		durable:        projected.clone(),
-		volatile:       projected,
-		openCount:      make(map[uint64]int),
-		capacityBytes:  capBytes,
+		// Clones intentionally omit clock so oracle/recovery reads never invoke a live bubble clock.
+		clock:         nil,
+		bootGen:       1,
+		opSeq:         opSeq,
+		nextInodeID:   nextIno,
+		durable:       projected.clone(),
+		volatile:      projected,
+		openCount:     make(map[uint64]int),
+		capacityBytes: capBytes,
 	}
-	return clone, rep
 }
 
 // CrashStates returns a Go 1.27 iterator yielding bounded-exhaustive post-crash snapshots of the
@@ -694,19 +694,7 @@ func (d *Disk) CrashStates(maxStates int) iter.Seq2[CrashPlan, *Disk] {
 	d.mu.Unlock()
 
 	wrapState := func(projected diskState) *Disk {
-		return &Disk{
-			sectorSize:     sec,
-			maxFiles:       maxFiles,
-			maxTraceEvents: maxTrace,
-			fsyncFailMode:  fsyncMode,
-			bootGen:        1,
-			opSeq:          opSeq,
-			nextInodeID:    nextIno,
-			durable:        projected.clone(),
-			volatile:       projected,
-			openCount:      make(map[uint64]int),
-			capacityBytes:  capBytes,
-		}
+		return newIsolatedDiskClone(projected, sec, maxFiles, maxTrace, fsyncMode, opSeq, nextIno, capBytes)
 	}
 
 	if armedSnap != nil {

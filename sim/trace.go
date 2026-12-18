@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ironpark/homun/internal/collections"
 )
 
 // TraceKind classifies an entry in Network's chronological trace.
@@ -39,60 +41,19 @@ type TraceEvent struct {
 	Detail  string
 }
 
-type ringBuffer[T any] struct {
-	buf  []T
-	head int
-}
-
-func (r *ringBuffer[T]) push(ev T, limit int) (evicted bool) {
-	if len(r.buf) < limit {
-		r.buf = append(r.buf, ev)
-		return false
-	}
-	r.buf[r.head] = ev
-	r.head++
-	if r.head == limit {
-		r.head = 0
-	}
-	return true
-}
-
-func (r *ringBuffer[T]) forEach(fn func(T)) {
-	for _, ev := range r.buf[r.head:] {
-		fn(ev)
-	}
-	for _, ev := range r.buf[:r.head] {
-		fn(ev)
-	}
-}
-
-func (r *ringBuffer[T]) snapshot() []T {
-	if len(r.buf) == 0 {
-		return nil
-	}
-	out := make([]T, len(r.buf))
-	if r.head == 0 {
-		copy(out, r.buf)
-	} else {
-		k := copy(out, r.buf[r.head:])
-		copy(out[k:], r.buf[:r.head])
-	}
-	return out
-}
-
 type unsealedDropRing struct {
-	ring ringBuffer[unsealedEvent]
+	ring collections.RingBuffer[unsealedEvent]
 	seq  uint64
 }
 
 func (n *Network[M]) appendTraceLocked(ev TraceEvent) {
-	if n.traceRing.push(ev, n.maxTraceEvents) {
+	if n.traceRing.Push(ev, n.maxTraceEvents) {
 		n.droppedTrace++
 	}
 }
 
 func (n *Network[M]) snapshotTraceLocked() []TraceEvent {
-	return n.traceRing.snapshot()
+	return n.traceRing.Snapshot()
 }
 
 // Trace returns a defensive copy of the retained sealed chronological trace events.

@@ -24,6 +24,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ironpark/homun/internal/collections"
+
 	"github.com/ironpark/homun/internal/valfmt"
 )
 
@@ -169,7 +171,7 @@ type Network[M any] struct {
 	unsealedPerLink map[linkKey]int
 	unsealedDrops   map[linkKey]*unsealedDropRing
 	pending         []sealedEnv[M]
-	traceRing       ringBuffer[TraceEvent]
+	traceRing       collections.RingBuffer[TraceEvent]
 	droppedTrace    int
 	stats           Stats
 }
@@ -279,6 +281,13 @@ func (n *Network[M]) clonePayload(p M) M {
 	return p
 }
 
+// Elapsed returns the simulation's virtual elapsed duration since sim.New was called.
+// Safe to call lock-free from driver actions, Config.Deliver callbacks, and HistoryConfig.Now
+// inside the active testing/synctest bubble (never call after the bubble exits).
+func (n *Network[M]) Elapsed() time.Duration {
+	return time.Since(n.startAt)
+}
+
 // Endpoint returns a generation-bound sending handle for id.
 // Call Endpoint(id) when booting or restarting a node so stale goroutines from an earlier
 // incarnation cannot emit messages after Crash(id) + Restart(id).
@@ -336,7 +345,7 @@ func (n *Network[M]) recordUnsealedDropLocked(at time.Time, fromIdx, toIdx int, 
 		kind:    kind,
 		detail:  detail,
 	}
-	if ring.ring.push(ev, n.maxTraceEvents) {
+	if ring.ring.Push(ev, n.maxTraceEvents) {
 		n.droppedTrace++
 	}
 }

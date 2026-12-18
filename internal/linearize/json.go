@@ -7,12 +7,14 @@ import (
 )
 
 type jsonOp struct {
-	Idx        int           `json:"idx"`
-	Worker     int           `json:"worker"`
-	Call       time.Duration `json:"call"`
-	Return     time.Duration `json:"return"`
-	Label      string        `json:"label"`
-	Incomplete bool          `json:"incomplete,omitempty"`
+	Idx        int            `json:"idx"`
+	Worker     int            `json:"worker"`
+	Call       time.Duration  `json:"call"`
+	Return     time.Duration  `json:"return"`
+	CallAt     *time.Duration `json:"call_at,omitempty"`
+	ReturnAt   *time.Duration `json:"return_at,omitempty"`
+	Label      string         `json:"label"`
+	Incomplete bool           `json:"incomplete,omitempty"`
 }
 
 type jsonBlockedOp struct {
@@ -23,6 +25,7 @@ type jsonBlockedOp struct {
 type jsonTrace struct {
 	SchemaVersion int             `json:"schema_version"`
 	Kind          string          `json:"kind"`
+	Clock         string          `json:"clock,omitempty"`
 	Title         string          `json:"title,omitempty"`
 	Verdict       string          `json:"verdict"`
 	Reason        string          `json:"reason,omitempty"`
@@ -34,9 +37,24 @@ type jsonTrace struct {
 	Blocked       []jsonBlockedOp `json:"blocked,omitempty"`
 }
 
+// TraceJSONOptions customizes optional metadata emitted in homun.trace.v1 linearize JSON.
+type TraceJSONOptions struct {
+	// Clock identifies the time base of CallAt/ReturnAt (e.g. "virtual" for sim.Network.Elapsed).
+	// When empty, CallAt/ReturnAt are omitted and output is byte-identical to legacy linearize traces.
+	Clock string
+	// Horizon is the captured simulation virtual time used as ReturnAt for incomplete operations
+	// when Clock != "".
+	Horizon time.Duration
+}
+
 // MarshalTraceJSON encodes a concurrent history and its linearizability diagnostic result
 // into the homun.trace.v1 JSON schema consumed by `homun ui`.
 func MarshalTraceJSON[M any](title, replayToken, failure string, ops []Op[M], checked bool, res Result[M]) ([]byte, error) {
+	return MarshalTraceJSONWithOptions(title, replayToken, failure, ops, checked, res, TraceJSONOptions{})
+}
+
+// MarshalTraceJSONWithOptions encodes a concurrent history with optional virtual-time alignment metadata.
+func MarshalTraceJSONWithOptions[M any](title, replayToken, failure string, ops []Op[M], checked bool, res Result[M], opts TraceJSONOptions) ([]byte, error) {
 	verdict := "not-checked"
 	reason := failure
 	if checked {
@@ -62,7 +80,7 @@ func MarshalTraceJSON[M any](title, replayToken, failure string, ops []Op[M], ch
 		} else if retTick <= callTick {
 			retTick = callTick + 1
 		}
-		jOps[i] = jsonOp{
+		jo := jsonOp{
 			Idx:        i,
 			Worker:     op.Worker,
 			Call:       time.Duration(callTick) * time.Millisecond,
@@ -70,6 +88,20 @@ func MarshalTraceJSON[M any](title, replayToken, failure string, ops []Op[M], ch
 			Label:      sanitizeASCIIInline(op.Desc),
 			Incomplete: op.Incomplete,
 		}
+		if opts.Clock != "" {
+			ca := op.CallAt
+			ra := op.ReturnAt
+			if op.Incomplete {
+				if opts.Horizon > ca {
+					ra = opts.Horizon
+				} else {
+					ra = ca
+				}
+			}
+			jo.CallAt = &ca
+			jo.ReturnAt = &ra
+		}
+		jOps[i] = jo
 	}
 
 	var blocked []jsonBlockedOp
@@ -89,6 +121,7 @@ func MarshalTraceJSON[M any](title, replayToken, failure string, ops []Op[M], ch
 	out := jsonTrace{
 		SchemaVersion: 1,
 		Kind:          "linearize",
+		Clock:         opts.Clock,
 		Title:         title,
 		Verdict:       verdict,
 		Reason:        reason,

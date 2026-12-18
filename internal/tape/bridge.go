@@ -25,4 +25,15 @@ var (
 	// AttachHTMLTimelineWithMeta registers a lazy HTML timeline renderer on a *homun.T that
 	// receives the property title, final replay token, and failure summary.
 	AttachHTMLTimelineWithMeta func(t any, render func(title, replayToken, failure string) string)
+
+	// AttachHTMLTimelineWithPriority registers a lazy HTML timeline renderer on a *homun.T
+	// only if priority >= any previously registered renderer's priority (e.g. dst=10,
+	// linearize=20, explicit user AttachHTMLTimeline=100).
+	AttachHTMLTimelineWithPriority func(t any, priority int, render func(title, replayToken, failure string) string)
+
+	// AttachTraceSection registers a keyed lazy JSON trace section ("dst", "linearize", or
+	// "disk:<node>") on a *homun.T. When a single "dst" or "linearize" section is registered,
+	// homun emits its flat homun.trace.v1 JSON directly; when multiple sections or any "disk:*"
+	// section are registered, homun composes a homun.trace.v1 kind="bundle" document automatically.
+	AttachTraceSection func(t any, key string, render func(title, replayToken, failure string) ([]byte, error))
 )

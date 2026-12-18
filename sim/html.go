@@ -20,24 +20,23 @@ func (n *Network[M]) AttachTrace(t *homun.T, title string) {
 	if t == nil || n == nil {
 		return
 	}
-	if tape.AttachHTMLTimelineWithMeta != nil {
-		tape.AttachHTMLTimelineWithMeta(t, func(propTitle, replayToken, failure string) string {
-			effective := title
-			if effective == "" {
-				effective = propTitle
-			}
-			return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, failure, replayToken)
-		})
+	renderHTML := func(propTitle, replayToken, failure string) string {
+		effective := title
+		if effective == "" {
+			effective = propTitle
+		}
+		return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, failure, replayToken)
+	}
+	if tape.AttachHTMLTimelineWithPriority != nil {
+		tape.AttachHTMLTimelineWithPriority(t, 10, renderHTML)
+	} else if tape.AttachHTMLTimelineWithMeta != nil {
+		tape.AttachHTMLTimelineWithMeta(t, renderHTML)
 	} else {
 		t.AttachHTMLTimeline(func(propTitle string) string {
-			effective := title
-			if effective == "" {
-				effective = propTitle
-			}
-			return FormatHTMLTraceSnapshot(n.TraceSnapshot(), effective, "", "")
+			return renderHTML(propTitle, "", "")
 		})
 	}
-	t.AttachTraceJSON(func(propTitle, replayToken, failure string) ([]byte, error) {
+	renderJSON := func(propTitle, replayToken, failure string) ([]byte, error) {
 		out := n.TraceSnapshot()
 		if title != "" {
 			out.Title = title
@@ -47,7 +46,12 @@ func (n *Network[M]) AttachTrace(t *homun.T, title string) {
 		out.ReplayToken = replayToken
 		out.Failure = failure
 		return json.MarshalIndent(out, "", "  ")
-	})
+	}
+	if tape.AttachTraceSection != nil {
+		tape.AttachTraceSection(t, "dst", renderJSON)
+	} else {
+		t.AttachTraceJSON(renderJSON)
+	}
 }
 
 // FormatHTMLTrace renders a self-contained, zero-dependency, XSS-escaped HTML swimlane

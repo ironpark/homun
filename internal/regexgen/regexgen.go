@@ -11,14 +11,13 @@
 package regexgen
 
 import (
-	"cmp"
 	"fmt"
 	"regexp"
 	"regexp/syntax"
-	"slices"
 	"strings"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/runeset"
 )
 
 const (
@@ -42,16 +41,10 @@ const (
 	nodeRepeat
 )
 
-type runeInterval struct {
-	lo  rune
-	hi  rune
-	cum uint64 // inclusive cumulative count up through this interval
-}
-
 type regexNode struct {
 	kind       nodeKind
 	lit        string
-	class      []runeInterval
+	class      []runeset.Interval
 	classTotal uint64
 	subs       []*regexNode
 	sub        *regexNode
@@ -213,25 +206,12 @@ func emit(s *homun.Source, n *regexNode, b *strings.Builder) {
 
 // compileCharClass filters syntax.Regexp.Rune pairs into cumulative valid Unicode scalar intervals,
 // excluding UTF-16 surrogates [0xD800, 0xDFFF] so WriteRune never emits U+FFFD outside the class.
-func compileCharClass(pairs []rune) ([]runeInterval, uint64) {
-	const (
-		surrLo = 0xD800
-		surrHi = 0xDFFF
-		maxUni = 0x10FFFF
-	)
-	var out []runeInterval
-	var total uint64
-	appendInterval := func(lo, hi rune) {
-		total += uint64(hi-lo) + 1
-		out = append(out, runeInterval{lo: lo, hi: hi, cum: total})
-	}
+func compileCharClass(pairs []rune) ([]runeset.Interval, uint64) {
+	var out []runeset.Interval
 	for i := 0; i+1 < len(pairs); i += 2 {
 		lo, hi := pairs[i], pairs[i+1]
 		if lo < 0 {
 			lo = 0
-		}
-		if hi > maxUni {
-			hi = maxUni
 		}
 		if hi < lo {
 			continue
@@ -240,35 +220,14 @@ func compileCharClass(pairs []rune) ([]runeInterval, uint64) {
 		if lo <= 0x7E && hi > 0x7E && (hi-lo) > 1024 {
 			hi = 0x7E
 		}
-		// Split around surrogate hole [0xD800, 0xDFFF].
-		if hi < surrLo || lo > surrHi {
-			appendInterval(lo, hi)
-			continue
-		}
-		if lo < surrLo {
-			appendInterval(lo, surrLo-1)
-		}
-		if hi > surrHi {
-			appendInterval(surrHi+1, hi)
-		}
+		out = runeset.AppendValidRange(out, lo, hi)
 	}
-	return out, total
+	return out, runeset.BuildCumulative(out)
 }
 
-func drawFromClass(s *homun.Source, intervals []runeInterval, total uint64) rune {
+func drawFromClass(s *homun.Source, intervals []runeset.Interval, total uint64) rune {
 	pick := s.DrawBiasedUint64(total-1, 0.1)
-	idx, _ := slices.BinarySearchFunc(intervals, pick+1, func(iv runeInterval, target uint64) int {
-		return cmp.Compare(iv.cum, target)
-	})
-	if idx >= len(intervals) {
-		return intervals[0].lo
-	}
-	iv := intervals[idx]
-	var prevCum uint64
-	if idx > 0 {
-		prevCum = intervals[idx-1].cum
-	}
-	return iv.lo + rune(pick-prevCum)
+	return runeset.At(intervals, pick)
 }
 
 func drawPrintable(s *homun.Source, allowNL bool) rune {

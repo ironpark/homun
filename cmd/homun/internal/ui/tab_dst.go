@@ -38,7 +38,21 @@ func buildDSTTab(m *model) ggui.Widget {
 	if dst.OmittedEvents > 0 {
 		title += fmt.Sprintf(" · %d omitted", dst.OmittedEvents)
 	}
-	toolbar := widget.Column(widget.Row(status, ui.Heading(title)).Gap(12).Align(widget.AlignCenter), controls).Gap(8).Stretch()
+	toolbar := widget.Column(
+		widget.Row(status, ui.Heading(title)).Gap(12).Align(widget.AlignCenter),
+		controls,
+		ggui.If(ggui.Map(m.HighlightRange, func(hl timeWindow) bool { return hl.Active }), func() ggui.Widget {
+			return ggui.View(m.HighlightRange, func(hl timeWindow) ggui.Widget {
+				label := fmt.Sprintf("Linearize window: %s (+%s .. +%s)", hl.Label, hl.Start, hl.End)
+				return widget.Row(
+					ui.Badge(label).Secondary(),
+					ui.Button("Clear window", func(u ggui.UI) {
+						u.Set(m.HighlightRange, timeWindow{})
+					}).Outline().Pad(4, 10),
+				).Gap(8).Align(widget.AlignCenter)
+			})
+		}),
+	).Gap(8).Stretch()
 	canvas := widget.Scroll(newDSTCanvas(m)).BindOffset(m.EventOffset)
 	// Structured reactive Event Inspector.
 	stepBadge := ggui.Map(m.SelectedEvent, func(idx int) string {
@@ -93,6 +107,41 @@ func buildDSTTab(m *model) ggui.Widget {
 		reproCmd = fmt.Sprintf("HOMUN_REPLAY=%s go test ./...", shellToken(dst.ReplayToken))
 	}
 
+	var crossLinkSection ggui.Widget = ggui.Empty()
+	if m.canCrossLink() {
+		crossLinkSection = ggui.View(m.SelectedEvent, func(idx int) ggui.Widget {
+			if idx < 0 || idx >= len(dst.Events) {
+				return nil
+			}
+			at := dst.Events[idx].At
+			var pills []ggui.Widget
+			for _, op := range m.doc.Linearize.Operations {
+				if op.CallAt == nil || op.ReturnAt == nil {
+					continue
+				}
+				if *op.CallAt <= at && at <= *op.ReturnAt {
+					opIdx := op.Idx
+					lbl := fmt.Sprintf("Op #%d · W%d", op.Idx, op.Worker)
+					pills = append(pills, ui.Button(lbl, func(u ggui.UI) {
+						m.jumpToLinearizeOp(u, opIdx)
+					}).Outline().Pad(4, 10).Radius(6))
+				}
+			}
+			if len(pills) == 0 {
+				return widget.Column(
+					ui.Divider(),
+					ui.Heading("Coincident Linearize Ops"),
+					ui.Caption("No linearize operations active at +"+at.String()),
+				).Gap(6).Stretch()
+			}
+			return widget.Column(
+				ui.Divider(),
+				widget.Row(ui.Heading("Coincident Linearize Ops"), widget.Spacer(), ui.Caption("Virtual-time coincidence")).Align(widget.AlignCenter),
+				widget.Wrap(pills...).Gap(8).RunGap(8),
+			).Gap(8).Stretch()
+		})
+	}
+
 	inspectorBody := widget.Column(
 		widget.Row(
 			ui.Heading("Event Inspector"),
@@ -105,6 +154,7 @@ func buildDSTTab(m *model) ggui.Widget {
 		kvRow("Route", linkText),
 
 		ui.CodeBlockOf(detailText).Header("Payload").Small().Wrap(true).Height(86),
+		crossLinkSection,
 		ui.Divider(), widget.Row(ui.Heading("Network topology"), widget.Spacer(), ui.Caption("Click node for last event")).Align(widget.AlignCenter), newTopology(m),
 		ggui.View(m.SelectedEvent, func(idx int) ggui.Widget {
 			snap := TopologyAt(dst, idx)
