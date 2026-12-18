@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"context"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -117,6 +118,16 @@ func Tracked(fn func()) func() {
 	}
 }
 
+// AfterFunc wraps context.AfterFunc so the callback f executes as a tracked child
+// goroutine under the active controlled Scheduler. Passing f == nil preserves stdlib
+// context.AfterFunc semantics (panics only if/when ctx is canceled before stop is called).
+func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
+	if f == nil {
+		return context.AfterFunc(ctx, nil)
+	}
+	return context.AfterFunc(ctx, Tracked(f))
+}
+
 // Point introduces an explicit cooperative preemption point in a controlled sched.Run.
 // Outside an active sched.Run bubble, Point is a fast single-atomic-load no-op (~1ns).
 func Point() {
@@ -225,6 +236,18 @@ func Send[T any](ch chan<- T, v T) {
 		panic(schedAbortSignal{})
 	}
 	w.leaveNativeBlock("send_post", pc)
+}
+
+// SendTo returns a single-argument send closure for ch so generic type inference resolves T
+// solely from ch's element type, preserving Go's normal assignability rules for v (e.g.
+// concrete values sent on interface-typed channels such as `chan error` or `chan any`).
+//
+// Evaluation order matches `ch <- v`: calling SendTo(ch) evaluates ch first without parking,
+// then invoking the returned closure evaluates v and performs the controlled send.
+func SendTo[T any](ch chan<- T) func(T) {
+	return func(v T) {
+		Send(ch, v)
+	}
 }
 
 // Sleep sleeps for virtual duration d with controlled pre/post arrival handling and

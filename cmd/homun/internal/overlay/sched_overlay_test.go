@@ -1,0 +1,801 @@
+package overlay_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun/cmd/homun/internal/overlay"
+)
+
+func TestOverlaySchedE2EUnmodifiedStdlibConcurrency(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/schedpoc")
+
+	// Unmodified production Go code importing ONLY stdlib ("context", "runtime", "sync", "sync/atomic").
+	// ZERO homun or sched imports!
+	bankSrc := `package bank
+
+import (
+	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+// Account embeds sync.Mutex directly (testing embedded field name fidelity under -inject=sched).
+type Account struct {
+	sync.Mutex
+	balance int
+	paid    atomic.Int32
+}
+
+func NewAccount(initial int) *Account {
+	return &Account{balance: initial}
+}
+
+// WithdrawBuggy has a classic TOCTOU check-then-act race (releases Mutex between check and debit).
+func (a *Account) WithdrawBuggy(amount int) {
+	a.Mutex.Lock()
+	cur := a.balance
+	a.Mutex.Unlock()
+
+	runtime.Gosched()
+
+	if cur >= amount {
+		a.Lock()
+		a.balance -= amount
+		a.Unlock()
+		a.paid.Add(1)
+	}
+}
+
+func (a *Account) RunConcurrentWithdrawals(n, amount int) (int, int32) {
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func(amt int) {
+			defer wg.Done()
+			a.WithdrawBuggy(amt)
+		}(amount)
+	}
+	wg.Wait()
+	return a.balance, a.paid.Load()
+}
+
+// DeadlockABBA has a classic two-goroutine AB-BA mutex lock-order inversion using stdlib sync.Mutex & go.
+func DeadlockABBA() {
+	var muA, muB sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		muA.Lock()
+		defer muA.Unlock()
+		muB.Lock()
+		defer muB.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		muB.Lock()
+		defer muB.Unlock()
+		muA.Lock()
+		defer muA.Unlock()
+	}()
+	wg.Wait()
+}
+
+type helper struct {
+	add int64
+}
+
+func (h *helper) sendSum(out chan<- int64, a, b int64) {
+	out <- a + b + h.add
+}
+
+func makeTriple(out chan<- int64) (chan<- int64, int64, int64) { return out, 3, 4 }
+
+func consumePair(out chan<- int64, a, b int64) {
+	out <- a * b
+}
+
+// Pipeline exercises:
+// - method-value go h.sendSum(ch, x, y) (parent evaluation of receiver & args!)
+// - multi-value go consumePair(ch, makePair())
+// - untyped constant & nil channel sends (ch <- 0, ptrCh <- nil)
+// - <-ch, v, ok := <-ch, for v := range ch, select, sync.OnceValue, context.AfterFunc
+func Pipeline(ctx context.Context) int64 {
+	getBase := sync.OnceValue(func() int64 { return 10 })
+	h := &helper{add: getBase()}
+
+	ch := make(chan int64, 4)
+	ptrCh := make(chan *int, 1)
+	var wg sync.WaitGroup
+
+	// Hoisted method value with mutable variable mutated right after go!
+	x := int64(5)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		h.sendSum(ch, 1, 2)
+	}()
+	// Method value direct go call: x must be evaluated as 5 in parent, NOT 999!
+	go h.sendSum(ch, x, 0)
+	x = 999
+
+	// Multi-value tuple expansion in go statement.
+	go consumePair(makeTriple(ch))
+
+	// Untyped constant and nil channel sends.
+	go func() {
+		ch <- 0
+		ptrCh <- nil
+	}()
+
+	wg.Wait()
+	if p := <-ptrCh; p != nil {
+		panic("expected nil ptr")
+	}
+
+	var sum int64
+	for range 4 {
+		v, ok := <-ch
+		if !ok {
+			panic("unexpected closed ch")
+		}
+		sum += v
+	}
+
+	// Select + range over channel + context.AfterFunc.
+	stream := make(chan int64, 2)
+	stream <- 1
+	stream <- 2
+	close(stream)
+	for v := range stream {
+		sum += v
+	}
+
+	selCh := make(chan int64, 1)
+	selCh <- 7
+	select {
+	case v := <-selCh:
+		sum += v
+	default:
+	}
+
+	var afterRan atomic.Bool
+	context.AfterFunc(ctx, func() {
+		afterRan.Store(true)
+	})
+	_ = &afterRan
+	return sum
+}
+`
+	mustWrite(t, filepath.Join(modDir, "bank.go"), bankSrc)
+
+	testSrc := `package bank_test
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+
+	"example.com/schedpoc"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+var tokRe = regexp.MustCompile("v1:[0-9a-f]+:[0-9]+:[0-9a-f]+:[0-9a-f]*")
+
+func runSubFail(t *testing.T, prop func(*homun.T), opts ...homun.Option) (string, string) {
+	t.Helper()
+	if os.Getenv("SCHED_E2E_SUB") == "1" {
+		if tok := os.Getenv("SCHED_E2E_REPLAY"); tok != "" {
+			homun.Replay(t, tok, prop, homun.WithPropID(t.Name()))
+			return "", ""
+		}
+		homun.Check(t, prop, append([]homun.Option{homun.WithPropID(t.Name()), homun.WithNoCache()}, opts...)...)
+		return "", ""
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+	cmd.Env = append(os.Environ(), "SCHED_E2E_SUB=1")
+	out, err := cmd.CombinedOutput()
+	rep := string(out)
+	if err == nil {
+		t.Fatalf("expected failure, got pass:\n%s", rep)
+	}
+	tok := tokRe.FindString(rep)
+	if tok == "" {
+		t.Fatalf("missing replay token:\n%s", rep)
+	}
+	return rep, tok
+}
+
+func TestUnmodifiedBankTOCTOURaceCaughtAndReplayed(t *testing.T) {
+	prop := func(ht *homun.T) {
+		var bal int
+		var paid int32
+		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			acc := bank.NewAccount(100)
+			bal, paid = acc.RunConcurrentWithdrawals(2, 80)
+		})
+		if bal < 0 || paid > 1 {
+			ht.FailureID("bank:double_spend")
+			ht.Fatalf("unmodified stdlib TOCTOU caught: bal=%d paid=%d", bal, paid)
+		}
+	}
+	rep, tok := runSubFail(t, prop, homun.WithSeed(42), homun.WithChecks(64))
+	if os.Getenv("SCHED_E2E_SUB") == "1" {
+		return
+	}
+	if !strings.Contains(rep, "unmodified stdlib TOCTOU caught") {
+		t.Fatalf("unexpected report:\n%s", rep)
+	}
+	// Strict 3x replay!
+	for i := range 3 {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+		cmd.Env = append(os.Environ(), "SCHED_E2E_SUB=1", "SCHED_E2E_REPLAY="+tok)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "unmodified stdlib TOCTOU caught") {
+			t.Fatalf("replay #%d failed to reproduce:\n%s", i+1, string(out))
+		}
+	}
+}
+
+func TestUnmodifiedABBADeadlockCaughtImmediately(t *testing.T) {
+	prop := func(ht *homun.T) {
+		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			bank.DeadlockABBA()
+		})
+	}
+	rep, _ := runSubFail(t, prop, homun.WithSeed(7), homun.WithChecks(64))
+	if os.Getenv("SCHED_E2E_SUB") == "1" {
+		return
+	}
+	if !strings.Contains(rep, "lock wait-for cycle") {
+		t.Fatalf("expected wait-for cycle in report:\n%s", rep)
+	}
+	if !strings.Contains(rep, "bank.go:") {
+		t.Fatalf("expected original bank.go:line in deadlock dump:\n%s", rep)
+	}
+}
+
+func TestUnmodifiedPipelineAndParentArgEvaluation(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var got int64
+		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			got = bank.Pipeline(ctx)
+		})
+		// Expected: (1+2+10)=13 + (5+0+10)=15 + (3*4)=12 + 0 + (1+2)=3 + 7 = 50!
+		// If x had been captured by reference instead of parent-evaluated, sum would be 1044!
+		if got != 50 {
+			ht.Fatalf("Pipeline() = %d, want 50", got)
+		}
+	}, homun.WithChecks(12), homun.WithSeed(19), homun.WithNoCache())
+}
+
+func TestUnboundFallbackUsesRealSyncAndGo(t *testing.T) {
+	got := bank.Pipeline(context.Background())
+	if got != 50 {
+		t.Fatalf("unbound Pipeline() = %d, want 50", got)
+	}
+}
+`
+	mustWrite(t, filepath.Join(modDir, "bank_test.go"), testSrc)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		BuildFlags:  []string{"-race"},
+		InjectSched: true,
+		OutDir:      filepath.Join(t.TempDir(), "overlay"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build(-inject=sched): %v", err)
+	}
+	if len(res.Replaced) != 1 {
+		t.Fatalf("expected 1 replaced production file (bank.go), got %d: %v", len(res.Replaced), res.Replaced)
+	}
+
+	// Verify exact line count preservation on bank.go!
+	for orig, repl := range res.Replaced {
+		ob, _ := os.ReadFile(orig)
+		rb, _ := os.ReadFile(repl)
+		if bytes.Count(ob, []byte("\n")) != bytes.Count(rb, []byte("\n")) {
+			t.Fatalf("line count drifted: orig=%d repl=%d\n%s",
+				bytes.Count(ob, []byte("\n")), bytes.Count(rb, []byte("\n")), string(rb))
+		}
+	}
+
+	// Execute real `go test -v -count=1 -race -overlay=... ./...`!
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./...")
+	cmd.Dir = modDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go test -overlay -race failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestOverlaySchedEdgeCasesAndExactLineNumbers(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/schededges")
+
+	// Helper subpackage with package-level func variables and indexed handler slices.
+	depSrc := `package dep
+
+var Hook func(int)
+var Handlers []func(int)
+`
+	mustWrite(t, filepath.Join(modDir, "dep", "dep.go"), depSrc)
+
+	// Separate file where "context" is ONLY used by context.AfterFunc (tests in-place blanking).
+	ctxOnlySrc := `package edges
+
+import "context"
+
+func RegisterOnlyAfterFunc(ctx context.Context, fn func()) func() bool {
+	af := context.AfterFunc
+	return af(ctx, fn)
+}
+`
+	mustWrite(t, filepath.Join(modDir, "ctxonly.go"), ctxOnlySrc)
+
+	// Main production file exercising every AST/compiler/line-number edge case.
+	// IMPORTANT: keep the exact line numbers marked with `// LINE:NN` comments!
+	edgesSrc := `package edges
+
+import (
+	"context"
+	"io"
+	"runtime"
+	"strings"
+	"sync"
+
+	"example.com/schededges/dep"
+)
+
+type myErr struct{ msg string }
+
+func (e *myErr) Error() string { return e.msg }
+
+type MyBytes []byte
+type Flag bool
+type Cfg struct {
+	A int
+	B string
+}
+
+func identity[T any](x T) T { return x }
+func consumeGen(fn func(int) int, out chan<- int) { out <- fn(7) }
+func takeFlag(f Flag, out chan<- bool) { out <- bool(f) }
+func takeU64(v uint64, out chan<- uint64) { out <- v }
+func makeCtxFn(ctx context.Context, fn func()) (context.Context, func()) { return ctx, fn }
+func runCB(_ context.Context, _ int, fn func()) { fn() }
+
+func drainGeneric[C ~chan int](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
+}
+
+func recvNoSpace(ch <-chan int) int {
+	return<-ch
+}
+
+func init() {
+	// Excluded from concurrency hooks; sync types still work.
+	var mu sync.Mutex
+	mu.Lock()
+	mu.Unlock()
+}
+
+//go:nosplit
+func nosplitHelper(x int) int {
+	return x + 1
+}
+
+// ExerciseAll verifies interface sends, hoisting of pkg vars & indexed slices, non-void/variadic
+// func literals, contextual typing (generics, untyped bool, untyped shifts), parenthesized
+// receives, token pasting, zero-width patch order, hygienic prefix collision, multiline
+// runtime.Gosched/context.AfterFunc, and EXACT in-body runtime.Caller line numbers.
+func ExerciseAll(ctx context.Context) (fast2Line, genCBLine int) {
+	// 1. Concrete-to-interface & defined-slice channel sends via curried SendTo.
+	errCh := make(chan error, 1)
+	anyCh := make(chan any, 1)
+	rdrCh := make(chan io.Reader, 1)
+	bytCh := make(chan []byte, 1)
+	go func() {
+		errCh <- &myErr{msg: "boom"}
+		anyCh <- 42
+		rdrCh <- io.NopCloser(strings.NewReader("hi"))
+		bytCh <- MyBytes{1, 2}
+	}()
+	if e := <-errCh; e == nil || e.Error() != "boom" {
+		panic("errCh mismatch")
+	}
+	if a := <-anyCh; a != 42 {
+		panic("anyCh mismatch")
+	}
+	if r := <-rdrCh; r == nil {
+		panic("rdrCh mismatch")
+	}
+	if b := <-bytCh; len(b) != 2 {
+		panic("bytCh mismatch")
+	}
+
+	// 2. Package-qualified func var & indexed slice hoisting (mutated immediately after go!).
+	resCh := make(chan int, 2)
+	dep.Hook = func(v int) { resCh <- v }
+	dep.Handlers = []func(int){func(v int) { resCh <- v * 10 }}
+	idx := 0
+	go dep.Hook(3)
+	dep.Hook = func(int) { panic("child read mutated dep.Hook!") }
+	go dep.Handlers[idx](4)
+	idx = 99
+	dep.Handlers = nil
+	if (<-resCh)+(<-resCh) != 43 {
+		panic("pkg var/index hoist mismatch")
+	}
+
+	// 3. Non-void & variadic zero-arg func literals + parenthesized func literal.
+	done3 := make(chan int, 3)
+	go func() int { done3 <- 1; return 99 }()
+	go func(...int) { done3 <- 2 }()
+	go (func() { done3 <- 3 })()
+	if (<-done3)+(<-done3)+(<-done3) != 6 {
+		panic("func literal forms mismatch")
+	}
+
+	// 4. Contextual typing: generic func arg, parenthesized generic callee, untyped bool, untyped shift.
+	gCh := make(chan int, 1)
+	go consumeGen(identity, gCh)
+	if <-gCh != 7 {
+		panic("generic arg mismatch")
+	}
+	go (identity[int])(1)
+
+	fCh := make(chan bool, 1)
+	n := 5
+	go takeFlag(n > 0, fCh)
+	n = -1
+	if !<-fCh {
+		panic("untyped bool Flag mismatch")
+	}
+
+	uCh := make(chan uint64, 2)
+	sh := uint(40)
+	go takeU64(1<<sh, uCh)
+	go takeU64(^(1<<sh), uCh)
+	sh = 1
+	u1, u2 := <-uCh, <-uCh
+	if u1+u2 != ^uint64(0) {
+		panic("untyped shift uint64 mismatch")
+	}
+
+	// 5. Parenthesized receives in select and comma-ok + token pasting without spaces.
+	pCh := make(chan int, 3)
+	pCh <- 11
+	pCh <- 22
+	pCh <- 33
+	if recvNoSpace(pCh) != 11 {
+		panic("recvNoSpace mismatch")
+	}
+	v1, ok1 := (<-pCh)
+	var v2, ok2 = (<-pCh)
+	if !ok1 || !ok2 || v1 != 22 || v2 != 33 {
+		panic("paren comma-ok mismatch")
+	}
+	boolCh := make(chan bool, 1)
+	boolCh <- true
+	if<-boolCh{}
+	pch := &pCh
+	if(*pch)<-44; true {}
+	selOut := make(chan int, 2)
+	neverCh := make(chan int)
+	select {
+	case v := (<-pCh):selOut <- v
+	case (<-neverCh):
+	}
+	if <-selOut != 44 {
+		panic("select paren + zero-width order mismatch")
+	}
+	// Empty same-line default followed immediately by another case (default:case (<-neverCh):).
+	select {
+	default:case (<-neverCh):
+	}
+	// Same-line default:go f() and for range ch{out <- v} / for range ch{go f()}.
+	sameDone := make(chan int, 2)
+	select {
+	default:go func() { sameDone <- 1 }()
+	}
+	stream := make(chan int, 1)
+	stream <- 2
+	close(stream)
+	for v := range stream{sameDone <- v}
+	if (<-sameDone)+(<-sameDone) != 3 {
+		panic("same-line select/range mismatch")
+	}
+
+	// 6. Generic channel range.
+	gStream := make(chan int, 2)
+	gStream <- 5
+	gStream <- 6
+	close(gStream)
+	if drainGeneric(gStream) != 11 {
+		panic("drainGeneric mismatch")
+	}
+
+	// 7. Multiline runtime.Gosched + context.AfterFunc variants (including nil stopped before cancel).
+	runtime.
+		Gosched()
+	subCtx, cancel := context.WithCancel(ctx)
+	stopNil := context.
+		AfterFunc(subCtx, nil)
+	if !stopNil() {
+		panic("expected stopNil true")
+	}
+	cancel()
+	afCount := make(chan int, 3)
+	(context.AfterFunc)(ctx, func() { afCount <- 1 })
+	context.AfterFunc(makeCtxFn(ctx, func() { afCount <- 1 }))
+	RegisterOnlyAfterFunc(ctx, func() { afCount <- 1 })
+	_ = afCount
+
+	// 8. Hygienic prefix collision: user already owns __homun_go_a0 and __homun_go_f!
+	__homun_go_a0 := 42
+	__homun_go_f := 99
+	hygCh := make(chan int, 1)
+	y := 8
+	go func(x int) {
+		hygCh <- x + __homun_go_a0 + __homun_go_f
+	}(y)
+	y = 0
+	if <-hygCh != 149 {
+		panic("hygienic prefix shadowed user variable")
+	}
+
+	// 9. Exact in-body runtime.Caller line numbers across multiline hoisted go statements!
+	lineCh := make(chan int, 1)
+	go func(c Cfg) {
+		_, _, ln, _ := runtime.Caller(0)
+		lineCh <- ln + c.A*0
+	}(Cfg{
+		A: 1,
+		B: ` + "`" + `raw
+multiline` + "`" + `,
+	})
+	fast2Line = <-lineCh
+
+	go runCB(ctx,
+		nosplitHelper(1),
+		func() {
+			_, _, ln, _ := runtime.Caller(0)
+			lineCh <- ln
+		})
+	genCBLine = <-lineCh
+	return fast2Line, genCBLine
+}
+`
+	edgesPath := filepath.Join(modDir, "edges.go")
+	mustWrite(t, edgesPath, edgesSrc)
+
+	// Compute the EXACT expected line numbers of the two `runtime.Caller(0)` calls in edges.go!
+	var wantFast2Line, wantGenCBLine int
+	for idx, line := range strings.Split(edgesSrc, "\n") {
+		if strings.Contains(line, "_, _, ln, _ := runtime.Caller(0)") {
+			if wantFast2Line == 0 {
+				wantFast2Line = idx + 1
+			} else {
+				wantGenCBLine = idx + 1
+			}
+		}
+	}
+	if wantFast2Line == 0 || wantGenCBLine == 0 {
+		t.Fatalf("failed to locate runtime.Caller lines in edges.go")
+	}
+
+	testSrc := `package edges_test
+
+import (
+	"context"
+	"testing"
+
+	"example.com/schededges"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestAllEdges(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var l1, l2 int
+		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			l1, l2 = edges.ExerciseAll(ctx)
+		})
+		if l1 != ` + itoa(wantFast2Line) + ` {
+			ht.Fatalf("FastPath2 runtime.Caller line = %d, want exact %d", l1, ` + itoa(wantFast2Line) + `)
+		}
+		if l2 != ` + itoa(wantGenCBLine) + ` {
+			ht.Fatalf("General FuncLit arg runtime.Caller line = %d, want exact %d", l2, ` + itoa(wantGenCBLine) + `)
+		}
+	}, homun.WithChecks(6), homun.WithSeed(31), homun.WithNoCache())
+}
+`
+	mustWrite(t, filepath.Join(modDir, "edges_test.go"), testSrc)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		BuildFlags:  []string{"-race"},
+		InjectSched: true,
+		OutDir:      filepath.Join(t.TempDir(), "overlay"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build(-inject=sched) on edge cases: %v", err)
+	}
+	for orig, repl := range res.Replaced {
+		ob, _ := os.ReadFile(orig)
+		rb, _ := os.ReadFile(repl)
+		if bytes.Count(ob, []byte("\n")) != bytes.Count(rb, []byte("\n")) {
+			t.Fatalf("line count drifted for %s: orig=%d repl=%d\n%s",
+				orig, bytes.Count(ob, []byte("\n")), bytes.Count(rb, []byte("\n")), string(rb))
+		}
+	}
+
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./...")
+	cmd.Dir = modDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go test -overlay -race on edge cases failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestOverlaySchedInPackageTestInstrumentation(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/inpkgsched")
+
+	prodSrc := `package work
+
+import "sync"
+
+func Increment(mu *sync.Mutex, wg *sync.WaitGroup, dst *int) {
+	defer wg.Done()
+	mu.Lock()
+	*dst++
+	mu.Unlock()
+}
+`
+	mustWrite(t, filepath.Join(modDir, "work.go"), prodSrc)
+
+	// In-package test (`package work`) sharing *sync.Mutex / *sync.WaitGroup and using raw `go`!
+	inPkgTestSrc := `package work
+
+import (
+	"context"
+	"sync"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestInPackageSyncAndGoTracked(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var total int
+		sched.Run(ht, sched.Config{PCTDepth: 2}, func(ctx context.Context) {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Add(1)
+				go Increment(&mu, &wg, &total)
+			}
+			wg.Wait()
+		})
+		if total != 3 {
+			ht.Fatalf("total = %d, want 3", total)
+		}
+	}, homun.WithChecks(6), homun.WithSeed(5), homun.WithNoCache())
+}
+`
+	mustWrite(t, filepath.Join(modDir, "work_test.go"), inPkgTestSrc)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		BuildFlags:  []string{"-race"},
+		InjectSched: true,
+		OutDir:      filepath.Join(t.TempDir(), "overlay"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build on in-package test: %v", err)
+	}
+	if len(res.Replaced) != 2 {
+		t.Fatalf("expected both work.go and in-package work_test.go to be instrumented (2 files), got %d: %v", len(res.Replaced), res.Replaced)
+	}
+
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./...")
+	cmd.Dir = modDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go test -overlay -race on in-package test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestOverlaySchedNegativeChecks(t *testing.T) {
+	cases := []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{
+			name: "dot_import_context",
+			src: `package neg
+import . "context"
+func f() { _ = Background() }
+`,
+			wantErr: `dot import of "context" is unsupported`,
+		},
+		{
+			name: "dot_import_sync",
+			src: `package neg
+import . "sync"
+func f() { var m Mutex; m.Lock(); m.Unlock() }
+`,
+			wantErr: `dot import of "sync" is unsupported`,
+		},
+		{
+			name: "dot_import_runtime",
+			src: `package neg
+import . "runtime"
+func f() { Gosched() }
+`,
+			wantErr: `dot import of "runtime" is unsupported`,
+		},
+		{
+			name: "type_assert_sync_mutex",
+			src: `package neg
+import "sync"
+func f(x any) bool { _, ok := x.(*sync.Mutex); return ok }
+`,
+			wantErr: `type assertion/switch on sync.Mutex is unsupported under -inject=sched`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			writeGoMod(t, modDir, "example.com/schedneg")
+			mustWrite(t, filepath.Join(modDir, "neg.go"), tc.src)
+			_, err := overlay.Build(overlay.Options{
+				Dir:         modDir,
+				Packages:    []string{"."},
+				InjectSched: true,
+				OutDir:      filepath.Join(t.TempDir(), "overlay"),
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

@@ -50,6 +50,15 @@ func TestParseTestArgs(t *testing.T) {
 		t.Fatalf("extractPackageArgs = %v, want [./...]", gotPkgs)
 	}
 
+	// Verify -inject=all enables os, time, and sched together.
+	optsAll, err := parseTestArgs([]string{"-inject=all", "./..."})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-inject=all): %v", err)
+	}
+	if !optsAll.injectOS || !optsAll.injectTime || !optsAll.injectSched {
+		t.Fatalf("expected -inject=all to enable os, time, and sched; got %+v", optsAll)
+	}
+
 	// Also verify `-- ./... -args -tags=ignored` stops mirroring at -args even after `--`.
 	opts2, err := parseTestArgs([]string{"-inject=os", "--", "./...", "-args", "-tags=ignored"})
 	if err != nil {
@@ -160,5 +169,65 @@ func TestCLIInjection(t *testing.T) {
 	}
 	if !strings.Contains(runOut.String(), "PASS: TestCLIInjection") {
 		t.Fatalf("expected PASS: TestCLIInjection in output:\n%s", runOut.String())
+	}
+
+	// Also exercise `-inject=all` (os + time + sched together) end-to-end through runTestInDir.
+	schedProd := `package demo
+
+import "sync"
+
+func AddConcurrent(n int) int {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sum := 0
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mu.Lock()
+			sum++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return sum
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "sched_demo.go"), []byte(schedProd), 0o644); err != nil {
+		t.Fatalf("write sched_demo.go: %v", err)
+	}
+	schedTest := `package demo_test
+
+import (
+	"context"
+	"testing"
+
+	"example.com/homuntestcli"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestCLISchedInjection(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var got int
+		sched.Run(ht, sched.Config{PCTDepth: 1}, func(ctx context.Context) {
+			got = demo.AddConcurrent(3)
+		})
+		if got != 3 {
+			ht.Fatalf("AddConcurrent(3) = %d, want 3", got)
+		}
+	}, homun.WithChecks(4), homun.WithSeed(7), homun.WithNoCache())
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "sched_demo_test.go"), []byte(schedTest), 0o644); err != nil {
+		t.Fatalf("write sched_demo_test.go: %v", err)
+	}
+
+	var allOut, allErr bytes.Buffer
+	if err := runTestInDir([]string{"-inject=all", "-v", "-count=1", "-race", "./..."}, modDir, &allOut, &allErr); err != nil {
+		t.Fatalf("runTestInDir -inject=all: %v\nstdout=%s\nstderr=%s", err, allOut.String(), allErr.String())
+	}
+	if !strings.Contains(allOut.String(), "PASS: TestCLIInjection") || !strings.Contains(allOut.String(), "PASS: TestCLISchedInjection") {
+		t.Fatalf("expected both tests to pass under -inject=all:\n%s", allOut.String())
 	}
 }

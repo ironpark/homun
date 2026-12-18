@@ -202,18 +202,19 @@ Go's `testing/synctest` bubble shares one global virtual clock across all gorout
 
 ---
 
-## 9. Zero-Leak Overlay Injection (`homun test -inject=os,time`)
+## 9. Zero-Leak Overlay Injection (`homun test -inject=os,time,sched`)
 
-Run unmodified Go production packages (importing only stdlib `os` and/or `time`) directly against `sim.Disk` and `sim.NodeClock` without editing source files on disk:
+Run unmodified Go production packages (importing only stdlib `os`, `time`, `sync`, `runtime`, and native channels/`go`) directly against `sim.Disk`, `sim.NodeClock`, and `sched.Run` without editing source files on disk:
 
 ```bash
-homun test -inject=os,time -v -race ./...
-homun test -inject=os -inject-pkg=./internal/wal -inject-deps -v ./...
+homun test -inject=os,time,sched -v -race ./...
+homun test -inject=sched -inject-pkg=./internal/cache -inject-deps -v ./...
 ```
 
-- **How it works**: `homun test` builds a temporary Go compiler overlay (`go test -overlay=<tmp>/overlay.json`) using type-checked qualifier swaps (`os` → `github.com/ironpark/homun/inject/os`, `time` → `github.com/ironpark/homun/inject/time`), preserving exact line numbers and embedded field names (`struct{ *os.File }`).
+- **How it works**: `homun test` builds a temporary Go compiler overlay (`go test -overlay=<tmp>/overlay.json`) using type-checked qualifier swaps (`os` → `github.com/ironpark/homun/inject/os`, `time` → `github.com/ironpark/homun/inject/time`, `sync` → `github.com/ironpark/homun/inject/sync`) and line-preserving concurrency rewrites (`go` → parent-evaluated `sched.Go`, `<-ch` / `v, ok := <-ch` / `ch <- v` → `sched.Recv`/`Recv2`/`SendTo`, `runtime.Gosched` → `sched.Yield`, `context.AfterFunc` → `sched.AfterFunc`, plus `sched.Point()` hooks at `select` clauses and `for range ch` loop bodies), preserving exact line numbers and embedded field names (`struct{ *os.File }`, `struct{ sync.Mutex }`). Under `-inject=sched`, in-package `*_test.go` files belonging to instrumented packages are also instrumented so tests sharing `sync` types or spawning goroutines inside `sched.Run` stay tracked (external `*_test` packages remain uninstrumented). Note: native `select` statements with multiple simultaneously ready cases still use Go's runtime pseudo-random choice, and `for range ch` receives remain raw with a `Point()` hook at loop-body entry.
+- **Controlled concurrency (`sched.Run`)**: Wrap test entrypoints in `sched.Run(t, sched.Config{PCTDepth: 2}, func(ctx context.Context) { ... })` to explore deterministic 1-token PCT schedules driven by `homun`'s Choice-Tape inside Go 1.27's `testing/synctest` bubble — catching TOCTOU races, AB-BA / recursive `RLock` / `Once` / `WaitGroup` / channel deadlocks (`sched:deadlock`), leaked goroutines (`sched:leak`), and untracked bubble goroutines (`sched:untracked`) with strict `v1:` replay.
 - **Binding disks in tests**:
   - **Multi-node / parallel**: `defer sim.MountDisk(absDir, disk)()` routes all paths under `absDir` to `disk` (disjoint absolute clean roots, cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`, `..` escape returns `sim.ErrMountEscape`). Enable `sim.SetStrictDiskMount(true)` to fail on unmounted paths instead of falling back to host OS.
   - **Single-node / relative paths**: `defer sim.BindDisk(disk)()` binds a default fallback disk (panics on nested bind).
 - **Binding clocks in tests**: `defer sim.BindClock(clk.Node("n0"))()` routes injected `time.Now`/`Since`/`Until`/`Sleep`/`After`/`NewTimer` to `n0` (single-node sequential; note that because `NodeClock.Now()` strips Go's hidden monotonic reading, `Since`/`Until` and `t1.Sub(t0)` measure wall-clock deltas).
-- **Closed-world safety**: Unsupported bypass APIs (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and cross-package `*os.File` / `*time.Timer` escapes fail upfront during overlay re-typecheck at original `file:line` positions.
+- **Closed-world safety**: Unsupported bypass APIs (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and cross-package `*os.File` / `*time.Timer` / `*sync.Mutex` escapes or type assertions fail upfront during overlay re-typecheck at original `file:line` positions.

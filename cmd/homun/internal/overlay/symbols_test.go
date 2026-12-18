@@ -40,6 +40,7 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 
 	checkStdlib("os", osSymbolPolicy)
 	checkStdlib("time", timeSymbolPolicy)
+	checkStdlib("sync", syncSymbolPolicy)
 
 	// Verify reverse direction against local root module inject/{os,time} shims.
 	rootDir, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
@@ -68,4 +69,5 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 
 	checkShim("inject/os", osSymbolPolicy)
 	checkShim("inject/time", timeSymbolPolicy)
+	checkShim("inject/sync", syncSymbolPolicy)
 }

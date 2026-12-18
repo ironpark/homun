@@ -716,3 +716,40 @@ func TestSchedPhysicalLockContentionReportsWithoutDeadlocking(t *testing.T) {
 		}
 	})
 }
+
+func TestSchedSendToAndAfterFunc(t *testing.T) {
+	type myErr struct{ msg string }
+	// Check interface assignability via SendTo and AfterFunc (including nil callback stopped before cancel).
+	homun.Check(t, func(ht *homun.T) {
+		var afterRan atomic.Bool
+		sched.Run(ht, sched.Config{PCTDepth: 1}, func(ctx context.Context) {
+			errCh := make(chan error, 1)
+			anyCh := make(chan any, 1)
+			sched.Go(func() {
+				sched.SendTo(errCh)(os.ErrNotExist)
+				sched.SendTo(anyCh)(myErr{msg: "ok"})
+			})
+			if got := sched.Recv(errCh); got != os.ErrNotExist {
+				ht.Fatalf("errCh got %v", got)
+			}
+			if got := sched.Recv(anyCh); got != (myErr{msg: "ok"}) {
+				ht.Fatalf("anyCh got %v", got)
+			}
+
+			// AfterFunc with nil callback stopped before cancel must NOT panic eagerly.
+			subCtx, cancel := context.WithCancel(ctx)
+			stopNil := sched.AfterFunc(subCtx, nil)
+			if !stopNil() {
+				ht.Fatalf("expected stopNil() == true")
+			}
+			cancel()
+
+			sched.AfterFunc(ctx, func() {
+				afterRan.Store(true)
+			})
+		})
+		if !afterRan.Load() {
+			ht.Fatalf("expected sched.AfterFunc callback to run")
+		}
+	}, homun.WithChecks(6), homun.WithSeed(17), homun.WithNoCache())
+}

@@ -284,17 +284,31 @@ func symbolizePC(pc uintptr) string {
 		return ""
 	}
 	frames := runtime.CallersFrames([]uintptr{pc})
-	f, _ := frames.Next()
-	if f.File == "" {
+	var chosen runtime.Frame
+	for {
+		f, more := frames.Next()
+		if f.File != "" && chosen.File == "" {
+			chosen = f
+		}
+		// Skip inlined sched/inject frames that share the same physical PC as the user caller.
+		if f.File != "" && !isSchedInternalFunc(f.Function) {
+			chosen = f
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	if chosen.File == "" {
 		return ""
 	}
-	file := f.File
+	file := chosen.File
 	if idx := strings.LastIndex(file, "/"); idx > 0 {
 		if prev := strings.LastIndex(file[:idx], "/"); prev >= 0 {
 			file = file[prev+1:]
 		}
 	}
-	return fmt.Sprintf("%s:%d", file, f.Line)
+	return fmt.Sprintf("%s:%d", file, chosen.Line)
 }
 
 func normalizeConfig(cfg Config) Config {

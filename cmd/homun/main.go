@@ -143,7 +143,7 @@ Usage:
   homun corpus <list|prune> [flags]
   homun replay [flags] <token-or-file>
   homun ui [flags] [trace.json]
-  homun test -inject=os,time [flags] [go test args...]
+  homun test -inject=os,time,sched [flags] [go test args...]
   homun version
 
 gen Flags:
@@ -176,7 +176,7 @@ ui Flags:
   -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit
 
 test Flags:
-  -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time
+  -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time, sched, all
   -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps               Also instrument same-module non-stdlib transitive dependencies
   -keep-overlay              Keep temporary overlay directory and print overlay.json path

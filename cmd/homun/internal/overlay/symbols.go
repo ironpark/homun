@@ -12,6 +12,8 @@ const (
 const (
 	injectOSImportPath   = "github.com/ironpark/homun/inject/os"
 	injectTimeImportPath = "github.com/ironpark/homun/inject/time"
+	injectSyncImportPath = "github.com/ironpark/homun/inject/sync"
+	schedImportPath      = "github.com/ironpark/homun/sched"
 )
 
 // osSymbolPolicy classifies every exported symbol in Go 1.27's stdlib os package.
@@ -241,4 +243,25 @@ var osBypassPackages = map[string]map[string]bool{
 		"TempFile":  true,
 		"WriteFile": true,
 	},
+}
+
+// syncSymbolPolicy classifies every exported symbol in Go 1.27's stdlib sync package.
+// Verified exhaustively by TestClosedWorldStdlibClassification.
+var syncSymbolPolicy = map[string]symbolAction{
+	// Rewritten to github.com/ironpark/homun/inject/sync (type aliases to sched.*).
+	"Mutex":      symRewrite,
+	"Once":       symRewrite,
+	"OnceFunc":   symRewrite,
+	"OnceValue":  symRewrite,
+	"OnceValues": symRewrite,
+	"RWMutex":    symRewrite,
+	"WaitGroup":  symRewrite,
+
+	// Passthrough: Locker is a pure interface; Cond is durably blocking & FIFO in synctest;
+	// Pool and Map do not carry user-visible blocking semantics (except Map.Range callbacks).
+	"Cond":    symPassthrough,
+	"Locker":  symPassthrough,
+	"Map":     symPassthrough,
+	"NewCond": symPassthrough,
+	"Pool":    symPassthrough,
 }

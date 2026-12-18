@@ -23,6 +23,7 @@ func (e *exitCodeError) Error() string { return e.msg }
 type testCLIOptions struct {
 	injectOS    bool
 	injectTime  bool
+	injectSched bool
 	injectDeps  bool
 	injectPkgs  []string
 	buildFlags  []string
@@ -112,8 +113,8 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		printTestUsage(stderr)
 		return nil
 	}
-	if !opts.injectOS && !opts.injectTime {
-		return errors.New("homun test: -inject is required (e.g. -inject=os, -inject=time, or -inject=os,time)")
+	if !opts.injectOS && !opts.injectTime && !opts.injectSched {
+		return errors.New("homun test: -inject is required (e.g. -inject=os, -inject=time, -inject=sched, or -inject=all)")
 	}
 
 	testPkgs := extractPackageArgs(opts.goTestArgs)
@@ -134,14 +135,15 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 	}
 
 	res, err := overlay.Build(overlay.Options{
-		Dir:        dir,
-		Packages:   targetPkgs,
-		TestPkgs:   testPkgs,
-		BuildFlags: opts.buildFlags,
-		InjectOS:   opts.injectOS,
-		InjectTime: opts.injectTime,
-		InjectDeps: opts.injectDeps,
-		OutDir:     tmpDir,
+		Dir:         dir,
+		Packages:    targetPkgs,
+		TestPkgs:    testPkgs,
+		BuildFlags:  opts.buildFlags,
+		InjectOS:    opts.injectOS,
+		InjectTime:  opts.injectTime,
+		InjectSched: opts.injectSched,
+		InjectDeps:  opts.injectDeps,
+		OutDir:      tmpDir,
 	})
 	if err != nil {
 		return err
@@ -241,7 +243,7 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		case "inject":
 			if !hasEq {
 				if i+1 >= len(args) {
-					return opts, errors.New("homun test: -inject requires a value (e.g. -inject=os,time)")
+					return opts, errors.New("homun test: -inject requires a value (e.g. -inject=os,time,sched)")
 				}
 				i++
 				val = args[i]
@@ -252,8 +254,14 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 					opts.injectOS = true
 				case "time":
 					opts.injectTime = true
+				case "sched":
+					opts.injectSched = true
+				case "all":
+					opts.injectOS = true
+					opts.injectTime = true
+					opts.injectSched = true
 				default:
-					return opts, fmt.Errorf("homun test: unknown -inject target %q (supported: os, time)", tok)
+					return opts, fmt.Errorf("homun test: unknown -inject target %q (supported: os, time, sched, all)", tok)
 				}
 			}
 		case "inject-pkg":
@@ -388,14 +396,15 @@ func printOverlaySummary(w io.Writer, res *overlay.Result, keep bool) {
 
 func printTestUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
-  homun test -inject=os,time [homun test flags] [--] [go test flags & packages...]
+  homun test -inject=os,time,sched [homun test flags] [--] [go test flags & packages...]
 
-Runs `+"`go test -overlay=...`"+` with type-checked AST overlays that redirect stdlib os
-filesystem calls and/or time calls in production packages to github.com/ironpark/homun/inject/*
-without modifying source files on disk (preserving exact line numbers and embedded field names).
+Runs `+"`go test -overlay=...`"+` with type-checked AST overlays that redirect stdlib os,
+time, and/or sync/go/channel concurrency operations in production packages to
+github.com/ironpark/homun/{inject/*,sched} without modifying source files on disk
+(preserving exact line numbers and embedded field names).
 
 Flags:
-  -inject=<targets>          Comma-separated stdlib targets to inject: os, time (required)
+  -inject=<targets>          Comma-separated stdlib targets to inject: os, time, sched, all (required)
   -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps               Also instrument same-module non-stdlib transitive dependencies
   -keep-overlay              Keep temporary overlay directory and print overlay.json path

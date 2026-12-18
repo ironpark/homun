@@ -1,11 +1,11 @@
 // Package overlay builds type-checked Go compiler overlays (`go test -overlay`) that
-// transparently redirect stdlib os and time calls in target production packages to
-// github.com/ironpark/homun/inject/{os,time} without modifying source files on disk.
+// transparently redirect stdlib os, time, and sync/go/channel concurrency operations in
+// target packages to github.com/ironpark/homun/{inject/*,sched} without modifying source
+// files on disk.
 package overlay
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -23,14 +23,15 @@ import (
 
 // Options configures overlay generation for `homun test -inject`.
 type Options struct {
-	Dir        string   // Working directory for package loading (default ".").
-	Packages   []string // Package patterns to instrument (e.g. ["./internal/wal"]).
-	TestPkgs   []string // Optional test package patterns to re-typecheck (defaults to Packages).
-	BuildFlags []string // Build-affecting flags mirrored from `go test` (-tags, -race, -mod, ...).
-	InjectOS   bool     // Rewrite stdlib os filesystem calls & os.File -> inject/os.
-	InjectTime bool     // Rewrite stdlib time calls & time.Timer -> inject/time.
-	InjectDeps bool     // Also instrument same-module non-stdlib transitive dependencies.
-	OutDir     string   // Directory where rewritten files & overlay.json are written.
+	Dir         string   // Working directory for package loading (default ".").
+	Packages    []string // Package patterns to instrument (e.g. ["./internal/wal"]).
+	TestPkgs    []string // Optional test package patterns to re-typecheck (defaults to Packages).
+	BuildFlags  []string // Build-affecting flags mirrored from `go test` (-tags, -race, -mod, ...).
+	InjectOS    bool     // Rewrite stdlib os filesystem calls & os.File -> inject/os.
+	InjectTime  bool     // Rewrite stdlib time calls & time.Timer -> inject/time.
+	InjectSched bool     // Rewrite sync primitives, go statements, channels & runtime.Gosched -> sched.
+	InjectDeps  bool     // Also instrument same-module non-stdlib transitive dependencies.
+	OutDir      string   // Directory where rewritten files & overlay.json are written.
 }
 
 // Result describes the generated Go compiler overlay.
@@ -41,18 +42,31 @@ type Result struct {
 	Warnings     []string          // Non-fatal diagnostics (e.g. skipped cgo packages).
 }
 
+const (
+	patchOrderStmtPrefix = -10 // Statement prefix at boundary (e.g. `Point();` after `:` or `{`)
+	patchOrderExprOpen   = -5  // Expression open wrapper at expr start (e.g. `SendTo(`)
+	patchOrderDefault    = 0   // Standard span replacement (`start < end`) or import injection
+	patchOrderExprClose  = 5   // Expression close wrapper at expr end (e.g. `)`)
+)
+
 type bytePatch struct {
 	start int
 	end   int
+	order int
 	repl  string
 }
 
-// Build loads opts.Packages with full type information, rewrites matching stdlib os/time
-// references in production .go files into opts.OutDir while preserving exact line numbers,
-// writes opts.OutDir/overlay.json, and re-typechecks the overlaid package graph (including tests).
+// Build loads opts.Packages with full type information, rewrites matching stdlib os/time/sched
+// references into opts.OutDir while preserving exact line numbers, writes opts.OutDir/overlay.json,
+// and re-typechecks the overlaid package graph (including tests).
+//
+// When opts.InjectSched is enabled, in-package `*_test.go` files belonging to instrumented
+// packages (`p.ForTest == p.PkgPath`) are also instrumented for `sched` (keeping external
+// `*_test` packages uninstrumented) so tests sharing `sync` types or spawning goroutines
+// inside `sched.Run` compile and stay tracked seamlessly.
 func Build(opts Options) (*Result, error) {
-	if !opts.InjectOS && !opts.InjectTime {
-		return nil, fmt.Errorf("overlay: at least one injection target (os or time) must be enabled")
+	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched {
+		return nil, fmt.Errorf("overlay: at least one injection target (os, time, or sched) must be enabled")
 	}
 	if len(opts.Packages) == 0 {
 		return nil, fmt.Errorf("overlay: at least one target package pattern is required")
@@ -75,10 +89,9 @@ func Build(opts Options) (*Result, error) {
 		packages.NeedModule |
 		packages.NeedForTest
 	loadPatterns := slices.Clone(opts.Packages)
-	loadTests := false
+	loadTests := opts.InjectDeps || opts.InjectSched
 	if opts.InjectDeps {
 		mode |= packages.NeedDeps
-		loadTests = true
 	}
 
 	cfg := &packages.Config{
@@ -118,22 +131,16 @@ func Build(opts Options) (*Result, error) {
 	totalRewrites := 0
 	fileSeq := 0
 
-	for _, pkg := range targetPkgs {
-		if shouldSkipPackage(pkg.PkgPath) {
-			continue
-		}
-		if pkg.TypesInfo == nil || pkg.Fset == nil {
-			continue
-		}
-		isCgo, err := packageUsesCgo(pkg)
-		if err != nil {
-			return nil, fmt.Errorf("overlay: inspect cgo imports in %s: %w", pkg.PkgPath, err)
-		}
-		if isCgo {
-			warnings = append(warnings, fmt.Sprintf("skipping cgo package %s", pkg.PkgPath))
-			continue
-		}
+	var inPkgTests map[string]*packages.Package
+	if opts.InjectSched {
+		inPkgTests = collectInPkgTestPackages(loadedPkgs)
+	}
+	handledInPkgTests := make(map[string]bool)
 
+	processPkgFiles := func(pkg *packages.Package, onlyTestFiles bool, pkgUsedNames map[string]bool, fileOpts Options) error {
+		if pkg == nil || pkg.TypesInfo == nil || pkg.Fset == nil {
+			return nil
+		}
 		// Map real source files by cleaned absolute path so we never rewrite cache files.
 		realGoFiles := make(map[string]bool, len(pkg.GoFiles))
 		for _, gf := range pkg.GoFiles {
@@ -142,20 +149,19 @@ func Build(opts Options) (*Result, error) {
 			}
 		}
 
-		pkgUsedNames := collectPackageIdentNames(pkg)
-
 		for _, syntaxFile := range pkg.Syntax {
 			tf := pkg.Fset.File(syntaxFile.Pos())
 			if tf == nil {
 				continue
 			}
 			origPath := tf.Name()
-			if strings.HasSuffix(origPath, "_test.go") {
+			isTestFile := strings.HasSuffix(origPath, "_test.go")
+			if onlyTestFiles != isTestFile {
 				continue
 			}
 			absOrig, err := filepath.Abs(origPath)
 			if err != nil {
-				return nil, fmt.Errorf("overlay: abs path %q: %w", origPath, err)
+				return fmt.Errorf("overlay: abs path %q: %w", origPath, err)
 			}
 			if len(realGoFiles) > 0 && !realGoFiles[absOrig] {
 				warnings = append(warnings, fmt.Sprintf("skipping non-source compiled file %s in %s", origPath, pkg.PkgPath))
@@ -165,9 +171,9 @@ func Build(opts Options) (*Result, error) {
 				continue
 			}
 
-			rewritten, count, err := rewriteFile(pkg.Fset, syntaxFile, pkg.TypesInfo, absOrig, pkgUsedNames, opts)
+			rewritten, count, err := rewriteFile(pkg.Fset, syntaxFile, pkg.TypesInfo, absOrig, pkgUsedNames, fileOpts)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if count == 0 {
 				continue
@@ -177,14 +183,90 @@ func Build(opts Options) (*Result, error) {
 			outPath := filepath.Join(opts.OutDir, fmt.Sprintf("%03d_%s", fileSeq, filepath.Base(absOrig)))
 			absOut, err := filepath.Abs(outPath)
 			if err != nil {
-				return nil, fmt.Errorf("overlay: abs out path: %w", err)
+				return fmt.Errorf("overlay: abs out path: %w", err)
 			}
 			if err := os.WriteFile(absOut, rewritten, 0o644); err != nil {
-				return nil, fmt.Errorf("overlay: write %s: %w", absOut, err)
+				return fmt.Errorf("overlay: write %s: %w", absOut, err)
 			}
 			replaced[absOrig] = absOut
 			reverseMap[absOut] = absOrig
 			totalRewrites += count
+		}
+		return nil
+	}
+
+	for _, pkg := range targetPkgs {
+		if shouldSkipPackage(pkg.PkgPath) {
+			continue
+		}
+		tp := inPkgTests[pkg.PkgPath]
+		if tp != nil {
+			handledInPkgTests[pkg.PkgPath] = true
+		}
+
+		isCgo, err := packageUsesCgo(pkg)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: inspect cgo imports in %s: %w", pkg.PkgPath, err)
+		}
+		if !isCgo && tp != nil {
+			isCgo, err = packageUsesCgo(tp)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: inspect cgo imports in %s (test): %w", tp.PkgPath, err)
+			}
+		}
+		if isCgo {
+			warnings = append(warnings, fmt.Sprintf("skipping cgo package %s", pkg.PkgPath))
+			continue
+		}
+
+		pkgUsedNames := collectPackageIdentNames(pkg)
+		if tp != nil {
+			for name := range collectPackageIdentNames(tp) {
+				pkgUsedNames[name] = true
+			}
+		}
+
+		if err := processPkgFiles(pkg, false, pkgUsedNames, opts); err != nil {
+			return nil, err
+		}
+		if opts.InjectSched && tp != nil {
+			testOpts := opts
+			testOpts.InjectOS = false
+			testOpts.InjectTime = false
+			if err := processPkgFiles(tp, true, pkgUsedNames, testOpts); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Handle test-only in-package test variants (packages with only `*_test.go` in `package foo`).
+	if opts.InjectSched && len(inPkgTests) > 0 {
+		tpKeys := make([]string, 0, len(inPkgTests))
+		for k := range inPkgTests {
+			if !handledInPkgTests[k] {
+				tpKeys = append(tpKeys, k)
+			}
+		}
+		slices.Sort(tpKeys)
+		for _, k := range tpKeys {
+			tp := inPkgTests[k]
+			if shouldSkipPackage(tp.PkgPath) {
+				continue
+			}
+			isCgo, err := packageUsesCgo(tp)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: inspect cgo imports in %s (test): %w", tp.PkgPath, err)
+			}
+			if isCgo {
+				warnings = append(warnings, fmt.Sprintf("skipping cgo package %s", tp.PkgPath))
+				continue
+			}
+			testOpts := opts
+			testOpts.InjectOS = false
+			testOpts.InjectTime = false
+			if err := processPkgFiles(tp, true, collectPackageIdentNames(tp), testOpts); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -250,6 +332,22 @@ func isProdPackage(p *packages.Package) bool {
 		}
 	}
 	return true
+}
+
+func isInPkgTestPackage(p *packages.Package) bool {
+	return p != nil && p.ForTest != "" && p.ForTest == p.PkgPath
+}
+
+func collectInPkgTestPackages(loadedPkgs []*packages.Package) map[string]*packages.Package {
+	out := make(map[string]*packages.Package)
+	for _, p := range loadedPkgs {
+		if isInPkgTestPackage(p) {
+			if _, exists := out[p.PkgPath]; !exists {
+				out[p.PkgPath] = p
+			}
+		}
+	}
+	return out
 }
 
 func collectTargetPackages(loadedPkgs []*packages.Package, includeDeps bool) []*packages.Package {
@@ -376,10 +474,10 @@ func verifyOverlaidPackages(
 			for outPath, origPath := range reverseMap {
 				msg = strings.ReplaceAll(msg, outPath, origPath)
 			}
-			if strings.Contains(msg, "no required module provides package github.com/ironpark/homun/inject/") {
+			if strings.Contains(msg, "no required module provides package github.com/ironpark/homun/") {
 				msg += " (hint: ensure github.com/ironpark/homun is required in go.mod via `go get github.com/ironpark/homun`)"
-			} else if strings.Contains(msg, "inconsistent vendoring") || strings.Contains(msg, "cannot find package") && strings.Contains(msg, "github.com/ironpark/homun/inject/") {
-				msg += " (hint: when using -mod=vendor, vendor github.com/ironpark/homun/inject/{os,time} or run with -mod=readonly)"
+			} else if strings.Contains(msg, "inconsistent vendoring") || (strings.Contains(msg, "cannot find package") && strings.Contains(msg, "github.com/ironpark/homun/")) {
+				msg += " (hint: when using -mod=vendor, vendor github.com/ironpark/homun packages or run with -mod=readonly)"
 			}
 			if !seenErr[msg] {
 				seenErr[msg] = true
@@ -423,10 +521,37 @@ func pickHygienicAlias(base string, used map[string]bool) string {
 	}
 }
 
+// pickHygienicPrefix chooses a prefix (e.g. "__homun_go") such that no identifier in used
+// equals the prefix or starts with prefix+"_", guaranteeing generated suffixed locals
+// (`<prefix>_f`, `<prefix>_a0`, ...) never shadow user identifiers.
+func pickHygienicPrefix(base string, used map[string]bool) string {
+	collides := func(cand string) bool {
+		if used[cand] {
+			return true
+		}
+		pref := cand + "_"
+		for name := range used {
+			if strings.HasPrefix(name, pref) {
+				return true
+			}
+		}
+		return false
+	}
+	if !collides(base) {
+		return base
+	}
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !collides(cand) {
+			return cand
+		}
+	}
+}
+
 // checkTypeAssertions rejects any type assertion (`x.(T)`) or type switch case (`case T:`)
-// whose resolved go/types type (following aliases, pointers, and composite types) mentions
-// a rewritten stdlib type (`os.File` or `time.Timer`), preventing silent divergence for
-// passthrough or uninstrumented handles (including aliases like `type F = *os.File`).
+// whose resolved go/types type (following aliases, pointers, interfaces, and composite types)
+// mentions a rewritten stdlib type (`os.File`, `time.Timer`, or `sync.*`), preventing silent
+// divergence for passthrough or uninstrumented handles (including aliases like `type F = *os.File`).
 func checkTypeAssertions(fset *token.FileSet, file *ast.File, info *types.Info, origPath string, opts Options) error {
 	var firstErr error
 	checkExpr := func(expr ast.Expr) {
@@ -439,7 +564,11 @@ func checkTypeAssertions(fset *token.FileSet, file *ast.File, info *types.Info, 
 		}
 		if pkgPath, symName, found := findRewrittenStdType(tv.Type, opts, make(map[types.Type]bool)); found {
 			pos := fset.Position(expr.Pos())
-			firstErr = fmt.Errorf("overlay: %s:%d: type assertion/switch on %s.%s is unsupported under -inject=%s (would silently diverge for passthrough/uninstrumented handles)", origPath, pos.Line, pkgPath, symName, pkgPath)
+			target := pkgPath
+			if target == "sync" {
+				target = "sched"
+			}
+			firstErr = fmt.Errorf("overlay: %s:%d: type assertion/switch on %s.%s is unsupported under -inject=%s (would silently diverge for passthrough/uninstrumented handles)", origPath, pos.Line, pkgPath, symName, target)
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -485,6 +614,9 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 			}
 			if opts.InjectTime && p == "time" && n == "Timer" {
 				return "time", "Timer", true
+			}
+			if opts.InjectSched && p == "sync" && syncSymbolPolicy[n] == symRewrite {
+				return "sync", n, true
 			}
 		}
 		// Inspect generic type arguments too (e.g. Box[*os.File]).
@@ -584,7 +716,8 @@ func rewriteFile(
 			continue
 		}
 		if (opts.InjectOS && (impPath == "os" || osBypassPackages[impPath] != nil)) ||
-			(opts.InjectTime && impPath == "time") {
+			(opts.InjectTime && impPath == "time") ||
+			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) {
 			pos := fset.Position(imp.Pos())
 			return nil, 0, fmt.Errorf("overlay: %s:%d: dot import of %q is unsupported under -inject", origPath, pos.Line, impPath)
 		}
@@ -596,11 +729,16 @@ func rewriteFile(
 
 	osAlias := pickHygienicAlias("__homun_os", pkgUsedNames)
 	timeAlias := pickHygienicAlias("__homun_time", pkgUsedNames)
+	syncAlias := pickHygienicAlias("__homun_sync", pkgUsedNames)
+	schedAlias := pickHygienicAlias("__homun_sched", pkgUsedNames)
+	goVarPrefix := pickHygienicPrefix("__homun_go", pkgUsedNames)
 
 	var patches []bytePatch
 	rewrittenIdents := make(map[*ast.Ident]bool)
 	usedOSImport := false
 	usedTimeImport := false
+	usedSyncImport := false
+	usedSchedImport := false
 	var firstErr error
 
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -678,6 +816,20 @@ func rewriteFile(
 	if firstErr != nil {
 		return nil, 0, firstErr
 	}
+
+	if opts.InjectSched {
+		var schedRewritten map[*ast.Ident]bool
+		patches, usedSyncImport, usedSchedImport, schedRewritten, err = collectSchedRewrites(
+			fset, file, info, src, tf, origPath, syncAlias, schedAlias, goVarPrefix, patches,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		for id := range schedRewritten {
+			rewrittenIdents[id] = true
+		}
+	}
+
 	rewriteCount := len(patches)
 	if rewriteCount == 0 {
 		return nil, 0, nil
@@ -702,7 +854,9 @@ func rewriteFile(
 		if err != nil {
 			continue
 		}
-		if !((opts.InjectOS && impPath == "os") || (opts.InjectTime && impPath == "time")) {
+		if !((opts.InjectOS && impPath == "os") ||
+			(opts.InjectTime && impPath == "time") ||
+			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context"))) {
 			continue
 		}
 		if imp.Name != nil && imp.Name.Name == "_" {
@@ -747,6 +901,12 @@ func rewriteFile(
 	if usedTimeImport {
 		fmt.Fprintf(&importStmts, "; import %s %q", timeAlias, injectTimeImportPath)
 	}
+	if usedSyncImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", syncAlias, injectSyncImportPath)
+	}
+	if usedSchedImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", schedAlias, schedImportPath)
+	}
 	pkgEnd := tf.Offset(file.Name.End())
 	patches = append(patches, bytePatch{
 		start: pkgEnd,
@@ -754,13 +914,8 @@ func rewriteFile(
 		repl:  importStmts.String(),
 	})
 
-	// Apply patches in descending offset order (non-overlapping).
-	slices.SortFunc(patches, func(a, b bytePatch) int {
-		if c := cmp.Compare(b.start, a.start); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.end, a.end)
-	})
+	// Apply patches in descending offset order (non-overlapping, deterministic tie-breaking).
+	slices.SortStableFunc(patches, compareBytePatchesDesc)
 
 	out := slices.Clone(src)
 	for _, p := range patches {
