@@ -4,14 +4,13 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-18
 
 ### Added
 - **Programmatic Test-Side Codegen Specs (`github.com/ironpark/homun/spec`, replaces legacy struct tags & CLI flags)**:
   - Added 100%-stdlib `github.com/ironpark/homun/spec` package for compile-time-checked, zero-runtime-overhead struct and stateful codegen declarations inside top-level `func _` / `func _[T any]` blocks in `*_test.go` (`spec.Struct`, `spec.Stateful`, `spec.Name`, `spec.SkipUnexported`, `spec.Elem`, `spec.NullElem`, `spec.Ignore`, `spec.Range`/`Min`/`Max`, `spec.ComplexRange`, `spec.TimeRange`/`TimeMin`/`TimeMax`, `spec.Len`/`MinLen`/`MaxLen`, `spec.Regex`, `spec.OneOf`, `spec.Custom`, `spec.Skip`, `spec.CustomArgs`, `spec.Bundle` + `Bind`/`BindMixed`).
   - `homun gen [-dir] [-tags] [-check]` auto-discovers `homun/spec` declarations via `go/packages` + `go/types` with positive Pass 1 validation and multi-file Pass 2 verification, emitting fixed `gen_homun_test.go` (in-package) / `ext_gen_homun_test.go` (external `_test` package), rejecting production imports of `homun/spec`, platform-suffixed spec files, orphaned outputs, and `copylocks`-violating lock-bearing value structs.
   - **Breaking Change (pre-1.0)**: Removed legacy `homun:"..."` struct tag parsing and `-type`, `-stateful`, `-bundle`, `-skip-methods`, `-custom-args`, `-out`, `-pkg` CLI flags in favor of `github.com/ironpark/homun/spec` in `*_test.go`. Migrated `examples/codegen/` to zero-production-edit specs.
-  - **Choice-Tape Schema Compatibility**: Zero Choice-Tape schema change; equivalent `homun/spec` declarations emit identical Choice-Tape draw layouts as prior tag-based generators.
 - **Zero-Leak Compiler Overlay Injection (`homun test -inject=os,time,sched`, `inject/{os,time,sync}`, `sim`, `sched`)**:
   - Added `homun test -inject=os,time,sched|all [-inject-pkg=...] [-inject-deps] [-keep-overlay] [-dry-run]` subcommand in `cmd/homun` generating type-checked, line-number-preserving `go test -overlay` mappings backed by stdlib-shaped shim packages `github.com/ironpark/homun/inject/os`, `github.com/ironpark/homun/inject/time`, and `github.com/ironpark/homun/inject/sync` (preserving embedded field names like `struct{ *os.File }` and `struct{ sync.Mutex }`, closed-world stdlib classification, cgo package skipping, build-flag mirroring, `:=`-hoisted parent-evaluated `go` statements, expression-level `<-ch` / `ch <- v` rewrites, `runtime.Gosched()` → `sched.Yield()`, `context.AfterFunc` tracking, and post-rewrite re-typechecking).
   - Added 100%-stdlib deterministic controlled concurrency scheduler `github.com/ironpark/homun/sched` (`sched.Run`, `sched.Config`, `sched.GenSchedule`, `sched.Go`, `sched.Tracked`, `sched.Point`, `sched.Yield`, `sched.Recv`, `sched.Recv2`, `sched.Send`, `sched.Sleep`, `sched.Mutex`, `sched.RWMutex`, `sched.WaitGroup`, `sched.Once`, `sched.OnceFunc`, `sched.OnceValue`, `sched.OnceValues`) layered on Go 1.27 `testing/synctest.Wait()` quiescence, upfront constant-Max Choice-Tape PCT scheduling, abortable teardown, progress-based watchdog, and exact deadlock / leak / untracked / shared-lock diagnostics.
@@ -20,9 +19,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Expanded Stdlib Domain & Complex Generators (`homun/gen`, `cmd/homun/internal/codegen`)**:
   - Added complex number generators (`gen.Complex64`, `gen.Complex128`, `gen.ComplexRange[C Complex]`) and 20 stdlib domain generators in `homun/gen` (100% Go 1.27 stdlib only, zero-tape valid): `SQLNull[T]` (`database/sql.Null[T]`), `BigInt`, `BigIntRange`, `BigRat` (`math/big`), `ParsedURL` (`*net/url.URL`), `URLValues`, `JSONRawMessage` (`encoding/json.RawMessage`), `JSONTextValue` (`encoding/json/jsontext.Value`), `NetIP`, `NetIPNet`, `MACAddr`, `FSPath` (`io/fs.ValidPath`), `FileMode`, `HTTPMethod`, `HTTPHeader`, `HTTPCookie`, `Email`, `MailAddress` (`*net/mail.Address`), `TimeZone` (`*time.Location`), and `TimeWithZone`.
   - Updated `homun gen` (`typegen.go`, `clone.go`) to auto-map `complex64`/`complex128`, `sql.Null[T]` & `sql.Null*`, `*big.Int`/`*big.Rat` (with stateful deep-cloning), `*url.URL`/`url.URL`/`url.Values`, `json.RawMessage`/`jsontext.Value`, `net.IP`/`*net.IPNet`/`net.HardwareAddr`, `fs.FileMode`, `http.Header`/`*http.Cookie`, `*mail.Address`, and `*time.Location` (immutable pointer handling).
+- **Internal Property-Based & Stateful Test Coverage**:
+  - Added dogfooded PBT, stateful, and differential test suites across 11 packages: `internal/tape`, `cmd/homun/internal/replaytoken`, `internal/valfmt`, `internal/linearize`, `sim` (`Disk`), `inject/os`, `inject/time`, `internal/regexgen`, `internal/goregistry`, `internal/atomicfile`, and `cmd/homun/internal/overlay` (`typeset`).
+
+### Changed
+- **Internal Architecture Modularization**: Decomposed `homun.go` (`executeCheck` → `checkStats`/`checkRunner`), split `sim/disk.go` into `disk.go` + `disk_file.go`, split `cmd/homun/internal/overlay/sched_rewrite.go` into `sched_rewrite.go` + `typeset.go` + `go_hoist.go`, and modularized `cmd/homun/internal/codegen` (`spec_runner.go`, `spec_scan.go`, `spec_discover.go`, `spec_struct.go`, `spec_stateful.go`, staged `emitStateful`, and table-driven stdlib mappings in `typegen.go`).
 
 ### Fixed
 - `sim.Timer.Stop()` and `Reset()` now return `true` when draining an unread buffered tick (e.g., after `NewTimer(0)`), matching Go 1.23+ `time.Timer` semantics, and `sim.File.ReadDir(n)` avoids integer overflow for large `n`.
+- Fixed `internal/valfmt` (`formatMap` and `largeMapsEqual`) map-iteration-order non-determinism when scratch or node budgets are reached on the final visited entry.
+- Fixed `cmd/homun/internal/overlay` (`unionTypeSets`) dropping the `comparable` constraint when unioning `comparable` with an empty or comparable finite term set.
+
+### Schema Compatibility
+Existing `v0.10.0` Choice-Tape `v1:` replay tokens, `sim` / `stateful` suites, and `homun.trace.v1` JSON artifacts remain 100% schema-compatible. Equivalent `homun/spec` declarations emit identical Choice-Tape draw layouts as prior tag-based generators.
 
 ## [0.10.0] - 2026-12-18
 
