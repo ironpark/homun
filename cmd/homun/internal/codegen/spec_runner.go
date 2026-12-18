@@ -122,7 +122,6 @@ func runSpecMode(opts Options) (string, []byte, error) {
 			packages.NeedFiles |
 			packages.NeedCompiledGoFiles |
 			packages.NeedImports |
-			packages.NeedDeps |
 			packages.NeedTypes |
 			packages.NeedTypesSizes |
 			packages.NeedSyntax |

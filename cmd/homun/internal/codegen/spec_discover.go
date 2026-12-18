@@ -39,10 +39,20 @@ var knownSpecFuncs = map[string]bool{
 }
 
 func discoverSpecUnit(pkg *packages.Package, dir, absDir, outRelName string, isExtTest bool, existingOwned map[string]existingSpecOutput) (*specUnit, error) {
-	// Reject any parse or package list errors in this compilation unit immediately.
+	// Reject any parse or non-redundant package list errors in this compilation unit immediately.
+	// When loading without NeedDeps (so stdlib/external deps use cached export data instead of
+	// re-parsing from source), `go list -export` also surfaces a `# <pkg>\n...` ListError summary
+	// for test packages that have expected Pass-1 type errors (such as bootstrap references to
+	// not-yet-generated symbols). Ignore that redundant summary here when go/types populated
+	// Syntax + TypesInfo + TypeErrors; Pass 1 positive validation and Pass 2 enforce full soundness.
 	for _, e := range pkg.Errors {
 		switch e.Kind {
-		case packages.ParseError, packages.ListError:
+		case packages.ParseError:
+			return nil, fmt.Errorf("homun gen: %s: %s", e.Pos, e.Msg)
+		case packages.ListError:
+			if strings.HasPrefix(e.Msg, "# ") && pkg.TypesInfo != nil && len(pkg.Syntax) > 0 && len(pkg.TypeErrors) > 0 {
+				continue
+			}
 			return nil, fmt.Errorf("homun gen: %s: %s", e.Pos, e.Msg)
 		}
 	}
