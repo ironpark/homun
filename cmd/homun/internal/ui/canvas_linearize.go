@@ -39,16 +39,28 @@ type linCanvas struct {
 	theme      theme.Theme
 	rect       ggui.Rect
 	hits       []barHit
+	prefixPos  map[int]int
+	blockedSet map[int]bool
 }
 
 func newLinCanvas(model *model) ggui.Widget {
 	lin, selectedOp, prefixStep := model.doc.Linearize, model.SelectedOp, model.PrefixStep
 	return ggui.Custom(func(m *ggui.Mount) *linCanvas {
+		prefixPos := make(map[int]int, len(lin.BestPrefix))
+		for step, opIdx := range lin.BestPrefix {
+			prefixPos[opIdx] = step
+		}
+		blockedSet := make(map[int]bool, len(lin.Blocked))
+		for _, b := range lin.Blocked {
+			blockedSet[b.OpIdx] = true
+		}
 		l := &linCanvas{model: model,
 			lin:        lin,
 			selectedOp: selectedOp,
 			prefixStep: prefixStep,
 			hoveredOp:  -1,
+			prefixPos:  prefixPos,
+			blockedSet: blockedSet,
 		}
 		l.SetName("Linearizability Timeline")
 		m.Handle(ggui.Handlers{
@@ -249,15 +261,8 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 		clipped.DrawText(wLbl, t.Mono.Font, 11, ggui.Pt(pillR.Origin.X+(pillR.Size.W-tw)/2, pillR.Origin.Y+6), t.Fg)
 	}
 
-	// Precompute BestPrefix step map, Blocked map, and playhead timestamp.
-	prefixPos := make(map[int]int, len(l.lin.BestPrefix))
-	for step, opIdx := range l.lin.BestPrefix {
-		prefixPos[opIdx] = step
-	}
-	blockedSet := make(map[int]bool, len(l.lin.Blocked))
-	for _, b := range l.lin.Blocked {
-		blockedSet[b.OpIdx] = true
-	}
+	prefixPos := l.prefixPos
+	blockedSet := l.blockedSet
 
 	// Draw vertical playback sweep line at the current BestPrefix step's return time.
 	if stepLimit > 0 && stepLimit <= len(l.lin.BestPrefix) {

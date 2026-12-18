@@ -178,9 +178,7 @@ const (
 	urlLabelBody = "abcdefghijklmnopqrstuvwxyz0123456789"
 )
 
-func drawLowerAlphaNum(s *homun.Source, minLen, maxLen int) string {
-	var sb strings.Builder
-	sb.Grow(minLen)
+func writeLowerAlphaNum(sb *strings.Builder, s *homun.Source, minLen, maxLen int) {
 	s.Repeat(minLen, maxLen, func(i int) bool {
 		if i == 0 {
 			sb.WriteByte(lowerAlpha[s.DrawUint64(uint64(len(lowerAlpha)-1))])
@@ -189,7 +187,6 @@ func drawLowerAlphaNum(s *homun.Source, minLen, maxLen int) string {
 		}
 		return true
 	})
-	return sb.String()
 }
 
 // URL generates a simple RFC 3986 http/https URL subset (scheme, lowercase DNS host,
@@ -198,17 +195,16 @@ func drawLowerAlphaNum(s *homun.Source, minLen, maxLen int) string {
 func URL() homun.Gen[string] {
 	return homun.Custom(func(s *homun.Source) string {
 		var sb strings.Builder
+		sb.Grow(32)
 		sb.WriteString(urlSchemes[s.DrawUint64(uint64(len(urlSchemes)-1))])
 		sb.WriteString("://")
 
 		// Host: 1..3 DNS labels + TLD.
-		firstLabel := true
-		s.Repeat(1, 3, func(_ int) bool {
-			if !firstLabel {
+		s.Repeat(1, 3, func(i int) bool {
+			if i > 0 {
 				sb.WriteByte('.')
 			}
-			firstLabel = false
-			sb.WriteString(drawLowerAlphaNum(s, 1, 8))
+			writeLowerAlphaNum(&sb, s, 1, 8)
 			return true
 		})
 		sb.WriteByte('.')
@@ -224,22 +220,20 @@ func URL() homun.Gen[string] {
 		// Optional path segments (/seg1/seg2...).
 		s.Repeat(0, 3, func(_ int) bool {
 			sb.WriteByte('/')
-			sb.WriteString(drawLowerAlphaNum(s, 1, 8))
+			writeLowerAlphaNum(&sb, s, 1, 8)
 			return true
 		})
 
 		// Optional query parameters (?k=v&...).
-		firstQuery := true
-		s.Repeat(0, 2, func(_ int) bool {
-			if firstQuery {
+		s.Repeat(0, 2, func(i int) bool {
+			if i == 0 {
 				sb.WriteByte('?')
-				firstQuery = false
 			} else {
 				sb.WriteByte('&')
 			}
-			sb.WriteString(drawLowerAlphaNum(s, 1, 6))
+			writeLowerAlphaNum(&sb, s, 1, 6)
 			sb.WriteByte('=')
-			sb.WriteString(drawLowerAlphaNum(s, 1, 6))
+			writeLowerAlphaNum(&sb, s, 1, 6)
 			return true
 		})
 
@@ -261,6 +255,10 @@ func JSONValue(maxDepth int) homun.Gen[[]byte] {
 		panic(fmt.Sprintf("gen.JSONValue: maxDepth (%d) must be in [0, %d]", maxDepth, maxJSONDepth))
 	}
 	const maxSafeInt = int64(1)<<53 - 1
+	intGen := IntRange(-maxSafeInt, maxSafeInt)
+	floatGen := FloatRange(-1000.0, 1000.0)
+	strGen := StringUTF8(0, 12)
+	keyGen := StringAlphaNum(1, 8)
 	leafGen := homun.Custom(func(s *homun.Source) any {
 		switch s.DrawUint64(4) {
 		case 0:
@@ -268,22 +266,24 @@ func JSONValue(maxDepth int) homun.Gen[[]byte] {
 		case 1:
 			return s.DrawBool(0.5)
 		case 2:
-			return s.Draw(IntRange(-maxSafeInt, maxSafeInt))
+			return s.Draw(intGen)
 		case 3:
-			return s.Draw(FloatRange(-1000.0, 1000.0))
+			return s.Draw(floatGen)
 		default:
-			return s.Draw(StringUTF8(0, 12))
+			return s.Draw(strGen)
 		}
 	})
 
 	valGen := Recursive(maxDepth, leafGen, func(sub homun.Gen[any]) homun.Gen[any] {
+		objGen := MapOf(keyGen, sub, 0, 4)
+		arrGen := SliceOf(sub, 0, 4)
 		return homun.Custom(func(s *homun.Source) any {
 			if s.DrawBool(0.5) {
 				// JSON object with unique string keys.
-				return s.Draw(MapOf(StringAlphaNum(1, 8), sub, 0, 4))
+				return s.Draw(objGen)
 			}
 			// JSON array.
-			return s.Draw(SliceOf(sub, 0, 4))
+			return s.Draw(arrGen)
 		})
 	})
 

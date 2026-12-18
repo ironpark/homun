@@ -34,12 +34,18 @@ func ASCII() homun.Gen[rune] {
 	})
 }
 
+var (
+	runeBucketWeights     = []int{80, 20}
+	utf8EdgeBucketWeights = []int{65, 35}
+)
+
 // Rune generates valid Unicode runes (excluding UTF-16 surrogates), preferring ASCII 'a'..'z' at low ranks.
 func Rune() homun.Gen[rune] {
+	asciiGen := ASCII()
 	return homun.Custom(func(s *homun.Source) rune {
-		bucket := s.DrawWeighted([]int{80, 20})
+		bucket := s.DrawWeighted(runeBucketWeights)
 		if bucket == 0 {
-			return s.Draw(ASCII())
+			return s.Draw(asciiGen)
 		}
 		const totalValid = 0x10FFFF - (0xDFFF - 0xD800 + 1)
 		v := rune(s.DrawBiasedUint64(totalValid, 0.1))
@@ -107,11 +113,13 @@ var utf8EdgeRunes = []rune{
 // produces minimal ASCII 'a' repeated minRunes times.
 func StringUTF8Edge(minRunes, maxRunes int) homun.Gen[string] {
 	edgeMax := uint64(len(utf8EdgeRunes) - 1)
+	edgeChoices := []uint64{0, 1, edgeMax}
+	runeGen := Rune()
 	edgeRuneGen := homun.Custom(func(s *homun.Source) rune {
-		if s.DrawWeighted([]int{65, 35}) == 0 {
-			return utf8EdgeRunes[s.DrawUniformEdges(edgeMax, 0.15, []uint64{0, 1, edgeMax})]
+		if s.DrawWeighted(utf8EdgeBucketWeights) == 0 {
+			return utf8EdgeRunes[s.DrawUniformEdges(edgeMax, 0.15, edgeChoices)]
 		}
-		return s.Draw(Rune())
+		return s.Draw(runeGen)
 	})
 	return stringOfRune(edgeRuneGen, minRunes, maxRunes)
 }
@@ -120,12 +128,16 @@ func stringOfRune(rGen homun.Gen[rune], minLen, maxLen int) homun.Gen[string] {
 	if minLen < 0 || maxLen < minLen {
 		panic(fmt.Sprintf("gen: invalid string length range [%d, %d]", minLen, maxLen))
 	}
-	return SliceOf(rGen, minLen, maxLen).Map(func(rs []rune) string {
+	requireNonZeroGen("gen: stringOfRune", rGen)
+	return homun.Custom(func(s *homun.Source) string {
 		var b strings.Builder
-		b.Grow(len(rs))
-		for _, r := range rs {
-			b.WriteRune(r)
+		if minLen > 0 {
+			b.Grow(min(minLen, maxPreallocCap))
 		}
+		s.Repeat(minLen, maxLen, func(_ int) bool {
+			b.WriteRune(s.Draw(rGen))
+			return true
+		})
 		return b.String()
 	})
 }

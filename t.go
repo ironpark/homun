@@ -563,13 +563,42 @@ func (t *T) takeBubbleCleanupErrs() []any {
 	return errs
 }
 
-func (t *T) snapshot() (drawn []drawnEntry, logs []string, failMsgs []string, failed bool, skipped bool, failID string, failLoc string, htmlTimeline func(title, replayToken, failure string) string, traceJSON func(title, replayToken, failure string) ([]byte, error)) {
+type tSnapshot struct {
+	drawn        []drawnEntry
+	logs         []string
+	failMsgs     []string
+	failed       bool
+	skipped      bool
+	failID       string
+	failLoc      string
+	htmlTimeline func(title, replayToken, failure string) string
+	traceJSON    func(title, replayToken, failure string) ([]byte, error)
+}
+
+func (t *T) status() (failed, skipped bool, failID, failLoc string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	drawn = append([]drawnEntry(nil), t.drawn...)
-	logs = append([]string(nil), t.logs...)
-	failMsgs = append([]string(nil), t.failMsgs...)
-	return drawn, logs, failMsgs, t.failed, t.skipped, t.failureID, t.failLoc, t.htmlTimeline, t.traceJSON
+	return t.failed, t.skipped, t.failureID, t.failLoc
+}
+
+func (t *T) takeSnapshot() tSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	snap := tSnapshot{
+		drawn:        t.drawn,
+		logs:         t.logs,
+		failMsgs:     t.failMsgs,
+		failed:       t.failed,
+		skipped:      t.skipped,
+		failID:       t.failureID,
+		failLoc:      t.failLoc,
+		htmlTimeline: t.htmlTimeline,
+		traceJSON:    t.traceJSON,
+	}
+	t.drawn = nil
+	t.logs = nil
+	t.failMsgs = nil
+	return snap
 }
 
 func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry, targets map[string]float64) {

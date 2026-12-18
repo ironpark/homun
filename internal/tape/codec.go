@@ -33,32 +33,51 @@ func PropHash(name string) uint32 {
 	return h.Sum32()
 }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvWriteByte(h uint64, b byte) uint64 {
+	return (h ^ uint64(b)) * fnvPrime64
+}
+
+func fnvWriteUint64LE(h, v uint64) uint64 {
+	h = (h ^ uint64(byte(v))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>8))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>16))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>24))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>32))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>40))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>48))) * fnvPrime64
+	h = (h ^ uint64(byte(v>>56))) * fnvPrime64
+	return h
+}
+
+func fnvWriteString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint64(s[i])) * fnvPrime64
+	}
+	return h
+}
+
 // SchemaHash computes an FNV-1a 64-bit digest of choice Max bounds and span structure
 // (including top-level SpanLabel names to help catch swapped fields of the same range).
 func SchemaHash(choices []Choice, spans []Span) uint64 {
-	h := fnv.New64a()
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], uint64(len(choices)))
-	_, _ = h.Write(buf[:])
+	h := fnvWriteUint64LE(fnvOffset64, uint64(len(choices)))
 	for _, c := range choices {
-		binary.LittleEndian.PutUint64(buf[:], c.Max)
-		_, _ = h.Write(buf[:])
+		h = fnvWriteUint64LE(h, c.Max)
 	}
-	binary.LittleEndian.PutUint64(buf[:], uint64(len(spans)))
-	_, _ = h.Write(buf[:])
+	h = fnvWriteUint64LE(h, uint64(len(spans)))
 	for _, sp := range spans {
-		_, _ = h.Write([]byte{byte(sp.Kind)})
-		binary.LittleEndian.PutUint64(buf[:], uint64(sp.Start))
-		_, _ = h.Write(buf[:])
-		binary.LittleEndian.PutUint64(buf[:], uint64(sp.End))
-		_, _ = h.Write(buf[:])
-		binary.LittleEndian.PutUint64(buf[:], uint64(sp.Parent))
-		_, _ = h.Write(buf[:])
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(sp.Label)))
-		_, _ = h.Write(buf[:])
-		_, _ = h.Write([]byte(sp.Label))
+		h = fnvWriteByte(h, byte(sp.Kind))
+		h = fnvWriteUint64LE(h, uint64(sp.Start))
+		h = fnvWriteUint64LE(h, uint64(sp.End))
+		h = fnvWriteUint64LE(h, uint64(sp.Parent))
+		h = fnvWriteUint64LE(h, uint64(len(sp.Label)))
+		h = fnvWriteString(h, sp.Label)
 	}
-	return h.Sum64()
+	return h
 }
 
 // EncodeReplay serializes a canonical tape into a compact single-line replay string:

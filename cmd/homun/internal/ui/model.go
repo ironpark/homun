@@ -1,0 +1,155 @@
+package ui
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/ironpark/ggui"
+	"github.com/ironpark/ggui/ui/theme"
+)
+
+type model struct {
+	doc                          *Document
+	Split, EventOffset, OpOffset *ggui.StateValue[float64]
+
+	Dark           *ggui.StateValue[bool]
+	Tab            *ggui.StateValue[int]
+	DSTFilter      *ggui.StateValue[string]
+	SelectedEvent  *ggui.StateValue[int]
+	SelectedOp     *ggui.StateValue[int]
+	PrefixStep     *ggui.StateValue[int]
+	PrefixSlider   *ggui.StateValue[float64]
+	CorpusQuery    *ggui.StateValue[string]
+	SelectedCorpus *ggui.StateValue[int]
+
+	VisibleDSTIndices ggui.Source[[]int]
+	VisibleCorpus     ggui.Source[[]CorpusEntry]
+	Theme             ggui.Source[*theme.Theme]
+}
+
+func newModel(doc *Document) *model {
+	if doc == nil {
+		doc = DemoDocument()
+	}
+	initTab := 0
+	if doc.DST == nil && doc.Linearize != nil {
+		initTab = 1
+	} else if doc.DST == nil && doc.Linearize == nil {
+		initTab = 2
+	}
+	initPrefix := 0
+	if doc.Linearize != nil {
+		initPrefix = len(doc.Linearize.BestPrefix)
+	}
+	initOp := 0
+	if doc.Linearize != nil && len(doc.Linearize.Operations) > 0 {
+		initOp = doc.Linearize.Operations[0].Idx
+	}
+	if doc.Linearize != nil && len(doc.Linearize.Blocked) > 0 {
+		initOp = doc.Linearize.Blocked[0].OpIdx
+	}
+	initEvent := 0
+	if doc.DST != nil && len(doc.DST.Events) > 0 {
+		initEvent = len(doc.DST.Events) - 1
+	}
+	initCorpus := 0
+	if len(doc.Corpus) > 0 {
+		initCorpus = doc.Corpus[0].ID
+	}
+
+	m := &model{
+		doc:            doc,
+		Split:          ggui.State(0.68),
+		EventOffset:    ggui.State(float64(initEvent) * dstRowH),
+		OpOffset:       ggui.State(0.0),
+		Dark:           ggui.State(true),
+		Tab:            ggui.State(initTab),
+		DSTFilter:      ggui.State("All"),
+		SelectedEvent:  ggui.State(initEvent),
+		SelectedOp:     ggui.State(initOp),
+		PrefixStep:     ggui.State(initPrefix),
+		PrefixSlider:   ggui.State(float64(initPrefix)),
+		CorpusQuery:    ggui.State(""),
+		SelectedCorpus: ggui.State(initCorpus),
+	}
+
+	preset := theme.Preset{Base: theme.BaseZinc, Accent: theme.AccentIndigo}
+	m.Theme = ggui.Map(m.Dark, func(dark bool) *theme.Theme {
+		t := *preset.For(dark)
+		if dark {
+			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0x101114), rgb(0x191b20), rgb(0x22252b), rgb(0x30333b), rgb(0xa6adbc)
+		} else {
+			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0xffffff), rgb(0xf8f9fb), rgb(0xeff1f5), rgb(0xdde1e8), rgb(0x596375)
+		}
+		t.Secondary, t.Accent, t.Radius, t.IconSize = t.Muted, t.Muted, 6, 16
+		_, _, _, t.Destructive, t.Primary, _ = palette(&t)
+		return &t
+	})
+
+	m.VisibleDSTIndices = ggui.Map(m.DSTFilter, func(filter string) []int {
+		if m.doc.DST == nil {
+			return nil
+		}
+		out := make([]int, 0, len(m.doc.DST.Events))
+		for i, ev := range m.doc.DST.Events {
+			if matchesDSTFilter(ev.Kind, filter) {
+				out = append(out, i)
+			}
+		}
+		return out
+	})
+
+	m.VisibleCorpus = ggui.Map(m.CorpusQuery, func(q string) []CorpusEntry {
+		q = strings.ToLower(strings.TrimSpace(q))
+		if q == "" {
+			return m.doc.Corpus
+		}
+		var out []CorpusEntry
+		for _, c := range m.doc.Corpus {
+			if strings.Contains(strings.ToLower(c.Property), q) ||
+				strings.Contains(strings.ToLower(c.Token), q) ||
+				strings.Contains(strings.ToLower(c.Path), q) {
+				out = append(out, c)
+			}
+		}
+		return out
+	})
+	return m
+}
+
+func (m *model) setPrefixStep(u ggui.UI, step int) {
+	if m.doc.Linearize == nil {
+		return
+	}
+	step = max(0, min(step, len(m.doc.Linearize.BestPrefix)))
+	u.Set(m.PrefixStep, step)
+	u.Set(m.PrefixSlider, float64(step))
+}
+
+func matchesDSTFilter(kind, filter string) bool {
+	switch filter {
+	case "Messages":
+		return kind == "SEND" || kind == "DELIVER" || kind == "DUP"
+	case "Faults":
+		return strings.HasPrefix(kind, "DROP") || kind == "CUT" || kind == "HEAL" || kind == "DELAY"
+	case "Lifecycle":
+		return kind == "CRASH" || kind == "RESTART" || kind == "ADVANCE"
+	default:
+		return true
+	}
+}
+
+func appTheme(m *model) ggui.Source[*theme.Theme] {
+	return m.Theme
+}
+
+func (m *model) moveEvent(u ggui.UI, delta int) {
+	rows := u.Peek(m.VisibleDSTIndices)
+	if len(rows) == 0 {
+		return
+	}
+	pos := slices.Index(rows, u.Peek(m.SelectedEvent))
+	pos = max(0, min(len(rows)-1, pos+delta))
+	u.Set(m.SelectedEvent, rows[pos])
+	u.Set(m.EventOffset, max(0, float64(pos-5)*dstRowH))
+}

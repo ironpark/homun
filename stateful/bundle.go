@@ -99,7 +99,8 @@ func (b Bundle[T]) Equal(other Bundle[T]) bool {
 // Because Gen records the ordinal index rather than the concrete handle value, strict Replay
 // remains deterministic even when the SUT allocates fresh random IDs on each run.
 func (b Bundle[T]) Gen() homun.Gen[T] {
-	items := slices.Clone(b.items)
+	// b.items is copy-on-write immutable (Add/Remove always allocate a fresh slice).
+	items := b.items
 	return homun.Custom(func(s *homun.Source) T {
 		if len(items) == 0 {
 			_ = s.DrawUint64(0)
@@ -122,7 +123,8 @@ func (b Bundle[T]) GenOr(pickProb float64, fallback homun.Gen[T]) homun.Gen[T] {
 	if fallback.IsZero() {
 		panic("stateful.Bundle.GenOr: fallback must not be zero-value Gen")
 	}
-	items := slices.Clone(b.items)
+	// b.items is copy-on-write immutable (Add/Remove always allocate a fresh slice).
+	items := b.items
 	return homun.Custom(func(s *homun.Source) T {
 		if len(items) == 0 {
 			_ = s.DrawUint64(0)

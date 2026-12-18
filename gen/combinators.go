@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/ironpark/homun"
 )
@@ -103,8 +104,13 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 		panic("gen.Recursive: extend function must not be nil")
 	}
 	requireNonZeroGen("gen.Recursive", base)
-	var atDepth func(depth, level int) homun.Gen[T]
-	atDepth = func(depth, level int) homun.Gen[T] {
+	var atDepth func(depth int) homun.Gen[T]
+	atDepth = func(depth int) homun.Gen[T] {
+		level := maxDepth - depth
+		var (
+			extOnce sync.Once
+			extGen  homun.Gen[T]
+		)
 		return homun.Custom(func(s *homun.Source) T {
 			var out T
 			s.Node("recursive", func() {
@@ -124,10 +130,16 @@ func Recursive[T any](maxDepth int, base homun.Gen[T], extend func(sub homun.Gen
 					out = s.Draw(base)
 					return
 				}
-				out = s.Draw(extend(atDepth(depth-1, level+1)))
+				extOnce.Do(func() {
+					extGen = extend(atDepth(depth - 1))
+				})
+				if extGen.IsZero() {
+					panic("gen.Recursive: extend returned zero-value Gen")
+				}
+				out = s.Draw(extGen)
 			})
 			return out
 		})
 	}
-	return atDepth(maxDepth, 0)
+	return atDepth(maxDepth)
 }

@@ -420,14 +420,7 @@ func Actions[S any, Model any, Msg any](getNet func(S) *Network[Msg], cfg FaultC
 			func(sut S, idx int) struct{} {
 				n := getNet(sut)
 				target := nodes[idx]
-				alreadyIsolated := true
-				for _, other := range nodes {
-					if other != target && (!n.IsCut(target, other) || !n.IsCut(other, target)) {
-						alreadyIsolated = false
-						break
-					}
-				}
-				if alreadyIsolated {
+				if n.isIsolated(target) {
 					n.recordNoOp()
 					return struct{}{}
 				}

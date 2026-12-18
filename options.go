@@ -1,0 +1,329 @@
+package homun
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ironpark/homun/internal/tape"
+)
+
+type pruneMode uint8
+
+const (
+	pruneOff pruneMode = iota
+	pruneApply
+	pruneDryRun
+)
+
+type config struct {
+	checks          int
+	seed            uint64
+	hasSeed         bool
+	maxShrinks      int
+	maxCandidates   int
+	shrinkTimeout   time.Duration
+	shrinkAny       bool
+	maxDiscards     int
+	maxDraws        int
+	propID          string
+	replayOverride  string
+	ignorePropHash  bool
+	noCache         bool
+	cacheDir        string
+	corpusDir       string
+	saveCorpus      bool
+	strictCorpus    bool
+	pruneMode       pruneMode
+	pruneReportPath string
+	pruneEventsPath string
+	stats           bool
+	noTarget        bool
+	workers         int
+	workersSet      bool
+	maxFailures     int
+}
+
+func resolveConfig(opts []Option, applyEnv bool) config {
+	cfg := config{
+		checks:        100,
+		maxShrinks:    1000,
+		shrinkTimeout: 10 * time.Second,
+		maxDraws:      tape.DefaultMaxDraws,
+		maxFailures:   1,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if !applyEnv {
+		return cfg
+	}
+	// Environment variables override code-level Options in Check/Fuzz/Replay so CI/CLI
+	// invocations can adjust check counts, seeds, or replays without editing tests.
+	if n, ok := parseEnvPositiveInt("HOMUN_CHECKS"); ok {
+		cfg.checks = n
+	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_SEED")); v != "" {
+		if s, err := strconv.ParseUint(v, 0, 64); err == nil {
+			cfg.seed = s
+			cfg.hasSeed = true
+		}
+	}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_SHRINKS"); ok {
+		cfg.maxShrinks = n
+	}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_DRAWS"); ok {
+		cfg.maxDraws = n
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("HOMUN_SHRINK")), "any") {
+		cfg.shrinkAny = true
+	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_REPLAY")); v != "" {
+		cfg.replayOverride = v
+	}
+	applyEnvBoolOverride("HOMUN_NO_CACHE", &cfg.noCache)
+	applyEnvBoolOverride("HOMUN_SAVE_CORPUS", &cfg.saveCorpus)
+	applyEnvBoolOverride("HOMUN_CORPUS_STRICT", &cfg.strictCorpus)
+	applyEnvBoolOverride("HOMUN_STATS", &cfg.stats)
+	applyEnvBoolOverride("HOMUN_NO_TARGET", &cfg.noTarget)
+	if !cfg.workersSet {
+		if n, ok := parseEnvPositiveInt("HOMUN_WORKERS"); ok {
+			cfg.workers = n
+		}
+	}
+	if n, ok := parseEnvPositiveInt("HOMUN_MAX_FAILURES"); ok {
+		cfg.maxFailures = n
+	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE")); v != "" {
+		switch {
+		case strings.EqualFold(v, "dry-run"):
+			cfg.pruneMode = pruneDryRun
+			cfg.saveCorpus = false
+			cfg.noCache = true
+		case isEnvTrue(v) && !isCIEnv():
+			cfg.pruneMode = pruneApply
+		}
+		cfg.pruneReportPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_REPORT"))
+		cfg.pruneEventsPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_EVENTS"))
+	}
+	return cfg
+}
+
+func parseEnvPositiveInt(key string) (int, bool) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil && n > 0
+}
+
+func applyEnvBoolOverride(key string, dst *bool) {
+	s := strings.TrimSpace(os.Getenv(key))
+	if s == "" {
+		return
+	}
+	if s == "1" || strings.EqualFold(s, "true") {
+		*dst = true
+	} else if s == "0" || strings.EqualFold(s, "false") {
+		*dst = false
+	}
+}
+
+func isEnvTrue(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "1" || strings.EqualFold(s, "true")
+}
+
+// Option customizes Check, Run, Fuzz, or Replay behavior.
+type Option func(*config)
+
+// WithChecks sets the number of passing test cases required by Check/Run (default 100).
+func WithChecks(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.checks = n
+		}
+	}
+}
+
+// WithSeed pins the PRNG seed for deterministic Check/Run execution.
+func WithSeed(seed uint64) Option {
+	return func(c *config) {
+		c.seed = seed
+		c.hasSeed = true
+	}
+}
+
+// WithMaxShrinks sets the maximum number of property re-evaluations during shrinking.
+func WithMaxShrinks(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.maxShrinks = n
+		}
+	}
+}
+
+// WithMaxCandidates sets the maximum number of shrink candidates enumerated.
+func WithMaxCandidates(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.maxCandidates = n
+		}
+	}
+}
+
+// WithShrinkTimeout caps wall-clock time spent shrinking a counterexample.
+func WithShrinkTimeout(d time.Duration) Option {
+	return func(c *config) {
+		c.shrinkTimeout = d
+	}
+}
+
+// WithShrinkAnyFailure allows shrinking to jump to a different failure signature.
+// By default, homun preserves the original failure signature and reports any distinct
+// smaller failure under "also found".
+func WithShrinkAnyFailure() Option {
+	return func(c *config) {
+		c.shrinkAny = true
+	}
+}
+
+// WithMaxDiscards caps discarded inputs before giving up.
+func WithMaxDiscards(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.maxDiscards = n
+		}
+	}
+}
+
+// WithMaxDraws caps primitive choices and loop steps in a single iteration.
+func WithMaxDraws(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.maxDraws = n
+		}
+	}
+}
+
+// WithIgnorePropHash allows Replay to run a replay string recorded under a different test name.
+func WithIgnorePropHash() Option {
+	return func(c *config) {
+		c.ignorePropHash = true
+	}
+}
+
+// WithNoCache disables reading and writing the out-of-tree local failure cache.
+func WithNoCache() Option {
+	return func(c *config) {
+		c.noCache = true
+	}
+}
+
+// WithCacheDir overrides the out-of-tree local failure cache directory (default: os.UserCacheDir()/homun).
+func WithCacheDir(dir string) Option {
+	return func(c *config) {
+		c.cacheDir = dir
+	}
+}
+
+// WithCorpusDir overrides the permanent regression corpus directory (default: testdata/homun).
+func WithCorpusDir(dir string) Option {
+	return func(c *config) {
+		c.corpusDir = dir
+	}
+}
+
+// WithSaveCorpus opts in to saving shrunk failing counterexamples atomically under testdata/homun
+// (disabled automatically when CI is set; default false so the source tree remains read-only).
+func WithSaveCorpus(save bool) Option {
+	return func(c *config) {
+		c.saveCorpus = save
+	}
+}
+
+// WithStrictCorpus causes Check to fail loudly if any entry in the executed property's
+// regression corpus directory is unverifiable, corrupt, has a mismatched PropHash, or is
+// schema-stale (programmatic equivalent of HOMUN_CORPUS_STRICT=1).
+func WithStrictCorpus() Option {
+	return func(c *config) {
+		c.strictCorpus = true
+	}
+}
+
+// WithPropID sets an explicit, stable property identifier used for replay tokens,
+// local failure cache keys, and permanent corpus directories. Use this in tests with
+// multiple homun.Check calls so inserting a new Check does not shift later IDs.
+func WithPropID(id string) Option {
+	return func(c *config) {
+		c.propID = strings.TrimSpace(id)
+	}
+}
+
+// WithStats logs a sorted label/coverage distribution table via t.Logf in Check (visible on
+// failure or with `go test -v`) and populates Result.StatsReport in Run. Can also be enabled
+// globally for Check via HOMUN_STATS=1.
+func WithStats() Option {
+	return func(c *config) {
+		c.stats = true
+	}
+}
+
+// WithNoTargeting disables targeted hill-climbing even when the property calls t.Target or
+// t.TargetNamed. Score validation (rejecting NaN/±Inf) and passive TargetBest recording remain
+// active, while generation stays pure ModeCheck. Can also be set globally via HOMUN_NO_TARGET=1.
+func WithNoTargeting() Option {
+	return func(c *config) {
+		c.noTarget = true
+	}
+}
+
+// WithWorkers runs ModeCheck iterations concurrently across n worker goroutines while
+// committing results strictly in deterministic logical attempt order (0, 1, 2, ...).
+//
+// Determinism & targeting semantics:
+//   - Each logical attempt index derives an independent deterministic PRNG from the seed, so
+//     varying n (for any n > 1) with the same WithSeed always finds the same lowest-index
+//     counterexample and produces identical LabelCounts/CoverCounts.
+//   - If targeting is active (default) and the first committed passing iteration observes a
+//     t.Target/t.TargetNamed score, dispatch stops, in-flight workers are joined (discarding
+//     higher-index speculative results), and the remaining checks continue sequentially on the
+//     targeted hill-climbing engine.
+//   - Shrinking always runs sequentially after joining all workers.
+//   - The property function must be safe for concurrent execution when n > 1 (no unsynchronized
+//     shared mutable state and no direct calls to outer *testing.T methods).
+//   - Values n <= 1 explicitly pin the standard sequential loop (taking precedence over
+//     HOMUN_WORKERS so tests with non-thread-safe properties can opt out). When WithWorkers is
+//     not passed, HOMUN_WORKERS=n sets the worker count.
+//   - Speculative execution is bounded to a sliding window of at most 2*n attempts ahead of
+//     the next commit index.
+func WithWorkers(n int) Option {
+	return func(c *config) {
+		c.workersSet = true
+		if n > 1 {
+			c.workers = n
+		} else {
+			c.workers = 1
+		}
+	}
+}
+
+// WithMaxFailures collects up to n distinct FailureSig counterexamples (each independently
+// shrunk) in a single Check/Run execution before failing (default 1 = fail fast).
+//
+// In multi-failure mode (n > 1), total non-discard iterations (passes + failures) are bounded
+// by WithChecks so properties that always fail with a single signature still terminate cleanly.
+// Can also be set via HOMUN_MAX_FAILURES=n.
+func WithMaxFailures(n int) Option {
+	return func(c *config) {
+		if n > 1 {
+			c.maxFailures = n
+		} else {
+			c.maxFailures = 1
+		}
+	}
+}
