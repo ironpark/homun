@@ -16,6 +16,7 @@ import (
 type commaOkInfo struct {
 	outer       ast.Expr
 	witnessExpr string // non-empty for defined ~bool ok targets (`&ok` or `&((&struct{ x T }{}).x)`)
+	skipRaw     bool   // true only for unnameable unexported external ~bool non-ident LHS
 }
 
 // exprClassifier caches recursive AST type/const classifications per file so deeply nested
@@ -98,15 +99,15 @@ func collectSchedRewrites(
 		case *ast.AssignStmt:
 			if len(node.Lhs) == 2 && len(node.Rhs) == 1 {
 				if un, ok := ast.Unparen(node.Rhs[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					witness := commaOkDefinedBoolWitness(node.Lhs[1], nil, node.Rhs[0].Pos(), file, typesPkg, info, src, tf)
-					commaOkMap[un] = commaOkInfo{outer: node.Rhs[0], witnessExpr: witness}
+					witness, skipRaw := commaOkDefinedBoolWitness(node.Lhs[1], nil, node.Rhs[0].Pos(), file, typesPkg, info, src, tf)
+					commaOkMap[un] = commaOkInfo{outer: node.Rhs[0], witnessExpr: witness, skipRaw: skipRaw}
 				}
 			}
 		case *ast.ValueSpec:
 			if len(node.Names) == 2 && len(node.Values) == 1 {
 				if un, ok := ast.Unparen(node.Values[0]).(*ast.UnaryExpr); ok && un.Op == token.ARROW {
-					witness := commaOkDefinedBoolWitness(node.Names[1], node.Type, node.Values[0].Pos(), file, typesPkg, info, src, tf)
-					commaOkMap[un] = commaOkInfo{outer: node.Values[0], witnessExpr: witness}
+					witness, skipRaw := commaOkDefinedBoolWitness(node.Names[1], node.Type, node.Values[0].Pos(), file, typesPkg, info, src, tf)
+					commaOkMap[un] = commaOkInfo{outer: node.Values[0], witnessExpr: witness, skipRaw: skipRaw}
 				}
 			}
 		}
@@ -212,6 +213,9 @@ func collectSchedRewrites(
 		case *ast.UnaryExpr:
 			if node.Op == token.ARROW && !selectCommSkip[node] {
 				ck, isCommaOk := commaOkMap[node]
+				if isCommaOk && ck.skipRaw {
+					break
+				}
 				outerStart := tf.Offset(node.OpPos)
 				xStart := tf.Offset(node.X.Pos())
 				xEnd := tf.Offset(node.X.End())
@@ -361,7 +365,7 @@ func isDefinedBoolType(t types.Type) bool {
 	}
 	if tp, ok := t.(*types.TypeParam); ok {
 		if iface, ok := tp.Constraint().Underlying().(*types.Interface); ok {
-			return interfaceRestrictsTo(iface, isUnderlyingBool, make(map[types.Type]int8))
+			return interfaceRestrictsTo(iface, isUnderlyingBool)
 		}
 	}
 	return false
@@ -377,55 +381,140 @@ func isUnderlyingChan(t types.Type) bool {
 	return ok
 }
 
-// interfaceRestrictsTo reports whether an interface's type-set intersection guarantees that
-// every permitted type satisfies pred (e.g. `interface{ ~chan int; comparable }` -> true,
-// `interface{ ~bool; comparable }` -> true, diamond embeddings supported via tri-state memo).
-func interfaceRestrictsTo(iface *types.Interface, pred func(types.Type) bool, memo map[types.Type]int8) bool {
+type normTerm struct {
+	typ   types.Type
+	tilde bool
+}
+
+type normTypeSet struct {
+	all   bool // unconstrained (e.g. any, comparable, method-only interface)
+	terms []normTerm
+}
+
+// interfaceRestrictsTo computes the exact normalized Go type-set intersection of iface
+// (handling nested interfaces, union-of-interfaces like `B1 | B2`, multi-union intersections
+// like `interface{ ~bool|~string; ~bool|~int }`, `comparable`, and diamond embeddings)
+// and reports whether the resulting non-empty type set satisfies pred for every term.
+func interfaceRestrictsTo(iface *types.Interface, pred func(types.Type) bool) bool {
+	ts := computeInterfaceTypeSet(iface, make(map[types.Type]*normTypeSet))
+	if ts.all || len(ts.terms) == 0 {
+		return false
+	}
+	for _, term := range ts.terms {
+		if !pred(term.typ) {
+			return false
+		}
+	}
+	return true
+}
+
+func computeInterfaceTypeSet(iface *types.Interface, memo map[types.Type]*normTypeSet) normTypeSet {
 	if iface == nil || iface.NumEmbeddeds() == 0 {
-		return false
+		return normTypeSet{all: true}
 	}
-	switch memo[iface] {
-	case 1:
-		return false // cycle guard
-	case 2:
-		return false
-	case 3:
-		return true
+	if cached, ok := memo[iface]; ok {
+		if cached == nil {
+			return normTypeSet{all: true} // cycle guard
+		}
+		return *cached
 	}
-	memo[iface] = 1
-	// An interface embeds the INTERSECTION of its embedded elements: if ANY embedded element
-	// restricts the type set exclusively to `pred`, the whole intersection satisfies `pred`!
+	memo[iface] = nil
+
+	acc := normTypeSet{all: true}
 	for i := range iface.NumEmbeddeds() {
-		emb := types.Unalias(iface.EmbeddedType(i))
-		matched := false
-		switch u := emb.(type) {
-		case *types.Union:
-			// A union is satisfied iff ALL terms in the union satisfy pred.
-			if u.Len() > 0 {
-				allOK := true
-				for j := range u.Len() {
-					if !pred(u.Term(j).Type()) {
-						allOK = false
-						break
-					}
-				}
-				matched = allOK
-			}
-		case *types.Interface:
-			matched = interfaceRestrictsTo(u, pred, memo)
-		default:
+		embTS := computeTypeSetOf(iface.EmbeddedType(i), false, memo)
+		acc = intersectTypeSets(acc, embTS)
+	}
+	res := acc
+	memo[iface] = &res
+	return res
+}
+
+func computeTypeSetOf(t types.Type, tilde bool, memo map[types.Type]*normTypeSet) normTypeSet {
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Union:
+		var out normTypeSet
+		for i := range u.Len() {
+			term := u.Term(i)
+			sub := computeTypeSetOf(term.Type(), term.Tilde(), memo)
+			out = unionTypeSets(out, sub)
+		}
+		return out
+	case *types.Interface:
+		return computeInterfaceTypeSet(u, memo)
+	default:
+		if !tilde {
 			if sub, ok := u.Underlying().(*types.Interface); ok {
-				matched = interfaceRestrictsTo(sub, pred, memo)
-			} else {
-				matched = pred(u)
+				return computeInterfaceTypeSet(sub, memo)
 			}
 		}
-		if matched {
-			memo[iface] = 3
+		return normTypeSet{terms: []normTerm{{typ: u, tilde: tilde}}}
+	}
+}
+
+func unionTypeSets(a, b normTypeSet) normTypeSet {
+	if a.all || b.all {
+		return normTypeSet{all: true}
+	}
+	terms := make([]normTerm, 0, len(a.terms)+len(b.terms))
+	terms = append(terms, a.terms...)
+	for _, bt := range b.terms {
+		if !containsTerm(terms, bt) {
+			terms = append(terms, bt)
+		}
+	}
+	return normTypeSet{terms: terms}
+}
+
+func intersectTypeSets(a, b normTypeSet) normTypeSet {
+	if a.all {
+		return b
+	}
+	if b.all {
+		return a
+	}
+	var out []normTerm
+	for _, at := range a.terms {
+		for _, bt := range b.terms {
+			if inter, ok := intersectTerm(at, bt); ok {
+				if !containsTerm(out, inter) {
+					out = append(out, inter)
+				}
+			}
+		}
+	}
+	return normTypeSet{terms: out}
+}
+
+func intersectTerm(a, b normTerm) (normTerm, bool) {
+	switch {
+	case a.tilde && b.tilde:
+		if types.Identical(a.typ.Underlying(), b.typ.Underlying()) {
+			return normTerm{typ: a.typ.Underlying(), tilde: true}, true
+		}
+	case a.tilde && !b.tilde:
+		if types.Identical(b.typ.Underlying(), a.typ.Underlying()) {
+			return normTerm{typ: b.typ, tilde: false}, true
+		}
+	case !a.tilde && b.tilde:
+		if types.Identical(a.typ.Underlying(), b.typ.Underlying()) {
+			return normTerm{typ: a.typ, tilde: false}, true
+		}
+	default:
+		if types.Identical(a.typ, b.typ) {
+			return normTerm{typ: a.typ, tilde: false}, true
+		}
+	}
+	return normTerm{}, false
+}
+
+func containsTerm(list []normTerm, target normTerm) bool {
+	for _, item := range list {
+		if item.tilde == target.tilde && types.Identical(item.typ, target.typ) {
 			return true
 		}
 	}
-	memo[iface] = 2
 	return false
 }
 
@@ -438,15 +527,15 @@ func commaOkDefinedBoolWitness(
 	info *types.Info,
 	src []byte,
 	tf *token.File,
-) string {
+) (witness string, skipRaw bool) {
 	if lhsOk == nil {
-		return ""
+		return "", false
 	}
 	// In `AssignStmt` (`_, _ = <-ch`), blank `_` accepts plain `bool`; however in `ValueSpec`
 	// with an explicit type (`var v, _ Flag = <-ch`), Go still checks assignability to `Flag`!
 	if explicitSpecType == nil {
 		if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok && id.Name == "_" {
-			return ""
+			return "", false
 		}
 	}
 	var okType types.Type
@@ -464,7 +553,7 @@ func commaOkDefinedBoolWitness(
 		}
 	}
 	if !isDefinedBoolType(okType) {
-		return ""
+		return "", false
 	}
 	// ValueSpec with explicit type expression (`var v, ok Flag = <-ch` or `var v, _ Flag = <-ch`):
 	// flatten any multiline type syntax (e.g. `dep.\nFlag`) and wrap in a nil-free struct pointer!
@@ -474,21 +563,24 @@ func commaOkDefinedBoolWitness(
 		if tStart >= 0 && tEnd <= len(src) && tStart < tEnd {
 			rawType := strings.TrimSpace(string(src[tStart:tEnd]))
 			if flat, _, ok := flattenGoExprWithLines(rawType, 0, 0); ok {
-				return "&((&struct{ x " + flat + " }{}).x)"
+				return "&((&struct{ x " + flat + " }{}).x)", false
 			}
 		}
 	}
 	// Simple variable identifier (`_, ok = <-ch`): `&ok` infers B without reading ok (zero race!).
 	if id, ok := ast.Unparen(lhsOk).(*ast.Ident); ok && id.Name != "_" {
-		return "&" + id.Name
+		return "&" + id.Name, false
 	}
 	// General LHS (`_, a[0] = <-ch`, `_, *p = <-ch`, `_, s.ok = <-ch`, `_, m[k] = <-ch`):
 	// resolve the exact in-scope Go type expression at usePos (handles local, package, imported,
-	// and generic type params) and emit a nil-free struct-field pointer witness!
+	// dot-imported, alias, instantiated generic, and type params) with a nil-free pointer witness!
 	if tn, ok := nameableTypeAt(okType, usePos, file, typesPkg, info); ok {
-		return "&((&struct{ x " + tn + " }{}).x)"
+		return "&((&struct{ x " + tn + " }{}).x)", false
 	}
-	return ""
+	// Unnameable external unexported defined bool on non-ident LHS (e.g. `_, hs.Ok = <-ch`
+	// where `hs.Ok` has an unexported type from another package): leave receive raw rather than
+	// emitting a non-assignable `bool` from `Recv2` (raw `<-ch` remains durably blocking in synctest).
+	return "", true
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {
@@ -509,7 +601,7 @@ func isChanType(t types.Type) bool {
 	}
 	if tp, ok := t.(*types.TypeParam); ok {
 		if iface, ok := tp.Constraint().Underlying().(*types.Interface); ok {
-			return interfaceRestrictsTo(iface, isUnderlyingChan, make(map[types.Type]int8))
+			return interfaceRestrictsTo(iface, isUnderlyingChan)
 		}
 	}
 	return false
@@ -934,6 +1026,9 @@ func (c *exprClassifier) isUntypedConst(e ast.Expr) bool {
 			} else {
 				res = c.isUntypedConst(node.X) && c.isUntypedConst(node.Y)
 			}
+		case *ast.CallExpr:
+			// Go 1.27 may constant-fold untyped `min(1, 2)` / `max(1, 2)` into tv.Value != nil.
+			res = c.isUntypedBuiltinCall(node)
 		}
 	}
 	if res {
@@ -1042,10 +1137,10 @@ func (c *exprClassifier) needsTargetNumericContext(e ast.Expr) bool {
 				res = c.isUntypedConst(node.X) || c.isUntypedBuiltinCall(node.X) || c.needsTargetNumericContext(node.X)
 			case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
 				token.AND, token.OR, token.XOR, token.AND_NOT:
-				xConst := c.isUntypedConst(node.X)
+				xConst := c.isUntypedConst(node.X) || c.isUntypedBuiltinCall(node.X)
 				xShift := !xConst && c.needsTargetNumericContext(node.X)
 				if xConst || xShift {
-					yConst := c.isUntypedConst(node.Y)
+					yConst := c.isUntypedConst(node.Y) || c.isUntypedBuiltinCall(node.Y)
 					yShift := !yConst && c.needsTargetNumericContext(node.Y)
 					res = (yConst || yShift) && (xShift || yShift)
 				}
@@ -1067,8 +1162,9 @@ func (c *exprClassifier) needsTargetNumericContext(e ast.Expr) bool {
 
 // nameableTypeAt resolves an exact, unshadowed Go type expression for t at lexical position
 // pos using go/types' own lexical Scope.Innermost(pos).LookupParent(name, pos).
-// Handles predeclared basic types (`uint64`, `int`, ...), package-level and function-local
-// named types, generic type parameters (`[B ~bool]`, `[U ~uint64]`), and imported types (`dep.Flag`).
+// Handles predeclared basic types (`uint64`, `int`, ...), type aliases (`type MyFlag = dep.Flag`),
+// package-level/local/dot-imported/imported named types (including generic instantiations like
+// `Flag[int]`), generic type parameters (`[B ~bool]`), and composite pointer/slice/array/map/chan.
 func nameableTypeAt(
 	t types.Type,
 	pos token.Pos,
@@ -1088,6 +1184,14 @@ func nameableTypeAt(
 	}
 	if curScope == nil {
 		return "", false
+	}
+
+	// Try naming a *types.Alias directly in scope BEFORE unaliasing (e.g. `type MyFlag = dep.Flag`
+	// declared in another file of this package when the current file does not import `dep`).
+	if al, ok := t.(*types.Alias); ok {
+		if s, ok := nameTypeObjInScope(al.Obj(), al.TypeArgs(), pos, curScope, file, typesPkg, info); ok {
+			return s, true
+		}
 	}
 
 	t = types.Unalias(t)
@@ -1115,43 +1219,92 @@ func nameableTypeAt(
 		return "", false
 
 	case *types.Named:
-		obj := u.Obj()
-		if obj == nil || u.TypeArgs() != nil {
-			return "", false
+		return nameTypeObjInScope(u.Obj(), u.TypeArgs(), pos, curScope, file, typesPkg, info)
+
+	case *types.Pointer:
+		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+			return "*" + elem, true
 		}
-		// Same-package (package-scope OR function-local!) defined type.
-		if obj.Pkg() == typesPkg {
-			_, found := curScope.LookupParent(obj.Name(), pos)
-			if found == obj {
-				return obj.Name(), true
+	case *types.Slice:
+		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+			return "[]" + elem, true
+		}
+	case *types.Array:
+		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+			return fmt.Sprintf("[%d]%s", u.Len(), elem), true
+		}
+	case *types.Map:
+		if k, ok := nameableTypeAt(u.Key(), pos, file, typesPkg, info); ok {
+			if v, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+				return "map[" + k + "]" + v, true
 			}
-			return "", false
 		}
-		// Imported exported defined type: find an unshadowed import alias in this file.
-		if obj.Pkg() != nil && obj.Exported() {
-			targetPath := obj.Pkg().Path()
-			for _, imp := range file.Imports {
-				impPath, err := strconv.Unquote(imp.Path.Value)
-				if err != nil || impPath != targetPath {
-					continue
-				}
-				if imp.Name != nil && (imp.Name.Name == "_" || imp.Name.Name == ".") {
-					continue
-				}
-				var pkgObj types.Object
-				if imp.Name != nil {
-					pkgObj = info.Defs[imp.Name]
-				} else {
-					pkgObj = info.Implicits[imp]
-				}
-				pn, ok := pkgObj.(*types.PkgName)
-				if !ok || pn == nil {
-					continue
-				}
-				_, found := curScope.LookupParent(pn.Name(), pos)
-				if found == pn {
-					return pn.Name() + "." + obj.Name(), true
-				}
+	case *types.Chan:
+		if elem, ok := nameableTypeAt(u.Elem(), pos, file, typesPkg, info); ok {
+			switch u.Dir() {
+			case types.SendOnly:
+				return "chan<- " + elem, true
+			case types.RecvOnly:
+				return "<-chan " + elem, true
+			default:
+				return "chan " + elem, true
+			}
+		}
+	}
+	return "", false
+}
+
+func nameTypeObjInScope(
+	obj *types.TypeName,
+	targs *types.TypeList,
+	pos token.Pos,
+	curScope *types.Scope,
+	file *ast.File,
+	typesPkg *types.Package,
+	info *types.Info,
+) (string, bool) {
+	if obj == nil {
+		return "", false
+	}
+	argsSuffix := ""
+	if targs != nil && targs.Len() > 0 {
+		parts := make([]string, targs.Len())
+		for i := range targs.Len() {
+			s, ok := nameableTypeAt(targs.At(i), pos, file, typesPkg, info)
+			if !ok {
+				return "", false
+			}
+			parts[i] = s
+		}
+		argsSuffix = "[" + strings.Join(parts, ", ") + "]"
+	}
+	// Direct lookup handles package-level, function-local, AND dot-imported types!
+	if _, found := curScope.LookupParent(obj.Name(), pos); found == obj {
+		return obj.Name() + argsSuffix, true
+	}
+	// Imported exported type via file import qualifier (`dep.Flag`, `dep.GenFlag[int]`).
+	if obj.Pkg() != nil && obj.Pkg() != typesPkg && obj.Exported() {
+		targetPath := obj.Pkg().Path()
+		for _, imp := range file.Imports {
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || impPath != targetPath {
+				continue
+			}
+			if imp.Name != nil && (imp.Name.Name == "_" || imp.Name.Name == ".") {
+				continue
+			}
+			var pkgObj types.Object
+			if imp.Name != nil {
+				pkgObj = info.Defs[imp.Name]
+			} else {
+				pkgObj = info.Implicits[imp]
+			}
+			pn, ok := pkgObj.(*types.PkgName)
+			if !ok || pn == nil {
+				continue
+			}
+			if _, found := curScope.LookupParent(pn.Name(), pos); found == pn {
+				return pn.Name() + "." + obj.Name() + argsSuffix, true
 			}
 		}
 	}
@@ -1348,15 +1501,29 @@ func buildHoistedArgs(
 				}
 			}
 			// Fallback for truly unnameable target types (unexported external types):
-			// hoist shift counts + emit parent negative-shift check; restore line in writeAlignedArgs.
+			// hoist shift counts + evaluate the pure rewritten skeleton in the parent using its
+			// underlying predeclared basic type (e.g. `_ = uint64(1/(1<<__a0_s0))`) so BOTH
+			// negative-shift AND divide-by-zero panics still occur in the parent goroutine!
 			sLHS, sRHS, guards, rewritten, ld := hoistShiftOperands(fset, arg, goLine, info, cls, src, tf, allPatches, name)
 			usedLineDir = usedLineDir || ld
 			lhsNames = append(lhsNames, sLHS...)
 			rhsExprs = append(rhsExprs, sRHS...)
-			extraGuards = append(extraGuards, guards...)
 			flatRewritten, ld2, ok := flattenGoExprWithLines(rewritten, argLine, goLine)
 			if ok {
 				rewritten = flatRewritten
+			}
+			evaluatedFullInParent := false
+			if ok {
+				if tv, hasTV := info.Types[arg]; hasTV && tv.Type != nil {
+					if underName, canNameUnder := nameableTypeAt(tv.Type.Underlying(), arg.Pos(), file, typesPkg, info); canNameUnder {
+						extraGuards = append(extraGuards, "_ = "+underName+"("+rewritten+")")
+						usedLineDir = usedLineDir || ld2
+						evaluatedFullInParent = true
+					}
+				}
+			}
+			if !evaluatedFullInParent {
+				extraGuards = append(extraGuards, guards...)
 			}
 			forwarded = append(forwarded, forwardedArg{
 				text:        rewritten,

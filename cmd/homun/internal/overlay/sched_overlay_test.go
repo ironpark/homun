@@ -330,7 +330,9 @@ func TestOverlaySchedEdgeCasesAndExactLineNumbers(t *testing.T) {
 	// and an unexported integer type (to exercise unnameable-type shift fallback + line restore!).
 	depSrc := `package dep
 
-type Flag bool
+type DepFlag bool
+type hiddenFlag bool
+type HiddenBoolHolder struct{ Ok hiddenFlag }
 type hiddenU64 uint64
 
 var Hook func(int)
@@ -340,6 +342,33 @@ func TakeHidden(v hiddenU64, out chan<- uint64) { out <- uint64(v) }
 func TakeHiddenBoth(_ func(), v hiddenU64, out chan<- uint64) { out <- uint64(v) }
 `
 	mustWrite(t, filepath.Join(modDir, "dep", "dep.go"), depSrc)
+
+	// Separate file declaring a type alias to dep.Flag, plus a second file using it WITHOUT importing dep,
+	// plus a third file using a non-stdlib dot import of dep.
+	mustWrite(t, filepath.Join(modDir, "alias_decl.go"), `package edges
+
+import "example.com/schededges/dep"
+
+type AliasDepFlag = dep.DepFlag
+`)
+	mustWrite(t, filepath.Join(modDir, "alias_use.go"), `package edges
+
+func recvAliasDepFlag(ch <-chan int) AliasDepFlag {
+	var arr [1]AliasDepFlag
+	_, arr[0] = <-ch
+	return arr[0]
+}
+`)
+	mustWrite(t, filepath.Join(modDir, "dot_use.go"), `package edges
+
+import . "example.com/schededges/dep"
+
+func recvDotImportedFlag(ch <-chan int) DepFlag {
+	var arr [1]DepFlag
+	_, arr[0] = <-ch
+	return arr[0]
+}
+`)
 
 	// Separate file where "context" is ONLY used by context.AfterFunc (tests in-place blanking).
 	ctxOnlySrc := `package edges
@@ -416,9 +445,35 @@ func drainIntersectionConstraint[C interface {
 	return sum
 }
 
+func drainMultiUnionIntersection[C interface {
+	~chan int | ~string
+	~chan int | ~int
+}](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
+}
+
+type C1 interface{ ~chan int }
+type C2 interface{ chan int }
+type CUnion interface{ C1 | C2 }
+
+func drainUnionOfChanIfaces[C CUnion](ch C) int {
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	return sum
+}
+
+type GenFlag[T any] bool
 type B1 interface{ ~bool }
 type B2 interface{ B1 }
 type B3 interface{ B1 }
+type BFlagOnly interface{ Flag }
+type BUnionIfaces interface{ B1 | BFlagOnly }
 type BDiamond interface {
 	B2
 	B3
@@ -430,6 +485,19 @@ func recvGenericBool[B BDiamond](ch <-chan int, p *B) (int, B) {
 	v, b := <-ch
 	_, *p = <-ch
 	return v, b
+}
+
+func recvMultiUnionBool[B interface {
+	~bool | ~string
+	~bool | ~int
+}](ch <-chan int, p *B) {
+	_, *p = <-ch
+}
+
+func recvUnionOfBoolIfaces[B BUnionIfaces](ch <-chan int) B {
+	var b B
+	_, b = <-ch
+	return b
 }
 
 // deepExprs tests O(N) memoization on 35 chained additions and 35 nested min calls.
@@ -542,17 +610,19 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 		panic("untyped bool Flag mismatch")
 	}
 
-	uCh := make(chan uint64, 4)
+	uCh := make(chan uint64, 6)
 	sh := uint(40)
 	go takeU64(1<<sh, uCh)
 	go takeU64(^(1<<sh), uCh)
 	go takeU64(min(1, 2)<<sh, uCh)
 	go takeU64(max(1, 2), uCh)
+	go takeU64(min(1, 2)+(1<<sh), uCh)
+	go takeU64((min(1, 2)+1)<<sh, uCh)
 	sh = 1
-	u1, u2, u3, u4 := <-uCh, <-uCh, <-uCh, <-uCh
+	u1, u2, u3, u4, u5, u6 := <-uCh, <-uCh, <-uCh, <-uCh, <-uCh, <-uCh
 	wantU := ^uint64(0)
-	wantU += (uint64(1) << 40) + 2
-	if u1+u2+u3+u4 != wantU {
+	wantU += (uint64(1) << 40) + 2 + (1 + (uint64(1) << 40)) + (uint64(2) << 40)
+	if u1+u2+u3+u4+u5+u6 != wantU {
 		panic("untyped shift / min / max uint64 mismatch")
 	}
 
@@ -583,6 +653,10 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 	assertParentPanic("1/(1<<64)", func() {
 		big := uint(64)
 		go func(uint64) {}(1 / (1 << big))
+	})
+	assertParentPanic("dep.TakeHidden(1/(1<<64))", func() {
+		big := uint(64)
+		go dep.TakeHidden(1/(1<<big), uCh)
 	})
 
 	// min(100, 2<<sh) must hoist sh in parent (no data race or stale value).
@@ -633,7 +707,7 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 		type localFlag bool
 		var arr [1]localFlag
 		_, arr[0] = <-pCh
-		var st struct{ ok dep.Flag }
+		var st struct{ ok dep.DepFlag }
 		_, st.ok = <-pCh
 		var pkgArr [1]Flag
 		_, pkgArr[0] = <-pCh
@@ -641,10 +715,27 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 			panic("local/imported/shadowed-nil defined-bool mismatch")
 		}
 	}()
-	// Generic diamond + comparable ~bool constraint.
+	// Generic diamond + comparable ~bool, multi-union intersection, union of interfaces,
+	// instantiated generic GenFlag[int], cross-file alias, dot-import, and unexported external bool!
 	var genFlag Flag
 	if gv, gb := recvGenericBool(pCh, &genFlag); gv != 99 || !bool(gb) || !bool(genFlag) {
 		panic("recvGenericBool mismatch")
+	}
+	extraB := make(chan int, 6)
+	for i := range 6 {
+		extraB <- i
+	}
+	var gfArr [1]GenFlag[int]
+	_, gfArr[0] = <-extraB
+	var muFlag Flag
+	recvMultiUnionBool(extraB, &muFlag)
+	ubFlag := recvUnionOfBoolIfaces[Flag](extraB)
+	af := recvAliasDepFlag(extraB)
+	df := recvDotImportedFlag(extraB)
+	var hs dep.HiddenBoolHolder
+	_, hs.Ok = <-extraB
+	if !bool(gfArr[0]) || !bool(muFlag) || !bool(ubFlag) || !bool(af) || !bool(df) || !bool(hs.Ok) {
+		panic("advanced defined-bool comma-ok mismatch")
 	}
 	cc := make(chan chan int, 1)
 	innerC := make(chan int, 1)
@@ -705,6 +796,20 @@ func ExerciseAll(ctx context.Context) (fast2Line, genCBLine, iifeArgLine, afterF
 	close(gStream3)
 	if drainIntersectionConstraint(gStream3) != 19 {
 		panic("drainIntersectionConstraint mismatch")
+	}
+	gStream4 := make(chan int, 2)
+	gStream4 <- 11
+	gStream4 <- 12
+	close(gStream4)
+	if drainMultiUnionIntersection(gStream4) != 23 {
+		panic("drainMultiUnionIntersection mismatch")
+	}
+	gStream5 := make(chan int, 2)
+	gStream5 <- 13
+	gStream5 <- 14
+	close(gStream5)
+	if drainUnionOfChanIfaces(gStream5) != 27 {
+		panic("drainUnionOfChanIfaces mismatch")
 	}
 
 	// 7. Multiline runtime.Gosched + context.AfterFunc variants (including nil stopped before cancel).
