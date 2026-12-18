@@ -2,7 +2,6 @@ package codegen
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
@@ -18,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -34,10 +32,13 @@ var knownSpecFuncs = map[string]bool{
 	"Stateful":       true,
 	"Name":           true,
 	"SkipUnexported": true,
+	"Elem":           true,
+	"NullElem":       true,
 	"Ignore":         true,
 	"Range":          true,
 	"Min":            true,
 	"Max":            true,
+	"ComplexRange":   true,
 	"TimeRange":      true,
 	"TimeMin":        true,
 	"TimeMax":        true,
@@ -89,16 +90,6 @@ type specUnit struct {
 // `*_test.go` files, validates them with positive Pass 1 + multi-file Pass 2 type-checking,
 // and emits (or checks) `gen_homun_test.go` / `ext_gen_homun_test.go`.
 func runSpecMode(opts Options) (string, []byte, error) {
-	if len(opts.SkipMethods) > 0 || len(opts.CustomArgs) > 0 || len(opts.Bundles) > 0 {
-		return "", nil, errors.New("homun gen: -skip-methods, -custom-args, and -bundle require -stateful (in spec mode, use spec.Skip, spec.CustomArgs, and spec.Bundle)")
-	}
-	if opts.Out != "" {
-		return "", nil, errors.New("homun gen: -out is not supported in spec discovery mode (spec outputs use fixed gen_homun_test.go / ext_gen_homun_test.go per package)")
-	}
-	if opts.Pkg != "" {
-		return "", nil, errors.New("homun gen: -pkg is not supported in spec discovery mode (output package matches each spec file's package)")
-	}
-
 	buildTags, buildExpr, err := parseBuildTags(opts.Tags)
 	if err != nil {
 		return "", nil, err
@@ -134,7 +125,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 		return "", nil, err
 	}
 
-	// Only stub existing spec-owned output files (carrying exact specGeneratedHeader).
+	// Only stub existing homun-gen-owned output files (carrying exact generatedHeader).
 	// Legacy flag-mode files (`generatedHeader`) are NEVER stubbed so collisions stay visible.
 	initialOverlay := make(map[string][]byte)
 	existingOwned := make(map[string]existingSpecOutput)
@@ -153,7 +144,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 			}
 			return "", nil, fmt.Errorf("homun gen: cannot read %s: %w", entry.relName, readErr)
 		}
-		if exists && hasSpecGeneratedHeader(data) {
+		if exists && hasGeneratedHeader(data) {
 			stubPkg := entry.curPkgName
 			if stubPkg == "" {
 				stubPkg = parsePackageClause(data)
@@ -171,7 +162,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 			if buildExpr != "" {
 				fmt.Fprintf(&stub, "//go:build %s\n\n", buildExpr)
 			}
-			fmt.Fprintf(&stub, "%s\n\npackage %s\n", specGeneratedHeader, stubPkg)
+			fmt.Fprintf(&stub, "%s\n\npackage %s\n", generatedHeader, stubPkg)
 			initialOverlay[absPath] = stub.Bytes()
 		}
 	}
@@ -272,7 +263,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 
 	var units []*specUnit
 	if inPkgTest != nil {
-		u, err := discoverSpecUnit(inPkgTest, plainPkg.PkgPath, dir, absDir, defaultInPkgSpecOut, false, existingOwned)
+		u, err := discoverSpecUnit(inPkgTest, dir, absDir, defaultInPkgSpecOut, false, existingOwned)
 		if err != nil {
 			return "", nil, err
 		}
@@ -281,7 +272,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 		}
 	}
 	if extPkgTest != nil {
-		u, err := discoverSpecUnit(extPkgTest, plainPkg.PkgPath, dir, absDir, defaultExtPkgSpecOut, true, existingOwned)
+		u, err := discoverSpecUnit(extPkgTest, dir, absDir, defaultExtPkgSpecOut, true, existingOwned)
 		if err != nil {
 			return "", nil, err
 		}
@@ -311,7 +302,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 	}
 
 	if len(units) == 0 {
-		return "", nil, fmt.Errorf("homun gen: no spec declarations found in %s (add `func _(x *MyStruct) { spec.Struct(x); ... }` in *_test.go, or specify -type/-stateful)", dir)
+		return "", nil, fmt.Errorf("homun gen: no spec declarations found in %s (add `func _(x *MyStruct) { spec.Struct(x); ... }` or `func _(s MyIface) { spec.Stateful(s); ... }` in *_test.go)", dir)
 	}
 
 	// Emit all units deterministically into memory first.
@@ -338,7 +329,7 @@ func runSpecMode(opts Options) (string, []byte, error) {
 
 	// Pass 2: Mandatory multi-file go/types verification across ALL packages/test variants
 	// and transitive dependencies before touching disk.
-	if err := validateOutputsWithTypes(absDir, overlays, buildFlags, nil, true, true); err != nil {
+	if err := validateOutputsWithTypes(absDir, overlays, buildFlags); err != nil {
 		return "", nil, err
 	}
 
@@ -351,8 +342,8 @@ func runSpecMode(opts Options) (string, []byte, error) {
 			if !exists {
 				return out.outPath, out.formatted, fmt.Errorf("%w: %s (%v)", ErrDrift, out.outPath, os.ErrNotExist)
 			}
-			if !hasSpecGeneratedHeader(existing) {
-				return out.outPath, out.formatted, fmt.Errorf("homun gen: %s is not spec-owned (missing exact header %q)", out.outPath, specGeneratedHeader)
+			if !hasGeneratedHeader(existing) {
+				return out.outPath, out.formatted, fmt.Errorf("homun gen: %s is not generated by homun gen (missing exact header %q)", out.outPath, generatedHeader)
 			}
 			if !bytes.Equal(existing, out.formatted) {
 				return out.outPath, out.formatted, fmt.Errorf("%w: %s differs from freshly generated output", ErrDrift, out.outPath)
@@ -374,8 +365,8 @@ func runSpecMode(opts Options) (string, []byte, error) {
 		if readErr != nil {
 			return "", nil, fmt.Errorf("homun gen: cannot verify existing file %s before overwrite: %w", out.outPath, readErr)
 		}
-		if exists && !hasSpecGeneratedHeader(existing) {
-			return "", nil, fmt.Errorf("homun gen: refusing to overwrite file %s without exact spec-mode header (%s)", out.outPath, specGeneratedHeader)
+		if exists && !hasGeneratedHeader(existing) {
+			return "", nil, fmt.Errorf("homun gen: refusing to overwrite non-generated file %s (missing exact header %q)", out.outPath, generatedHeader)
 		}
 		snapshots[i] = prevSnapshot{path: out.outPath, existed: exists, data: existing}
 	}
@@ -440,8 +431,8 @@ func scanDiskSpecFiles(absDir, expectedBuildKey, rawTagsFlag string) (diskScanRe
 		if !exists {
 			continue
 		}
-		// Skip ONLY the two fixed spec-owned outputs when they carry the exact spec header.
-		if (name == defaultInPkgSpecOut || name == defaultExtPkgSpecOut) && hasSpecGeneratedHeader(data) {
+		// Skip ONLY the two fixed generated outputs when they carry the exact generated header.
+		if (name == defaultInPkgSpecOut || name == defaultExtPkgSpecOut) && hasGeneratedHeader(data) {
 			continue
 		}
 		f, parseErr := parser.ParseFile(fset, fullPath, data, parser.ImportsOnly|parser.ParseComments)
@@ -605,7 +596,7 @@ func unquoteImport(imp *ast.ImportSpec) string {
 	return s
 }
 
-func discoverSpecUnit(pkg *packages.Package, plainPkgPath, dir, absDir, outRelName string, isExtTest bool, existingOwned map[string]existingSpecOutput) (*specUnit, error) {
+func discoverSpecUnit(pkg *packages.Package, dir, absDir, outRelName string, isExtTest bool, existingOwned map[string]existingSpecOutput) (*specUnit, error) {
 	// Reject any parse or package list errors in this compilation unit immediately.
 	for _, e := range pkg.Errors {
 		switch e.Kind {
@@ -684,7 +675,7 @@ func discoverSpecUnit(pkg *packages.Package, plainPkgPath, dir, absDir, outRelNa
 
 			switch markerName {
 			case "Struct":
-				tgt, err := parseStructSpec(pkg, plainPkgPath, fnDecl, paramObj, funcTPs, markerCall, specAliases, dotImported)
+				tgt, err := parseStructSpec(pkg, fnDecl, paramObj, funcTPs, markerCall, specAliases, dotImported)
 				if err != nil {
 					return nil, err
 				}
@@ -1272,7 +1263,6 @@ func substituteTypeParams(t types.Type, tpMap map[*types.TypeParam]types.Type) t
 
 func parseStructSpec(
 	pkg *packages.Package,
-	plainPkgPath string,
 	fnDecl *ast.FuncDecl,
 	paramObj *types.Var,
 	funcTPs []*types.TypeParam,
@@ -1303,15 +1293,6 @@ func parseStructSpec(
 		}
 	}
 
-	// Strict tag-mix policy for structs declared in the current package (where the author
-	// owns the struct and can remove tags). External-package structs may carry tags the
-	// caller cannot edit, so spec.Struct cleanly overrides them.
-	if tn.Pkg() != nil && tn.Pkg().Path() == plainPkgPath {
-		if err := checkNoStructTagMix(pos, paramObj.Name(), tn.Name(), st); err != nil {
-			return nil, err
-		}
-	}
-
 	tpMap := buildFuncToDeclTPMap(funcTPs, declTyp)
 
 	tgt := &structTarget{
@@ -1320,7 +1301,6 @@ func parseStructSpec(
 		obj:         tn,
 		typ:         declTyp,
 		constraints: make(map[int]FieldConstraint),
-		fromSpec:    true,
 	}
 
 	// Parse StructOption arguments on spec.Struct(o, opts...).
@@ -1408,36 +1388,43 @@ func parseStructSpec(
 		if ruleName == "Name" || ruleName == "SkipUnexported" {
 			return nil, fmt.Errorf("homun gen: %s: pass spec.%s as an option to spec.Struct(%s, spec.%s(...))", stmtPos, ruleName, paramObj.Name(), ruleName)
 		}
+		if ruleName == "Elem" || ruleName == "NullElem" {
+			return nil, fmt.Errorf("homun gen: %s: spec.%s must be passed as the first argument to a field constraint (e.g. spec.Range(spec.%s(&%s.<Field>), ...))", stmtPos, ruleName, ruleName, paramObj.Name())
+		}
 
-		fieldIdx, fieldVar, err := resolveDirectFieldPtr(pkg, call.Args[0], paramObj, st)
+		fieldIdx, fieldVar, targetTyp, wrapElem, err := resolveFieldTarget(pkg, call.Args[0], paramObj, st, specAliases, dotImported)
 		if err != nil {
 			return nil, err
+		}
+		if ruleName == "Ignore" && wrapElem {
+			return nil, fmt.Errorf("homun gen: %s: spec.Ignore applies to the field directly (use `spec.Ignore(&%s.%s)`)", stmtPos, paramObj.Name(), fieldVar.Name())
 		}
 		if err := checkConflict(fieldIdx, fieldVar.Name(), ruleName, stmtPos); err != nil {
 			return nil, err
 		}
 		fc := tgt.constraints[fieldIdx]
 		fc.Pos = stmtPos
+		if wrapElem {
+			fc.WrapElem = true
+		}
 
 		switch ruleName {
 		case "Ignore":
 			fc.Ignore = true
 
 		case "Range":
-			minVal, err := evalNumericConst(pkg, call.Args[1], "spec.Range min")
+			minVal, err := evalNumericConst(pkg, call.Args[1], "spec.Range lo")
 			if err != nil {
 				return nil, err
 			}
-			maxVal, err := evalNumericConst(pkg, call.Args[2], "spec.Range max")
+			maxVal, err := evalNumericConst(pkg, call.Args[2], "spec.Range hi")
 			if err != nil {
 				return nil, err
 			}
 			fc.HasMin = true
 			fc.MinConst = minVal
-			fc.MinRaw = minVal.ExactString()
 			fc.HasMax = true
 			fc.MaxConst = maxVal
-			fc.MaxRaw = maxVal.ExactString()
 
 		case "Min":
 			minVal, err := evalNumericConst(pkg, call.Args[1], "spec.Min")
@@ -1446,7 +1433,6 @@ func parseStructSpec(
 			}
 			fc.HasMin = true
 			fc.MinConst = minVal
-			fc.MinRaw = minVal.ExactString()
 
 		case "Max":
 			maxVal, err := evalNumericConst(pkg, call.Args[1], "spec.Max")
@@ -1455,24 +1441,46 @@ func parseStructSpec(
 			}
 			fc.HasMax = true
 			fc.MaxConst = maxVal
-			fc.MaxRaw = maxVal.ExactString()
 
-		case "TimeRange":
-			minStr, err := evalStringConst(pkg, call.Args[1], "spec.TimeRange min")
+		case "ComplexRange":
+			minR, err := evalNumericConst(pkg, call.Args[1], "spec.ComplexRange minReal")
 			if err != nil {
 				return nil, err
 			}
-			maxStr, err := evalStringConst(pkg, call.Args[2], "spec.TimeRange max")
+			maxR, err := evalNumericConst(pkg, call.Args[2], "spec.ComplexRange maxReal")
+			if err != nil {
+				return nil, err
+			}
+			minI, err := evalNumericConst(pkg, call.Args[3], "spec.ComplexRange minImag")
+			if err != nil {
+				return nil, err
+			}
+			maxI, err := evalNumericConst(pkg, call.Args[4], "spec.ComplexRange maxImag")
+			if err != nil {
+				return nil, err
+			}
+			fc.HasComplexRange = true
+			fc.ComplexMinReal = minR
+			fc.ComplexMaxReal = maxR
+			fc.ComplexMinImag = minI
+			fc.ComplexMaxImag = maxI
+
+		case "TimeRange":
+			minStr, err := evalStringConst(pkg, call.Args[1], "spec.TimeRange lo")
+			if err != nil {
+				return nil, err
+			}
+			maxStr, err := evalStringConst(pkg, call.Args[2], "spec.TimeRange hi")
 			if err != nil {
 				return nil, err
 			}
 			lo, err := parseTimeBound(minStr)
 			if err != nil {
-				return nil, fmt.Errorf("homun gen: %s: spec.TimeRange min %q: %w", stmtPos, minStr, err)
+				return nil, fmt.Errorf("homun gen: %s: spec.TimeRange lo %q: %w", stmtPos, minStr, err)
 			}
 			hi, err := parseTimeBound(maxStr)
 			if err != nil {
-				return nil, fmt.Errorf("homun gen: %s: spec.TimeRange max %q: %w", stmtPos, maxStr, err)
+				return nil, fmt.Errorf("homun gen: %s: spec.TimeRange hi %q: %w", stmtPos, maxStr, err)
 			}
 			fc.HasTimeMin = true
 			fc.TimeMin = lo
@@ -1504,19 +1512,19 @@ func parseStructSpec(
 			fc.TimeMax = hi
 
 		case "Len":
-			if err := checkLenTargetType(stmtPos, fieldVar); err != nil {
+			if err := checkLenTargetType(stmtPos, targetTyp); err != nil {
 				return nil, err
 			}
-			lo, err := evalNonNegIntConst(pkg, call.Args[1], "spec.Len min")
+			lo, err := evalNonNegIntConst(pkg, call.Args[1], "spec.Len lo")
 			if err != nil {
 				return nil, err
 			}
-			hi, err := evalNonNegIntConst(pkg, call.Args[2], "spec.Len max")
+			hi, err := evalNonNegIntConst(pkg, call.Args[2], "spec.Len hi")
 			if err != nil {
 				return nil, err
 			}
 			if lo > hi {
-				return nil, fmt.Errorf("homun gen: %s: spec.Len min (%d) > max (%d)", stmtPos, lo, hi)
+				return nil, fmt.Errorf("homun gen: %s: spec.Len lo (%d) > hi (%d)", stmtPos, lo, hi)
 			}
 			fc.HasMinLen = true
 			fc.MinLen = lo
@@ -1524,7 +1532,7 @@ func parseStructSpec(
 			fc.MaxLen = hi
 
 		case "MinLen":
-			if err := checkLenTargetType(stmtPos, fieldVar); err != nil {
+			if err := checkLenTargetType(stmtPos, targetTyp); err != nil {
 				return nil, err
 			}
 			lo, err := evalNonNegIntConst(pkg, call.Args[1], "spec.MinLen")
@@ -1538,7 +1546,7 @@ func parseStructSpec(
 			fc.MinLen = lo
 
 		case "MaxLen":
-			if err := checkLenTargetType(stmtPos, fieldVar); err != nil {
+			if err := checkLenTargetType(stmtPos, targetTyp); err != nil {
 				return nil, err
 			}
 			hi, err := evalNonNegIntConst(pkg, call.Args[1], "spec.MaxLen")
@@ -1566,7 +1574,7 @@ func parseStructSpec(
 			if len(call.Args) < 2 {
 				return nil, fmt.Errorf("homun gen: %s: spec.OneOf requires at least one constant value", stmtPos)
 			}
-			wantKind, err := expectedOneOfConstKind(stmtPos, fieldVar)
+			wantKind, err := expectedOneOfConstKind(stmtPos, targetTyp)
 			if err != nil {
 				return nil, err
 			}
@@ -1577,7 +1585,7 @@ func parseStructSpec(
 					return nil, fmt.Errorf("homun gen: %s: spec.OneOf value %d must be a compile-time constant", pkg.Fset.Position(arg.Pos()), i+1)
 				}
 				if tv.Value.Kind() != wantKind {
-					return nil, fmt.Errorf("homun gen: %s: spec.OneOf value %d (%v) does not match field type %s", pkg.Fset.Position(arg.Pos()), i+1, tv.Value, fieldVar.Type())
+					return nil, fmt.Errorf("homun gen: %s: spec.OneOf value %d (%v) does not match field type %s", pkg.Fset.Position(arg.Pos()), i+1, tv.Value, targetTyp)
 				}
 				vals = append(vals, tv.Value)
 			}
@@ -1604,10 +1612,10 @@ func parseStructSpec(
 	return tgt, nil
 }
 
-func expectedOneOfConstKind(pos token.Position, fieldVar *types.Var) (constant.Kind, error) {
-	b, ok := types.Unalias(fieldVar.Type()).Underlying().(*types.Basic)
+func expectedOneOfConstKind(pos token.Position, targetTyp types.Type) (constant.Kind, error) {
+	b, ok := types.Unalias(targetTyp).Underlying().(*types.Basic)
 	if !ok {
-		return constant.Unknown, fmt.Errorf("homun gen: %s: spec.OneOf is not valid on field type %s", pos, fieldVar.Type())
+		return constant.Unknown, fmt.Errorf("homun gen: %s: spec.OneOf is not valid on field type %s", pos, targetTyp)
 	}
 	switch b.Kind() {
 	case types.String:
@@ -1616,141 +1624,52 @@ func expectedOneOfConstKind(pos token.Position, fieldVar *types.Var) (constant.K
 		types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr:
 		return constant.Int, nil
 	default:
-		return constant.Unknown, fmt.Errorf("homun gen: %s: spec.OneOf is only valid on string or integer fields (got %s)", pos, fieldVar.Type())
+		return constant.Unknown, fmt.Errorf("homun gen: %s: spec.OneOf is only valid on string or integer fields (got %s)", pos, targetTyp)
 	}
 }
 
-func checkNoStructTagMix(pos token.Position, paramName, typeName string, st *types.Struct) error {
-	var hints []string
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		if f.Name() == "_" {
-			continue
-		}
-		rawTag, err := LookupHomunStructTag(st.Tag(i))
+func resolveFieldTarget(
+	pkg *packages.Package,
+	expr ast.Expr,
+	paramObj *types.Var,
+	st *types.Struct,
+	specAliases map[string]bool,
+	dotImported bool,
+) (int, *types.Var, types.Type, bool, error) {
+	if call, ok := expr.(*ast.CallExpr); ok {
+		wrapperName, err := resolveSpecFunc(pkg, call, specAliases, dotImported)
 		if err != nil {
-			return fmt.Errorf("homun gen: %s: struct %s has malformed `homun:\"\"` tag on field %s (%w); remove struct tags when using spec.Struct",
-				pos, typeName, f.Name(), err)
+			return -1, nil, nil, false, err
 		}
-		if strings.TrimSpace(rawTag) == "" {
-			continue
+		if wrapperName != "Elem" && wrapperName != "NullElem" {
+			return -1, nil, nil, false, fmt.Errorf("homun gen: %s: expected `&%s.<Field>`, `spec.Elem(&%s.<Field>)`, or `spec.NullElem(&%s.<Field>)`",
+				pkg.Fset.Position(expr.Pos()), paramObj.Name(), paramObj.Name(), paramObj.Name())
 		}
-		ft, parseErr := ParseFieldTag(rawTag)
-		if parseErr != nil {
-			hints = append(hints, fmt.Sprintf("  // %s: homun:%q", f.Name(), rawTag))
-			continue
+		fi, fVar, err := resolveDirectFieldPtr(pkg, call.Args[0], paramObj, st)
+		if err != nil {
+			return -1, nil, nil, false, err
 		}
-		hints = append(hints, tagToSpecHints(paramName, f, ft)...)
-	}
-	if len(hints) == 0 {
-		return nil
-	}
-	return fmt.Errorf("homun gen: %s: struct %s mixes `homun:\"\"` struct tags with spec.Struct (remove struct tags to keep a single source of truth).\nSuggested spec migration:\n%s",
-		pos, typeName, strings.Join(hints, "\n"))
-}
-
-func tagToSpecHints(param string, f *types.Var, ft FieldTag) []string {
-	ref := "&" + param + "." + f.Name()
-	if ft.Ignore {
-		return []string{fmt.Sprintf("  spec.Ignore(%s)", ref)}
-	}
-	if ft.Custom != "" {
-		return []string{fmt.Sprintf("  spec.Custom(%s, %s)", ref, ft.Custom)}
-	}
-	// Legacy tags pass through pointers (*int, *string), which spec.Range/Len/Regex cannot target directly.
-	if _, isPtr := types.Unalias(f.Type()).Underlying().(*types.Pointer); isPtr {
-		return []string{fmt.Sprintf("  // pointer field %s: use spec.Custom(%s, gen%s) for element constraints", f.Name(), ref, f.Name())}
-	}
-	var out []string
-	isTime := false
-	isDur := false
-	if named, ok := types.Unalias(f.Type()).(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" {
-		isTime = named.Obj().Name() == "Time"
-		isDur = named.Obj().Name() == "Duration"
-	}
-	if isTime {
-		if ft.HasMin && ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.TimeRange(%s, %q, %q)", ref, ft.MinRaw, ft.MaxRaw))
-		} else if ft.HasMin {
-			out = append(out, fmt.Sprintf("  spec.TimeMin(%s, %q)", ref, ft.MinRaw))
-		} else if ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.TimeMax(%s, %q)", ref, ft.MaxRaw))
-		}
-	} else if isDur {
-		minExpr := formatDurationHint(ft.MinRaw)
-		maxExpr := formatDurationHint(ft.MaxRaw)
-		if ft.HasMin && ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.Range(%s, %s, %s)", ref, minExpr, maxExpr))
-		} else if ft.HasMin {
-			out = append(out, fmt.Sprintf("  spec.Min(%s, %s)", ref, minExpr))
-		} else if ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.Max(%s, %s)", ref, maxExpr))
-		}
-	} else {
-		if ft.HasMin && ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.Range(%s, %s, %s)", ref, ft.MinRaw, ft.MaxRaw))
-		} else if ft.HasMin {
-			out = append(out, fmt.Sprintf("  spec.Min(%s, %s)", ref, ft.MinRaw))
-		} else if ft.HasMax {
-			out = append(out, fmt.Sprintf("  spec.Max(%s, %s)", ref, ft.MaxRaw))
-		}
-	}
-	if ft.HasMinLen && ft.HasMaxLen {
-		out = append(out, fmt.Sprintf("  spec.Len(%s, %d, %d)", ref, ft.MinLen, ft.MaxLen))
-	} else if ft.HasMinLen {
-		out = append(out, fmt.Sprintf("  spec.MinLen(%s, %d)", ref, ft.MinLen))
-	} else if ft.HasMaxLen {
-		out = append(out, fmt.Sprintf("  spec.MaxLen(%s, %d)", ref, ft.MaxLen))
-	}
-	if ft.HasRegex {
-		out = append(out, fmt.Sprintf("  spec.Regex(%s, %q)", ref, ft.Regex))
-	}
-	if ft.HasOneOf {
-		var vals []string
-		isStr := false
-		if b, ok := types.Unalias(f.Type()).Underlying().(*types.Basic); ok && b.Kind() == types.String {
-			isStr = true
-		}
-		for _, v := range ft.OneOf {
-			if isStr {
-				vals = append(vals, strconv.Quote(v))
-			} else {
-				vals = append(vals, v)
+		u := types.Unalias(fVar.Type())
+		switch wrapperName {
+		case "Elem":
+			ptr, ok := u.Underlying().(*types.Pointer)
+			if !ok {
+				return -1, nil, nil, false, fmt.Errorf("homun gen: %s: spec.Elem requires a pointer field (got %s)", pkg.Fset.Position(expr.Pos()), fVar.Type())
 			}
+			return fi, fVar, ptr.Elem(), true, nil
+		case "NullElem":
+			named, ok := u.(*types.Named)
+			if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "database/sql" || named.Obj().Name() != "Null" || named.TypeArgs() == nil || named.TypeArgs().Len() != 1 {
+				return -1, nil, nil, false, fmt.Errorf("homun gen: %s: spec.NullElem requires a sql.Null[T] field (got %s)", pkg.Fset.Position(expr.Pos()), fVar.Type())
+			}
+			return fi, fVar, named.TypeArgs().At(0), true, nil
 		}
-		out = append(out, fmt.Sprintf("  spec.OneOf(%s, %s)", ref, strings.Join(vals, ", ")))
 	}
-	return out
-}
-
-func formatDurationHint(raw string) string {
-	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	fi, fVar, err := resolveDirectFieldPtr(pkg, expr, paramObj, st)
 	if err != nil {
-		return fmt.Sprintf("time.Duration(%q)", raw)
+		return -1, nil, nil, false, err
 	}
-	if d == 0 {
-		return "0"
-	}
-	for _, u := range []struct {
-		unit time.Duration
-		name string
-	}{
-		{time.Hour, "time.Hour"},
-		{time.Minute, "time.Minute"},
-		{time.Second, "time.Second"},
-		{time.Millisecond, "time.Millisecond"},
-		{time.Microsecond, "time.Microsecond"},
-		{time.Nanosecond, "time.Nanosecond"},
-	} {
-		if d%u.unit == 0 {
-			n := int64(d / u.unit)
-			if n == 1 {
-				return u.name
-			}
-			return fmt.Sprintf("%d*%s", n, u.name)
-		}
-	}
-	return fmt.Sprintf("time.Duration(%d)", int64(d))
+	return fi, fVar, fVar.Type(), false, nil
 }
 
 func resolveDirectFieldPtr(pkg *packages.Package, expr ast.Expr, paramObj *types.Var, st *types.Struct) (int, *types.Var, error) {
@@ -1782,8 +1701,8 @@ func resolveDirectFieldPtr(pkg *packages.Package, expr ast.Expr, paramObj *types
 	return fi, st.Field(fi), nil
 }
 
-func checkLenTargetType(pos token.Position, fieldVar *types.Var) error {
-	switch u := types.Unalias(fieldVar.Type()).Underlying().(type) {
+func checkLenTargetType(pos token.Position, targetTyp types.Type) error {
+	switch u := types.Unalias(targetTyp).Underlying().(type) {
 	case *types.Slice, *types.Map:
 		return nil
 	case *types.Basic:
@@ -1791,7 +1710,7 @@ func checkLenTargetType(pos token.Position, fieldVar *types.Var) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("homun gen: %s: spec.Len/MinLen/MaxLen is only valid on string, slice, or map fields (got %s)", pos, fieldVar.Type())
+	return fmt.Errorf("homun gen: %s: spec.Len/MinLen/MaxLen is only valid on string, slice, or map fields (got %s)", pos, targetTyp)
 }
 
 func evalNumericConst(pkg *packages.Package, expr ast.Expr, label string) (constant.Value, error) {
@@ -1926,7 +1845,6 @@ func parseStatefulSpec(
 		typ:         declTyp,
 		skipMethods: make(map[string]bool),
 		customArgs:  make(map[string]bool),
-		fromSpec:    true,
 	}
 
 	// Parse StatefulOption arguments on spec.Stateful(s, opts...).
@@ -2214,15 +2132,10 @@ func emitSpecUnit(u *specUnit, buildExpr string) ([]byte, error) {
 		outPkgPath:       pkg.Types.Path(),
 		outScope:         outScope,
 		outFset:          pkg.Fset,
-		fromSpec:         true,
 		imports:          newImportSet(reserved),
 		siblingsByObj:    make(map[*types.TypeName]*structTarget, len(u.structTargets)),
 		siblingsByOrigin: make(map[*types.TypeName]*structTarget, len(u.structTargets)),
 		declared:         make(map[string]bool),
-		customFns:        make(map[string]bool),
-		skipMethods:      make(map[string]map[string]bool),
-		customArgs:       make(map[string]map[string]bool),
-		bundles:          make(map[string][]bundlePoolSpec),
 		mutualSCC:        make(map[*structTarget]map[*structTarget]bool),
 		mutualHelper:     make(map[*structTarget]string),
 	}
@@ -2257,7 +2170,7 @@ func emitSpecUnit(u *specUnit, buildExpr string) ([]byte, error) {
 	if buildExpr != "" {
 		fmt.Fprintf(&full, "//go:build %s\n\n", buildExpr)
 	}
-	fmt.Fprintf(&full, "%s\n\n", specGeneratedHeader)
+	fmt.Fprintf(&full, "%s\n\n", generatedHeader)
 	fmt.Fprintf(&full, "package %s\n\n", pkg.Name)
 	g.imports.write(&full)
 	fmt.Fprintf(&full, "var _ = %s.CodegenV1\n\n", g.homunAlias)

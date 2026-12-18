@@ -7,30 +7,27 @@ import (
 	"time"
 )
 
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
-
 // Tier represents a customer membership tier.
 type Tier string
 
 // LineItem is a single item inside an Order.
 type LineItem struct {
-	SKU      string `homun:"min_len=3,max_len=12"`
-	Quantity int    `homun:"min=1,max=99"`
-	PriceKRW int64  `homun:"min=100,max=1000000"`
+	SKU      string
+	Quantity int
+	PriceKRW int64
 }
 
-// Order is a domain aggregate. Note that this production file imports zero
-// homun packages — all generated generators live in order_homun_test.go.
+// Order is a domain aggregate. Note that this production file contains zero homun
+// imports, zero struct tags, and zero //go:generate directives — all specs live in *_test.go.
 type Order struct {
-	ID         string `homun:"min_len=4,max_len=16"`
-	Email      string `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
-	Tier       Tier   `homun:"oneof=FREE|PRO|ENTERPRISE"`
-	CouponCode string `homun:"custom=genCouponCode"`
+	ID         string
+	Email      string
+	Tier       Tier
+	CouponCode string
 	ClientIP   netip.Addr
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+	Items      []LineItem
+	Timeout    time.Duration
+	internalID int
 }
 
 // TotalKRW computes the sum of Quantity * PriceKRW across all line items.
@@ -42,7 +39,7 @@ func (o Order) TotalKRW() int64 {
 	return total
 }
 
-// Cache is a simple key-value interface targeted by `homun gen -stateful=Cache`.
+// Cache is a simple key-value interface targeted by `spec.Stateful` in homun_spec_test.go.
 type Cache interface {
 	Set(ctx context.Context, key string, val int) error
 	Get(ctx context.Context, key string) (int, bool)

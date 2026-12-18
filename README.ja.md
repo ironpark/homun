@@ -226,19 +226,21 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 ### 6. 静的コード生成（`homun gen`）と CLI
 
-プロダクション構造体に `homun:"..."` タグと `//go:generate` を書くだけで `*_homun_test.go` を生成できます（プロダクションファイルは `homun` を一切 import しません）。
+`*_test.go` に `github.com/ironpark/homun/spec` で宣言を書くだけで `gen_homun_test.go` を生成できます（プロダクションファイルは `homun` の import・構造体タグ・`//go:generate` を一切必要としません）。
 
 ```go
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+//go:generate homun gen
 
-type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"custom=genEmail"`
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.ID, 4, 16)
+	spec.Custom(&o.Email, genEmail)
+	spec.Len(&o.Items, 1, 5)
+	spec.Range(&o.Timeout, time.Second, 30*time.Second)
+	spec.Ignore(&o.internalID)
 }
+
+func _(c Cache) { spec.Stateful(c) }
 ```
 
 ```bash

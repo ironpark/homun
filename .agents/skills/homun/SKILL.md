@@ -10,8 +10,9 @@ description: >-
   (StaticRule, Rule, BundleRule, Bundle, IndeterminateResult, UseSyncTest),
   sim.Network / sim.Transport / sim.Actions / sim.Disk / sim.DiskActions /
   sim.Clock / sim.ClockActions / stateful.History / AttachTrace, running homun
-  gen (-type, -stateful, -bundle including '?' GenOr, mutual recursion, homun
-  struct tags), inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in homun ui,
+  gen with github.com/ironpark/homun/spec (spec.Struct, spec.Stateful,
+  spec.Bundle / BindMixed, spec.Elem / NullElem, spec.ComplexRange, mutual
+  recursion), inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in homun ui,
   or reproducing failures with HOMUN_REPLAY, homun replay, and homun corpus.
 license: MIT
 compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally github.com/ironpark/homun/cmd/homun CLI).
@@ -37,7 +38,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Crash-consistent virtual disk & per-node clock DST | `sim.NewDisk` / `sim.DiskActions` / `CrashStates` & `sim.NewClock` / `sim.ClockActions` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak stdlib `os`/`time`/`sched` injection | `homun test -inject=os,time,sched [-inject-deps]` + `sim.MountDisk` / `BindClock` / `sched.Run` | [references/dst-sim.md](references/dst-sim.md) |
-| Zero-leak struct & interface codegen | `//go:generate homun gen` + `homun/spec` in `*_test.go` (or legacy `-type`/`-stateful`/`-bundle`) | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
+| Zero-leak struct & interface codegen | `//go:generate homun gen` + `github.com/ironpark/homun/spec` in `*_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
 
@@ -56,8 +57,8 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 8. **`UseSyncTest` & `sim.Network` bubble contracts**: Join all goroutines in `CloseSUT` and `OnCrash`; never hold `sync.Mutex` across `time.Sleep`/channel waits (use a 1-buffered channel semaphore); drive `sim.Network` only from sequential `stateful.Property` inside `homun.SyncTest` (never `RunParallel`) and protect state read by `CheckInvariant` with a short `sync.Mutex`.
 
 ### Codegen, Replay & Visual Traces
-9. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; prefer `homun/spec` declarations in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`) or emit flag-mode output strictly into `*_homun_test.go`.
-10. **`-bundle` strict vs `?` mixed handles**: `-bundle=Pool:Method.param` rejects `With<Method>Args` in `Validate()`. Append `?` (`-bundle=Pool:Method.param?`) for mixed live+synthetic `Bundle.GenOr` (no `Pre` `Contains` gate, customizable via `With<Method>MixedProb` and `With<Method>UnboundArgs`).
+9. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; declare all codegen specs in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`).
+10. **`spec.Bundle` strict vs `BindMixed` handles**: `pool.Bind(s.M, "p")` rejects `With<M>Args` in `Validate()`. Use `pool.BindMixed(s.M, "p")` for mixed live+synthetic `Bundle.GenOr` (no `Pre` `Contains` gate, customizable via `With<M>MixedProb` and `With<M>UnboundArgs`).
 11. **Replay & corpus hygiene**: Never hand-edit `.replay` tokens. Set `homun.WithPropID("stable_id")` in multi-`Check` tests or when sharing corpora with `homun.Fuzz`.
 
 ## 3. References (Load Only What You Need)
@@ -65,7 +66,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 - **[references/generators.md](references/generators.md)** — `homun/gen` catalog, Choice-Tape shrinking, `Custom`, `Cover`, `Target`, `WithSwarm`, `WithCoverageGuided`.
 - **[references/stateful-parallel.md](references/stateful-parallel.md)** — `StaticRule`/`Rule`/`BundleRule`/`Bundle[T]`, `RunParallel`, `BestPrefix`/`Blocked`, `UseSyncTest`, `FinalSnapshot`.
 - **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), `homun/sched` controlled concurrency, `homun test -inject=os,time,sched`, async `stateful.History`, `AttachTrace`, `homun ui`.
-- **[references/cli-codegen-debug.md](references/cli-codegen-debug.md)** — `homun gen` (tags, generics, mutual recursion, `-bundle?`), `CheckDiff`, `Fuzz`, `SyncTest`, `homun ui`/`replay`/`corpus`, `HOMUN_*` env vars.
+- **[references/cli-codegen-debug.md](references/cli-codegen-debug.md)** — `homun gen` (`homun/spec`, generics, mutual recursion, `spec.Bundle`, `spec.Elem`/`NullElem`, `spec.ComplexRange`), `CheckDiff`, `Fuzz`, `SyncTest`, `homun ui`/`replay`/`corpus`, `HOMUN_*` env vars.
 - **[references/migration-triage.md](references/migration-triage.md)** — Failure symptom → root cause → fix playbook and `pgregory.net/rapid` / `testing/quick` migration map.
 
 ## 4. Mandatory Verification Loop
@@ -73,7 +74,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 ```bash
 go test -count=1 -race ./...                                     # 1. Race-clean, uncached test run
 HOMUN_STATS=1 go test -v -count=1 -run '^TestTarget$' ./...      # 2. Check non-vacuous Cover & action:<name>
-go generate ./... && homun gen <same flags> -check               # 3. Zero drift if using homun gen
+go generate ./... && homun gen -check                            # 3. Zero drift if using homun gen
 HOMUN_REPLAY='v1:...' go test -count=1 -run '^TestTarget$' ./... # 4. Strict single-token reproduction
 HOMUN_TRACE_JSON=1 go test -run '^TestTarget$' ./...             # 5. Export JSON trace -> homun ui <file.json>
 ```

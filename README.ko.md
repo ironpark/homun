@@ -22,7 +22,7 @@
 | **[기본 PBT & 퍼징 예제](examples/basic/basic_test.go)** | `homun.Check`, 정규식·재귀·표준 타입 생성기, `t.Cover` & `WithStats`, 축소 시연, `homun.Fuzz` |
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step 규칙, 병렬 `RunParallel` 선형화, `UseSyncTest`, [실전 레시피](examples/stateful/recipes_test.go) |
 | **[실전 엔드-투-엔드 예제](examples/e2e/)** | 7개 풀스택 예제: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP 세션 게이트웨이](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft 리스 DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [크래시 일관성 Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+선형화 번들](examples/e2e/dst_linearize_bundle_e2e_test.go), [실제 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [노드별 Clock 리스 DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[정적 코드 생성 예제](examples/codegen/)** · **[Spec 모드](examples/codegen_spec/)** | `*_test.go` 선언형 `homun/spec`([`examples/codegen_spec/`](examples/codegen_spec/)) 또는 구조체 태그([`examples/codegen/`](examples/codegen/)) 기반 구조체·상태 인터페이스 생성 |
+| **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무수정 구조체(제네릭·재귀·stdlib 도메인 타입) 및 상태 인터페이스(`ArgsGens`, strict/혼합 `spec.Bundle`) — `homun/spec` 기반 |
 | **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI & 코드젠](docs/CODEGEN.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비: [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(**99.5%**) · [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(**100.0%**) |
 | **[AI 에이전트 스킬](.agents/skills/homun/SKILL.md)** | 공용 Agent Skills (`agy`·Codex·Claude Code): `npx skills add ironpark/homun` |
@@ -54,7 +54,7 @@ Go 1.27 `testing/synctest` 버블 안에서 다중 노드 분산 시스템을 �
 - **비동기 DST 선형화 (`stateful.History[M]`)**: `RunParallel` 없이도 `Config.Final`에서 중첩 클라이언트 RPC 히스토리를 선형화 검증.
 
 ### Zero-Leak 코드 생성 & 시각화 디버깅
-- **Production Zero-Leak `homun gen` & `homun/spec`**: `*_test.go`에서 `github.com/ironpark/homun/spec`으로 프로덕션 파일 수정 없이(태그·`//go:generate` 0개, 컴파일 타임 검증·IDE 리팩토링 지원) 선언하거나 기존 구조체 태그로 `*_homun_test.go`만 생성합니다. 프로덕션 코드는 `homun`을 전혀 import하지 않습니다.
+- **Production Zero-Leak `homun gen` (`homun/spec`)**: `*_test.go`에서 `github.com/ironpark/homun/spec`으로 프로덕션 파일 수정 없이(태그·`//go:generate` 0개, 컴파일 타임 검증·IDE 리팩토링 지원) 구조체(제네릭·자기/상호 재귀·`spec.Elem`/`spec.NullElem`·`spec.ComplexRange`)와 상태 인터페이스(`ArgsGens`, strict/혼합 `spec.Bundle`)의 `gen_homun_test.go` / `ext_gen_homun_test.go`를 생성합니다. 프로덕션 코드는 `homun`을 전혀 import하지 않습니다.
 - **GPU 트레이스 인스펙터 (`homun ui`)**: 통합 `HOMUN_TRACE_JSON` 번들(`DST Sequence`·클러스터 토폴로지·가상 시간 크로스링크 `Linearize Timeline`·`Disk Trace`·`Corpus Explorer`)을 `CGO_ENABLED=0` 단일 앱으로 분석합니다.
 
 ---
@@ -73,7 +73,7 @@ Go 1.27 `testing/synctest` 버블 안에서 다중 노드 분산 시스템을 �
 | 기능 영역 | `homun` | `rapid v1.3.0` |
 | --- | --- | --- |
 | **런타임 & Go 버전** | 루트 표준 라이브러리 전용 (`cmd/homun` 분리); Go 1.27+ | 표준 라이브러리 전용; Go 1.23+ |
-| **구조체·인터페이스 생성** | Zero-reflection `homun gen` (`*_homun_test.go`, 태그, 제네릭, 자기/상호 재귀, 상태·`-bundle`) | 런타임 리플렉션 `rapid.Make[T]()` (인터페이스·상태 코드젠 없음) |
+| **구조체·인터페이스 생성** | Zero-reflection `homun gen` + `homun/spec` (`*_test.go` 선언, 제네릭, 자기/상호 재귀, 상태·`spec.Bundle`) | 런타임 리플렉션 `rapid.Make[T]()` (인터페이스·상태 코드젠 없음) |
 | **축소 엔진** | 2단계 Choice-Tape (99.5% / 100.0%, 평균 90~109회) | 비트스트림 (63.7% / 79.4%, 평균 4,340~4,529회) |
 | **상태·선형화 테스트** | 순차 `Run`, Call/Step 규칙, `Bundle[T]`, `RunParallel` & DST `History` 선형화 (`BestPrefix`/`Blocked`) | 순차 `StateMachine`; 내장 선형화 검사기 없음 |
 | **가상 시간 & DST (`sim`)** | `SyncTest` + `sim.Network`, `sim.Transport` (`net.Conn`/`http`), `sim.Disk`, `sim.Clock` | `rapid.SyncTest` (Go 1.25+); DST 네트워크/디스크/시계 패키지 없음 |
@@ -234,24 +234,41 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 동시성 버그가 발견되면 `homun`이 병렬 스케줄을 최소 연산 집합으로 축소하고, 어떤 겹친 호출들이 유효한 순차 선형화를 갖지 못하는지 ASCII 타임라인으로 출력합니다. `HOMUN_HTML_TIMELINE=1`(또는 `HOMUN_HTML_TIMELINE=/출력/경로`)을 설정하면 최종 축소 실패에 대해 외부 의존성 없는 단일 HTML 스윔레인 타임라인을 1회 저장합니다. 통과한 반복은 `HOMUN_STATS=1`에서 확인할 수 있는 `action:<name>`(및 `stateful:empty_plan` / `stateful:all_pre_skipped`) 실행 라벨을 자동 기록합니다. RPC 타임아웃처럼 성공 여부가 모호한 연산은 커스텀 `Action`에서 `stateful.ObserveIndeterminate(desc, step)`을 반환합니다. 세션 ID·파일 디스크립터·행 ID처럼 동적으로 발급되는 핸들을 다루는 SUT는 모델에 `stateful.Bundle[ID]`를 넣고 `stateful.BundleRule`(또는 `BundleSpec`)로 후속 액션을 연결하면 `RunParallel`이 매 재시도마다 새 SUT 핸들을 자동으로 재바인딩합니다. 협력적 yield gap, 장애 주입, 크래시 복구 레시피는 [`examples/stateful/recipes_test.go`](examples/stateful/recipes_test.go)를 참고하세요.
 
-### 6. 정적 코드 생성 (`homun gen`)
+### 6. 정적 코드 생성 (`homun gen` + `homun/spec`)
 
-프로덕션 구조체에 `homun:"..."` 태그와 `//go:generate` 지시어를 추가합니다. 프로덕션 파일은 `homun`을 전혀 import하지 않습니다.
+`*_test.go`의 최상위 `func _` / `func _[T any]` 블록에 구조체·상태 인터페이스 스펙을 선언합니다. 프로덕션 파일에는 `homun` import, 구조체 태그, `//go:generate`가 전혀 남지 않습니다.
 
 ```go
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+// homun_spec_test.go
+package shop
 
-type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"custom=genEmail"`
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+//go:generate homun gen
+
+import (
+	"time"
+
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.ID, 4, 16)
+	spec.Custom(&o.Email, gen.Email)
+	spec.Len(&o.Items, 1, 5)
+	spec.Range(&o.Timeout, time.Second, 30*time.Second)
+	spec.Ignore(&o.internalID)
+}
+
+func _(s SessionStore) {
+	spec.Stateful(s)
+	sessions := spec.Bundle("Sessions")
+	sessions.Bind(s.Get, "id")
+	sessions.BindMixed(s.Revoke, "id")
 }
 ```
 
-생성된 `DefaultOrderGens()`와 `NewCacheSuite(spec)`를 `*_test.go`에서 바로 사용합니다.
+`go generate ./...`를 실행하면 `gen_homun_test.go` / `ext_gen_homun_test.go`가 생성되며, 테스트에서 `DefaultOrderGens()`와 `NewSessionStoreSuite(model)`을 바로 사용합니다.
 
 ```go
 gens := DefaultOrderGens()
@@ -267,27 +284,24 @@ homun.Check(t, func(t *homun.T) {
 
 | 플래그 | 설명 |
 | --- | --- |
-| `-type=A,B` | 지정한 구조체들에 대해 `<Type>Gens`와 `Default<Type>Gens(...)` 생성 (제네릭, 가드된 자기 재귀 및 상호 재귀 `A <-> B` 지원) |
-| `-stateful=IfaceA,IfaceB` | 지정한 인터페이스들에 대해 `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, `New<Iface>Suite` 빌더 생성 (`Repo[K, V]` 등 제네릭 인터페이스 및 `WithClone<T>`/`NoClone<T>` 가드 지원) |
-| `-bundle=Pool:Method.param[?],...` | 상태 메서드 파라미터를 `<Iface>Model`의 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]` 메서드에 바인딩 (`?` 접미사로 `Bundle.GenOr` 혼합 핸들 및 `With<Method>MixedProb` 활성화; 다중 풀은 반복 지정 또는 `;` 구분) |
-| `-skip-methods=M1,I.M2` | 특정 상태 인터페이스 메서드 제외 (단일 `-stateful` 대상일 때만 무접두사 허용) |
-| `-custom-args=M1,I.M2` | `io.Reader`·`func(...)` 등 임의 파라미터 메서드를 커스텀 인자 생성기 필수 + 선택적 `Prepare<M>` 재시도 훅으로 지원 |
-| `-out=<file>` | 출력 파일 경로 (기본값: `<첫번째타입>_homun_test.go`) |
-| `-pkg=<name>` | 출력 패키지 이름 (기본값: 소스 패키지 이름, `_test` 외부 테스트 패키지 지원) |
 | `-dir=<dir>` | 대상 패키지 디렉터리 (기본값: `.`) |
 | `-tags=<tags>` | 패키지 로드·타입 검사에 전달하고 생성 파일에 `//go:build` 헤더로 출력할 빌드 태그 |
-| `-check` | CI 드리프트 검사 (기존 생성 파일과 다르면 종료 코드 1 반환) |
+| `-check` | CI 드리프트 검사 (기존 생성 파일과 다르거나 orphan이면 종료 코드 1 반환) |
 
-#### 지원 `homun` 구조체 태그
+#### `github.com/ironpark/homun/spec` 선언 프리미티브
 
-| 태그 | 적용 대상 | 설명 |
-| --- | --- | --- |
-| `-` | 모든 필드 | 생성 제외 (제로값 유지) |
-| `min=<v>`, `max=<v>` | 정수/부호없는 정수/실수, `time.Duration`, `time.Time` | 닫힌 범위 지정 (예: `min=1,max=99`, `min=1s,max=30s`, `min=2025-01-01,max=2025-12-31` 또는 RFC3339) |
-| `min_len=<n>`, `max_len=<n>` | `string`, 슬라이스, 맵 | 길이 범위 지정 (예: `min_len=1,max_len=16`) |
-| `regex=<pat>` | `string` (및 이름 있는 문자열) | `gen.StringRegex` 기반 정규식 생성 (백틱 태그 내에서는 `\\d` 사용) |
-| `oneof=A\|B\|C` | `string`, 정수 (및 이름 있는 타입) | `gen.OneOf` 기반 이산 후보 집합 |
-| `custom=<fn>` | 모든 필드 | 로컬 무인자 함수 `fn() homun.Gen[FieldType]` 호출 |
+| 프리미티브 | 설명 |
+| --- | --- |
+| `spec.Struct(x, opts...)` / `spec.Stateful(s, opts...)` | 최상위 `func _` / `func _[T any]` 스펙 마커 (옵션: `spec.Name("Stem")`, `spec.SkipUnexported()`) |
+| `spec.Ignore(&x.F)` | 생성 제외 (제로값 유지) |
+| `spec.Range` / `Min` / `Max` | 컴파일 타임 상수 기반 수치형·`time.Duration` 닫힌 범위 |
+| `spec.ComplexRange(&x.Z, minR, maxR, minI, maxI)` | `complex64` / `complex128` 실수부·허수부 닫힌 범위 |
+| `spec.TimeRange` / `TimeMin` / `TimeMax` | `time.Time` UTC 닫힌 범위 (`RFC3339` 또는 `YYYY-MM-DD`) |
+| `spec.Len` / `MinLen` / `MaxLen` | `string`, 슬라이스, 맵 길이 범위 |
+| `spec.Regex(&x.S, pat)` / `spec.OneOf(&x.K, v...)` | 정규식 문자열 또는 순서 보존 이산 후보 집합 |
+| `spec.Custom(&x.F, fn)` | 패키지/외부 `func() homun.Gen[T]` 지정 (제네릭 헬퍼 및 `gen.Email` 등 지원) |
+| `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` | `*T` 또는 `sql.Null[T]` 내부 요소 언래핑 (모든 제약·`Custom`과 조합 가능) |
+| `spec.Skip` / `CustomArgs` / `Bundle` (`Bind`, `BindMixed`) | 상태 메서드 제외, 커스텀 인자 훅(`Prepare<M>`), strict/혼합 `Bundle.GenOr` 핸들 풀 |
 
 #### 리플레이, 코퍼스 & 시각화 인스펙터 CLI (`homun replay`, `homun corpus`, `homun ui`)
 

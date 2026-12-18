@@ -9,18 +9,22 @@ import (
 )
 
 // FieldConstraint is the typed intermediate representation for per-field generator
-// constraints, lowered from either legacy `homun:"..."` struct tags or programmatic
-// `github.com/ironpark/homun/spec` declarations.
+// constraints parsed from `github.com/ironpark/homun/spec` declarations.
 type FieldConstraint struct {
-	Pos    token.Position // source position of the spec rule (zero in legacy tag mode)
-	Ignore bool
+	Pos      token.Position // source position of the spec rule
+	WrapElem bool           // true when targeting pointee via spec.Elem or sql.Null[T] inner via spec.NullElem
+	Ignore   bool
 
 	HasMin   bool
-	MinRaw   string         // populated by tag parser (and for diagnostic display)
-	MinConst constant.Value // populated by spec parser (exact go/constant value)
+	MinConst constant.Value
 	HasMax   bool
-	MaxRaw   string
 	MaxConst constant.Value
+
+	HasComplexRange bool
+	ComplexMinReal  constant.Value
+	ComplexMaxReal  constant.Value
+	ComplexMinImag  constant.Value
+	ComplexMaxImag  constant.Value
 
 	HasTimeMin bool
 	TimeMin    time.Time
@@ -36,62 +40,36 @@ type FieldConstraint struct {
 	Regex    string
 
 	HasOneOf   bool
-	OneOfRaw   []string         // populated by tag parser
-	OneOfConst []constant.Value // populated by spec parser (ordered, lossless)
+	OneOfConst []constant.Value
 
-	// Custom generator function reference.
-	// In legacy tag mode, CustomIdent holds the local function name.
-	// In spec mode, CustomPkg/CustomPkgName/CustomIdent/CustomTypeArgTypes preserve full
-	// package qualification and optional (explicit or inferred) generic type arguments.
+	// Custom generator function reference preserving full package qualification
+	// and optional (explicit or inferred) generic type arguments.
 	CustomIdent        string
 	CustomPkg          string
 	CustomPkgName      string
 	CustomTypeArgTypes []types.Type
 }
 
-// HasAnyConstraint reports whether any value/length/pattern/oneof constraint is set.
+// HasAnyConstraint reports whether any value/length/pattern/oneof/complex constraint is set.
 func (fc FieldConstraint) HasAnyConstraint() bool {
 	return fc.HasMin || fc.HasMax ||
+		fc.HasComplexRange ||
 		fc.HasTimeMin || fc.HasTimeMax ||
 		fc.HasMinLen || fc.HasMaxLen ||
 		fc.HasRegex || fc.HasOneOf
 }
 
-// fieldTagToConstraint converts a parsed legacy `homun:"..."` tag into FieldConstraint
-// with identical semantics.
-func fieldTagToConstraint(ft FieldTag) FieldConstraint {
-	return FieldConstraint{
-		Ignore:      ft.Ignore,
-		HasMin:      ft.HasMin,
-		MinRaw:      ft.MinRaw,
-		HasMax:      ft.HasMax,
-		MaxRaw:      ft.MaxRaw,
-		HasMinLen:   ft.HasMinLen,
-		MinLen:      ft.MinLen,
-		HasMaxLen:   ft.HasMaxLen,
-		MaxLen:      ft.MaxLen,
-		HasRegex:    ft.HasRegex,
-		Regex:       ft.Regex,
-		HasOneOf:    ft.HasOneOf,
-		OneOfRaw:    ft.OneOf,
-		CustomIdent: ft.Custom,
-	}
-}
-
-// structTarget represents one struct generator target (either from legacy `-type` flags
-// or from a `spec.Struct` declaration).
+// structTarget represents one struct generator target declared via `spec.Struct`.
 type structTarget struct {
 	stem           string                  // generated identifier stem (e.g. "Order", or renamed via spec.Name)
 	nodeLabel      string                  // Source.Node label (canonical declared name for tape stability)
 	obj            *types.TypeName         // target type object (may be an alias or named type)
 	typ            types.Type              // target type (preserves alias if targeted via alias)
-	constraints    map[int]FieldConstraint // field index -> effective constraint (non-nil in spec mode)
+	constraints    map[int]FieldConstraint // field index -> effective constraint
 	skipUnexported bool                    // opt-in via spec.SkipUnexported() for external plain-data structs
-	fromSpec       bool                    // true when discovered from homun/spec
 }
 
-// statefulTarget represents one stateful interface suite target (either from legacy
-// `-stateful` flags or from a `spec.Stateful` declaration).
+// statefulTarget represents one stateful interface suite target declared via `spec.Stateful`.
 type statefulTarget struct {
 	stem        string
 	obj         *types.TypeName
@@ -99,27 +77,14 @@ type statefulTarget struct {
 	skipMethods map[string]bool
 	customArgs  map[string]bool
 	bundles     []bundlePoolSpec
-	fromSpec    bool
 }
 
-// effectiveFieldConstraint returns the single effective FieldConstraint for field i of tgt,
-// shared by both Tarjan SCC analysis and struct emission.
-func effectiveFieldConstraint(tgt *structTarget, st *types.Struct, i int) (FieldConstraint, error) {
-	if tgt.fromSpec {
-		if fc, ok := tgt.constraints[i]; ok {
-			return fc, nil
-		}
-		return FieldConstraint{}, nil
+// effectiveFieldConstraint returns the effective FieldConstraint for field i of tgt.
+func effectiveFieldConstraint(tgt *structTarget, i int) FieldConstraint {
+	if fc, ok := tgt.constraints[i]; ok {
+		return fc
 	}
-	rawTag, err := LookupHomunStructTag(st.Tag(i))
-	if err != nil {
-		return FieldConstraint{}, err
-	}
-	ft, err := ParseFieldTag(rawTag)
-	if err != nil {
-		return FieldConstraint{}, err
-	}
-	return fieldTagToConstraint(ft), nil
+	return FieldConstraint{}
 }
 
 // hasNoCopyLock mirrors `go vet copylocks` (lockPath): it reports whether value type t

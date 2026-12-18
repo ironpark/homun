@@ -191,8 +191,8 @@ func TestOrderSpecGenerated(t *testing.T) {
 	if filepath.Base(outPath) != defaultInPkgSpecOut {
 		t.Fatalf("expected output %s, got %s", defaultInPkgSpecOut, outPath)
 	}
-	if !strings.Contains(string(generated), specGeneratedHeader) {
-		t.Fatalf("missing spec header in generated output")
+	if !strings.Contains(string(generated), generatedHeader) {
+		t.Fatalf("missing generated header in output")
 	}
 	// Verify float32 0.1 formatted cleanly at 32-bit precision ("0.1", not "0.10000000149011612").
 	if !strings.Contains(string(generated), "FloatRange[float32](0.1, 0.5)") {
@@ -212,57 +212,14 @@ func TestOrderSpecGenerated(t *testing.T) {
 	runGoTestInDir(t, dir, "./...")
 }
 
-func TestSpecDifferentialByteIdentityAndBidirectionalReplay(t *testing.T) {
-	// Legacy tag fixture vs spec twin must produce byte-identical bodies (after header)
-	// and replay the exact same v1: Choice-Tape tokens in both directions with identical values.
-	tagDir := setupSpecTestModule(t, map[string]string{
-		"types.go": `package twin
-
-import "time"
-
-type Tier string
-
-type Item struct {
-	SKU   string ` + "`homun:\"min_len=2,max_len=6\"`" + `
-	Count int    ` + "`homun:\"min=1,max=10\"`" + `
-}
-
-type Node struct {
-	Val  int     ` + "`homun:\"min=0,max=50\"`" + `
-	Next []*Node ` + "`homun:\"min_len=0,max_len=2\"`" + `
-}
-
-type Expr struct {
-	Name string    ` + "`homun:\"min_len=1,max_len=4\"`" + `
-	Call *CallExpr
-}
-
-type CallExpr struct {
-	Args []Expr ` + "`homun:\"min_len=0,max_len=2\"`" + `
-}
-
-type Page[T any] struct {
-	Items []T ` + "`homun:\"min_len=0,max_len=3\"`" + `
-	Total int ` + "`homun:\"min=0,max=20\"`" + `
-}
-
-type Record struct {
-	Tier     Tier          ` + "`homun:\"oneof=FREE|PRO|VIP\"`" + `
-	Code     int           ` + "`homun:\"oneof=10|20|30\"`" + `
-	Weight   float32       ` + "`homun:\"min=0.1,max=1.5\"`" + `
-	Timeout  time.Duration ` + "`homun:\"min=1s,max=5s\"`" + `
-	Created  time.Time     ` + "`homun:\"min=2025-01-01,max=2025-12-31\"`" + `
-	ItemList []Item        ` + "`homun:\"min_len=1,max_len=3\"`" + `
-	Tree     Node
-	AST      Expr
-	Paged    Page[int]
-}
-`,
-	})
+func TestSpecElemNullElemComplexRangeAndReplayDeterminism(t *testing.T) {
 	specDir := setupSpecTestModule(t, map[string]string{
 		"types.go": `package twin
 
-import "time"
+import (
+	"database/sql"
+	"time"
+)
 
 type Tier string
 
@@ -291,22 +248,34 @@ type Page[T any] struct {
 }
 
 type Record struct {
-	Tier     Tier
-	Code     int
-	Weight   float32
-	Timeout  time.Duration
-	Created  time.Time
-	ItemList []Item
-	Tree     Node
-	AST      Expr
-	Paged    Page[int]
+	Tier       Tier
+	Code       int
+	Weight     float32
+	Wave64     complex64
+	Wave128    complex128
+	OptQty     *int64
+	OptEmail   *string
+	NullScore  sql.Null[int]
+	NullEmail  sql.Null[string]
+	Timeout    time.Duration
+	Created    time.Time
+	ItemList   []Item
+	Tree       Node
+	AST        Expr
+	Paged      Page[int]
 }
 `,
 		"spec_test.go": `package twin
 
 import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
 	"time"
 
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
 	"github.com/ironpark/homun/spec"
 )
 
@@ -332,7 +301,7 @@ func _(c *CallExpr) {
 	spec.Len(&c.Args, 0, 2)
 }
 
-// Alpha-renamed type param E (declaration uses T) must still emit identical PageGens[T any].
+// Alpha-renamed type param E (declaration uses T) must emit canonical PageGens[T any].
 func _[E any](p *Page[E]) {
 	spec.Struct(p)
 	spec.Len(&p.Items, 0, 3)
@@ -344,177 +313,96 @@ func _(r *Record) {
 	spec.OneOf(&r.Tier, "FREE", "PRO", "VIP")
 	spec.OneOf(&r.Code, 10, 20, 30)
 	spec.Range(&r.Weight, 0.1, 1.5)
+	spec.ComplexRange(&r.Wave64, -1.5, 1.5, -2.5, 2.5)
+	spec.ComplexRange(&r.Wave128, -10, 10, -20, 20)
+	spec.Range(spec.Elem(&r.OptQty), 500, 10000)
+	spec.Custom(spec.Elem(&r.OptEmail), gen.Email)
+	spec.Range(spec.NullElem(&r.NullScore), 1, 100)
+	spec.Custom(spec.NullElem(&r.NullEmail), gen.Email)
 	spec.Range(&r.Timeout, time.Second, 5*time.Second)
 	spec.TimeRange(&r.Created, "2025-01-01", "2025-12-31")
 	spec.Len(&r.ItemList, 1, 3)
 }
+
+func canonicalRecord(r Record) string {
+	optQ := "nil"
+	if r.OptQty != nil {
+		optQ = fmt.Sprintf("%d", *r.OptQty)
+	}
+	optE := "nil"
+	if r.OptEmail != nil {
+		optE = fmt.Sprintf("%q", *r.OptEmail)
+	}
+	return fmt.Sprintf("Tier=%q Code=%d Weight=%g W64=%v W128=%v OptQ=%s OptE=%s NullS=%v NullE=%v Timeout=%d Created=%d Items=%v",
+		r.Tier, r.Code, r.Weight, r.Wave64, r.Wave128, optQ, optE, r.NullScore, r.NullEmail,
+		int64(r.Timeout), r.Created.UnixNano(), r.ItemList)
+}
+
+func TestElemNullElemComplexAndReplay(t *testing.T) {
+	// Verify all constraints hold across generated values.
+	homun.Check(t, func(t *homun.T) {
+		r := t.Draw("rec", DefaultRecordGens().Gen())
+		if real(r.Wave64) < -1.5 || real(r.Wave64) > 1.5 || imag(r.Wave64) < -2.5 || imag(r.Wave64) > 2.5 {
+			t.Fatalf("Wave64 out of bounds: %v", r.Wave64)
+		}
+		if real(r.Wave128) < -10 || real(r.Wave128) > 10 || imag(r.Wave128) < -20 || imag(r.Wave128) > 20 {
+			t.Fatalf("Wave128 out of bounds: %v", r.Wave128)
+		}
+		if r.OptQty != nil && (*r.OptQty < 500 || *r.OptQty > 10000) {
+			t.Fatalf("OptQty out of bounds: %d", *r.OptQty)
+		}
+		if r.OptEmail != nil && !strings.Contains(*r.OptEmail, "@") {
+			t.Fatalf("OptEmail invalid: %q", *r.OptEmail)
+		}
+		if r.NullScore.Valid && (r.NullScore.V < 1 || r.NullScore.V > 100) {
+			t.Fatalf("NullScore out of bounds: %+v", r.NullScore)
+		}
+		if r.NullEmail.Valid && !strings.Contains(r.NullEmail.V, "@") {
+			t.Fatalf("NullEmail invalid: %+v", r.NullEmail)
+		}
+	}, homun.WithChecks(60), homun.WithSeed(7), homun.WithNoCache())
+
+	// Capture a failing v1 token and verify strict replay reproduces identical canonical values.
+	var wantVal string
+	res := homun.Run("rec_replay", func(t *homun.T) {
+		r := t.Draw("rec", DefaultRecordGens().Gen())
+		if r.Code == 20 && len(r.ItemList) >= 2 {
+			wantVal = canonicalRecord(r)
+			t.Fatalf("trigger")
+		}
+	}, homun.WithSeed(42), homun.WithChecks(500), homun.WithPropID("rec_replay"), homun.WithNoCache())
+	if res.Passed || res.Replay == "" {
+		t.Fatalf("expected failure with replay token")
+	}
+	_ = os.Getenv("UNUSED")
+	homun.Replay(t, res.Replay, func(t *homun.T) {
+		r := t.Draw("rec", DefaultRecordGens().Gen())
+		if got := canonicalRecord(r); got != wantVal {
+			t.Fatalf("replay mismatch:\ngot:  %s\nwant: %s", got, wantVal)
+		}
+	}, homun.WithPropID("rec_replay"))
+}
 `,
 	})
 
-	// Order in -type matches stem-sorted order: CallExpr, Expr, Item, Node, Page, Record.
-	_, tagBytes, err := Run(Options{
-		Dir:   tagDir,
-		Types: []string{"CallExpr", "Expr", "Item", "Node", "Page", "Record"},
-		Out:   "gen_homun_test.go",
-	})
-	if err != nil {
-		t.Fatalf("legacy tag Run failed: %v", err)
-	}
 	_, specBytes, err := Run(Options{Dir: specDir})
 	if err != nil {
 		t.Fatalf("spec Run failed: %v", err)
 	}
-
-	normTag := strings.Replace(string(tagBytes), generatedHeader, specGeneratedHeader, 1)
-	normTag = strings.ReplaceAll(normTag, "types and homun tags.", "types and homun specs.")
-	if normTag != string(specBytes) {
-		t.Fatalf("tag vs spec generated output diverged!\n--- TAG ---\n%s\n--- SPEC ---\n%s", normTag, string(specBytes))
-	}
-
-	// Bidirectional replay + decoded value check: generate a v1 token in tagDir, replay in specDir.
-	// Uses canonical structural encoding (no heap pointer addresses) and also checks all-zero tape.
-	captureTest := `package twin
-
-import (
-	"fmt"
-	"os"
-	"strings"
-	"testing"
-
-	"github.com/ironpark/homun"
-)
-
-func canonicalRecord(r Record) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Tier=%q Code=%d Weight=%g Timeout=%d Created=%d Items=%v Tree=%s AST=%s Paged=%v/%d",
-		r.Tier, r.Code, r.Weight, int64(r.Timeout), r.Created.UnixNano(), r.ItemList,
-		canonicalNode(r.Tree), canonicalExpr(r.AST), r.Paged.Items, r.Paged.Total)
-	return b.String()
-}
-
-func canonicalNode(n Node) string {
-	parts := make([]string, len(n.Next))
-	for i, c := range n.Next {
-		if c == nil {
-			parts[i] = "nil"
-		} else {
-			parts[i] = canonicalNode(*c)
+	code := string(specBytes)
+	for _, want := range []string{
+		"gen.ComplexRange[complex64](-1.5, 1.5, -2.5, 2.5)",
+		"gen.ComplexRange[complex128](-10, 10, -20, 20)",
+		"gen.PtrOrNil(0.3, gen.IntRange[int64](500, 10000))",
+		"gen.PtrOrNil(0.3, gen.Email())",
+		"gen.SQLNull(0.3, gen.IntRange[int](1, 100))",
+		"gen.SQLNull(0.3, gen.Email())",
+	} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("generated code missing %q:\n%s", want, code)
 		}
 	}
-	return fmt.Sprintf("N(%d,[%s])", n.Val, strings.Join(parts, ","))
-}
-
-func canonicalExpr(e Expr) string {
-	if e.Call == nil {
-		return fmt.Sprintf("E(%q,nil)", e.Name)
-	}
-	parts := make([]string, len(e.Call.Args))
-	for i, a := range e.Call.Args {
-		parts[i] = canonicalExpr(a)
-	}
-	return fmt.Sprintf("E(%q,C([%s]))", e.Name, strings.Join(parts, ","))
-}
-
-func TestReplayRoundTrip(t *testing.T) {
-	tokenFile := os.Getenv("TWIN_TOKEN_FILE")
-	valFile := os.Getenv("TWIN_VAL_FILE")
-	mode := os.Getenv("TWIN_MODE")
-
-	prop := func(t *homun.T) {
-		r := t.Draw("rec", DefaultRecordGens().Gen())
-		got := canonicalRecord(r)
-		if mode == "capture" && r.Code == 20 && len(r.ItemList) >= 2 {
-			_ = os.WriteFile(valFile, []byte(got), 0o644)
-			t.Fatalf("trigger")
-		}
-		if mode == "replay" {
-			want, err := os.ReadFile(valFile)
-			if err != nil {
-				t.Fatalf("read val: %v", err)
-			}
-			if got != string(want) {
-				t.Fatalf("decoded value mismatch:\ngot:  %s\nwant: %s", got, string(want))
-			}
-		}
-	}
-
-	switch mode {
-	case "capture":
-		res := homun.Run("twin_rec", prop, homun.WithSeed(42), homun.WithChecks(500), homun.WithPropID("twin_rec"), homun.WithNoCache())
-		if res.Passed || res.Replay == "" {
-			t.Fatalf("expected failure with replay token, got %+v", res)
-		}
-		if err := os.WriteFile(tokenFile, []byte(res.Replay), 0o644); err != nil {
-			t.Fatalf("write token: %v", err)
-		}
-	case "replay":
-		tok, err := os.ReadFile(tokenFile)
-		if err != nil {
-			t.Fatalf("read token: %v", err)
-		}
-		homun.Replay(t, strings.TrimSpace(string(tok)), prop, homun.WithPropID("twin_rec"))
-	case "zero_capture":
-		// First check of seed with an immediate fail shrinks down to the all-zero tape.
-		zeroProp := func(t *homun.T) {
-			r := t.Draw("rec", DefaultRecordGens().Gen())
-			_ = os.WriteFile(valFile, []byte(canonicalRecord(r)), 0o644)
-			t.Fatalf("always")
-		}
-		res := homun.Run("twin_zero", zeroProp, homun.WithSeed(1), homun.WithChecks(1), homun.WithPropID("twin_zero"), homun.WithNoCache())
-		if res.Passed || res.Replay == "" {
-			t.Fatalf("expected failure with zero replay token")
-		}
-		if err := os.WriteFile(tokenFile, []byte(res.Replay), 0o644); err != nil {
-			t.Fatalf("write token: %v", err)
-		}
-	case "zero_replay":
-		tok, err := os.ReadFile(tokenFile)
-		if err != nil {
-			t.Fatalf("read token: %v", err)
-		}
-		homun.Replay(t, strings.TrimSpace(string(tok)), func(t *homun.T) {
-			r := t.Draw("rec", DefaultRecordGens().Gen())
-			want, err := os.ReadFile(valFile)
-			if err != nil {
-				t.Fatalf("read val: %v", err)
-			}
-			if got := canonicalRecord(r); got != string(want) {
-				t.Fatalf("zero-tape decoded mismatch:\ngot:  %s\nwant: %s", got, string(want))
-			}
-		}, homun.WithPropID("twin_zero"))
-	}
-}
-`
-	for _, d := range []string{tagDir, specDir} {
-		if err := os.WriteFile(filepath.Join(d, "replay_check_test.go"), []byte(captureTest), 0o644); err != nil {
-			t.Fatalf("write replay test: %v", err)
-		}
-	}
-
-	tmp := t.TempDir()
-	tokPath := filepath.Join(tmp, "tok.txt")
-	valPath := filepath.Join(tmp, "val.txt")
-
-	runEnv := func(dir, mode string) {
-		t.Helper()
-		cmd := exec.Command("go", "test", "-count=1", "-run", "^TestReplayRoundTrip$", ".")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "TWIN_MODE="+mode, "TWIN_TOKEN_FILE="+tokPath, "TWIN_VAL_FILE="+valPath)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("mode=%s in %s failed: %v\n%s", mode, dir, err, string(out))
-		}
-	}
-	// Direction 1: Tag -> Spec (nontrivial + all-zero)
-	runEnv(tagDir, "capture")
-	runEnv(specDir, "replay")
-	runEnv(tagDir, "zero_capture")
-	runEnv(specDir, "zero_replay")
-	// Direction 2: Spec -> Tag (nontrivial + all-zero)
-	runEnv(specDir, "capture")
-	runEnv(tagDir, "replay")
-	runEnv(specDir, "zero_capture")
-	runEnv(tagDir, "zero_replay")
+	runGoTestInDir(t, specDir, "./...")
 }
 
 func TestSpecExternalTestPackageAndExternalStruct(t *testing.T) {
@@ -707,21 +595,20 @@ func TestSpecValidationAndRejectionGates(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "tag mix fails with migration hint",
+			name: "spec.Ignore(spec.Elem(...)) rejected",
 			files: map[string]string{
 				"a.go": `package a
-type Item struct {
-	SKU string ` + "`homun:\"min_len=2,max_len=8\"`" + `
-}
+type Item struct { Opt *int }
 `,
 				"a_test.go": `package a
 import "github.com/ironpark/homun/spec"
 func _(x *Item) {
 	spec.Struct(x)
+	spec.Ignore(spec.Elem(&x.Opt))
 }
 `,
 			},
-			wantErr: "mixes `homun:\"\"` struct tags with spec.Struct",
+			wantErr: "spec.Ignore applies to the field directly",
 		},
 		{
 			name: "production file importing spec rejected",
@@ -1019,19 +906,19 @@ func _(x *S) { spec.Struct(x) }
 		t.Fatalf("expected ErrDrift orphaned spec output, got: %v", err)
 	}
 
-	// Legacy collision check: create a legacy generated file defining SGens alongside spec.
+	// Existing declaration collision check: another file defining SGens collides cleanly.
 	if err := os.Remove(filepath.Join(dir, defaultInPkgSpecOut)); err != nil {
 		t.Fatalf("remove orphan: %v", err)
 	}
-	if _, _, err := Run(Options{Dir: dir, Types: []string{"S"}, Out: "s_homun_test.go"}); err != nil {
-		t.Fatalf("legacy Run failed: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, "existing_test.go"), []byte("package a\ntype SGens struct{}\n"), 0o644); err != nil {
+		t.Fatalf("write existing_test.go: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "a_test.go"), []byte("package a\nimport \"github.com/ironpark/homun/spec\"\nfunc _(x *S) { spec.Struct(x) }\n"), 0o644); err != nil {
 		t.Fatalf("restore a_test.go: %v", err)
 	}
 	_, _, err = Run(Options{Dir: dir})
 	if err == nil || !strings.Contains(err.Error(), "collides with existing declaration") {
-		t.Fatalf("expected collision error with legacy generated file, got: %v", err)
+		t.Fatalf("expected collision error with existing declaration, got: %v", err)
 	}
 }
 
@@ -1341,20 +1228,6 @@ func _(s *Safe) {
 	if _, _, err := Run(Options{Dir: dirSafe}); err != nil {
 		t.Fatalf("copy-safe sync.Locker / value-receiver Lock should succeed, got: %v", err)
 	}
-
-	// 4. Legacy flag mode with ignored sync.Mutex must preserve backward compatibility!
-	dirLegacy := setupSpecTestModule(t, map[string]string{
-		"a.go": `package a
-import "sync"
-type Counter struct {
-	N  int
-	mu sync.Mutex ` + "`homun:\"-\"`" + `
-}
-`,
-	})
-	if _, _, err := Run(Options{Dir: dirLegacy, Types: []string{"Counter"}, Out: "counter_homun_test.go"}); err != nil {
-		t.Fatalf("legacy flag mode regression on ignored sync.Mutex: %v", err)
-	}
 }
 
 func TestSpecAliasesAndDurationOneOf(t *testing.T) {
@@ -1470,7 +1343,7 @@ func TestShadowLen(t *testing.T) {
 	dirRename := setupSpecTestModule(t, map[string]string{
 		"a.go":              "package demo\ntype S struct{ N int }\n",
 		"a_test.go":         "package demo\nimport \"github.com/ironpark/homun/spec\"\nfunc _(x *S) { spec.Struct(x) }\n",
-		defaultInPkgSpecOut: specGeneratedHeader + "\n\npackage old\n",
+		defaultInPkgSpecOut: generatedHeader + "\n\npackage old\n",
 	})
 	if _, generated, err := Run(Options{Dir: dirRename}); err != nil {
 		t.Fatalf("stale package rename failed: %v", err)
@@ -1510,7 +1383,7 @@ func TestBrokenExt(t *testing.T) { _ = removedSymbolInExt }
 	}
 
 	// 2. Near-match hand-written header must NOT be stubbed or overwritten in write or -check mode.
-	handWritten := specGeneratedHeader + " (hand-written note)\n\npackage a\n\nconst HandKeep = 1\n"
+	handWritten := generatedHeader + " (hand-written note)\n\npackage a\n\nconst HandKeep = 1\n"
 	dirHeader := setupSpecTestModule(t, map[string]string{
 		"a.go":              "package a\ntype S struct{ N int }\n",
 		"a_test.go":         "package a\nimport \"github.com/ironpark/homun/spec\"\nfunc _(x *S) { spec.Struct(x) }\n",
@@ -1519,8 +1392,8 @@ func TestBrokenExt(t *testing.T) { _ = removedSymbolInExt }
 	if _, _, err := Run(Options{Dir: dirHeader}); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
 		t.Fatalf("expected overwrite refusal on near-match header, got: %v", err)
 	}
-	if _, _, err := Run(Options{Dir: dirHeader, Check: true}); err == nil || !strings.Contains(err.Error(), "not spec-owned") {
-		t.Fatalf("expected not spec-owned error in -check mode, got: %v", err)
+	if _, _, err := Run(Options{Dir: dirHeader, Check: true}); err == nil || !strings.Contains(err.Error(), "not generated by homun gen") {
+		t.Fatalf("expected not generated error in -check mode, got: %v", err)
 	}
 	gotHand, _ := os.ReadFile(filepath.Join(dirHeader, defaultInPkgSpecOut))
 	if string(gotHand) != handWritten {
@@ -1541,30 +1414,5 @@ func TestBrokenExt(t *testing.T) { _ = removedSymbolInExt }
 	}
 	if _, _, err := Run(Options{Dir: dirSym, Check: true}); err == nil || !errors.Is(err, ErrDrift) {
 		t.Fatalf("expected ErrDrift on symlink in -check, got: %v", err)
-	}
-
-	// 4. Migration hints use actual param name and valid Go duration expressions.
-	dirHint := setupSpecTestModule(t, map[string]string{
-		"a.go": `package a
-import "time"
-type S struct {
-	Wait time.Duration ` + "`homun:\"min=1s,max=30s\"`" + `
-	Opt  *int          ` + "`homun:\"min=1,max=5\"`" + `
-}
-`,
-		"a_test.go": `package a
-import "github.com/ironpark/homun/spec"
-func _(myOrder *S) { spec.Struct(myOrder) }
-`,
-	})
-	_, _, err = Run(Options{Dir: dirHint})
-	if err == nil {
-		t.Fatalf("expected tag mix error")
-	}
-	if !strings.Contains(err.Error(), "spec.Range(&myOrder.Wait, time.Second, 30*time.Second)") {
-		t.Fatalf("expected valid Go duration hint with actual param name, got:\n%v", err)
-	}
-	if !strings.Contains(err.Error(), "spec.Custom(&myOrder.Opt") {
-		t.Fatalf("expected pointer-field Custom hint, got:\n%v", err)
 	}
 }

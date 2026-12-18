@@ -1,6 +1,7 @@
 package spec_test
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
@@ -17,6 +18,9 @@ type sampleStruct struct {
 	Tier    sampleTier
 	Count   int
 	Ratio   float64
+	Wave    complex128
+	OptQty  *int
+	NullQty sql.Null[int]
 	Timeout time.Duration
 	Created time.Time
 	Items   []int
@@ -48,6 +52,9 @@ func _(s *sampleStruct) {
 	spec.Range(&s.Count, 1, 10)
 	spec.Min(&s.Ratio, 0.0)
 	spec.Max(&s.Ratio, 1.0)
+	spec.ComplexRange(&s.Wave, -1, 1, -2, 2)
+	spec.Range(spec.Elem(&s.OptQty), 1, 10)
+	spec.Range(spec.NullElem(&s.NullQty), 0, 100)
 	spec.Range(&s.Timeout, time.Second, time.Minute)
 	spec.TimeRange(&s.Created, "2025-01-01", "2025-12-31")
 	spec.Custom(&s.Custom, genSampleCustom)
@@ -75,6 +82,9 @@ func TestSpecStubsAreNoOps(t *testing.T) {
 	spec.Range(&s.Count, 1, 2)
 	spec.Min(&s.Count, 1)
 	spec.Max(&s.Count, 2)
+	spec.ComplexRange(&s.Wave, -1, 1, -2, 2)
+	_ = spec.Elem(&s.OptQty)
+	_ = spec.NullElem(&s.NullQty)
 	spec.TimeRange(&s.Created, "2025-01-01", "2025-12-31")
 	spec.TimeMin(&s.Created, "2025-01-01")
 	spec.TimeMax(&s.Created, "2025-12-31")

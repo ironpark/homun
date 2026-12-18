@@ -215,7 +215,7 @@ func (g *generator) emitStateful(b *bytes.Buffer, tgt *statefulTarget) error {
 		}
 		sig := fn.Type().(*types.Signature)
 		if sig.Variadic() {
-			return fmt.Errorf("homun gen: %s.%s: variadic methods are not supported (skip with %s)", ifaceName, fn.Name(), g.skipMethodHint(fn.Name()))
+			return fmt.Errorf("homun gen: %s.%s: variadic methods are not supported (skip with spec.Skip(s.%s))", ifaceName, fn.Name(), fn.Name())
 		}
 
 		isCustom := customSet[fn.Name()]

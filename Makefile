@@ -30,11 +30,7 @@ test-difftest:
 	cd internal/difftest && go test -count=1 -race ./...
 
 codegen-check:
-	cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Order,LineItem -out=order_homun_test.go -check
-	cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=Cache -out=cache_homun_test.go -check
-	cd cmd/homun && go run . gen -dir=../../examples/codegen -type=Page,Event -stateful=Repository,BlobStore -skip-methods=BlobStore.Close -custom-args=BlobStore.Put -out=repo_homun_test.go -check
-	cd cmd/homun && go run . gen -dir=../../examples/codegen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go -check
-	cd cmd/homun && go run . gen -dir=../../examples/codegen_spec -check
+	cd cmd/homun && go run . gen -dir=../../examples/codegen -check
 
 skill-check:
 	cd cmd/homun && go test -count=1 -run '^TestSkillIntegrity$$' .

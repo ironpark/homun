@@ -8,24 +8,22 @@ import (
 	"time"
 )
 
-//go:generate homun gen -type=Page,Event -stateful=Repository,BlobStore -skip-methods=BlobStore.Close -custom-args=BlobStore.Put -out=repo_homun_test.go
-
 // Digest is a fixed-length 16-byte content hash generated automatically by homun gen.
 type Digest [16]byte
 
 // Page is a generic pagination wrapper supported directly by homun gen.
 type Page[T any] struct {
-	Items []T `homun:"min_len=0,max_len=5"`
-	Total int `homun:"min=0,max=100"`
+	Items []T
+	Total int
 }
 
-// Event demonstrates fixed-length arrays and RFC3339/date-bounded time.Time tags.
+// Event demonstrates fixed-length arrays and RFC3339/date-bounded time.Time specs.
 type Event struct {
 	Hash      Digest
-	CreatedAt time.Time `homun:"min=2025-01-01,max=2025-12-31"`
+	CreatedAt time.Time
 }
 
-// Repository is a generic stateful interface targeted by `homun gen -stateful=Repository`.
+// Repository is a generic stateful interface targeted by spec.Stateful.
 type Repository[K comparable, V any] interface {
 	Put(k K, v V) error
 	Get(k K) (V, bool)
@@ -67,7 +65,7 @@ func (r *MemRepository[K, V]) Delete(k K) {
 	delete(r.m, k)
 }
 
-// BlobStore demonstrates -skip-methods=Close and -custom-args=Put for io.Reader parameters.
+// BlobStore demonstrates spec.Skip(b.Close) and spec.CustomArgs(b.Put) for io.Reader parameters.
 type BlobStore interface {
 	Put(key string, body io.Reader) error
 	Get(key string) ([]byte, bool)

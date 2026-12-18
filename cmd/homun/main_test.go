@@ -8,38 +8,7 @@ import (
 	"testing"
 )
 
-func TestBundleFlagParsingAndCLI(t *testing.T) {
-	// Unit-test bundleFlagValues directly for repeatable & ';'-separated inputs.
-	var bf bundleFlagValues
-	if err := bf.Set("Accounts:Transfer.from,Transfer.to"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := bf.Set("Users:Assign.user;Rooms:Assign.room"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := []string{
-		"Accounts:Transfer.from,Transfer.to",
-		"Users:Assign.user",
-		"Rooms:Assign.room",
-	}
-	if len(bf) != len(want) {
-		t.Fatalf("got %d entries %v, want %d %v", len(bf), bf, len(want), want)
-	}
-	for i := range want {
-		if bf[i] != want[i] {
-			t.Fatalf("entry %d = %q, want %q", i, bf[i], want[i])
-		}
-	}
-
-	// Reject empty entries.
-	for _, bad := range []string{"", "   ", "A:M.p;", ";A:M.p", "A:M.p;;B:N.q"} {
-		var tmp bundleFlagValues
-		if err := tmp.Set(bad); err == nil {
-			t.Errorf("expected error for %q, got nil", bad)
-		}
-	}
-
-	// End-to-end CLI invocation with repeated -bundle and ';'-separated -bundle + -check.
+func TestGenSpecCLI(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -60,19 +29,28 @@ type Service interface {
 	if err := os.WriteFile(filepath.Join(dir, "service.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	specSrc := `package clitest
 
-	// 1. Repeatable -bundle flags.
-	if err := run([]string{
-		"gen",
-		"-dir=" + dir,
-		"-stateful=Service",
-		"-bundle=IDs:Get.id,Tag.id",
-		"-bundle=Tags:Tag.tag",
-		"-out=service_homun_test.go",
-	}); err != nil {
-		t.Fatalf("homun gen with repeatable -bundle failed: %v", err)
+import "github.com/ironpark/homun/spec"
+
+func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.Bind(s.Tag, "id")
+	tags := spec.Bundle("Tags")
+	tags.Bind(s.Tag, "tag")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "service_test.go"), []byte(specSrc), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	genBytes, err := os.ReadFile(filepath.Join(dir, "service_homun_test.go"))
+
+	// 1. Generate via CLI.
+	if err := run([]string{"gen", "-dir=" + dir}); err != nil {
+		t.Fatalf("homun gen failed: %v", err)
+	}
+	genBytes, err := os.ReadFile(filepath.Join(dir, "gen_homun_test.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,24 +64,13 @@ type Service interface {
 		}
 	}
 
-	// 2. Semicolon-separated -bundle in -check mode must match identically!
-	if err := run([]string{
-		"gen",
-		"-dir=" + dir,
-		"-stateful=Service",
-		"-bundle=IDs:Get.id,Tag.id;Tags:Tag.tag",
-		"-out=service_homun_test.go",
-		"-check",
-	}); err != nil {
-		t.Fatalf("homun gen -check with ';'-separated -bundle failed: %v", err)
+	// 2. -check mode passes with zero drift.
+	if err := run([]string{"gen", "-dir=" + dir, "-check"}); err != nil {
+		t.Fatalf("homun gen -check failed: %v", err)
 	}
 
-	// 3. -bundle without -stateful must fail.
-	if err := run([]string{
-		"gen",
-		"-dir=" + dir,
-		"-bundle=IDs:Get.id",
-	}); err == nil {
-		t.Fatal("expected error for -bundle without -stateful")
+	// 3. Removed legacy flags fail cleanly.
+	if err := run([]string{"gen", "-dir=" + dir, "-type=Service"}); err == nil {
+		t.Fatal("expected unknown flag error for removed -type flag")
 	}
 }

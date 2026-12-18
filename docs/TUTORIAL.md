@@ -362,42 +362,64 @@ Key tips for `RunParallel`:
 
 ## Part 7: Static Code Generation (`homun gen`) & CI
 
-Avoid writing generator or stateful action boilerplate by hand. Annotate production structs and interfaces — **production files never import `homun`**:
+Avoid writing generator or stateful action boilerplate by hand. Declare specs programmatically in `*_test.go` using `github.com/ironpark/homun/spec` — **production files stay 100% untouched** (zero `homun` imports, zero struct tags, zero `//go:generate` lines):
 
 ```go
+//go:generate homun gen
+
 package shop
 
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+import (
+	"time"
 
-type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
-	Tier       Tier          `homun:"oneof=FREE|PRO|ENTERPRISE"`
-	CouponCode string        `homun:"custom=genCouponCode"`
-	ClientIP   netip.Addr
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.ID, 4, 16)
+	spec.Regex(&o.Email, `^[a-z]{3,10}@[a-z]{3,8}\.(com|io)$`)
+	spec.OneOf(&o.Tier, "FREE", "PRO", "ENTERPRISE")
+	spec.Custom(&o.CouponCode, genCouponCode)
+	spec.Len(&o.Items, 1, 5)
+	spec.Range(&o.Timeout, time.Second, 30*time.Second)
+	spec.Ignore(&o.internalID)
+}
+
+func _(c Cache) {
+	spec.Stateful(c)
 }
 ```
 
-Run `go generate ./...` to emit `order_homun_test.go` and `cache_homun_test.go`, validated via `go/types` before writing to disk.
+Run `go generate ./...` to emit `gen_homun_test.go` (and `ext_gen_homun_test.go` for `package shop_test` specs), validated via `go/types` before writing to disk.
 
-### Generics, `ArgsGens`, `-bundle`, `-skip-methods`, and `-custom-args`
+### Generics, `ArgsGens`, `spec.Bundle`, `spec.Skip`, and `spec.CustomArgs`
 
-`homun gen` also supports generic structs (`type Page[T any] struct`), generic interfaces (`type Repo[K comparable, V any] interface`), per-method `ArgsGens` builders, explicit strict `-bundle=Pool:Method.param` resource pools, skipping methods (`-skip-methods=Close`), and methods with arbitrary non-primitive parameters like `io.Reader` or callbacks (`-custom-args=Put`):
+`homun gen` also supports generic structs (`func _[T any](p *Page[T])`), generic interfaces (`func _[K comparable, V any](r Repo[K, V])`), pointer/nullable element constraints (`spec.Elem`, `spec.NullElem`), `spec.ComplexRange`, per-method `ArgsGens` builders, explicit strict & mixed `spec.Bundle` resource pools, skipping methods (`spec.Skip`), and methods with arbitrary non-primitive parameters like `io.Reader` or callbacks (`spec.CustomArgs`):
 
-```bash
-homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
-homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
-homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go
+```go
+func _[T any](p *Page[T])              { spec.Struct(p) }
+func _[K comparable, V any](r Repo[K, V]) { spec.Stateful(r) }
+
+func _(b BlobStore) {
+	spec.Stateful(b)
+	spec.Skip(b.Close)
+	spec.CustomArgs(b.Put)
+}
+
+func _(s SessionStore) {
+	spec.Stateful(s)
+	sessions := spec.Bundle("Sessions")
+	sessions.Bind(s.Get, "id")
+	sessions.Bind(s.Touch, "id")
+	sessions.BindMixed(s.Revoke, "id")
+}
 ```
 
 - **Single-field / `Bundle.GenOr` overrides via `ArgsGens`**: Every non-custom stateful method with parameters emits `Default<Iface><Method>ArgsGens(...)` and `.Gen()`, so inside `With<Method>Args` you can override a single parameter (e.g., mixing live `m.sessions.GenOr(...)` handles with synthetic IDs) while keeping defaults for every other parameter with zero schema drift.
-- **Explicit strict `-bundle` pools**: Adds compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` to `<Iface>Model`, handles multi-parameter empty-pool sentinels automatically, enforces safe value-comparable ID types (rejecting interfaces/floats), and flags `With<Method>Args` conflicts in `Validate()`. See `SessionStore` in [`examples/codegen/`](../examples/codegen/).
+- **Explicit strict & mixed `spec.Bundle` pools**: Adds compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` to `<Iface>Model`, handles multi-parameter empty-pool sentinels automatically, enforces safe value-comparable ID types (rejecting interfaces/floats), and flags `With<Method>Args` conflicts in `Validate()`. See `SessionStore` in [`examples/codegen/`](../examples/codegen/).
 - For generic interfaces, `SuiteBuilder` guards mutable type parameters (like `[]byte`) via `WithClone<T>(slices.Clone)` or explicit `NoClone<T>()` opt-out; immutable types (`string`, `int`, value structs) require zero boilerplate.
-- For `-custom-args` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
+- For `spec.CustomArgs` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
 - Pass `-tags=integration` to load build-tagged packages and emit matching `//go:build` headers, and wire `.AfterStep(fn)` on generated suite builders to call `t.Target(...)` after every executed step.
 
 ### CI Drift Check
@@ -405,8 +427,7 @@ homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out
 In CI, pass `-check` to guarantee generated test files stay strictly in sync with domain types:
 
 ```bash
-homun gen -type=Order,LineItem -out=order_homun_test.go -check
-homun gen -stateful=Cache -out=cache_homun_test.go -check
+homun gen -dir=./shop -check
 ```
 
 ---

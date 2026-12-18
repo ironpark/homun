@@ -21,11 +21,9 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", tn.Name(), g.outPkg)
 	}
 
-	if tgt.fromSpec {
-		if reason, bad := hasNoCopyLock(unaliased, map[string]bool{}); bad {
-			return fmt.Errorf("homun gen: %s contains no-copy lock type (%s); value-typed homun.Gen[%s] would violate copylocks",
-				stem, reason, g.formatTypeForError(tgt.typ))
-		}
+	if reason, bad := hasNoCopyLock(unaliased, map[string]bool{}); bad {
+		return fmt.Errorf("homun gen: %s contains no-copy lock type (%s); value-typed homun.Gen[%s] would violate copylocks",
+			stem, reason, g.formatTypeForError(tgt.typ))
 	}
 
 	tps, err := g.extractTypeParamsFromType(tgt.typ, stem)
@@ -114,15 +112,12 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		if f.Name() == "_" {
 			continue // Blank padding fields cannot be addressed or initialized by name.
 		}
-		fc, err := effectiveFieldConstraint(tgt, st, i)
-		if err != nil {
-			return fmt.Errorf("homun gen: %s.%s: %w", stem, f.Name(), err)
-		}
+		fc := effectiveFieldConstraint(tgt, i)
 		if fc.Ignore {
 			continue
 		}
 		if f.Name() == "Gen" {
-			return fmt.Errorf("homun gen: %s.Gen collides with generated method (%s).Gen(); mark ignored or rename field", stem, gensName)
+			return fmt.Errorf("homun gen: %s.Gen collides with generated method (%s).Gen(); exclude with spec.Ignore(&x.Gen) or rename field", stem, gensName)
 		}
 		if !f.Exported() && !g.isInOutPkg(f.Pkg()) {
 			if tgt.skipUnexported {
@@ -133,11 +128,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 			if f.Pkg() != nil {
 				srcPkgName = f.Pkg().Name()
 			}
-			if tgt.fromSpec {
-				return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (pass spec.SkipUnexported() for plain-data structs, or declare the spec in package %s)",
-					stem, f.Name(), g.outPkg, srcPkgName)
-			}
-			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (mark `homun:\"-\"` or generate in package %s)",
+			return fmt.Errorf("homun gen: %s.%s is unexported and cannot be populated from package %s (pass spec.SkipUnexported() for plain-data structs, or declare the spec in package %s)",
 				stem, f.Name(), g.outPkg, srcPkgName)
 		}
 		if err := g.checkVisibleFromOutPkg(f.Type(), map[types.Type]bool{}); err != nil {
@@ -226,11 +217,7 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 	}
 	fmt.Fprintf(b, "}\n\n")
 
-	if tgt.fromSpec {
-		fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun specs.\n", gensName, stem)
-	} else {
-		fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun tags.\n", gensName, stem)
-	}
+	fmt.Fprintf(b, "// Default%s returns default generators derived from %s's types and homun specs.\n", gensName, stem)
 	fmt.Fprintf(b, "func Default%s%s(%s) %s%s {\n", gensName, tpDecl, strings.Join(genParamDecls, ", "), gensName, tpArgs)
 	fmt.Fprintf(b, "\treturn %s%s{\n", gensName, tpArgs)
 	for _, f := range fields {

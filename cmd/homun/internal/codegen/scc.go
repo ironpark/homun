@@ -58,10 +58,7 @@ func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
 			if !f.Exported() && !g.isInOutPkg(f.Pkg()) && tgt.skipUnexported {
 				continue
 			}
-			fc, err := effectiveFieldConstraint(tgt, st, i)
-			if err != nil {
-				return fmt.Errorf("homun gen: %s.%s: %w", tgt.stem, f.Name(), err)
-			}
+			fc := effectiveFieldConstraint(tgt, i)
 			if fc.Ignore || fc.CustomIdent != "" {
 				continue
 			}
@@ -176,8 +173,8 @@ func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
 		}
 		for _, m := range members {
 			if tps := typeParamsOf(m.typ); tps != nil && tps.Len() > 0 {
-				return fmt.Errorf("homun gen: generic mutually recursive struct cycle detected (%s); break the cycle with %s or %s",
-					strings.Join(memberNames, " <-> "), g.customHint(), g.ignoreHint())
+				return fmt.Errorf("homun gen: generic mutually recursive struct cycle detected (%s); break the cycle with spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)",
+					strings.Join(memberNames, " <-> "))
 			}
 		}
 		sccSet := make(map[*structTarget]bool, len(members))

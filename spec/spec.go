@@ -16,11 +16,13 @@
 //		spec.OneOf(&o.Tier, "FREE", "PRO", "ENTERPRISE")
 //		spec.Custom(&o.CouponCode, genCouponCode)
 //		spec.Range(&o.Timeout, time.Second, 30*time.Second)
+//		spec.Range(spec.Elem(&o.Discount), 100, 10000)
 //		spec.Ignore(&o.internalID)
 //	}
 package spec
 
 import (
+	"database/sql"
 	"time"
 
 	"github.com/ironpark/homun"
@@ -33,6 +35,11 @@ type Numeric interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 |
 		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
 		~float32 | ~float64
+}
+
+// Complex constrains field types accepted by ComplexRange.
+type Complex interface {
+	~complex64 | ~complex128
 }
 
 // OneOfValue constrains scalar field types accepted by OneOf.
@@ -75,6 +82,15 @@ func Name(stem string) Option { return nil }
 // an external lock-free plain-data struct from another package.
 func SkipUnexported() StructOption { return nil }
 
+// Elem unwraps a pointer field reference `&x.PtrField` so field constraints
+// (Range, Min, Max, ComplexRange, TimeRange, Len, Regex, OneOf, Custom) apply to
+// the pointee generated inside `gen.PtrOrNil(0.3, ...)`.
+func Elem[T any](ptr **T) *T { return nil }
+
+// NullElem unwraps a `sql.Null[T]` field reference `&x.NullField` so field constraints
+// apply to the inner value generated inside `gen.SQLNull(0.3, ...)`.
+func NullElem[T any](n *sql.Null[T]) *T { return nil }
+
 // Ignore excludes a struct field from generation (leaving its zero value).
 func Ignore[T any](field *T) {}
 
@@ -87,6 +103,10 @@ func Min[T Numeric](field *T, lo T) {}
 
 // Max sets the closed upper bound on a numeric or time.Duration field.
 func Max[T Numeric](field *T, hi T) {}
+
+// ComplexRange sets closed [minReal, maxReal] and [minImag, maxImag] bounds on a
+// complex64 or complex128 field. All bounds must be finite compile-time constants.
+func ComplexRange[T Complex](field *T, minReal, maxReal, minImag, maxImag float64) {}
 
 // TimeRange sets closed [lo, hi] UTC bounds on a time.Time field using
 // compile-time RFC3339 or YYYY-MM-DD string constants.
@@ -134,5 +154,5 @@ func Bundle(poolName string) BundleSpec { return BundleSpec{} }
 func (BundleSpec) Bind(method any, param string) {}
 
 // BindMixed binds a method parameter to the receiver bundle pool in mixed live+synthetic
-// mode (`Bundle.GenOr`), equivalent to `-bundle=Pool:Method.param?`.
+// mode (`Bundle.GenOr`), equivalent to mixed handle generation with synthetic fallback.
 func (BundleSpec) BindMixed(method any, param string) {}

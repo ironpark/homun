@@ -8,16 +8,13 @@ import (
 	"time"
 )
 
-//go:generate homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go
-
 // SessionID is an opaque handle allocated by SessionStore.Create.
 type SessionID string
 
 // ErrSessionNotFound is returned when Touch or Revoke targets an unknown or already-revoked session.
 var ErrSessionNotFound = errors.New("session not found")
 
-// SessionStore is a stateful session registry targeted by
-// `homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id`.
+// SessionStore is a stateful session registry targeted by spec.Stateful + spec.Bundle.
 type SessionStore interface {
 	Create(user string) (SessionID, error)
 	Get(id SessionID) (string, bool, error)

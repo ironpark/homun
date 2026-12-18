@@ -362,40 +362,62 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 ## 7장: 정적 코드 생성 (`homun gen`)과 CI 통합
 
-생성기와 상태 테스트 보일러플레이트를 직접 작성하지 마세요. 프로덕션 구조체와 인터페이스에 태그와 지시어만 선언하면 되며, **프로덕션 파일은 `homun`을 전혀 import하지 않습니다.**
+생성기와 상태 테스트 보일러플레이트를 직접 작성하지 마세요. `*_test.go`에 `github.com/ironpark/homun/spec`으로 스펙을 선언하면 되며, **프로덕션 파일은 전혀 수정할 필요가 없습니다** (`homun` import, 구조체 태그, `//go:generate` 모두 불필요).
 
 ```go
+//go:generate homun gen
+
 package shop
 
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+import (
+	"time"
 
-type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"regex=^[a-z]{3,10}@[a-z]{3,8}\\.(com|io)$"`
-	Tier       Tier          `homun:"oneof=FREE|PRO|ENTERPRISE"`
-	CouponCode string        `homun:"custom=genCouponCode"`
-	ClientIP   netip.Addr
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.ID, 4, 16)
+	spec.Regex(&o.Email, `^[a-z]{3,10}@[a-z]{3,8}\.(com|io)$`)
+	spec.OneOf(&o.Tier, "FREE", "PRO", "ENTERPRISE")
+	spec.Custom(&o.CouponCode, genCouponCode)
+	spec.Len(&o.Items, 1, 5)
+	spec.Range(&o.Timeout, time.Second, 30*time.Second)
+	spec.Ignore(&o.internalID)
+}
+
+func _(c Cache) {
+	spec.Stateful(c)
 }
 ```
 
-`go generate ./...`를 실행하면 `go/types` 검증을 통과한 `order_homun_test.go`와 `cache_homun_test.go`가 생성됩니다.
+`go generate ./...`를 실행하면 `go/types` 검증을 통과한 `gen_homun_test.go`(외부 `package shop_test` 스펙의 경우 `ext_gen_homun_test.go`)가 생성됩니다.
 
-### 제네릭, `ArgsGens`, `-bundle`, `-skip-methods`, `-custom-args` 지원
+### 제네릭, `ArgsGens`, `spec.Bundle`, `spec.Skip`, `spec.CustomArgs` 지원
 
-`homun gen`은 제네릭 구조체(`type Page[T any] struct`), 제네릭 인터페이스(`type Repo[K comparable, V any] interface`), 메서드별 `ArgsGens` 빌더, 엄격한 `-bundle=Pool:Method.param` 리소스 풀, 메서드 제외(`-skip-methods=Close`), `io.Reader`·콜백 등 임의 파라미터 메서드(`-custom-args=Put`)를 모두 지원합니다.
+`homun gen`은 제네릭 구조체(`func _[T any](p *Page[T])`), 제네릭 인터페이스(`func _[K comparable, V any](r Repo[K, V])`), 포인터/Nullable 내부 요소 제약(`spec.Elem`, `spec.NullElem`), `spec.ComplexRange`, 메서드별 `ArgsGens` 빌더, 엄격/혼합 `spec.Bundle` 리소스 풀, 메서드 제외(`spec.Skip`), `io.Reader`·콜백 등 임의 파라미터 메서드(`spec.CustomArgs`)를 모두 지원합니다.
 
-```bash
-homun gen -type=Page,Order -stateful=Repo -out=repo_homun_test.go
-homun gen -stateful=BlobStore -skip-methods=Close -custom-args=Put -out=blob_homun_test.go
-homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out=session_homun_test.go
+```go
+func _[T any](p *Page[T])                 { spec.Struct(p) }
+func _[K comparable, V any](r Repo[K, V]) { spec.Stateful(r) }
+
+func _(b BlobStore) {
+	spec.Stateful(b)
+	spec.Skip(b.Close)
+	spec.CustomArgs(b.Put)
+}
+
+func _(s SessionStore) {
+	spec.Stateful(s)
+	sessions := spec.Bundle("Sessions")
+	sessions.Bind(s.Get, "id")
+	sessions.Bind(s.Touch, "id")
+	sessions.BindMixed(s.Revoke, "id")
+}
 ```
 
 - **`ArgsGens` 단일 필드·`Bundle.GenOr` 오버라이드**: 파라미터가 있는 모든 일반 상태 메서드에 `Default<Iface><Method>ArgsGens(...)`와 `.Gen()`이 자동 생성되므로, `With<Method>Args` 안에서 원하는 필드만 교체(예: `m.sessions.GenOr(...)` 혼합 생성)하면서 스키마 드리프트 없이 나머지 기본값을 그대로 유지할 수 있습니다.
-- **엄격한 `-bundle` 리소스 풀**: `<Iface>Model`에 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]`를 추가하고, 다중 파라미터 빈 풀 센티넬과 안전한 값 비교 가능 ID 제약(인터페이스/실수 거부)을 강제하며, `With<Method>Args` 충돌 시 `Validate()` 에러를 반환합니다. [`examples/codegen/`](../examples/codegen/)의 `SessionStore` 예제를 참고하세요.
+- **엄격/혼합 `spec.Bundle` 리소스 풀**: `<Iface>Model`에 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]`를 추가하고, 다중 파라미터 빈 풀 센티넬과 안전한 값 비교 가능 ID 제약(인터페이스/실수 거부)을 강제하며, `With<Method>Args` 충돌 시 `Validate()` 에러를 반환합니다. [`examples/codegen/`](../examples/codegen/)의 `SessionStore` 예제를 참고하세요.
 - 제네릭 인터페이스의 가변 타입 파라미터(`[]byte` 등)는 `WithClone<T>(slices.Clone)` 또는 `NoClone<T>()`로 안전 가드가 동작하며, 불변 타입(`string`, `int`, 값 구조체)은 별도 설정 없이 바로 동작합니다.
 - `io.Reader`처럼 한 번 읽으면 소진되는 인자는 `.Prepare<Method>(func(args Args) Args { ... })`로 매 재시도 직전 새 reader를 공급할 수 있으며, 다른 필드의 deep-clone 보호는 그대로 유지됩니다.
 - `-tags=integration`으로 빌드 태그가 붙은 패키지를 로드하고 동일한 `//go:build` 헤더를 생성할 수 있으며, 생성된 suite 빌더의 `.AfterStep(fn)`으로 매 스텝마다 `t.Target(...)`를 연결할 수 있습니다.
@@ -405,8 +427,7 @@ homun gen -stateful=SessionStore -bundle=Sessions:Get.id,Touch.id,Revoke.id -out
 CI 파이프라인에서 `-check`를 실행하면 도메인 타입 변경 후 `go generate`를 누락한 PR을 즉시 잡아낼 수 있습니다.
 
 ```bash
-homun gen -type=Order,LineItem -out=order_homun_test.go -check
-homun gen -stateful=Cache -out=cache_homun_test.go -check
+homun gen -dir=./shop -check
 ```
 
 ---

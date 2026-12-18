@@ -40,7 +40,17 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(s Store) {
+	spec.Stateful(s)
+	spec.CustomArgs(s.Upload)
+}
+
+func _[g comparable, v any](b Box[g, v]) {
+	spec.Stateful(b)
+}
 
 func TestArgsGensOverrideAndReceiverSafety(t *testing.T) {
 	setGens := DefaultStoreSetArgsGens()
@@ -81,10 +91,7 @@ func TestArgsGensOverrideAndReceiverSafety(t *testing.T) {
 	})
 
 	_, src, err := codegen.Run(codegen.Options{
-		Dir:        dir,
-		Stateful:   []string{"Store", "Box"},
-		CustomArgs: []string{"Store.Upload"},
-		Out:        "store_homun_test.go",
+		Dir: dir,
 	})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
@@ -235,8 +242,21 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(b Bank) {
+	spec.Stateful(b)
+	accounts := spec.Bundle("Accounts")
+	accounts.Bind(b.Transfer, "from")
+	accounts.Bind(b.Transfer, "to")
+	accounts.Bind(b.Close, "id")
+	accounts.Bind(b.Assign, "acct")
+
+	users := spec.Bundle("Users")
+	users.Bind(b.Assign, "user")
+}
 
 type bankModel struct {
 	Balances map[AccountID]int
@@ -490,13 +510,7 @@ func TestBankSequentialAndParallelHandleRebinding(t *testing.T) {
 	})
 
 	_, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Stateful: []string{"Bank"},
-		Bundles: []string{
-			"Accounts:Transfer.from,Transfer.to,Close.id,Assign.acct",
-			"Users:Assign.user",
-		},
-		Out: "bank_homun_test.go",
+		Dir: dir,
 	})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
@@ -573,8 +587,26 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _[K comparable](w *Wrap[K]) {
+	spec.Struct(w)
+}
+
+func _[K comparable, V any](s KV[K, V]) {
+	spec.Stateful(s)
+	keys := spec.Bundle("Keys")
+	keys.Bind(s.Get, "k")
+	keys.Bind(s.Update, "k")
+}
+
+func _[K comparable](s WrappedKV[K]) {
+	spec.Stateful(s)
+	wraps := spec.Bundle("Wraps")
+	wraps.Bind(s.Get, "w")
+}
 
 type kvModel[K comparable, V any] struct {
 	data map[K]V
@@ -613,8 +645,8 @@ func (kvSpec[K, V]) ModelUpdate(m *kvModel[K, V], args KVUpdateArgs[K, V], gotEr
 
 type wrappedSpec[K comparable] struct{}
 
-func (wrappedSpec[K]) InitSUT() WrappedKV[K]                        { return nil }
-func (wrappedSpec[K]) InitModel() stateful.Bundle[Wrap[K]]          { return stateful.Bundle[Wrap[K]]{} }
+func (wrappedSpec[K]) InitSUT() WrappedKV[K]                                         { return nil }
+func (wrappedSpec[K]) InitModel() stateful.Bundle[Wrap[K]]                           { return stateful.Bundle[Wrap[K]]{} }
 func (wrappedSpec[K]) BundleWraps(m stateful.Bundle[Wrap[K]]) stateful.Bundle[Wrap[K]] { return m }
 func (wrappedSpec[K]) ModelPut(*stateful.Bundle[Wrap[K]], WrappedKVPutArgs[K], error) error {
 	return nil
@@ -669,14 +701,7 @@ func TestGenericBundleValidateAcceptsSafeAndRejectsUnsafe(t *testing.T) {
 	})
 
 	_, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"Wrap"},
-		Stateful: []string{"KV", "WrappedKV"},
-		Bundles: []string{
-			"Keys:KV.Get.k,KV.Update.k",
-			"Wraps:WrappedKV.Get.w",
-		},
-		Out: "kv_homun_test.go",
+		Dir: dir,
 	})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
@@ -686,8 +711,7 @@ func TestGenericBundleValidateAcceptsSafeAndRejectsUnsafe(t *testing.T) {
 
 func TestStatefulBundleValidationErrorsAndEdgeCases(t *testing.T) {
 	t.Parallel()
-	dir := setupTempFixtureModule(t, map[string]string{
-		"bad.go": `package bad
+	const badGo = `package bad
 
 import (
 	"context"
@@ -777,356 +801,343 @@ type FuncIface interface {
 type UncompGeneric[K any] interface {
 	Get(k K) error
 }
-`,
-	})
+`
+
+	wrapSpec := func(body string) string {
+		return "package bad\n\nimport \"github.com/ironpark/homun/spec\"\n\n" + body
+	}
 
 	cases := []struct {
 		name    string
-		opts    codegen.Options
+		specSrc string
 		wantErr string
 	}{
 		{
-			name: "bundle without stateful",
-			opts: codegen.Options{
-				Dir:     dir,
-				Types:   []string{"BoxAny"},
-				Bundles: []string{"IDs:Get.id"},
-			},
-			wantErr: "-bundle requires at least one -stateful target",
-		},
-		{
-			name: "empty bundle spec",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{""},
-			},
-			wantErr: "empty -bundle",
-		},
-		{
-			name: "missing colon",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDsGet.id"},
-			},
-			wantErr: "expected Pool:Method.param",
+			name: "empty pool name",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("")
+	ids.Bind(s.Get, "id")
+}
+`),
+			wantErr: "invalid spec.Bundle pool name",
 		},
 		{
 			name: "invalid pool identifier",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"123bad:Get.id"},
-			},
-			wantErr: "invalid -bundle pool name",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("123bad")
+	ids.Bind(s.Get, "id")
+}
+`),
+			wantErr: "invalid spec.Bundle pool name",
 		},
 		{
 			name: "underscore pool identifier",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"_:Get.id"},
-			},
-			wantErr: "invalid -bundle pool name",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("_")
+	ids.Bind(s.Get, "id")
+}
+`),
+			wantErr: "invalid spec.Bundle pool name",
 		},
 		{
-			name: "empty selector list",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:"},
-			},
-			wantErr: "empty selector list",
-		},
-		{
-			name: "trailing comma empty selector",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Get.id,"},
-			},
-			wantErr: "empty selector",
+			name: "empty bundle pool",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+}
+`),
+			wantErr: "has no Bind/BindMixed selectors",
 		},
 		{
 			name: "duplicate pool name after exportIdent normalization",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"sessions:Get.id", "Sessions:Put.id"},
-			},
-			wantErr: "duplicate -bundle pool",
-		},
-		{
-			name: "multi-iface unqualified selector",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service", "OtherService"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
-			wantErr: "must be qualified as Iface.Method.param",
-		},
-		{
-			name: "single pool mixing two interfaces",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service", "OtherService"},
-				Bundles:  []string{"IDs:Service.Get.id,OtherService.Get.id"},
-			},
-			wantErr: "cannot mix selectors from multiple interfaces",
-		},
-		{
-			name: "unknown stateful interface",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Ghost.Get.id"},
-			},
-			wantErr: "unknown -stateful interface",
-		},
-		{
-			name: "unknown method",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:DoesNotExist.id"},
-			},
-			wantErr: "does not exist",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	a := spec.Bundle("sessions")
+	a.Bind(s.Get, "id")
+	b := spec.Bundle("Sessions")
+	b.Bind(s.Put, "id")
+}
+`),
+			wantErr: "duplicate spec.Bundle pool",
 		},
 		{
 			name: "unknown param",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Get.nope"},
-			},
-			wantErr: "not found on Service.Get",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "nope")
+}
+`),
+			wantErr: `Service.Get has no parameter "nope"`,
 		},
 		{
-			name: "skip-methods conflict",
-			opts: codegen.Options{
-				Dir:         dir,
-				Stateful:    []string{"Service"},
-				SkipMethods: []string{"Get"},
-				Bundles:     []string{"IDs:Get.id"},
-			},
+			name: "no-args method",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.NoArgs, "id")
+}
+`),
+			wantErr: "has no bindable parameters",
+		},
+		{
+			name: "skip conflict",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	spec.Skip(s.Get)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "cannot bind skipped method",
 		},
 		{
 			name: "custom-args conflict",
-			opts: codegen.Options{
-				Dir:        dir,
-				Stateful:   []string{"Service"},
-				CustomArgs: []string{"Get"},
-				Bundles:    []string{"IDs:Get.id"},
-			},
-			wantErr: "cannot be combined with -custom-args",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	spec.CustomArgs(s.Get)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
+			wantErr: "cannot be combined with spec.CustomArgs",
 		},
 		{
 			name: "variadic method",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"VariadicIface"},
-				Bundles:  []string{"IDs:Log.ids"},
-			},
+			specSrc: wrapSpec(`func _(s VariadicIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Log, "ids")
+}
+`),
 			wantErr: "variadic methods are not supported",
 		},
 		{
 			name: "underscore param literal hints arg0",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Unnamed._"},
-			},
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Unnamed, "_")
+}
+`),
 			wantErr: "arg0, arg1",
 		},
 		{
 			name: "leading context.Context param",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"Ctx:Get.ctx"},
-			},
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ctx := spec.Bundle("Ctx")
+	ctx.Bind(s.Get, "ctx")
+}
+`),
 			wantErr: "cannot bind leading context.Context parameter",
 		},
 		{
 			name: "leading context.Context only method",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"Ctx:Ping.ctx"},
-			},
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ctx := spec.Bundle("Ctx")
+	ctx.Bind(s.Ping, "ctx")
+}
+`),
 			wantErr: "cannot bind leading context.Context parameter",
 		},
 		{
 			name: "duplicate binding same pool",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Get.id,Get.id"},
-			},
-			wantErr: "duplicate binding",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.Bind(s.Get, "id")
+}
+`),
+			wantErr: "duplicate bundle binding",
 		},
 		{
 			name: "duplicate binding across pools",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"A:Get.id", "B:Get.id"},
-			},
-			wantErr: "duplicate binding",
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	a := spec.Bundle("A")
+	a.Bind(s.Get, "id")
+	b := spec.Bundle("B")
+	b.Bind(s.Get, "id")
+}
+`),
+			wantErr: "duplicate bundle binding",
 		},
 		{
 			name: "mismatched types string vs int",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Get.id,IntPut.id"},
-			},
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.Bind(s.IntPut, "id")
+}
+`),
 			wantErr: "mismatched parameter types",
 		},
 		{
 			name: "mismatched types string vs NamedID",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"Service"},
-				Bundles:  []string{"IDs:Get.id,NamedPut.id"},
-			},
+			specSrc: wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.Bind(s.NamedPut, "id")
+}
+`),
 			wantErr: "mismatched parameter types",
 		},
 		{
 			name: "reject any",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"AnyIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s AnyIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "interface type",
 		},
 		{
 			name: "reject named interface",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"NamedIfaceParam"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s NamedIfaceParam) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "interface type",
 		},
 		{
 			name: "reject struct containing any",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"StructAnyIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s StructAnyIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "interface type",
 		},
 		{
 			name: "reject struct containing unexported any",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"UnexportedAnyIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s UnexportedAnyIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "interface type",
 		},
 		{
 			name: "reject array containing any",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"ArrayAnyIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s ArrayAnyIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "interface type",
 		},
 		{
 			name: "reject float64",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FloatIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s FloatIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "float type",
 		},
 		{
 			name: "reject float32",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FloatIface"},
-				Bundles:  []string{"IDs:Get32.id"},
-			},
+			specSrc: wrapSpec(`func _(s FloatIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get32, "id")
+}
+`),
 			wantErr: "float type",
 		},
 		{
 			name: "reject named float",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FloatIface"},
-				Bundles:  []string{"IDs:GetScore.id"},
-			},
+			specSrc: wrapSpec(`func _(s FloatIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.GetScore, "id")
+}
+`),
 			wantErr: "float type",
 		},
 		{
 			name: "reject struct with float",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FloatIface"},
-				Bundles:  []string{"IDs:GetStruct.id"},
-			},
+			specSrc: wrapSpec(`func _(s FloatIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.GetStruct, "id")
+}
+`),
 			wantErr: "float type",
 		},
 		{
 			name: "reject array with float",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FloatIface"},
-				Bundles:  []string{"IDs:GetArr.id"},
-			},
+			specSrc: wrapSpec(`func _(s FloatIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.GetArr, "id")
+}
+`),
 			wantErr: "float type",
 		},
 		{
 			name: "reject complex128",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"ComplexIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s ComplexIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "complex type",
 		},
 		{
 			name: "reject slice",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"SliceIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s SliceIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "slice type",
 		},
 		{
 			name: "reject map",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"MapIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s MapIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "map type",
 		},
 		{
 			name: "reject func",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"FuncIface"},
-				Bundles:  []string{"IDs:Get.id"},
-			},
+			specSrc: wrapSpec(`func _(s FuncIface) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 			wantErr: "function type",
 		},
 		{
 			name: "reject non-comparable generic type param",
-			opts: codegen.Options{
-				Dir:      dir,
-				Stateful: []string{"UncompGeneric"},
-				Bundles:  []string{"IDs:Get.k"},
-			},
+			specSrc: wrapSpec(`func _[K any](s UncompGeneric[K]) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "k")
+}
+`),
 			wantErr: "not comparable",
 		},
 	}
@@ -1135,9 +1146,11 @@ type UncompGeneric[K any] interface {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				opts := tc.opts
-				opts.Out = tc.name + "_homun_test.go"
-				_, _, err := codegen.Run(opts)
+				dir := setupTempFixtureModule(t, map[string]string{
+					"bad.go":      badGo,
+					"bad_test.go": tc.specSrc,
+				})
+				_, _, err := codegen.Run(codegen.Options{Dir: dir})
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.wantErr)
 				}
@@ -1149,15 +1162,26 @@ type UncompGeneric[K any] interface {
 	})
 
 	// Positive edge cases:
-	// 1. Unnamed params bound via arg0, arg1 + alias identical type + same pool name across distinct interfaces.
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Stateful: []string{"Service", "OtherService"},
-		Bundles: []string{
-			"IDs:Service.Get.id,Service.AliasPut.id,Service.Unnamed.arg0,Service.Unnamed.arg1;IDs:OtherService.Get.id",
-		},
-		Out: "ok_homun_test.go",
+	// Unnamed params bound via arg0, arg1 + alias identical type + same pool name across distinct interfaces.
+	okDir := setupTempFixtureModule(t, map[string]string{
+		"bad.go": badGo,
+		"ok_test.go": wrapSpec(`func _(s Service) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.Bind(s.AliasPut, "id")
+	ids.Bind(s.Unnamed, "arg0")
+	ids.Bind(s.Unnamed, "arg1")
+}
+
+func _(s OtherService) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+}
+`),
 	})
+	_, src, err := codegen.Run(codegen.Options{Dir: okDir})
 	if err != nil {
 		t.Fatalf("expected valid multi-iface + alias + unnamed arg0/arg1 bundle to succeed, got: %v\n%s", err, string(src))
 	}
@@ -1214,8 +1238,15 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(s PtrStore) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Live, "id")
+}
 
 type ptrModel struct {
 	ids  stateful.Bundle[*int]
@@ -1269,12 +1300,7 @@ func TestPtrBundleIdentitySequentialAndParallel(t *testing.T) {
 `,
 		})
 
-		_, src, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Stateful: []string{"PtrStore"},
-			Bundles:  []string{"IDs:Live.id"},
-			Out:      "ptrstore_homun_test.go",
-		})
+		_, src, err := codegen.Run(codegen.Options{Dir: dir})
 		if err != nil {
 			t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
 		}
@@ -1283,8 +1309,7 @@ func TestPtrBundleIdentitySequentialAndParallel(t *testing.T) {
 
 	t.Run("nested_generic_instantiation_rejects_float_and_any", func(t *testing.T) {
 		t.Parallel()
-		dir := setupTempFixtureModule(t, map[string]string{
-			"nested.go": `package nested
+		const nestedGo = `package nested
 
 type Box[T comparable] struct {
 	V T
@@ -1297,26 +1322,47 @@ type FloatNested interface {
 type AnyNested interface {
 	Use(id Box[Box[any]]) error
 }
+`
+		floatDir := setupTempFixtureModule(t, map[string]string{
+			"nested.go": nestedGo,
+			"nested_test.go": `package nested
+
+import "github.com/ironpark/homun/spec"
+
+func _[T comparable](b *Box[T]) {
+	spec.Struct(b)
+}
+
+func _(s FloatNested) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Use, "id")
+}
 `,
 		})
-		_, _, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Types:    []string{"Box"},
-			Stateful: []string{"FloatNested"},
-			Bundles:  []string{"IDs:Use.id"},
-			Out:      "out_homun_test.go",
-		})
+		_, _, err := codegen.Run(codegen.Options{Dir: floatDir})
 		if err == nil || !strings.Contains(err.Error(), "float type") {
 			t.Fatalf("expected Box[Box[float64]] rejection mentioning float type, got %v", err)
 		}
 
-		_, _, err = codegen.Run(codegen.Options{
-			Dir:      dir,
-			Types:    []string{"Box"},
-			Stateful: []string{"AnyNested"},
-			Bundles:  []string{"IDs:Use.id"},
-			Out:      "out_homun_test.go",
+		anyDir := setupTempFixtureModule(t, map[string]string{
+			"nested.go": nestedGo,
+			"nested_test.go": `package nested
+
+import "github.com/ironpark/homun/spec"
+
+func _[T comparable](b *Box[T]) {
+	spec.Struct(b)
+}
+
+func _(s AnyNested) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Use, "id")
+}
+`,
 		})
+		_, _, err = codegen.Run(codegen.Options{Dir: anyDir})
 		if err == nil || !strings.Contains(err.Error(), "interface type") {
 			t.Fatalf("expected Box[Box[any]] rejection mentioning interface type, got %v", err)
 		}
@@ -1339,14 +1385,21 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
 
+func _[K comparable](r Repo[K]) {
+	spec.Stateful(r)
+	keys := spec.Bundle("Keys")
+	keys.Bind(r.Get, "k")
+}
+
 type chanSpec[K comparable] struct{}
 
-func (chanSpec[K]) InitSUT() Repo[K] { return nil }
-func (chanSpec[K]) InitModel() stateful.Bundle[K] { return stateful.Bundle[K]{} }
-func (chanSpec[K]) BundleKeys(m stateful.Bundle[K]) stateful.Bundle[K] { return m }
+func (chanSpec[K]) InitSUT() Repo[K]                                     { return nil }
+func (chanSpec[K]) InitModel() stateful.Bundle[K]                        { return stateful.Bundle[K]{} }
+func (chanSpec[K]) BundleKeys(m stateful.Bundle[K]) stateful.Bundle[K]   { return m }
 func (chanSpec[K]) ModelPut(*stateful.Bundle[K], RepoPutArgs[K], error) error { return nil }
 func (chanSpec[K]) ModelGet(*stateful.Bundle[K], RepoGetArgs[K], bool) error  { return nil }
 
@@ -1360,12 +1413,7 @@ func TestGenericBundleRejectsChan(t *testing.T) {
 }
 `,
 		})
-		_, src, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Stateful: []string{"Repo"},
-			Bundles:  []string{"Keys:Get.k"},
-			Out:      "chanrepo_homun_test.go",
-		})
+		_, src, err := codegen.Run(codegen.Options{Dir: dir})
 		if err != nil {
 			t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
 		}
@@ -1381,15 +1429,20 @@ type Svc interface {
 	Set(_ string, arg0 int) error
 }
 `,
+			"ambig_test.go": `package ambig
+
+import "github.com/ironpark/homun/spec"
+
+func _(s Svc) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Set, "arg0")
+}
+`,
 		})
-		_, _, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Stateful: []string{"Svc"},
-			Bundles:  []string{"IDs:Set.arg0"},
-			Out:      "out_homun_test.go",
-		})
+		_, _, err := codegen.Run(codegen.Options{Dir: dir})
 		if err == nil || !strings.Contains(err.Error(), "ambiguous") {
-			t.Fatalf("expected ambiguity error for Set(_ string, arg0 int) -bundle=IDs:Set.arg0, got %v", err)
+			t.Fatalf("expected ambiguity error for Set(_ string, arg0 int) Bind(s.Set, \"arg0\"), got %v", err)
 		}
 	})
 
@@ -1413,8 +1466,13 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(s GenStore) {
+	spec.Stateful(s)
+}
 
 type genSpec struct{}
 
@@ -1435,11 +1493,7 @@ func TestParamNamedGenCompilesAndRuns(t *testing.T) {
 }
 `,
 		})
-		_, src, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Stateful: []string{"GenStore"},
-			Out:      "genparam_homun_test.go",
-		})
+		_, src, err := codegen.Run(codegen.Options{Dir: dir})
 		if err != nil {
 			t.Fatalf("expected Set(gen int) to generate cleanly, got: %v\n%s", err, string(src))
 		}
@@ -1506,13 +1560,21 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
 
+func _[V any](c Cache[V]) {
+	spec.Stateful(c)
+	ids := spec.Bundle("IDs")
+	ids.Bind(c.Get, "id")
+	ids.Bind(c.Update, "id")
+}
+
 type cacheModel struct {
-	IDs     stateful.Bundle[string]
-	Data    map[string]int
-	SawTag  map[string]int
+	IDs    stateful.Bundle[string]
+	Data   map[string]int
+	SawTag map[string]int
 }
 
 type cacheSpec struct{}
@@ -1581,12 +1643,7 @@ func TestWithUnboundArgsKeepsBundleStrict(t *testing.T) {
 `,
 	})
 
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Stateful: []string{"Cache"},
-		Bundles:  []string{"IDs:Get.id,Update.id"},
-		Out:      "svc_homun_test.go",
-	})
+	_, src, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
 	}
@@ -1610,13 +1667,18 @@ type Store interface {
 	TouchUnbound(x int) error
 }
 `,
+		"col_test.go": `package colfx
+
+import "github.com/ironpark/homun/spec"
+
+func _(s Store) {
+	spec.Stateful(s)
+	sessions := spec.Bundle("Sessions")
+	sessions.Bind(s.Touch, "id")
+}
+`,
 	})
-	_, colSrc, err := codegen.Run(codegen.Options{
-		Dir:      colDir,
-		Stateful: []string{"Store"},
-		Bundles:  []string{"Sessions:Touch.id"},
-		Out:      "col_homun_test.go",
-	})
+	_, colSrc, err := codegen.Run(codegen.Options{Dir: colDir})
 	if err != nil {
 		t.Fatalf("Touch + TouchUnbound collision regression failed: %v\n%s", err, string(colSrc))
 	}
@@ -1631,8 +1693,7 @@ type Store interface {
 
 func TestStatefulBundleMixedGenOr(t *testing.T) {
 	t.Parallel()
-	dir := setupTempFixtureModule(t, map[string]string{
-		"store.go": `package mixedfx
+	const storeGo = `package mixedfx
 
 import (
 	"fmt"
@@ -1681,7 +1742,28 @@ func (s *memStore) Copy(from string, to string) bool {
 	s.data[to] = v
 	return true
 }
+`
+	// Negative check: combining strict Bind and BindMixed on the same parameter is rejected.
+	dupDir := setupTempFixtureModule(t, map[string]string{
+		"store.go": storeGo,
+		"bad_test.go": `package mixedfx
+
+import "github.com/ironpark/homun/spec"
+
+func _(s Store) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.Bind(s.Get, "id")
+	ids.BindMixed(s.Get, "id")
+}
 `,
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: dupDir}); err == nil || !strings.Contains(err.Error(), "duplicate bundle binding") {
+		t.Fatalf("expected duplicate bundle binding error when combining Bind and BindMixed, got %v", err)
+	}
+
+	dir := setupTempFixtureModule(t, map[string]string{
+		"store.go": storeGo,
 		"store_test.go": `package mixedfx
 
 import (
@@ -1693,8 +1775,17 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(s Store) {
+	spec.Stateful(s)
+	ids := spec.Bundle("IDs")
+	ids.BindMixed(s.Get, "id")
+	ids.Bind(s.Copy, "from")
+	ids.BindMixed(s.Copy, "to")
+}
 
 type storeModel struct {
 	data map[string]int
@@ -1767,14 +1858,14 @@ func (s storeSpec) ModelCopy(m *storeModel, args StoreCopyArgs, gotRes0 bool) er
 
 func TestMixedBundleSequentialAndParallel(t *testing.T) {
 	var liveGet, missGet, liveCopy, missCopy int
-	spec := storeSpec{
+	stSpec := storeSpec{
 		gotLiveGet:  &liveGet,
 		gotMissGet:  &missGet,
 		gotLiveCopy: &liveCopy,
 		gotMissCopy: &missCopy,
 	}
 
-	suite := NewStoreSuite(spec).
+	suite := NewStoreSuite(stSpec).
 		MaxSteps(25).
 		WithGetUnboundArgs(func(_ storeModel, gens *StoreGetArgsGens) {
 			gens.Id = gen.Const("missing-id")
@@ -1822,47 +1913,25 @@ func TestMixedBundleSequentialAndParallel(t *testing.T) {
 `,
 	})
 
-	// Negative syntax checks.
-	for _, bad := range []struct {
-		bundle string
-		want   string
-	}{
-		{"IDs:Get.id,Get.id?", "duplicate binding"},
-		{"IDs:Get.?", "invalid -bundle selector"},
-		{"IDs:Get.id??", "invalid -bundle selector"},
-	} {
-		_, _, err := codegen.Run(codegen.Options{
-			Dir:      dir,
-			Stateful: []string{"Store"},
-			Bundles:  []string{bad.bundle},
-			Out:      "bad_homun_test.go",
-		})
-		if err == nil || !strings.Contains(err.Error(), bad.want) {
-			t.Fatalf("bundle %q: expected error containing %q, got %v", bad.bundle, bad.want, err)
-		}
-	}
-
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Stateful: []string{"Store"},
-		Bundles:  []string{"IDs:Get.id?,Copy.from,Copy.to?"},
-		Out:      "store_homun_test.go",
-	})
+	_, src, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
 	}
-	code := string(src)
-	if !strings.Contains(code, "// Options: -bundle=IDs:Store.Get.id?,Store.Copy.from,Store.Copy.to?") {
-		t.Fatalf("expected audit header to preserve ? suffix:\n%s", code)
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Check: true}); err != nil {
+		t.Fatalf("codegen.Run(Check: true) failed immediately after generation: %v", err)
 	}
+	code := string(src)
 	if !strings.Contains(code, "WithGetMixedProb(p float64)") || !strings.Contains(code, "WithCopyMixedProb(p float64)") {
 		t.Fatalf("expected With<Method>MixedProb methods:\n%s", code)
 	}
 	if !strings.Contains(code, "poolIDs.GenOr(b.mixedProbGet, gens.Id)") {
-		t.Fatalf("expected Bundle.GenOr call for Get.id?:\n%s", code)
+		t.Fatalf("expected Bundle.GenOr call for Get.id:\n%s", code)
+	}
+	if !strings.Contains(code, "poolIDs.Gen()") {
+		t.Fatalf("expected strict Bundle.Gen() call for Copy.from:\n%s", code)
 	}
 	if !strings.Contains(code, "poolIDs.GenOr(b.mixedProbCopy, gens.To)") {
-		t.Fatalf("expected Bundle.GenOr call for Copy.to?:\n%s", code)
+		t.Fatalf("expected Bundle.GenOr call for Copy.to:\n%s", code)
 	}
 
 	runGo(t, dir, "test", "-count=1", "-race", "./...")

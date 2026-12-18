@@ -22,7 +22,7 @@ English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文]
 | **[Basic PBT & Fuzz Examples](examples/basic/basic_test.go)** | `homun.Check`, regex/recursive/stdlib generators, `t.Cover` & `WithStats`, shrinking demo, `homun.Fuzz` |
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, Call/Step rules, concurrent `RunParallel` linearizability, `UseSyncTest`, and [recipes](examples/stateful/recipes_test.go) |
 | **[End-to-End Showcases](examples/e2e/)** | 7 full-stack tests: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP Session Gateway](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft Lease DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [Crash-Consistent Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+Linearize Bundle](examples/e2e/dst_linearize_bundle_e2e_test.go), [Real `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [Per-Node Clock Lease DST](examples/e2e/dst_clock_lease_e2e_test.go) |
-| **[Codegen Examples](examples/codegen/)** · **[Spec Mode](examples/codegen_spec/)** | Zero-leak structs & stateful interfaces via programmatic `homun/spec` in `*_test.go` (`examples/codegen_spec/`) or struct tags (`examples/codegen/`) |
+| **[Codegen Examples](examples/codegen/)** | Zero-production-edit structs (generics, recursion, stdlib domain types) & stateful interfaces (`ArgsGens`, strict & mixed `spec.Bundle`) via `homun/spec` |
 | **[Architecture & Design](docs/DESIGN.md)** | [Core & Choice-Tape](docs/DESIGN.md) · [Generators & Targeting](docs/GENERATORS.md) · [Stateful & Linearize](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [CLI & Codegen](docs/CODEGEN.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | vs `rapid v1.3.0`: [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (**99.5%**) & [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (**100.0%**) |
 | **[AI Agent Skill](.agents/skills/homun/SKILL.md)** | Cross-agent skill (`agy`, Codex, Claude Code): `npx skills add ironpark/homun` |
@@ -54,7 +54,7 @@ Run multi-node distributed systems in milliseconds inside Go 1.27 `testing/synct
 - **Async DST Linearizability (`stateful.History[M]`)**: Verify overlapping client RPCs at quiescence inside `Config.Final` without `RunParallel`.
 
 ### Zero-Leak Codegen & Visual Debugging
-- **Production Zero-Leak `homun gen` & `homun/spec`**: Declare struct/stateful specs programmatically in `*_test.go` via `github.com/ironpark/homun/spec` (zero tags, zero `//go:generate` in production files, full compile-time checks & IDE rename) or via legacy struct tags. Generates `*_homun_test.go` for structs (generics, self & mutual recursion) and interfaces (`ArgsGens`, strict & `?` mixed bundles). Production code never imports `homun`.
+- **Production Zero-Leak `homun gen` (`homun/spec`)**: Declare struct and stateful specs programmatically in `*_test.go` via `github.com/ironpark/homun/spec` (zero tags, zero `//go:generate` in production files, full compile-time type safety & IDE rename refactoring). Generates `gen_homun_test.go` / `ext_gen_homun_test.go` for structs (generics, self & mutual recursion, `spec.Elem`/`spec.NullElem`, `spec.ComplexRange`) and interfaces (`ArgsGens`, strict & mixed `spec.Bundle`). Production code never imports `homun`.
 - **GPU Trace Inspector (`homun ui`)**: Inspect unified `HOMUN_TRACE_JSON` bundles (`DST Sequence` + cluster topology, `Linearize Timeline` with virtual-time cross-linking, `Disk Trace`, and `Corpus Explorer`) in one `CGO_ENABLED=0` app.
 
 ---
@@ -73,7 +73,7 @@ Measured on identical generators, seeds (`1..100`), and default shrink budgets (
 | Capability | `homun` | `rapid v1.3.0` |
 | --- | --- | --- |
 | **Runtime & Go Version** | Stdlib-only root (`cmd/homun` isolated); Go 1.27+ | Stdlib-only; Go 1.23+ |
-| **Struct & Interface Gen** | Zero-reflection `homun gen` (`*_homun_test.go`, tags, generics, self/mutual recursion, stateful & `-bundle`) | Runtime reflection `rapid.Make[T]()` (no interface/stateful codegen) |
+| **Struct & Interface Gen** | Zero-reflection `homun gen` + `homun/spec` (`*_test.go` specs, generics, self/mutual recursion, stateful & `spec.Bundle`) | Runtime reflection `rapid.Make[T]()` (no interface/stateful codegen) |
 | **Shrinking Engine** | Two-stage Choice-Tape (99.5% / 100.0%, ~90–109 evals) | Bitstream (63.7% / 79.4%, ~4,340–4,529 evals) |
 | **Stateful & Linearizability** | Sequential `Run`, Call/Step Rules, `Bundle[T]`, `RunParallel` & DST `History` linearizability (`BestPrefix`/`Blocked`) | Sequential `StateMachine`; no built-in linearizability checker |
 | **Virtual Time & DST (`sim`)** | `SyncTest` + `sim.Network`, `sim.Transport` (`net.Conn`/`http`), `sim.Disk`, `sim.Clock` | `rapid.SyncTest` (Go 1.25+); no DST network/disk/clock packages |
@@ -234,24 +234,41 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 
 When a concurrency bug is detected, `homun` shrinks the parallel schedule and renders an ASCII operation timeline showing the exact overlapping calls that have no valid sequential linearization. Set `HOMUN_HTML_TIMELINE=1` (or `HOMUN_HTML_TIMELINE=/path/to/dir`) to export a self-contained HTML swimlane timeline once for the final shrunk failure. Passing runs automatically emit `action:<name>` (plus `stateful:empty_plan` / `stateful:all_pre_skipped`) execution labels visible under `HOMUN_STATS=1`. For ambiguous RPC timeouts or dropped responses, return `stateful.ObserveIndeterminate(desc, step)` from a custom `Action`. For SUTs that allocate dynamic handles (session IDs, file descriptors, rows), embed `stateful.Bundle[ID]` in your model and wire dependent actions with `stateful.BundleRule` (or `BundleSpec`) — `RunParallel` automatically re-binds fresh handles across every retry attempt. See [`examples/stateful/recipes_test.go`](examples/stateful/recipes_test.go) for runnable concurrency yield-gap, fault-injection, and crash-recovery recipes.
 
-### 6. Static Code Generation (`homun gen`)
+### 6. Static Code Generation (`homun gen` + `homun/spec`)
 
-Annotate production structs with `homun:"..."` tags and add `//go:generate` directives — zero `homun` imports in production files:
+Declare struct and stateful specs inside top-level `func _` / `func _[T any]` blocks in `*_test.go` — production files stay 100% untouched (zero `homun` imports, zero struct tags, zero `//go:generate` lines):
 
 ```go
-//go:generate homun gen -type=Order,LineItem -out=order_homun_test.go
-//go:generate homun gen -stateful=Cache -out=cache_homun_test.go
+// homun_spec_test.go
+package shop
 
-type Order struct {
-	ID         string        `homun:"min_len=4,max_len=16"`
-	Email      string        `homun:"custom=genEmail"`
-	Items      []LineItem    `homun:"min_len=1,max_len=5"`
-	Timeout    time.Duration `homun:"min=1s,max=30s"`
-	internalID int           `homun:"-"`
+//go:generate homun gen
+
+import (
+	"time"
+
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.ID, 4, 16)
+	spec.Custom(&o.Email, gen.Email)
+	spec.Len(&o.Items, 1, 5)
+	spec.Range(&o.Timeout, time.Second, 30*time.Second)
+	spec.Ignore(&o.internalID)
+}
+
+func _(s SessionStore) {
+	spec.Stateful(s)
+	sessions := spec.Bundle("Sessions")
+	sessions.Bind(s.Get, "id")
+	sessions.BindMixed(s.Revoke, "id")
 }
 ```
 
-Then use the generated `DefaultOrderGens()` and `NewCacheSuite(spec)` in your `*_test.go` files:
+Then run `go generate ./...` (emits `gen_homun_test.go` / `ext_gen_homun_test.go`) and use the generated `DefaultOrderGens()` and `NewSessionStoreSuite(model)` in your tests:
 
 ```go
 gens := DefaultOrderGens()
@@ -267,27 +284,24 @@ homun.Check(t, func(t *homun.T) {
 
 | Flag | Description |
 | --- | --- |
-| `-type=A,B` | Generate `<Type>Gens` and `Default<Type>Gens(...)` for structs (including generics, guarded self-recursion, and guarded mutual recursion `A <-> B`) |
-| `-stateful=IfaceA,IfaceB` | Generate `<Iface>Model`, `<Iface><Method>Args/ArgsGens/Action`, and `New<Iface>Suite` builder (including generic interfaces like `Repo[K, V]` with `WithClone<T>`/`NoClone<T>` safety guards) |
-| `-bundle=Pool:Method.param[?],...` | Bind stateful method parameters to a compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` method on `<Iface>Model` (append `?` for mixed live+synthetic `Bundle.GenOr` with `With<Method>MixedProb`; repeatable or `;`-separated) |
-| `-skip-methods=M1,I.M2` | Skip specific stateful interface methods (unqualified only when one `-stateful` target is given) |
-| `-custom-args=M1,I.M2` | Allow arbitrary parameter types (e.g. `io.Reader`, `func(...)`) by requiring a custom arg generator and providing an optional `Prepare<M>` per-retry hook |
-| `-out=<file>` | Output path (default: `<first_type>_homun_test.go`) |
-| `-pkg=<name>` | Output package name (default: source package name; supports `_test` external test packages) |
 | `-dir=<dir>` | Target package directory (default: `.`) |
 | `-tags=<tags>` | Build tags passed to package loading/type-checking and emitted as `//go:build` header |
-| `-check` | CI drift check: exit 1 if the existing generated file differs |
+| `-check` | CI drift check: exit 1 if existing generated files differ or are orphaned |
 
-#### Supported `homun` Struct Tags
+#### `github.com/ironpark/homun/spec` Primitives
 
-| Tag | Applies To | Description |
-| --- | --- | --- |
-| `-` | Any field | Skip field (leaves zero value) |
-| `min=<v>`, `max=<v>` | Int/Uint/Float, `time.Duration`, `time.Time` | Closed range bounds (e.g. `min=1,max=99`, `min=1s,max=30s`, `min=2025-01-01,max=2025-12-31` or RFC3339) |
-| `min_len=<n>`, `max_len=<n>` | `string`, slices, maps | Length bounds (e.g. `min_len=1,max_len=16`) |
-| `regex=<pat>` | `string` (and named strings) | Regex-driven string generation via `gen.StringRegex` (use `\\d` inside backtick tags) |
-| `oneof=A\|B\|C` | `string`, Int/Uint (and named types) | Discrete value set via `gen.OneOf` |
-| `custom=<fn>` | Any field | Call local zero-arg function `fn() homun.Gen[FieldType]` |
+| Primitive | Description |
+| --- | --- |
+| `spec.Struct(x, opts...)` / `spec.Stateful(s, opts...)` | Mark a top-level `func _` / `func _[T any]` spec (options: `spec.Name("Stem")`, `spec.SkipUnexported()`) |
+| `spec.Ignore(&x.F)` | Skip field (leaves zero value) |
+| `spec.Range` / `Min` / `Max` | Closed compile-time numeric / `time.Duration` bounds |
+| `spec.ComplexRange(&x.Z, minR, maxR, minI, maxI)` | Closed bounds for `complex64` / `complex128` |
+| `spec.TimeRange` / `TimeMin` / `TimeMax` | Closed UTC bounds (`RFC3339` or `YYYY-MM-DD`) on `time.Time` |
+| `spec.Len` / `MinLen` / `MaxLen` | Length bounds for `string`, slices, and maps |
+| `spec.Regex(&x.S, pat)` / `spec.OneOf(&x.K, v...)` | Regex string generation or ordered discrete scalar set |
+| `spec.Custom(&x.F, fn)` | Package-level or imported `func() homun.Gen[T]` (including generic helpers & `gen.Email` etc.) |
+| `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` | Unwrap `*T` or `sql.Null[T]` so any constraint applies to the inner element |
+| `spec.Skip` / `CustomArgs` / `Bundle` (`Bind`, `BindMixed`) | Stateful method exclusion, custom arg hooks (`Prepare<M>`), and strict / mixed `Bundle.GenOr` handle pools |
 
 #### Replay, Corpus & Visual Inspector CLI (`homun replay`, `homun corpus`, `homun ui`)
 

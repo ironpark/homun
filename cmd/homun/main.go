@@ -62,39 +62,11 @@ func run(args []string) error {
 	}
 }
 
-type bundleFlagValues []string
-
-func (b *bundleFlagValues) String() string {
-	return strings.Join(*b, ";")
-}
-
-func (b *bundleFlagValues) Set(val string) error {
-	if strings.TrimSpace(val) == "" {
-		return errors.New("empty -bundle specification")
-	}
-	for part := range strings.SplitSeq(val, ";") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return fmt.Errorf("empty -bundle entry in %q", val)
-		}
-		*b = append(*b, part)
-	}
-	return nil
-}
-
 func runGen(args []string) error {
 	fs := flag.NewFlagSet("homun gen", flag.ContinueOnError)
-	typeFlag := fs.String("type", "", "comma-separated struct type names to generate Gens for")
-	statefulFlag := fs.String("stateful", "", "comma-separated interface names to generate stateful suites for")
-	skipMethodsFlag := fs.String("skip-methods", "", "comma-separated stateful methods to skip (Method or Iface.Method)")
-	customArgsFlag := fs.String("custom-args", "", "comma-separated stateful methods requiring custom arg generators (Method or Iface.Method)")
-	var bundlesFlag bundleFlagValues
-	fs.Var(&bundlesFlag, "bundle", "repeatable or ';'-separated stateful handle pool bindings (Pool:Method.param[?],...; trailing '?' enables mixed Bundle.GenOr)")
-	outFlag := fs.String("out", "", "output file path (default: <first>_homun_test.go)")
-	pkgFlag := fs.String("pkg", "", "output package name (default: source package name)")
 	dirFlag := fs.String("dir", ".", "target package directory")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags passed to go/packages and emitted as //go:build")
-	checkFlag := fs.Bool("check", false, "exit non-zero if existing output file differs from generated code")
+	checkFlag := fs.Bool("check", false, "exit non-zero if existing generated file differs from fresh output")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -107,16 +79,9 @@ func runGen(args []string) error {
 	}
 
 	opts := codegen.Options{
-		Dir:         *dirFlag,
-		Out:         *outFlag,
-		Pkg:         *pkgFlag,
-		Tags:        *tagsFlag,
-		Types:       splitCSV(*typeFlag),
-		Stateful:    splitCSV(*statefulFlag),
-		SkipMethods: splitCSV(*skipMethodsFlag),
-		CustomArgs:  splitCSV(*customArgsFlag),
-		Bundles:     []string(bundlesFlag),
-		Check:       *checkFlag,
+		Dir:   *dirFlag,
+		Tags:  *tagsFlag,
+		Check: *checkFlag,
 	}
 	_, _, err := codegen.Run(opts)
 	return err
@@ -147,18 +112,11 @@ Usage:
   homun version
 
 gen Flags:
-  (no -type/-stateful)       Auto-discover github.com/ironpark/homun/spec declarations in *_test.go
-                             and emit gen_homun_test.go / ext_gen_homun_test.go
-  -type=TypeA,TypeB          Generate struct Gens & Default<Type>Gens()
-  -stateful=IfaceA,IfaceB    Generate interface stateful Model, Actions & SuiteBuilder
-  -skip-methods=M1,I.M2      Skip stateful interface methods (unqualified only with one -stateful)
-  -custom-args=M1,I.M2       Require custom arg generator (with optional Prepare<M> hook) for stateful methods
-  -bundle=Pool:M.p,M2.p?     Bind stateful method params to stateful.Bundle pools (trailing '?' mixes live+synthetic via GenOr)
-  -out=<filename>            Output file path (default: <first>_homun_test.go)
-  -pkg=<pkgname>             Output package name (default: source package name)
+  (discovers github.com/ironpark/homun/spec declarations in *_test.go and emits
+   gen_homun_test.go / ext_gen_homun_test.go)
   -dir=<dir>                 Target package directory (default: ".")
   -tags=<tag1,tag2>          Build tags for loading package and emitting //go:build constraint
-  -check                     CI drift check (exit 1 if existing file differs)
+  -check                     CI drift check (exit 1 if existing file differs or is orphaned)
 
 corpus Flags:
   -dir=<dir>                 Corpus directory (default: "testdata/homun")

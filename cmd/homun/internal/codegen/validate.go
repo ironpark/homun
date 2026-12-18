@@ -13,26 +13,14 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-func hasLegacyGeneratedHeader(src []byte) bool {
-	return hasHeaderLine(src, generatedHeader)
-}
-
 func hasGeneratedHeader(src []byte) bool {
-	return hasHeaderLine(src, generatedHeader) || hasHeaderLine(src, specGeneratedHeader)
-}
-
-func hasSpecGeneratedHeader(src []byte) bool {
-	return hasHeaderLine(src, specGeneratedHeader)
-}
-
-func hasHeaderLine(src []byte, header string) bool {
-	// Only match an exact whole header line (after optional leading //go:build or // +build
+	// Match an exact whole header line (after optional leading //go:build or // +build
 	// preamble lines), never a prefix match on a modified/hand-written first line.
 	rest := src
 	for range 4 {
 		line, after, found := bytes.Cut(rest, []byte("\n"))
 		trimmed := bytes.TrimSpace(line)
-		if bytes.Equal(trimmed, []byte(header)) {
+		if bytes.Equal(trimmed, []byte(generatedHeader)) {
 			return true
 		}
 		if len(trimmed) > 0 && !bytes.HasPrefix(trimmed, []byte("//go:build ")) && !bytes.HasPrefix(trimmed, []byte("// +build ")) {
@@ -42,23 +30,6 @@ func hasHeaderLine(src []byte, header string) bool {
 			break
 		}
 		rest = after
-	}
-	return false
-}
-
-func sameDirPath(a, b string) bool {
-	if a == b {
-		return true
-	}
-	fa, errA := os.Stat(a)
-	fb, errB := os.Stat(b)
-	if errA == nil && errB == nil {
-		return os.SameFile(fa, fb)
-	}
-	ra, errA := filepath.EvalSymlinks(a)
-	rb, errB := filepath.EvalSymlinks(b)
-	if errA == nil && errB == nil {
-		return ra == rb
 	}
 	return false
 }
@@ -90,17 +61,10 @@ func parsePackageClause(src []byte) string {
 	return f.Name.Name
 }
 
-// validateGeneratedWithTypes type-checks the freshly generated file in memory against
-// the target package (including its *_test.go files) before writing anything to disk.
-func validateGeneratedWithTypes(absDir, absOutPath string, formatted []byte, buildFlags []string, customFns map[string]bool, strictCustom bool) error {
-	return validateOutputsWithTypes(absDir, map[string][]byte{absOutPath: formatted}, buildFlags, customFns, strictCustom, false)
-}
-
-// validateOutputsWithTypes type-checks one or more freshly generated files simultaneously
-// in memory via packages.Config.Overlay. When checkAllPackageErrors is true (spec mode),
-// any remaining compile/type error in the affected compilation units (including ordinary
-// test files and spec declarations) fails validation.
-func validateOutputsWithTypes(absDir string, overlays map[string][]byte, buildFlags []string, customFns map[string]bool, strictCustom, checkAllPackageErrors bool) error {
+// validateOutputsWithTypes type-checks all proposed generated files simultaneously
+// in memory via packages.Config.Overlay, requiring zero compile/type errors across
+// all packages, test compilation units, and transitive dependencies before writing to disk.
+func validateOutputsWithTypes(absDir string, overlays map[string][]byte, buildFlags []string) error {
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedFiles |
@@ -139,46 +103,23 @@ func validateOutputsWithTypes(absDir string, overlays map[string][]byte, buildFl
 	}
 
 	for _, p := range pkgs {
-		containsAny := false
 		for _, f := range p.CompiledGoFiles {
 			cf := filepath.Clean(f)
 			if _, ok := expected[cf]; ok {
-				containsAny = true
 				found[cf] = true
 			}
 		}
-		if !checkAllPackageErrors && !containsAny {
-			continue
-		}
 		for _, e := range p.Errors {
-			belongsToGenerated := false
-			for cleanOut, base := range expected {
-				if errorBelongsToFile(e.Pos, cleanOut, base) {
-					belongsToGenerated = true
-					break
-				}
-			}
-			if !checkAllPackageErrors && !belongsToGenerated {
-				continue
-			}
-			// Allow undefined custom=<fn> in legacy scaffolding mode before the user writes their
-			// test helper, except in strict `-check` or spec mode where the package must compile cleanly.
-			if !strictCustom && !checkAllPackageErrors && isUnwrittenCustomFnError(e.Msg, customFns) {
-				continue
-			}
 			recordErr(e.Pos, e.Msg)
 		}
 	}
-	if checkAllPackageErrors {
-		// Also check transitive imported dependencies so a broken production dependency
-		// cannot slip past Pass 2.
-		packages.Visit(pkgs, func(p *packages.Package) bool {
-			for _, e := range p.Errors {
-				recordErr(e.Pos, e.Msg)
-			}
-			return true
-		}, nil)
-	}
+	packages.Visit(pkgs, func(p *packages.Package) bool {
+		for _, e := range p.Errors {
+			recordErr(e.Pos, e.Msg)
+		}
+		return true
+	}, nil)
+
 	for cleanOut, base := range expected {
 		if !found[cleanOut] {
 			return fmt.Errorf("homun gen: generated file %s was not included in package compilation unit", base)
@@ -188,38 +129,6 @@ func validateOutputsWithTypes(absDir string, overlays map[string][]byte, buildFl
 		return fmt.Errorf("homun gen: generated code failed go/types validation:\n  %s", strings.Join(genErrs, "\n  "))
 	}
 	return nil
-}
-
-func errorBelongsToFile(pos, cleanAbsPath, base string) bool {
-	if pos == "" {
-		return false
-	}
-	// Format is usually "/abs/path/file.go:line:col" or "file.go:line:col".
-	filePart := pos
-	if idx := strings.IndexByte(pos, ':'); idx > 0 {
-		// On Windows drive letters like C:\..., check after index 1.
-		if idx == 1 && len(pos) > 2 && (pos[2] == '\\' || pos[2] == '/') {
-			if next := strings.IndexByte(pos[2:], ':'); next >= 0 {
-				filePart = pos[:2+next]
-			}
-		} else {
-			filePart = pos[:idx]
-		}
-	}
-	cleanPos := filepath.Clean(filePart)
-	return cleanPos == cleanAbsPath || cleanPos == base
-}
-
-func isUnwrittenCustomFnError(msg string, customFns map[string]bool) bool {
-	if len(customFns) == 0 {
-		return false
-	}
-	const prefix = "undefined: "
-	if !strings.HasPrefix(msg, prefix) {
-		return false
-	}
-	ident := strings.TrimSpace(strings.TrimPrefix(msg, prefix))
-	return customFns[ident]
 }
 
 func writeAtomic(path string, data []byte) error {

@@ -11,7 +11,7 @@
 | `synctest` hang / `go test -timeout` or `deadlock: all goroutines in bubble are blocked` | Holding `sync.Mutex` across `time.Sleep`/channel wait, `time.After(0)` spin loop, or leaked goroutine in `CloseSUT`/`OnCrash` | Replace lock-across-sleep with a 1-buffered channel semaphore; remove `time.After(0)` loops; stop & join all goroutines before `CloseSUT`/`OnCrash` returns |
 | `schema_mismatch` on `Replay` or `HOMUN_CORPUS_STRICT=1` | Generator draw order/bounds changed after the `.replay` token was recorded | Re-capture failing token if regression still reproduces, then clean stale entries via `homun corpus prune -stale -dry-run` (and `-stale` without `-dry-run`) |
 | High `Unknown` ratio in `stateful.RunParallel` | Linearizer DFS hitting `MaxLinearizeNodes` or `LinearizeTimeout` | Provide `EqualModel` + `HashModel` (10×+ memoization speedup), keep `MaxParallelSteps <= 5`, and ensure `FinalSnapshot` clones `finalM` before crash mutation |
-| `With<Method>Args cannot be combined with -bundle` | Method is bound by `-bundle=Pool:Method.param` and also customized with `With<Method>Args` | Use `With<Method>UnboundArgs` for unbound/fallback params, or append `?` (`-bundle=Pool:Method.param?`) + `With<Method>MixedProb` for live+synthetic `GenOr` |
+| `With<Method>Args cannot be combined with spec.Bundle` | Method is bound by `spec.Bundle` (`Bind`/`BindMixed`) and also customized with `With<Method>Args` | Use `With<Method>UnboundArgs` for unbound/fallback params, or `BindMixed` + `With<Method>MixedProb` for live+synthetic `GenOr` |
 
 ## 2. Migrating from `pgregory.net/rapid` & `testing/quick`
 
@@ -21,7 +21,7 @@
 | `rapid.IntRange(a, b).Draw(t, "x")` | `t.Draw("x", gen.IntRange(a, b))` | Go 1.27 generic method on `*homun.T` |
 | `rapid.Map(g, fn)` / `rapid.Filter(g, pred)` | `g.Map(fn)` / `g.Filter(pred)` / `g.FlatMap(fn)` | Transformations are methods on `homun.Gen[T]`; constructors live in `homun/gen` |
 | `rapid.Custom(func(t *rapid.T) T { ... })` | `homun.Custom(func(s *homun.Source) T { ... })` | Use `s.Draw(...)`; never put test assertions inside `Custom` |
-| `rapid.Make[MyStruct]()` | `//go:generate homun gen -type=MyStruct -out=..._homun_test.go` | Zero-reflection static codegen with `homun:"..."` tags, generics, self & mutual recursion |
+| `rapid.Make[MyStruct]()` | `//go:generate homun gen` + `func _(x *MyStruct) { spec.Struct(x) }` in `*_test.go` | Zero-reflection static codegen via `homun/spec` (generics, self & mutual recursion, zero production edits) |
 | `rapid.StateMachine` + `t.Repeat(actions)` | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | Same rules drive sequential checks AND concurrent linearizability |
 | `rapid.SyncTest(t, fn)` | `homun.SyncTest(t, fn)` (or `ParallelConfig.UseSyncTest: true`) | Plus `homun/sim` for multi-node deterministic network/fault simulation |
 | `rapid.MakeFuzz(prop)` | `homun.Fuzz(f, prop, homun.WithPropID("id"))` | Shares `testdata/homun/*.replay` corpus with `homun.Check` via matching `WithPropID` |

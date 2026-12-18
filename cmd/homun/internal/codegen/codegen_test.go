@@ -61,17 +61,17 @@ import "uuid"
 type Tier string
 
 type Item struct {
-	SKU      string ` + "`homun:\"custom=genSKU\"`" + `
-	Price    int64  ` + "`homun:\"min=100,max=1_000_000\"`" + `
-	Quantity int    ` + "`homun:\"min=1,max=50\"`" + `
+	SKU      string
+	Price    int64
+	Quantity int
 }
 
 type Order struct {
 	ID       uuid.UUID
 	UserTier Tier
-	Items    []Item ` + "`homun:\"min_len=1,max_len=10\"`" + `
-	Coupon   *int64 ` + "`homun:\"min=500,max=10000\"`" + `
-	internal string ` + "`homun:\"-\"`" + `
+	Items    []Item
+	Coupon   *int64
+	internal string
 }
 
 func (o Order) Subtotal() int64 {
@@ -101,10 +101,25 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 )
 
 func genSKU() homun.Gen[string] {
 	return gen.StringRegex("^[A-Z]{3}-[0-9]{4}$")
+}
+
+func _(it *Item) {
+	spec.Struct(it)
+	spec.Custom(&it.SKU, genSKU)
+	spec.Range(&it.Price, 100, 1_000_000)
+	spec.Range(&it.Quantity, 1, 50)
+}
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Len(&o.Items, 1, 10)
+	spec.Range(spec.Elem(&o.Coupon), 500, 10000)
+	spec.Ignore(&o.internal)
 }
 
 func TestGeneratedOrderInvariants(t *testing.T) {
@@ -116,6 +131,12 @@ func TestGeneratedOrderInvariants(t *testing.T) {
 		ord := t.Draw("order", og.Gen())
 		if len(ord.Items) < 1 || len(ord.Items) > 10 {
 			t.Fatalf("items len out of range: %d", len(ord.Items))
+		}
+		if ord.Coupon != nil && (*ord.Coupon < 500 || *ord.Coupon > 10000) {
+			t.Fatalf("coupon out of range: %d", *ord.Coupon)
+		}
+		if ord.internal != "" {
+			t.Fatalf("ignored internal field was populated: %q", ord.internal)
 		}
 		for _, it := range ord.Items {
 			if !skuRe.MatchString(it.SKU) {
@@ -133,10 +154,7 @@ func TestGeneratedOrderInvariants(t *testing.T) {
 `,
 	})
 
-	outPath, code, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"Item", "Order"},
-	})
+	outPath, code, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run failed: %v", err)
 	}
@@ -148,7 +166,7 @@ func TestGeneratedOrderInvariants(t *testing.T) {
 	}
 
 	// -check must pass when up to date.
-	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Types: []string{"Item", "Order"}, Check: true}); err != nil {
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Check: true}); err != nil {
 		t.Fatalf("-check failed on fresh file: %v", err)
 	}
 
@@ -165,7 +183,7 @@ func TestGeneratedOrderInvariants(t *testing.T) {
 	if err := os.WriteFile(outPath, append(code, []byte("\n// drift\n")...), 0o644); err != nil {
 		t.Fatalf("mutate file: %v", err)
 	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Types: []string{"Item", "Order"}, Check: true}); !errors.Is(err, codegen.ErrDrift) {
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Check: true}); !errors.Is(err, codegen.ErrDrift) {
 		t.Fatalf("expected ErrDrift on modified generated file, got %v", err)
 	}
 }
@@ -228,8 +246,13 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(s KVStore) {
+	spec.Stateful(s)
+}
 
 type refModel map[string]int64
 
@@ -299,10 +322,7 @@ func TestGeneratedStatefulSequentialAndParallel(t *testing.T) {
 `,
 	})
 
-	_, code, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Stateful: []string{"KVStore"},
-	})
+	_, code, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run stateful failed: %v", err)
 	}
@@ -320,34 +340,14 @@ func TestGeneratedStatefulSequentialAndParallel(t *testing.T) {
 	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
 }
 
-func TestCodegenTagAndUnsupportedErrors(t *testing.T) {
+func TestCodegenUnsupportedErrors(t *testing.T) {
 	t.Parallel()
-	// Tag parsing errors.
-	badTags := []string{
-		"unknown=1",
-		"min_len=5,max_len=2",
-		"-,min=1",
-		"min",
-		"min_len=-1",
-		"min=1,min=2",
-		"custom=foo()",
-		"custom=other.Gen",
-	}
-	for _, raw := range badTags {
-		if _, err := codegen.ParseFieldTag(raw); err == nil {
-			t.Errorf("ParseFieldTag(%q): expected error, got nil", raw)
-		}
-	}
-
-	// Unsupported Go type / interface / tag / recursion constructs must fail loudly at generation time.
-	dir := setupTempFixtureModule(t, map[string]string{
-		"bad.go": `package bad
+	const badProdSrc = `package bad
 
 import "time"
 
-type GenericBox[T any] struct{ V T }
 type HugeArrayStruct struct{ Raw [2048]byte }
-type BadTimeRange struct{ At time.Time ` + "`homun:\"min=2026-01-01,max=2025-01-01\"`" + ` }
+type BadTimeRange struct{ At time.Time }
 type ChanStruct struct{ Ch chan int }
 type VariadicIface interface{ Log(args ...string) }
 type HandleIface interface{ Begin() VariadicIface }
@@ -356,43 +356,146 @@ type B struct{ A *A }
 type Tree []Tree
 type TreeWrap struct{ Root Tree }
 type FieldNamedGen struct{ Gen int }
-type InvertedRange struct{ X int ` + "`homun:\"min=10,max=2\"`" + ` }
-type Int8Overflow struct{ X int8 ` + "`homun:\"max=128\"`" + ` }
-type WrongTagOnStr struct{ S string ` + "`homun:\"min=1\"`" + ` }
-type BadDur struct{ D time.Duration ` + "`homun:\"min=notadur\"`" + ` }
-`,
-	})
+type InvertedRange struct{ X int }
+type Int8Overflow struct{ X int8 }
+type WrongConstraintOnStr struct{ S string }
+type BadTimeFormat struct{ At time.Time }
+type Valid struct{ X int }
+`
+
+	// Unsupported Go type / interface / constraint / recursion constructs must fail loudly at generation time.
 	for _, tc := range []struct {
 		name string
-		opts codegen.Options
+		spec string
 	}{
-		{"oversized_array", codegen.Options{Dir: dir, Types: []string{"HugeArrayStruct"}}},
-		{"bad_time_range", codegen.Options{Dir: dir, Types: []string{"BadTimeRange"}}},
-		{"chan_field", codegen.Options{Dir: dir, Types: []string{"ChanStruct"}}},
-		{"variadic_method", codegen.Options{Dir: dir, Stateful: []string{"VariadicIface"}}},
-		{"handle_return", codegen.Options{Dir: dir, Stateful: []string{"HandleIface"}}},
-		{"mutual_recursion", codegen.Options{Dir: dir, Types: []string{"A", "B"}}},
-		{"container_recursion", codegen.Options{Dir: dir, Types: []string{"TreeWrap"}}},
-		{"field_named_Gen", codegen.Options{Dir: dir, Types: []string{"FieldNamedGen"}}},
-		{"inverted_range", codegen.Options{Dir: dir, Types: []string{"InvertedRange"}}},
-		{"int8_overflow", codegen.Options{Dir: dir, Types: []string{"Int8Overflow"}}},
-		{"wrong_tag_on_str", codegen.Options{Dir: dir, Types: []string{"WrongTagOnStr"}}},
-		{"bad_duration", codegen.Options{Dir: dir, Types: []string{"BadDur"}}},
+		{
+			name: "oversized_array",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *HugeArrayStruct) { spec.Struct(x) }
+`,
+		},
+		{
+			name: "bad_time_range",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *BadTimeRange) {
+	spec.Struct(x)
+	spec.TimeRange(&x.At, "2026-01-01", "2025-01-01")
+}
+`,
+		},
+		{
+			name: "chan_field",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *ChanStruct) { spec.Struct(x) }
+`,
+		},
+		{
+			name: "variadic_method",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s VariadicIface) { spec.Stateful(s) }
+`,
+		},
+		{
+			name: "handle_return",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s HandleIface) { spec.Stateful(s) }
+`,
+		},
+		{
+			name: "mutual_recursion",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(a *A) { spec.Struct(a) }
+func _(b *B) { spec.Struct(b) }
+`,
+		},
+		{
+			name: "container_recursion",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *TreeWrap) { spec.Struct(x) }
+`,
+		},
+		{
+			name: "field_named_Gen",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *FieldNamedGen) { spec.Struct(x) }
+`,
+		},
+		{
+			name: "inverted_range",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *InvertedRange) {
+	spec.Struct(x)
+	spec.Range(&x.X, 10, 2)
+}
+`,
+		},
+		{
+			name: "int8_overflow",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *Int8Overflow) {
+	spec.Struct(x)
+	spec.Max(&x.X, 128)
+}
+`,
+		},
+		{
+			name: "wrong_constraint_on_str",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *WrongConstraintOnStr) {
+	spec.Struct(x)
+	spec.Min(&x.S, 1)
+}
+`,
+		},
+		{
+			name: "bad_time_format",
+			spec: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *BadTimeFormat) {
+	spec.Struct(x)
+	spec.TimeMin(&x.At, "notadate")
+}
+`,
+		},
 	} {
-		if _, _, err := codegen.Run(tc.opts); err == nil {
-			t.Errorf("%s: expected clear error for unsupported construct, got nil", tc.name)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := setupTempFixtureModule(t, map[string]string{
+				"bad.go":      badProdSrc,
+				"bad_test.go": tc.spec,
+			})
+			if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err == nil {
+				t.Errorf("%s: expected clear error for unsupported construct, got nil", tc.name)
+			}
+		})
 	}
 
-	// Refuse to overwrite hand-written file without generated header.
-	handFile := filepath.Join(dir, "hand.go")
-	_ = os.WriteFile(handFile, []byte("package bad\n// hand-written\n"), 0o644)
-	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Out: handFile, Types: []string{"InvertedRange"}}); err == nil {
-		t.Errorf("expected error when overwriting hand-written file")
+	// Refuse to overwrite hand-written gen_homun_test.go without generated header.
+	handDir := setupTempFixtureModule(t, map[string]string{
+		"bad.go": badProdSrc,
+		"bad_test.go": `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *Valid) { spec.Struct(x) }
+`,
+		"gen_homun_test.go": "package bad\n// hand-written\n",
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: handDir}); err == nil {
+		t.Errorf("expected error when overwriting hand-written gen_homun_test.go")
 	}
 }
 
-// TestCodegenReviewRegressionsCompileAndRun verifies all subtle Go edge cases from Phase 4 review:
+// TestCodegenReviewRegressionsCompileAndRun verifies all subtle Go edge cases:
 //   - Named slice/map/pointer types (Tags, Meta, json.RawMessage, net.IP)
 //   - Type aliases (type When = time.Time, type Ctx = context.Context)
 //   - Blank struct field `_ int`
@@ -425,7 +528,7 @@ type Rich struct {
 	Raw  json.RawMessage
 	IP   net.IP
 	At   When
-	Dur  time.Duration ` + "`homun:\"min=1s,max=5s\"`" + `
+	Dur  time.Duration
 	_    int
 }
 
@@ -442,13 +545,26 @@ type M interface {
 	Do()
 }
 `,
+		"edge_spec_test.go": `package edge
+
+import (
+	"time"
+
+	"github.com/ironpark/homun/spec"
+)
+
+func _(r *Rich) {
+	spec.Struct(r)
+	spec.Range(&r.Dur, time.Second, 5*time.Second)
+}
+
+func _(s Resetter) { spec.Stateful(s) }
+func _(s Tricky)   { spec.Stateful(s) }
+func _(s M)        { spec.Stateful(s) }
+`,
 	})
 
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"Rich"},
-		Stateful: []string{"Resetter", "Tricky", "M"},
-	}); err != nil {
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err != nil {
 		t.Fatalf("codegen.Run failed on edge cases: %v", err)
 	}
 
@@ -457,8 +573,8 @@ type M interface {
 	runGo(t, dir, "test", "-count=1", ".")
 }
 
-// TestCodegenRegexOneOfNetipDeepSnapshotAndTypeValidation verifies Item 2 enhancements:
-//   - `regex=` tag (including `{m,n}` comma quantifiers) and `oneof=` tag (strings & ints)
+// TestCodegenRegexOneOfNetipDeepSnapshotAndTypeValidation verifies:
+//   - `spec.Regex` (including `{m,n}` comma quantifiers) and `spec.OneOf` (strings & ints)
 //   - `net/netip.Addr` well-known stdlib type
 //   - Deep snapshotting of nested mutable stateful params & results (`[][]byte`, `map[string][]byte`, `*int`, mutable struct)
 //   - Pre-write collision/visibility & `go/types` validation errors
@@ -476,10 +592,10 @@ type Tier string
 type Code int16
 
 type Record struct {
-	Code    string     ` + "`homun:\"regex=^[a-z]{3,6}-[0-9]{2,4}$\"`" + `
-	Tier    Tier       ` + "`homun:\"oneof=FREE|PRO|ENTERPRISE\"`" + `
-	Status  Code       ` + "`homun:\"oneof=200|400|404|500\"`" + `
-	Client  netip.Addr
+	Code   string
+	Tier   Tier
+	Status Code
+	Client netip.Addr
 }
 
 type Packet struct {
@@ -491,12 +607,12 @@ type Mutator interface {
 }
 
 type mutatingSUT struct {
-	mu           sync.Mutex
-	mutatePrev   bool
-	lastFrame    []byte
-	lastMap      map[string][]byte
-	lastPtr      *int
-	lastPkt      Packet
+	mu         sync.Mutex
+	mutatePrev bool
+	lastFrame  []byte
+	lastMap    map[string][]byte
+	lastPtr    *int
+	lastPkt    Packet
 }
 
 func (s *mutatingSUT) Send(frames [][]byte, hdr map[string][]byte, p *int, pkt Packet) ([][]byte, map[string][]byte, *int, Packet) {
@@ -556,10 +672,21 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
 
-func TestGeneratedTagsAndNetip(t *testing.T) {
+func _(r *Record) {
+	spec.Struct(r)
+	spec.Regex(&r.Code, ` + "`^[a-z]{3,6}-[0-9]{2,4}$`" + `)
+	spec.OneOf(&r.Tier, "FREE", "PRO", "ENTERPRISE")
+	spec.OneOf(&r.Status, 200, 400, 404, 500)
+}
+
+func _(p *Packet) { spec.Struct(p) }
+func _(m Mutator) { spec.Stateful(m) }
+
+func TestGeneratedConstraintsAndNetip(t *testing.T) {
 	re := regexp.MustCompile("^[a-z]{3,6}-[0-9]{2,4}$")
 	allowedTiers := []Tier{"FREE", "PRO", "ENTERPRISE"}
 	allowedCodes := []Code{200, 400, 404, 500}
@@ -656,58 +783,48 @@ func TestStatefulDeepSnapshots(t *testing.T) {
 `,
 	})
 
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"Record", "Packet"},
-		Stateful: []string{"Mutator"},
-	}); err != nil {
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err != nil {
 		t.Fatalf("codegen.Run failed: %v", err)
 	}
 
 	runGo(t, dir, "vet", "./...")
 	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
 
-	// Non-test output file (`-out=record_gen.go`) in a fresh fixture must support
-	// generate -> regenerate -> `-check` without self-colliding with its own declarations,
-	// and have 0644 permissions.
-	nonTestDir := setupTempFixtureModule(t, map[string]string{
+	// Generated file must support generate -> regenerate -> `-check` without self-colliding
+	// with its own declarations, and have 0644 permissions.
+	regenDir := setupTempFixtureModule(t, map[string]string{
 		"rec.go": `package rec
 
 type Item struct {
-	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	Name string
+}
+`,
+		"rec_test.go": `package rec
+
+import "github.com/ironpark/homun/spec"
+
+func _(it *Item) {
+	spec.Struct(it)
+	spec.Len(&it.Name, 1, 8)
 }
 `,
 	})
-	genOut, _, err := codegen.Run(codegen.Options{
-		Dir:   nonTestDir,
-		Out:   "item_gen.go",
-		Types: []string{"Item"},
-	})
+	genOut, _, err := codegen.Run(codegen.Options{Dir: regenDir})
 	if err != nil {
-		t.Fatalf("first non-test codegen.Run failed: %v", err)
+		t.Fatalf("first codegen.Run failed: %v", err)
 	}
 	if fi, err := os.Stat(genOut); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644) {
 		t.Fatalf("expected 0644 permissions on generated file, got %v (err=%v)", fi.Mode().Perm(), err)
 	}
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:   nonTestDir,
-		Out:   "item_gen.go",
-		Types: []string{"Item"},
-	}); err != nil {
-		t.Fatalf("second non-test codegen.Run self-collided: %v", err)
+	if _, _, err := codegen.Run(codegen.Options{Dir: regenDir}); err != nil {
+		t.Fatalf("second codegen.Run self-collided: %v", err)
 	}
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:   nonTestDir,
-		Out:   "item_gen.go",
-		Types: []string{"Item"},
-		Check: true,
-	}); err != nil {
-		t.Fatalf("non-test -check failed: %v", err)
+	if _, _, err := codegen.Run(codegen.Options{Dir: regenDir, Check: true}); err != nil {
+		t.Fatalf("-check failed: %v", err)
 	}
 
-	// Error validation cases:
-	errDir := setupTempFixtureModule(t, map[string]string{
-		"bad.go": `package bad
+	// Error & visibility validation cases:
+	const badSrc = `package bad
 
 import (
 	"bytes"
@@ -730,31 +847,27 @@ type ExportedAliasHolder struct {
 }
 
 type BadRegex struct {
-	S string ` + "`homun:\"regex=[unclosed\"`" + `
-}
-
-type BadEscapeTag struct {
-	S string ` + "`homun:\"regex=\\d{3}\"`" + `
+	S string
 }
 
 type BadOneOfInt struct {
-	X int8 ` + "`homun:\"oneof=1|200\"`" + `
+	X int8
 }
 
 type BadOneOfFloat struct {
-	F float64 ` + "`homun:\"oneof=1.5|2.5\"`" + `
+	F float64
 }
 
 type MinOnlyFloat struct {
-	F float64 ` + "`homun:\"min=5000\"`" + `
+	F float64
 }
 
 type MinOnlyDur struct {
-	D time.Duration ` + "`homun:\"min=48h\"`" + `
+	D time.Duration
 }
 
 type MinLenOnlySlice struct {
-	S []int ` + "`homun:\"min_len=20\"`" + `
+	S []int
 }
 
 type Locked struct {
@@ -781,62 +894,197 @@ type MutKeyIface interface {
 type ExtMutResultIface interface {
 	Buf() bytes.Buffer
 }
+`
+
+	// Exported alias hiding an unexported underlying type IS legally accessible from bad_test!
+	aliasExtDir := setupTempFixtureModule(t, map[string]string{
+		"bad.go": badSrc,
+		"bad_ext_test.go": `package bad_test
+
+import (
+	"example.com/fixture"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(e *bad.ExportedAliasHolder) {
+	spec.Struct(e)
+}
 `,
 	})
-
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"Collide"}}); err == nil {
-		t.Errorf("expected collision error for pre-existing CollideModel")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"LeakType"}, Pkg: "bad_test"}); err == nil {
-		t.Errorf("expected unexported field type error when generating into external pkg bad_test")
-	}
-	// Exported alias hiding an unexported underlying type IS legally accessible from bad_test!
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"ExportedAliasHolder"}, Pkg: "bad_test"}); err != nil {
+	if _, _, err := codegen.Run(codegen.Options{Dir: aliasExtDir}); err != nil {
 		t.Errorf("expected exported alias to succeed in external pkg bad_test, got: %v", err)
+	} else {
+		runGo(t, aliasExtDir, "test", "-count=1", ".")
 	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadRegex"}}); err == nil {
-		t.Errorf("expected invalid regex compile error")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadEscapeTag"}}); err == nil {
-		t.Errorf("expected malformed Go struct tag escape error for regex=\\d{3}")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadOneOfInt"}}); err == nil {
-		t.Errorf("expected int8 overflow error for oneof=200")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"BadOneOfFloat"}}); err == nil {
-		t.Errorf("expected error for oneof on float64")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinOnlyFloat"}}); err == nil {
-		t.Errorf("expected error for min=5000 without max on float64")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinOnlyDur"}}); err == nil {
-		t.Errorf("expected error for min=48h without max on time.Duration")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"MinLenOnlySlice"}}); err == nil {
-		t.Errorf("expected error for min_len=20 without max_len on []int")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"LockIface"}}); err == nil {
-		t.Errorf("expected error for non-copyable lock value in stateful param")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"RecResultIface"}}); err == nil {
-		t.Errorf("expected error for recursive stateful result *Node")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"MutKeyIface"}}); err == nil {
-		t.Errorf("expected error for mutable map key map[*int]string")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Stateful: []string{"ExtMutResultIface"}}); err == nil {
-		t.Errorf("expected error for external struct with unexported mutable field (bytes.Buffer)")
-	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: errDir, Types: []string{"LeakType", "LeakType"}}); err == nil {
-		t.Errorf("expected duplicate -type error")
+
+	for _, tc := range []struct {
+		name     string
+		testFile string
+		testSrc  string
+		msg      string
+	}{
+		{
+			name:     "collide_model",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(c Collide) { spec.Stateful(c) }
+`,
+			msg: "expected collision error for pre-existing CollideModel",
+		},
+		{
+			name:     "leak_unexported_ext_pkg",
+			testFile: "bad_ext_test.go",
+			testSrc: `package bad_test
+import (
+	"example.com/fixture"
+	"github.com/ironpark/homun/spec"
+)
+func _(l *bad.LeakType) { spec.Struct(l) }
+`,
+			msg: "expected unexported field type error when generating into external pkg bad_test",
+		},
+		{
+			name:     "bad_regex",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *BadRegex) {
+	spec.Struct(x)
+	spec.Regex(&x.S, "[unclosed")
+}
+`,
+			msg: "expected invalid regex compile error",
+		},
+		{
+			name:     "bad_oneof_int8_overflow",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *BadOneOfInt) {
+	spec.Struct(x)
+	spec.OneOf(&x.X, 1, 200)
+}
+`,
+			msg: "expected int8 overflow error for oneof 200",
+		},
+		{
+			name:     "bad_oneof_float",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *BadOneOfFloat) {
+	spec.Struct(x)
+	spec.OneOf(&x.F, 1.5, 2.5)
+}
+`,
+			msg: "expected error for oneof on float64",
+		},
+		{
+			name:     "min_only_float",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *MinOnlyFloat) {
+	spec.Struct(x)
+	spec.Min(&x.F, 5000)
+}
+`,
+			msg: "expected error for Min(5000) without Max on float64",
+		},
+		{
+			name:     "min_only_dur",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import (
+	"time"
+	"github.com/ironpark/homun/spec"
+)
+func _(x *MinOnlyDur) {
+	spec.Struct(x)
+	spec.Min(&x.D, 48*time.Hour)
+}
+`,
+			msg: "expected error for Min(48h) without Max on time.Duration",
+		},
+		{
+			name:     "min_len_only_slice",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(x *MinLenOnlySlice) {
+	spec.Struct(x)
+	spec.MinLen(&x.S, 20)
+}
+`,
+			msg: "expected error for MinLen(20) without MaxLen on []int",
+		},
+		{
+			name:     "lock_iface",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s LockIface) { spec.Stateful(s) }
+`,
+			msg: "expected error for non-copyable lock value in stateful param",
+		},
+		{
+			name:     "rec_result_iface",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s RecResultIface) { spec.Stateful(s) }
+`,
+			msg: "expected error for recursive stateful result *Node",
+		},
+		{
+			name:     "mut_key_iface",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s MutKeyIface) { spec.Stateful(s) }
+`,
+			msg: "expected error for mutable map key map[*int]string",
+		},
+		{
+			name:     "ext_mut_result_iface",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(s ExtMutResultIface) { spec.Stateful(s) }
+`,
+			msg: "expected error for external struct with unexported mutable field (bytes.Buffer)",
+		},
+		{
+			name:     "duplicate_struct_spec",
+			testFile: "bad_test.go",
+			testSrc: `package bad
+import "github.com/ironpark/homun/spec"
+func _(l *LeakType) { spec.Struct(l) }
+func _(l *LeakType) { spec.Struct(l) }
+`,
+			msg: "expected duplicate spec.Struct error",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errDir := setupTempFixtureModule(t, map[string]string{
+				"bad.go":    badSrc,
+				tc.testFile: tc.testSrc,
+			})
+			if _, _, err := codegen.Run(codegen.Options{Dir: errDir}); err == nil {
+				t.Error(tc.msg)
+			}
+		})
 	}
 }
 
-// TestPillar2GenericsSkipMethodsAndCustomArgs verifies v0.2.0 Pillar 2:
+// TestPillar2GenericsSkipMethodsAndCustomArgs verifies:
 //   - Generic structs (Page[T any], Pair[K Key, V any]) and nested sibling generic instantiations (Catalog -> Page[Item], Box[Box[int]])
 //   - Generic interfaces (Repo[K comparable, V any]) with immutable types (zero boilerplate) and mutable []byte (WithCloneV / NoCloneV / Validate)
-//   - -skip-methods and -custom-args with Prepare<Method> rebuilding single-use io.Reader across ParallelRetries
-//   - Polymorphic recursion, unexported constraint, and flag validation errors
+//   - spec.Skip and spec.CustomArgs with Prepare<Method> rebuilding single-use io.Reader across ParallelRetries
+//   - External test package generation (`ext_gen_homun_test.go`)
+//   - Polymorphic recursion, unexported constraint, and stateful spec validation errors
 func TestPillar2GenericsSkipMethodsAndCustomArgs(t *testing.T) {
 	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
@@ -854,7 +1102,7 @@ type Key interface {
 }
 
 type Item struct {
-	ID int ` + "`homun:\"min=1,max=100\"`" + `
+	ID int
 }
 
 type Box[T any] struct {
@@ -862,8 +1110,8 @@ type Box[T any] struct {
 }
 
 type Page[T any] struct {
-	Items []T ` + "`homun:\"min_len=0,max_len=4\"`" + `
-	Total int ` + "`homun:\"min=0,max=50\"`" + `
+	Items []T
+	Total int
 }
 
 type Pair[K Key, V any] struct {
@@ -965,8 +1213,42 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(x *Item) {
+	spec.Struct(x)
+	spec.Range(&x.ID, 1, 100)
+}
+
+func _[T any](x *Box[T]) {
+	spec.Struct(x)
+}
+
+func _[T any](x *Page[T]) {
+	spec.Struct(x)
+	spec.Len(&x.Items, 0, 4)
+	spec.Range(&x.Total, 0, 50)
+}
+
+func _[K Key, V any](x *Pair[K, V]) {
+	spec.Struct(x)
+}
+
+func _(x *Catalog) {
+	spec.Struct(x)
+}
+
+func _[K comparable, V any](s Repo[K, V]) {
+	spec.Stateful(s)
+}
+
+func _(s BlobStore) {
+	spec.Stateful(s)
+	spec.Skip(s.Close)
+	spec.CustomArgs(s.Put)
+}
 
 func TestGenericStructsCompileAndDraw(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
@@ -1179,54 +1461,81 @@ func TestCustomArgsAndPrepareAcrossParallelRetries(t *testing.T) {
 `,
 	})
 
-	_, code, err := codegen.Run(codegen.Options{
-		Dir:         dir,
-		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
-		Stateful:    []string{"Repo", "BlobStore"},
-		SkipMethods: []string{"BlobStore.Close"},
-		CustomArgs:  []string{"BlobStore.Put"},
-	})
+	_, code, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run Pillar 2 failed: %v", err)
 	}
-	if !strings.Contains(string(code), "// Options: -skip-methods=BlobStore.Close -custom-args=BlobStore.Put") {
-		t.Fatalf("missing audit header line in generated output:\n%s", string(code)[:300])
+	if strings.Contains(string(code), "BlobStoreCloseArgs") {
+		t.Fatalf("skipped method Close should not be generated:\n%s", string(code))
 	}
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:         dir,
-		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
-		Stateful:    []string{"Repo", "BlobStore"},
-		SkipMethods: []string{"BlobStore.Close"},
-		CustomArgs:  []string{"BlobStore.Put"},
-		Check:       true,
-	}); err != nil {
+	if !strings.Contains(string(code), "PreparePut(") {
+		t.Fatalf("expected PreparePut hook for spec.CustomArgs(s.Put):\n%s", string(code))
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir, Check: true}); err != nil {
 		t.Fatalf("-check failed on Pillar 2 generated file: %v", err)
 	}
 
 	runGo(t, dir, "vet", "./...")
 	runGo(t, dir, "test", "-count=1", "-race", "-v", ".")
 
-	// Also verify external test package (-pkg=genfx_test) works for exported generic structs & interfaces!
-	extOut := filepath.Join(dir, "ext_homun_test.go")
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:         dir,
-		Out:         extOut,
-		Pkg:         "genfx_test",
-		Types:       []string{"Item", "Box", "Page", "Pair", "Catalog"},
-		Stateful:    []string{"Repo", "BlobStore"},
-		SkipMethods: []string{"BlobStore.Close"},
-		CustomArgs:  []string{"BlobStore.Put"},
-	}); err != nil {
+	// Also verify external test package (`package genfx_test`) works for exported generic structs & interfaces!
+	extSpec := `package genfx_test
+
+import (
+	"example.com/fixture"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(x *genfx.Item) {
+	spec.Struct(x)
+	spec.Range(&x.ID, 1, 100)
+}
+
+func _[T any](x *genfx.Box[T]) {
+	spec.Struct(x)
+}
+
+func _[T any](x *genfx.Page[T]) {
+	spec.Struct(x)
+	spec.Len(&x.Items, 0, 4)
+	spec.Range(&x.Total, 0, 50)
+}
+
+func _[K genfx.Key, V any](x *genfx.Pair[K, V]) {
+	spec.Struct(x)
+}
+
+func _(x *genfx.Catalog) {
+	spec.Struct(x)
+}
+
+func _[K comparable, V any](s genfx.Repo[K, V]) {
+	spec.Stateful(s)
+}
+
+func _(s genfx.BlobStore) {
+	spec.Stateful(s)
+	spec.Skip(s.Close)
+	spec.CustomArgs(s.Put)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "ext_spec_test.go"), []byte(extSpec), 0o644); err != nil {
+		t.Fatalf("write ext_spec_test.go: %v", err)
+	}
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err != nil {
 		t.Fatalf("external pkg Pillar 2 codegen failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ext_gen_homun_test.go")); err != nil {
+		t.Fatalf("expected ext_gen_homun_test.go to be emitted: %v", err)
 	}
 	runGo(t, dir, "test", "-count=1", ".")
 
-	// Pillar 2 review regressions:
-	//   - Fable M2: -custom-args with func(V) param passes `go vet` & `go test` cleanly
-	//   - Astra M4 + Fable S4: Prepare<M> still preserves WithClone<T> on other params
-	//   - Astra M4b: >8 nested mutable slice rejected at codegen time
-	//   - Astra M5: 34-deep mutual recursion cycle caught (no depth>32 silent drop)
-	//   - Astra Should-fix: separate gen calls for 2 generic interfaces don't collide + lowercase type param `a` compiles
+	// Review regressions:
+	//   - spec.CustomArgs with func(V) param passes `go vet` & `go test` cleanly
+	//   - Prepare<M> still preserves WithClone<T> on other params
+	//   - >8 nested mutable slice rejected at codegen time
+	//   - 34-deep mutual recursion cycle caught (no depth>32 silent drop)
+	//   - multiple generic interfaces (including lowercase type param `a`) compile cleanly
 	revDir := setupTempFixtureModule(t, map[string]string{
 		"rev.go": `package revfx
 
@@ -1258,18 +1567,6 @@ func (w *mutWatcher) Watch(r io.Reader, payload []byte, cb func([]byte)) error {
 	}
 	return nil
 }
-
-type Deep9Iface interface {
-	Send(x [][][][][][][][][][]byte)
-}
-
-type DeepNest[T any] struct {
-	X [][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]DeepB[T]
-}
-
-type DeepB[T any] struct {
-	Y *DeepNest[T]
-}
 `,
 		"rev_test.go": `package revfx
 
@@ -1280,8 +1577,18 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _[V any](s Watcher[V]) {
+	spec.Stateful(s)
+	spec.CustomArgs(s.Watch)
+}
+
+func _[a any](s Lower[a]) {
+	spec.Stateful(s)
+}
 
 type watchSpec struct{}
 func (watchSpec) InitSUT() Watcher[[]byte] { return &mutWatcher{} }
@@ -1320,70 +1627,145 @@ func TestPreparePreservesWithCloneAndFuncParamPassesVet(t *testing.T) {
 }
 `,
 	})
-	// Generate Watcher and Lower into TWO separate files in the same package -> must NOT collide on reflect helper!
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:        revDir,
-		Out:        "watcher_homun_test.go",
-		Stateful:   []string{"Watcher"},
-		CustomArgs: []string{"Watch"},
-	}); err != nil {
-		t.Fatalf("codegen Watcher failed: %v", err)
-	}
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      revDir,
-		Out:      "lower_homun_test.go",
-		Stateful: []string{"Lower"},
-	}); err != nil {
-		t.Fatalf("codegen Lower (second generic iface + lowercase tp `a`) failed: %v", err)
+	if _, _, err := codegen.Run(codegen.Options{Dir: revDir}); err != nil {
+		t.Fatalf("codegen Watcher + Lower failed: %v", err)
 	}
 	runGo(t, revDir, "vet", "./...")
 	runGo(t, revDir, "test", "-count=1", "-race", "-v", ".")
 
-	if _, _, err := codegen.Run(codegen.Options{Dir: revDir, Stateful: []string{"Deep9Iface"}}); err == nil {
+	deep9Dir := setupTempFixtureModule(t, map[string]string{
+		"deep9.go": `package deep9
+type Deep9Iface interface {
+	Send(x [][][][][][][][][][]byte)
+}
+`,
+		"deep9_test.go": `package deep9
+import "github.com/ironpark/homun/spec"
+func _(s Deep9Iface) { spec.Stateful(s) }
+`,
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: deep9Dir}); err == nil {
 		t.Errorf("expected error for >8 nested mutable slice in Deep9Iface")
 	}
-	if _, _, err := codegen.Run(codegen.Options{Dir: revDir, Types: []string{"DeepNest", "DeepB"}}); err == nil {
+
+	deepNestDir := setupTempFixtureModule(t, map[string]string{
+		"deepnest.go": `package deepnest
+type DeepNest[T any] struct {
+	X [][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]DeepB[T]
+}
+type DeepB[T any] struct {
+	Y *DeepNest[T]
+}
+`,
+		"deepnest_test.go": `package deepnest
+import "github.com/ironpark/homun/spec"
+func _[T any](x *DeepNest[T]) { spec.Struct(x) }
+func _[T any](x *DeepB[T])    { spec.Struct(x) }
+`,
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: deepNestDir}); err == nil {
 		t.Errorf("expected cycle error for 34-deep mutual recursion DeepNest <-> DeepB")
 	}
 
 	// Pillar 2 error cases:
-	errDir := setupTempFixtureModule(t, map[string]string{
-		"err.go": `package errfx
+	const errProdSrc = `package errfx
 
 type hiddenConstraint interface{ ~int }
 
 type UnexportedConstraintBox[T hiddenConstraint] struct{ V T }
 type PolyRec[T any] struct{ Next *PolyRec[[]T] }
-type TaggedTP[T any] struct{ V T ` + "`homun:\"min=1\"`" + ` }
+type TaggedTP[T any] struct{ V T }
 
 type I1 interface{ A(); B() }
-type I2 interface{ C() }
-`,
-	})
+`
 	for _, tc := range []struct {
-		name string
-		opts codegen.Options
+		name     string
+		testFile string
+		testSrc  string
 	}{
-		{"poly_recursion", codegen.Options{Dir: errDir, Types: []string{"PolyRec"}}},
-		{"unexported_constraint_ext_pkg", codegen.Options{Dir: errDir, Types: []string{"UnexportedConstraintBox"}, Pkg: "errfx_test"}},
-		{"tag_on_type_param", codegen.Options{Dir: errDir, Types: []string{"TaggedTP"}}},
-		{"skip_without_stateful", codegen.Options{Dir: errDir, Types: []string{"TaggedTP"}, SkipMethods: []string{"A"}}},
-		{"unqualified_multi_iface", codegen.Options{Dir: errDir, Stateful: []string{"I1", "I2"}, SkipMethods: []string{"A"}}},
-		{"unknown_skip_method", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"Nope"}}},
-		{"unknown_custom_method", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, CustomArgs: []string{"Nope"}}},
-		{"duplicate_skip", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A", "A"}}},
-		{"overlap_skip_custom", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A"}, CustomArgs: []string{"A"}}},
-		{"skip_all_methods", codegen.Options{Dir: errDir, Stateful: []string{"I1"}, SkipMethods: []string{"A", "B"}}},
+		{
+			name:     "poly_recursion",
+			testFile: "err_test.go",
+			testSrc: `package errfx
+import "github.com/ironpark/homun/spec"
+func _[T any](x *PolyRec[T]) { spec.Struct(x) }
+`,
+		},
+		{
+			name:     "unexported_constraint_ext_pkg",
+			testFile: "err_ext_test.go",
+			testSrc: `package errfx_test
+import (
+	"example.com/fixture"
+	"github.com/ironpark/homun/spec"
+)
+func _[T interface{ ~int }](x *errfx.UnexportedConstraintBox[T]) { spec.Struct(x) }
+`,
+		},
+		{
+			name:     "constraint_on_type_param",
+			testFile: "err_test.go",
+			testSrc: `package errfx
+import "github.com/ironpark/homun/spec"
+func _[T any](x *TaggedTP[T]) {
+	spec.Struct(x)
+	spec.Len(&x.V, 1, 2)
+}
+`,
+		},
+		{
+			name:     "duplicate_skip",
+			testFile: "err_test.go",
+			testSrc: `package errfx
+import "github.com/ironpark/homun/spec"
+func _(s I1) {
+	spec.Stateful(s)
+	spec.Skip(s.A)
+	spec.Skip(s.A)
+}
+`,
+		},
+		{
+			name:     "overlap_skip_custom",
+			testFile: "err_test.go",
+			testSrc: `package errfx
+import "github.com/ironpark/homun/spec"
+func _(s I1) {
+	spec.Stateful(s)
+	spec.Skip(s.A)
+	spec.CustomArgs(s.A)
+}
+`,
+		},
+		{
+			name:     "skip_all_methods",
+			testFile: "err_test.go",
+			testSrc: `package errfx
+import "github.com/ironpark/homun/spec"
+func _(s I1) {
+	spec.Stateful(s)
+	spec.Skip(s.A)
+	spec.Skip(s.B)
+}
+`,
+		},
 	} {
-		if _, _, err := codegen.Run(tc.opts); err == nil {
-			t.Errorf("%s: expected error, got nil", tc.name)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errDir := setupTempFixtureModule(t, map[string]string{
+				"err.go":    errProdSrc,
+				tc.testFile: tc.testSrc,
+			})
+			if _, _, err := codegen.Run(codegen.Options{Dir: errDir}); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		})
 	}
 }
 
-// TestItem3ArraysTimeTagsAndGenericAliases verifies fixed-length array fields/params ([N]T, [0]T, named arrays),
-// time.Time min/max RFC3339/date tags, and Go 1.24+ generic struct & interface type aliases.
-func TestItem3ArraysTimeTagsAndGenericAliases(t *testing.T) {
+// TestItem3ArraysTimeBoundsAndGenericAliases verifies fixed-length array fields/params ([N]T, [0]T, named arrays),
+// time.Time RFC3339/date bounds via spec.TimeRange, and Go 1.24+ generic struct & interface type aliases.
+func TestItem3ArraysTimeBoundsAndGenericAliases(t *testing.T) {
 	t.Parallel()
 	dir := setupTempFixtureModule(t, map[string]string{
 		"item3.go": `package item3
@@ -1393,7 +1775,7 @@ import "time"
 type Digest [16]byte
 
 type Tag struct {
-	ID int ` + "`homun:\"min=1,max=10\"`" + `
+	ID int
 }
 
 type Event struct {
@@ -1401,8 +1783,8 @@ type Event struct {
 	Empty     [0]int
 	Hash      Digest
 	Tags      [2]Tag
-	CreatedAt time.Time ` + "`homun:\"min=2025-01-01,max=2025-12-31\"`" + `
-	ExactAt   time.Time ` + "`homun:\"min=2025-06-01T12:00:00Z,max=2025-06-02T12:00:00Z\"`" + `
+	CreatedAt time.Time
+	ExactAt   time.Time
 }
 
 type Box[T any] struct {
@@ -1433,8 +1815,28 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(x *Tag) {
+	spec.Struct(x)
+	spec.Range(&x.ID, 1, 10)
+}
+
+func _(e *Event) {
+	spec.Struct(e)
+	spec.TimeRange(&e.CreatedAt, "2025-01-01", "2025-12-31")
+	spec.TimeRange(&e.ExactAt, "2025-06-01T12:00:00Z", "2025-06-02T12:00:00Z")
+}
+
+func _[T any](b *BoxAlias[T]) {
+	spec.Struct(b)
+}
+
+func _[K comparable, V any](s StoreAlias[K, V]) {
+	spec.Stateful(s)
+}
 
 func TestArraysTimeBoundsAndGenericAliases(t *testing.T) {
 	loDate := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -1486,11 +1888,7 @@ func TestGenericInterfaceAliasWithArrayParam(t *testing.T) {
 `,
 	})
 
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"Tag", "Event", "BoxAlias"},
-		Stateful: []string{"StoreAlias"},
-	}); err != nil {
+	if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err != nil {
 		t.Fatalf("codegen Item 3 failed: %v", err)
 	}
 	runGo(t, dir, "vet", "./...")
@@ -1499,21 +1897,31 @@ func TestGenericInterfaceAliasWithArrayParam(t *testing.T) {
 
 func TestOverwriteGuardRejectsUnreadableAndSymlink(t *testing.T) {
 	t.Parallel()
-	// Regression (Astra M3): existing unreadable manual file (chmod 000) or symlink at -out
+	// Regression: existing unreadable manual file (chmod 000) or symlink at gen_homun_test.go
 	// must NEVER be overwritten with generated output.
-	dir := setupTempFixtureModule(t, map[string]string{
-		"sample.go": `package guardfx
+	const sampleProd = `package guardfx
 
 type Sample struct {
 	X int
 }
-`,
+`
+	const sampleSpec = `package guardfx
+
+import "github.com/ironpark/homun/spec"
+
+func _(s *Sample) {
+	spec.Struct(s)
+}
+`
+
+	dir := setupTempFixtureModule(t, map[string]string{
+		"sample.go":      sampleProd,
+		"sample_test.go": sampleSpec,
 	})
 
-	outDir := t.TempDir()
-	manualPath := filepath.Join(outDir, "manual_out.go")
+	manualPath := filepath.Join(dir, "gen_homun_test.go")
 	if err := os.WriteFile(manualPath, []byte("package guardfx\n// hand-written\n"), 0o644); err != nil {
-		t.Fatalf("write manual_out.go: %v", err)
+		t.Fatalf("write gen_homun_test.go: %v", err)
 	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(manualPath, 0o000); err != nil {
@@ -1521,11 +1929,7 @@ type Sample struct {
 		}
 		defer func() { _ = os.Chmod(manualPath, 0o644) }()
 
-		if _, _, err := codegen.Run(codegen.Options{
-			Dir:   dir,
-			Types: []string{"Sample"},
-			Out:   manualPath,
-		}); err == nil {
+		if _, _, err := codegen.Run(codegen.Options{Dir: dir}); err == nil {
 			t.Fatal("expected codegen.Run to refuse overwriting unreadable manual file (chmod 000)")
 		}
 
@@ -1533,39 +1937,39 @@ type Sample struct {
 		_ = os.Chmod(manualPath, 0o644)
 		got, err := os.ReadFile(manualPath)
 		if err != nil {
-			t.Fatalf("read back manual_out.go: %v", err)
+			t.Fatalf("read back gen_homun_test.go: %v", err)
 		}
 		if !strings.Contains(string(got), "// hand-written") {
 			t.Fatalf("unreadable manual file was modified: %q", string(got))
 		}
 	}
 
-	// Symlink target must also be refused.
-	targetPath := filepath.Join(outDir, "real_target.go")
+	// Symlink target at gen_homun_test.go must also be refused.
+	linkDir := setupTempFixtureModule(t, map[string]string{
+		"sample.go":      sampleProd,
+		"sample_test.go": sampleSpec,
+	})
+	targetDir := t.TempDir()
+	targetPath := filepath.Join(targetDir, "real_target.go")
 	if err := os.WriteFile(targetPath, []byte("// Code generated by homun gen; DO NOT EDIT.\npackage guardfx\n"), 0o644); err != nil {
 		t.Fatalf("write targetPath: %v", err)
 	}
-	linkPath := filepath.Join(outDir, "link_out.go")
+	linkPath := filepath.Join(linkDir, "gen_homun_test.go")
 	if err := os.Symlink(targetPath, linkPath); err != nil {
 		t.Skipf("symlink unsupported: %v", err)
 	}
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"Sample"},
-		Out:   linkPath,
-	}); err == nil {
-		t.Fatal("expected codegen.Run to refuse overwriting symlink -out path")
+	if _, _, err := codegen.Run(codegen.Options{Dir: linkDir}); err == nil {
+		t.Fatal("expected codegen.Run to refuse overwriting symlink gen_homun_test.go")
 	}
 }
 
 func TestCodegenConcreteGenericAliasAndArrayOnlyGeneric(t *testing.T) {
 	t.Parallel()
-	// Regressions (Astra M2 + Subagent M1/M2):
+	// Regressions:
 	//  - Non-generic alias to an instantiated generic type (`ConcretePair = Pair[int, string]`,
 	//    `StringIntRepo = Repo[string, int]`) must generate non-generic wrappers.
 	//  - Generic struct containing only `[N]T` (`ArrBox[T any]`) must NOT emit unused `homun/gen` import.
-	dir := setupTempFixtureModule(t, map[string]string{
-		"types.go": `package aliasfx
+	const typesSrc = `package aliasfx
 
 type Pair[A, B any] struct {
 	First  A
@@ -1584,41 +1988,52 @@ type Repo[K comparable, V any] interface {
 }
 
 type StringIntRepo = Repo[string, int]
-`,
-	})
+`
 
 	// Test ArrBox standalone so no other type pulls in homun/gen!
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"ArrBox"},
-		Out:   "arrbox_homun_test.go",
-	}); err != nil {
+	arrDir := setupTempFixtureModule(t, map[string]string{
+		"types.go": typesSrc,
+		"arr_test.go": `package aliasfx
+
+import "github.com/ironpark/homun/spec"
+
+func _[T any](a *ArrBox[T]) {
+	spec.Struct(a)
+}
+`,
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: arrDir}); err != nil {
 		t.Fatalf("codegen ArrBox failed: %v", err)
 	}
+	runGo(t, arrDir, "vet", "./...")
+	runGo(t, arrDir, "test", "-count=1", ".")
 
 	// Test ConcretePair and StringIntRepo!
-	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"ConcretePair"},
-		Stateful: []string{"StringIntRepo"},
-		Out:      "concrete_homun_test.go",
-	}); err != nil {
+	concreteDir := setupTempFixtureModule(t, map[string]string{
+		"types.go": typesSrc,
+		"concrete_test.go": `package aliasfx
+
+import "github.com/ironpark/homun/spec"
+
+func _(p *ConcretePair)  { spec.Struct(p) }
+func _(r StringIntRepo)  { spec.Stateful(r) }
+`,
+	})
+	if _, _, err := codegen.Run(codegen.Options{Dir: concreteDir}); err != nil {
 		t.Fatalf("codegen ConcretePair/StringIntRepo failed: %v", err)
 	}
-
-	runGo(t, dir, "vet", "./...")
-	runGo(t, dir, "test", "-count=1", ".")
+	runGo(t, concreteDir, "vet", "./...")
+	runGo(t, concreteDir, "test", "-count=1", ".")
 }
 
-func TestCodegenV04BuildTagsAfterStepAliasNetipAndTagParser(t *testing.T) {
+func TestCodegenV04BuildTagsAfterStepAliasNetip(t *testing.T) {
 	t.Parallel()
-	// Verifies all v0.4.0 Pillar 3 codegen features end-to-end:
+	// Verifies:
 	//  1. -tags=customtag loads build-tagged files, emits //go:build customtag, passes -check & overwrite guard.
 	//  2. Generated <Iface>SuiteBuilder.AfterStep(...) compiles and runs after every step.
-	//  3. Sibling type alias (-type=ItemAlias,Container) delegates to DefaultItemAliasGens().Gen().
+	//  3. Sibling type alias (ItemAlias + Container) delegates to DefaultItemAliasGens().Gen().
 	//  4. netip.Prefix & netip.AddrPort emit gen.IPPrefix() / gen.AddrPort().
-	//  5. Tag parser fixes: myhomun:"bad" ignored; oneof=a[|b splits into ["a[", "b"].
-	//  6. Invalid -pkg and invalid -tags rejected explicitly.
+	//  5. Invalid -tags rejected explicitly.
 	dir := setupTempFixtureModule(t, map[string]string{
 		"tagged.go": `//go:build customtag
 
@@ -1627,7 +2042,7 @@ package v04fx
 import "net/netip"
 
 type Item struct {
-	Code string ` + "`homun:\"oneof=a(|b\" myhomun:\"\\bad\"`" + `
+	Code string
 	CIDR netip.Prefix
 	Ep   netip.AddrPort
 }
@@ -1660,8 +2075,22 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(x *ItemAlias) {
+	spec.Struct(x)
+	spec.OneOf(&x.Code, "a(", "b")
+}
+
+func _(c *Container) {
+	spec.Struct(c)
+}
+
+func _(c Counter) {
+	spec.Stateful(c)
+}
 
 type counterSpec struct{}
 
@@ -1680,7 +2109,7 @@ type badCountErr struct{}
 func (*badCountErr) Error() string { return "count mismatch" }
 
 func TestV04CodegenFeatures(t *testing.T) {
-	// 1. Container uses DefaultItemAliasGens().Gen(), netip.Prefix/AddrPort, and oneof=a[|b.
+	// 1. Container uses DefaultItemAliasGens().Gen(), netip.Prefix/AddrPort, and spec.OneOf("a(", "b").
 	homun.Check(t, func(t *homun.T) {
 		c := t.Draw("c", DefaultContainerGens().Gen())
 		if c.Primary.Code != "a(" && c.Primary.Code != "b" {
@@ -1712,12 +2141,9 @@ func TestV04CodegenFeatures(t *testing.T) {
 	})
 
 	// Generate with -tags=customtag
-	outPath, code, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"ItemAlias", "Container"},
-		Stateful: []string{"Counter"},
-		Tags:     "customtag",
-		Out:      "v04_homun_test.go",
+	_, code, err := codegen.Run(codegen.Options{
+		Dir:  dir,
+		Tags: "customtag",
 	})
 	if err != nil {
 		t.Fatalf("codegen.Run with -tags=customtag failed: %v", err)
@@ -1733,7 +2159,7 @@ func TestV04CodegenFeatures(t *testing.T) {
 		t.Fatalf("expected gen.IPPrefix() and gen.AddrPort() in output:\n%s", src)
 	}
 	if !strings.Contains(src, `gen.OneOf[string]("a(", "b")`) {
-		t.Fatalf("expected oneof=a(|b to emit gen.OneOf[string](\"a(\", \"b\"):\n%s", src)
+		t.Fatalf("expected spec.OneOf(\"a(\", \"b\") to emit gen.OneOf[string](\"a(\", \"b\"):\n%s", src)
 	}
 	if !strings.Contains(src, "func (b *CounterSuiteBuilder[M]) AfterStep(") {
 		t.Fatalf("expected CounterSuiteBuilder.AfterStep method:\n%s", src)
@@ -1741,21 +2167,15 @@ func TestV04CodegenFeatures(t *testing.T) {
 
 	// Re-run with -check (must succeed with //go:build header) and re-generate (must pass overwrite guard).
 	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"ItemAlias", "Container"},
-		Stateful: []string{"Counter"},
-		Tags:     "customtag",
-		Out:      outPath,
-		Check:    true,
+		Dir:   dir,
+		Tags:  "customtag",
+		Check: true,
 	}); err != nil {
 		t.Fatalf("-check with -tags=customtag failed: %v", err)
 	}
 	if _, _, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Types:    []string{"ItemAlias", "Container"},
-		Stateful: []string{"Counter"},
-		Tags:     "customtag",
-		Out:      outPath,
+		Dir:  dir,
+		Tags: "customtag",
 	}); err != nil {
 		t.Fatalf("re-generating file with //go:build header failed overwrite guard: %v", err)
 	}
@@ -1764,57 +2184,15 @@ func TestV04CodegenFeatures(t *testing.T) {
 	runGo(t, dir, "vet", "-tags=customtag", "./...")
 	runGo(t, dir, "test", "-tags=customtag", "-count=1", "-race", "-v", ".")
 
-	// Invalid -pkg and invalid -tags must fail explicitly.
-	for _, badPkg := range []string{"123bad", "_", "foo-bar", "func"} {
-		if _, _, err := codegen.Run(codegen.Options{
-			Dir:   dir,
-			Types: []string{"ItemAlias"},
-			Tags:  "customtag",
-			Pkg:   badPkg,
-		}); err == nil {
-			t.Fatalf("expected invalid -pkg=%q to fail", badPkg)
-		}
-	}
+	// Invalid -tags must fail explicitly.
 	for _, badTag := range []string{",", "foo,,bar", "   ", "foo;bar", "a||b", "!customtag"} {
 		_, _, err := codegen.Run(codegen.Options{
-			Dir:   dir,
-			Types: []string{"ItemAlias"},
-			Tags:  badTag,
+			Dir:  dir,
+			Tags: badTag,
 		})
 		if err == nil || (!strings.Contains(err.Error(), "build tag") && !strings.Contains(err.Error(), "-tags")) {
 			t.Fatalf("expected explicit -tags validation error for %q, got %v", badTag, err)
 		}
-	}
-
-	// Direct tag parser edge cases (Astra S4 + Opus S8):
-	//   - unrelated `myhomun:"\bad"` ignored
-	//   - `json:"ends homun:"` quoted value containing `homun:` ignored
-	//   - `json:"a"homun:"\bad"` without space still diagnosed as malformed
-	//   - `oneof=a[|b` and `regex =a{1,2}` both parse cleanly
-	for _, benign := range []string{`myhomun:"\d+" json:"x"`, `json:"ends homun:"`} {
-		raw, err := codegen.LookupHomunStructTag(benign)
-		if err != nil || raw != "" {
-			t.Fatalf("expected %q to be ignored, got raw=%q err=%v", benign, raw, err)
-		}
-	}
-	for _, bad := range []string{`json:"a"homun:"\d+"`, `broken homun:"min=6,max=7"`} {
-		if _, err := codegen.LookupHomunStructTag(bad); err == nil {
-			t.Fatalf("expected malformed tag %q to return an error", bad)
-		}
-	}
-	parsed, err := codegen.ParseFieldTag("oneof=a[|b")
-	if err != nil {
-		t.Fatalf("ParseFieldTag(oneof=a[|b) failed: %v", err)
-	}
-	if !parsed.HasOneOf || len(parsed.OneOf) != 2 || parsed.OneOf[0] != "a[" || parsed.OneOf[1] != "b" {
-		t.Fatalf("unexpected parsed tag: %+v", parsed)
-	}
-	reParsed, err := codegen.ParseFieldTag("regex =a{1,2}")
-	if err != nil {
-		t.Fatalf("ParseFieldTag(regex =a{1,2}) failed: %v", err)
-	}
-	if !reParsed.HasRegex || reParsed.Regex != "a{1,2}" {
-		t.Fatalf("unexpected regex parsed tag: %+v", reParsed)
 	}
 }
 
@@ -1824,28 +2202,28 @@ func TestSelfRecursiveStructCodegen(t *testing.T) {
 		"tree.go": `package treefx
 
 type Node struct {
-	Val      int ` + "`homun:\"min=0,max=50\"`" + `
+	Val      int
 	Next     *Node
-	Children []Node ` + "`homun:\"max_len=3\"`" + `
-	Links    map[string]*Node ` + "`homun:\"max_len=2\"`" + `
+	Children []Node
+	Links    map[string]*Node
 	Pair     [2]*Node
 }
 
 type Outer struct {
-	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	Name string
 	Root *Node
 }
 
 type Tree[T comparable] struct {
 	Value    T
 	Left     *Tree[T]
-	Branches map[T]*Tree[T] ` + "`homun:\"max_len=2\"`" + `
+	Branches map[T]*Tree[T]
 }
 
 // DepthCollision verifies that an existing field named MaxDepth does not collide with the
 // generated recursive depth knob (which falls back to RecursiveMaxDepth).
 type DepthCollision struct {
-	MaxDepth int ` + "`homun:\"min=0,max=10\"`" + `
+	MaxDepth int
 	Next     *DepthCollision
 }
 `,
@@ -1856,7 +2234,30 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(n *Node) {
+	spec.Struct(n)
+	spec.Range(&n.Val, 0, 50)
+	spec.MaxLen(&n.Children, 3)
+	spec.MaxLen(&n.Links, 2)
+}
+
+func _(o *Outer) {
+	spec.Struct(o)
+	spec.Len(&o.Name, 1, 8)
+}
+
+func _[T comparable](tr *Tree[T]) {
+	spec.Struct(tr)
+	spec.MaxLen(&tr.Branches, 2)
+}
+
+func _(dc *DepthCollision) {
+	spec.Struct(dc)
+	spec.Range(&dc.MaxDepth, 0, 10)
+}
 
 func nodeDepth(n *Node) int {
 	if n == nil {
@@ -1955,11 +2356,7 @@ func TestGeneratedRecursiveStructsRunAndShrink(t *testing.T) {
 `,
 	})
 
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"Node", "Outer", "Tree", "DepthCollision"},
-		Out:   "tree_homun_test.go",
-	})
+	_, src, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run recursive structs failed: %v\n%s", err, string(src))
 	}
@@ -1981,40 +2378,58 @@ func TestGeneratedRecursiveStructsRunAndShrink(t *testing.T) {
 
 	// Verify invalid recursive shapes are rejected cleanly.
 	rejectCases := []struct {
-		name  string
-		src   string
-		types []string
-		want  string
+		name string
+		src  string
+		spec string
+		want string
 	}{
 		{
 			name: "slice_min_len_gt_zero",
 			src: `package badrec
 type Bad struct {
-	Kids []Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+	Kids []Bad
 }
 `,
-			types: []string{"Bad"},
-			want:  "min_len=1 > 0",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _(b *Bad) {
+	spec.Struct(b)
+	spec.Len(&b.Kids, 1, 3)
+}
+`,
+			want: "min_len=1 > 0",
 		},
 		{
 			name: "slice_of_ptr_min_len_gt_zero",
 			src: `package badrec
 type Bad struct {
-	Kids []*Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+	Kids []*Bad
 }
 `,
-			types: []string{"Bad"},
-			want:  "min_len=1 > 0",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _(b *Bad) {
+	spec.Struct(b)
+	spec.Len(&b.Kids, 1, 3)
+}
+`,
+			want: "min_len=1 > 0",
 		},
 		{
 			name: "map_min_len_gt_zero",
 			src: `package badrec
 type Bad struct {
-	Kids map[string]*Bad ` + "`homun:\"min_len=1,max_len=3\"`" + `
+	Kids map[string]*Bad
 }
 `,
-			types: []string{"Bad"},
-			want:  "min_len=1 > 0",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _(b *Bad) {
+	spec.Struct(b)
+	spec.Len(&b.Kids, 1, 3)
+}
+`,
+			want: "min_len=1 > 0",
 		},
 		{
 			name: "non_uniform_generic_recursion",
@@ -2023,8 +2438,11 @@ type Weird[T any] struct {
 	Next *Weird[int]
 }
 `,
-			types: []string{"Weird"},
-			want:  "non-uniform recursive type",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _[T any](w *Weird[T]) { spec.Struct(w) }
+`,
+			want: "non-uniform recursive type",
 		},
 		{
 			name: "unguarded_mutual_cycle_rejected",
@@ -2032,17 +2450,28 @@ type Weird[T any] struct {
 type A struct { B B }
 type B struct { A *A }
 `,
-			types: []string{"A", "B"},
-			want:  "unguarded recursive type",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _(a *A) { spec.Struct(a) }
+func _(b *B) { spec.Struct(b) }
+`,
+			want: "unguarded recursive type",
 		},
 		{
 			name: "min_len_mutual_cycle_rejected",
 			src: `package badrec
-type A struct { Bs []B ` + "`homun:\"min_len=1\"`" + ` }
+type A struct { Bs []B }
 type B struct { A *A }
 `,
-			types: []string{"A", "B"},
-			want:  "min_len=1 > 0",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _(a *A) {
+	spec.Struct(a)
+	spec.MinLen(&a.Bs, 1)
+}
+func _(b *B) { spec.Struct(b) }
+`,
+			want: "min_len=1 > 0",
 		},
 		{
 			name: "generic_mutual_cycle_rejected",
@@ -2050,20 +2479,23 @@ type B struct { A *A }
 type GA[T any] struct { B *GB[T] }
 type GB[T any] struct { A *GA[T] }
 `,
-			types: []string{"GA", "GB"},
-			want:  "generic mutually recursive struct cycle detected",
+			spec: `package badrec
+import "github.com/ironpark/homun/spec"
+func _[T any](a *GA[T]) { spec.Struct(a) }
+func _[T any](b *GB[T]) { spec.Struct(b) }
+`,
+			want: "generic mutually recursive struct cycle detected",
 		},
 	}
 
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			badDir := setupTempFixtureModule(t, map[string]string{"bad.go": tc.src})
-			_, _, err := codegen.Run(codegen.Options{
-				Dir:   badDir,
-				Types: tc.types,
-				Out:   "bad_homun_test.go",
+			badDir := setupTempFixtureModule(t, map[string]string{
+				"bad.go":      tc.src,
+				"bad_test.go": tc.spec,
 			})
+			_, _, err := codegen.Run(codegen.Options{Dir: badDir})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
@@ -2072,7 +2504,7 @@ type GB[T any] struct { A *GA[T] }
 
 	// Verify review edge cases:
 	//  - concrete instantiated generic alias `type IntTree = Tree[int]`
-	//  - alias pair `-type=Node,NodeAlias` with mixed `*Node` / `*NodeAlias` fields
+	//  - recursive struct with mixed `*MixNode` / `*NodeAlias` fields (both via MixNode and via NodeAlias)
 	//  - recursive struct names matching generated local vars (`base`, `sub`, `recNext`)
 	//  - nil recursive field hook panics eagerly in Gen() with clear message
 	edgeDir := setupTempFixtureModule(t, map[string]string{
@@ -2115,13 +2547,19 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(x *IntTree) { spec.Struct(x) }
+func _(x *MixNode) { spec.Struct(x) }
+func _(x *base)    { spec.Struct(x) }
+func _(x *sub)     { spec.Struct(x) }
+func _(x *recNext) { spec.Struct(x) }
 
 func TestRecursiveEdgeCasesRuntime(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
 		_ = ht.Draw("it", DefaultIntTreeGens().Gen())
 		_ = ht.Draw("mn", DefaultMixNodeGens().Gen())
-		_ = ht.Draw("na", DefaultNodeAliasGens().Gen())
 		_ = ht.Draw("b", DefaultbaseGens().Gen())
 		_ = ht.Draw("s", DefaultsubGens().Gen())
 		_ = ht.Draw("r", DefaultrecNextGens().Gen())
@@ -2143,16 +2581,47 @@ func TestRecursiveEdgeCasesRuntime(t *testing.T) {
 }
 `,
 	})
-	if _, src, err := codegen.Run(codegen.Options{
-		Dir:   edgeDir,
-		Types: []string{"IntTree", "MixNode", "NodeAlias", "base", "sub", "recNext"},
-		Out:   "edge_homun_test.go",
-	}); err != nil {
+	if _, src, err := codegen.Run(codegen.Options{Dir: edgeDir}); err != nil {
 		t.Fatalf("codegen.Run recursive edge cases failed: %v\n%s", err, string(src))
 	}
 	runGo(t, edgeDir, "test", "-count=1", "-race", "./...")
 
-	// Regression: package named `base` generated into external `base_test` with a sibling type `sub`
+	// Also verify targeting recursive struct directly through its type alias (`NodeAlias = MixNode`).
+	aliasEdgeDir := setupTempFixtureModule(t, map[string]string{
+		"alias.go": `package aliasnode
+
+type NodeAlias = MixNode
+
+type MixNode struct {
+	V int
+	A *MixNode
+	B *NodeAlias
+}
+`,
+		"alias_test.go": `package aliasnode
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(x *NodeAlias) { spec.Struct(x) }
+
+func TestRecursiveViaAliasRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("na", DefaultNodeAliasGens().Gen())
+	}, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+}
+`,
+	})
+	if _, src, err := codegen.Run(codegen.Options{Dir: aliasEdgeDir}); err != nil {
+		t.Fatalf("codegen.Run recursive NodeAlias failed: %v\n%s", err, string(src))
+	}
+	runGo(t, aliasEdgeDir, "test", "-count=1", "-race", "./...")
+
+	// Regression: package named `base` generated into external `base_test` with a sibling type `Sub`
 	// must NOT shadow package qualifiers or sibling types with generated local vars.
 	extDir := setupTempFixtureModule(t, map[string]string{
 		"node.go": `package base
@@ -2164,7 +2633,7 @@ type Sub struct {
 type Node struct {
 	V    int
 	Next *Node
-	Kids map[Sub]*Node ` + "`homun:\"max_len=2\"`" + `
+	Kids map[Sub]*Node
 }
 `,
 		"node_test.go": `package base_test
@@ -2172,8 +2641,16 @@ type Node struct {
 import (
 	"testing"
 
+	"example.com/fixture"
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(s *base.Sub) { spec.Struct(s) }
+func _(n *base.Node) {
+	spec.Struct(n)
+	spec.MaxLen(&n.Kids, 2)
+}
 
 func TestExternalBasePkgRecursiveCompiles(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
@@ -2182,12 +2659,7 @@ func TestExternalBasePkgRecursiveCompiles(t *testing.T) {
 }
 `,
 	})
-	if _, src, err := codegen.Run(codegen.Options{
-		Dir:   extDir,
-		Types: []string{"Sub", "Node"},
-		Pkg:   "base_test",
-		Out:   "node_homun_test.go",
-	}); err != nil {
+	if _, src, err := codegen.Run(codegen.Options{Dir: extDir}); err != nil {
 		t.Fatalf("codegen.Run external base_test recursive failed: %v\n%s", err, string(src))
 	}
 	runGo(t, extDir, "test", "-count=1", "-race", "./...")
@@ -2199,19 +2671,19 @@ func TestMutualRecursionStructCodegen(t *testing.T) {
 		"ast.go": `package astfx
 
 type Program struct {
-	Name string ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	Name string
 	Root Expr
 }
 
 type Expr struct {
-	Val  int ` + "`homun:\"min=0,max=20\"`" + `
+	Val  int
 	Left *Expr
 	Call *CallExpr
 }
 
 type CallExpr struct {
-	Func string ` + "`homun:\"min_len=1,max_len=6\"`" + `
-	Args []Expr ` + "`homun:\"max_len=3\"`" + `
+	Func string
+	Args []Expr
 }
 `,
 		"ast_test.go": `package astfx
@@ -2221,7 +2693,24 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(p *Program) {
+	spec.Struct(p)
+	spec.Len(&p.Name, 1, 8)
+}
+
+func _(e *Expr) {
+	spec.Struct(e)
+	spec.Range(&e.Val, 0, 20)
+}
+
+func _(c *CallExpr) {
+	spec.Struct(c)
+	spec.Len(&c.Func, 1, 6)
+	spec.MaxLen(&c.Args, 3)
+}
 
 func FuzzMutualZeroTape(f *testing.F) {
 	f.Add(make([]byte, 128))
@@ -2253,7 +2742,7 @@ func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
 		t.Fatal("expected mutual recursion to produce nested Expr -> CallExpr -> Expr trees")
 	}
 
-	// 3. MaxDepth = 0 produces strictly leaf nodes without recursive children.
+	// 2. MaxDepth = 0 produces strictly leaf nodes without recursive children.
 	leafGens := DefaultExprGens()
 	leafGens.MaxDepth = 0
 	homun.Check(t, func(ht *homun.T) {
@@ -2263,7 +2752,7 @@ func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
 		}
 	}, homun.WithChecks(30), homun.WithSeed(3), homun.WithNoCache())
 
-	// 4. Eager panic when a recursive hook is nil.
+	// 3. Eager panic when a recursive hook is nil.
 	func() {
 		defer func() {
 			r := recover()
@@ -2276,7 +2765,7 @@ func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
 		_ = bad.Gen()
 	}()
 
-	// 5. Shrinking minimizes a failing Expr -> CallExpr -> Expr counterexample cleanly.
+	// 4. Shrinking minimizes a failing Expr -> CallExpr -> Expr counterexample cleanly.
 	res := homun.Run("shrink_mutual", func(ht *homun.T) {
 		e := ht.Draw("e", DefaultExprGens().Gen())
 		if e.Call != nil && len(e.Call.Args) > 0 && e.Call.Args[0].Val >= 5 {
@@ -2293,11 +2782,7 @@ func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
 `,
 	})
 
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:   dir,
-		Types: []string{"Program", "Expr", "CallExpr"},
-		Out:   "ast_homun_test.go",
-	})
+	_, src, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("codegen.Run mutual recursion failed: %v\n%s", err, string(src))
 	}
@@ -2318,7 +2803,7 @@ func TestMutualRecursionRuntimeAndShrinking(t *testing.T) {
 
 	runGo(t, dir, "test", "-count=1", "-race", "./...")
 
-	// Also verify external test package (-pkg=astfx_test) compiles and runs cleanly.
+	// Also verify external test package (`package astfx_test`) compiles and runs cleanly.
 	extDir := setupTempFixtureModule(t, map[string]string{
 		"ast.go": `package astfx
 
@@ -2337,8 +2822,13 @@ type B struct {
 import (
 	"testing"
 
+	"example.com/fixture"
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 )
+
+func _(a *astfx.A) { spec.Struct(a) }
+func _(b *astfx.B) { spec.Struct(b) }
 
 func TestExternalMutual(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
@@ -2348,19 +2838,15 @@ func TestExternalMutual(t *testing.T) {
 }
 `,
 	})
-	if _, extSrc, err := codegen.Run(codegen.Options{
-		Dir:   extDir,
-		Types: []string{"A", "B"},
-		Pkg:   "astfx_test",
-		Out:   "ast_homun_test.go",
-	}); err != nil {
+	if _, extSrc, err := codegen.Run(codegen.Options{Dir: extDir}); err != nil {
 		t.Fatalf("codegen.Run external mutual recursion failed: %v\n%s", err, string(extSrc))
 	}
 	runGo(t, extDir, "test", "-count=1", "-race", "./...")
 }
 
-func TestCodegenCustomArgsNonCloneableImportHygieneAndTags(t *testing.T) {
-	// Regression: speculative validateCloneableType on a -custom-args struct containing a
+func TestCodegenCustomArgsNonCloneableImportHygiene(t *testing.T) {
+	t.Parallel()
+	// Regression: speculative validateCloneableType on a spec.CustomArgs struct containing a
 	// non-cloneable external interface (io.Reader) must NOT pollute g.imports with an unused "io" import.
 	dir := setupTempFixtureModule(t, map[string]string{
 		"upload.go": `package uploadfx
@@ -2377,42 +2863,25 @@ type Uploader interface {
 	Count() int
 }
 `,
+		"upload_test.go": `package uploadfx
+
+import "github.com/ironpark/homun/spec"
+
+func _(u Uploader) {
+	spec.Stateful(u)
+	spec.CustomArgs(u.Upload)
+}
+`,
 	})
-	_, src, err := codegen.Run(codegen.Options{
-		Dir:        dir,
-		Stateful:   []string{"Uploader"},
-		CustomArgs: []string{"Uploader.Upload"},
-		Out:        "upload_homun_test.go",
-	})
+	_, src, err := codegen.Run(codegen.Options{Dir: dir})
 	if err != nil {
-		t.Fatalf("codegen.Run failed on -custom-args struct with io.Reader (likely unused import leak): %v\n%s", err, string(src))
+		t.Fatalf("codegen.Run failed on spec.CustomArgs struct with io.Reader (likely unused import leak): %v\n%s", err, string(src))
 	}
 	if strings.Contains(string(src), "\t\"io\"") {
 		t.Fatalf("generated code leaked unused io import:\n%s", string(src))
 	}
-
-	// Regression: splitTagSegments must handle leading ']' / '[^]' containing commas inside bracket classes.
-	ft, err := codegen.ParseFieldTag(`regex=[]a,b]`)
-	if err != nil {
-		t.Fatalf("ParseFieldTag leading ] failed: %v", err)
-	}
-	if !ft.HasRegex || ft.Regex != `[]a,b]` {
-		t.Fatalf("unexpected parsed tag: %+v", ft)
-	}
-	ft2, err := codegen.ParseFieldTag(`regex=[^]a,b]`)
-	if err != nil {
-		t.Fatalf("ParseFieldTag negated leading ] failed: %v", err)
-	}
-	if !ft2.HasRegex || ft2.Regex != `[^]a,b]` {
-		t.Fatalf("unexpected parsed negated leading ] tag: %+v", ft2)
-	}
-	ft3, err := codegen.ParseFieldTag(`regex=[[:alpha:],]+`)
-	if err != nil {
-		t.Fatalf("ParseFieldTag POSIX class failed: %v", err)
-	}
-	if !ft3.HasRegex || ft3.Regex != `[[:alpha:],]+` {
-		t.Fatalf("unexpected parsed POSIX tag: %+v", ft3)
-	}
+	runGo(t, dir, "vet", "./...")
+	runGo(t, dir, "test", "-count=1", ".")
 }
 
 func TestCodegenStdlibDomainTypesAndComplex(t *testing.T) {
@@ -2437,7 +2906,7 @@ type MyComplex complex128
 
 type Envelope struct {
 	OptInt    sql.Null[int]
-	OptTag    sql.Null[string] ` + "`homun:\"min_len=1,max_len=8\"`" + `
+	OptTag    sql.Null[string]
 	NullStr   sql.NullString
 	NullI64   sql.NullInt64
 	NullI32   sql.NullInt32
@@ -2488,8 +2957,19 @@ import (
 
 	"example.com/fixture"
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
 	"github.com/ironpark/homun/stateful"
 )
+
+func _(e *domain.Envelope) {
+	spec.Struct(e)
+	spec.Len(spec.NullElem(&e.OptTag), 1, 8)
+	spec.ComplexRange(&e.ZNamed, -5, 5, -5, 5)
+}
+
+func _(s domain.DomainStore) {
+	spec.Stateful(s)
+}
 
 type memDomainStore struct{}
 
@@ -2521,8 +3001,8 @@ func TestGeneratedEnvelopeAndStatefulDomainStore(t *testing.T) {
 		if !env.NullStr.Valid && env.NullStr.String != "" {
 			ht.Fatalf("non-zero null string: %+v", env.NullStr)
 		}
-		if env.OptTag.Valid && len(env.OptTag.V) == 0 {
-			ht.Fatalf("OptTag min_len=1 violated: %+v", env.OptTag)
+		if env.OptTag.Valid && (len(env.OptTag.V) < 1 || len(env.OptTag.V) > 8) {
+			ht.Fatalf("OptTag len [1, 8] violated: %+v", env.OptTag)
 		}
 		if env.Amount == nil || env.Ratio == nil || env.Ratio.Denom().Sign() <= 0 {
 			ht.Fatalf("invalid big numbers: %v %v", env.Amount, env.Ratio)
@@ -2558,9 +3038,11 @@ func TestGeneratedEnvelopeAndStatefulDomainStore(t *testing.T) {
 		if env.TZ == nil {
 			ht.Fatalf("nil time.Location")
 		}
+		if real(env.ZNamed) < -5 || real(env.ZNamed) > 5 || imag(env.ZNamed) < -5 || imag(env.ZNamed) > 5 {
+			ht.Fatalf("ZNamed out of [-5, 5]x[-5, 5]: %v", env.ZNamed)
+		}
 		_ = env.Z64
 		_ = env.Z128
-		_ = env.ZNamed
 	}, homun.WithChecks(32), homun.WithSeed(7), homun.WithNoCache())
 
 	// Also verify stateful harness with *big.Int/*big.Rat/*url.URL/*time.Location/sql.Null/net.IP/http.Header/complex128!
@@ -2569,13 +3051,7 @@ func TestGeneratedEnvelopeAndStatefulDomainStore(t *testing.T) {
 `,
 	})
 
-	if _, src, err := codegen.Run(codegen.Options{
-		Dir:      dir,
-		Pkg:      "domain_test",
-		Types:    []string{"Envelope"},
-		Stateful: []string{"DomainStore"},
-		Out:      "domain_homun_test.go",
-	}); err != nil {
+	if _, src, err := codegen.Run(codegen.Options{Dir: dir}); err != nil {
 		t.Fatalf("codegen.Run failed: %v\n%s", err, string(src))
 	}
 
