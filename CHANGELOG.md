@@ -4,6 +4,26 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- **Deterministic `net.Listener` / `net.Conn` & `net/http` Transport (`github.com/ironpark/homun/sim`)**:
+  - Added `sim.Transport` (`sim.NewTransport(TransportConfig)`), `sim.Listener`, `sim.Conn`, `sim.Segment`, `sim.SegmentKind`, `sim.Addr`, and `sim.ConnInfo` layered directly over `*sim.Network[sim.Segment]`, allowing unmodified Go `net/http.Server`, `http.Client` (via drop-in `tr.Dialer(node)` for `http.Transport.DialContext`), and custom TCP protocols to run deterministically inside `homun.SyncTest` with `sim.Actions`, `AttachTrace`, and `homun ui`.
+  - Supports deterministic write chunking (`MaxSegmentSize`), TCP receive-window byte-stream reassembly (`[readSeq, readSeq + MaxRecvBuffer)`), duplicate/out-of-order deduplication, `CloseRead`/`CloseWrite` half-close, `testing/synctest` virtual-time `SetDeadline`/`SetReadDeadline`/`SetWriteDeadline`, optional ACK + per-segment virtual-time retransmission with TCP `FIN_WAIT_1` linger (`RetransmitInterval > 0`, failing open connections on `MaxRetransmits` exhaustion), `ResetConn`/`ResetNodeConns`, `ActiveConns`, and immediate `ErrNodeCrashed` teardown on `Network.Crash`.
+  - Added E2E showcase in `examples/e2e/dst_http_transport_e2e_test.go` running a real `net/http` payment ledger service backed by `sim.Disk` and verified with `stateful.History` linearizability (catching non-idempotent retry double-debit bugs, exporting `kind: "bundle"` JSON traces, and verifying 3x strict `homun.Replay` stability).
+- **Per-Node Virtual Clocks (`github.com/ironpark/homun/sim`)**:
+  - Added `sim.Clock` (`sim.NewClock(ClockConfig)`), `sim.NodeClock`, `sim.Timer`, `sim.ClockStats`, `sim.ClockTraceEvent`, `sim.ErrClockClosed`, and shrink-friendly `sim.ClockActions` (`DefaultClockFaultConfig`: `sim:ClockResetAll`, `sim:ClockResetNode`, `sim:ClockSetRate`, `sim:ClockJumpWall`, `sim:ClockJumpMono`).
+  - Layers exact 128-bit integer PPM piecewise-linear dual clocks per node (`Now()` wall clock stripped of Go's hidden monotonic reading via `.Round(0)` + strictly non-decreasing `Mono()` monotonic clock with exact `fracPPM` sub-nanosecond preservation) over a single `testing/synctest` bubble, supporting initial skew, drift rates (`[0.1, 10.0]`), forward/backward NTP wall jumps (isolated from `Mono()` and timers), forward monotonic jumps (settling woken waiters via `synctest.Wait()`), saturating overflow protection, and rate-aware `NewTimer`/`After`/`Sleep`/`SleepContext`.
+  - Added E2E showcase in `examples/e2e/dst_clock_lease_e2e_test.go` catching both wall-clock NTP backward-jump split-brain and monotonic clock-drift lease overlap split-brain with 3x strict `homun.Replay`.
+- **Swarm Testing & Coverage-Guided Choice-Tape Exploration (`homun`, `internal/tape`)**:
+  - Added `homun.WithSwarm()` / `HOMUN_SWARM=1` for deterministic per-attempt Swarm Testing (compact `k`-subsets, 50% coin-flip subsets, focused boosts, and ~25% full-feature baseline iterations across `DrawWeighted`, plus varied sequence-length and edge-bias profiles) with zero Choice-Tape schema drift and full `WithWorkers` worker-count invariance.
+  - Added `homun.WithCoverageGuided()` / `HOMUN_COVERAGE_GUIDED=1` combining zero-alloc `testing.Coverage()` deltas under `go test -cover` (`set`/`count`/`atomic`, never calling `ClearCounters()`), `runtime/coverage.WriteCounters` + AFL-style power-of-2 bucket deltas in standalone `go build -cover -covermode=atomic` binaries, and always-on `t.Label`/`t.Cover`/`SchemaHash` novelty with an energy-weighted hot-frontier corpus, `tape.MutateCoverageTape`, and `tape.SpliceTape` crossover.
+- **Multi-Language Documentation & Readability Overhaul**:
+  - Added Japanese (`README.ja.md`) and Simplified Chinese (`README.zh-CN.md`) READMEs and restructured `README.md` / `README.ko.md` Highlights, resource tables, and runnable E2E showcases for scannability.
+
+### Schema Compatibility
+Existing `v0.9.0` Choice-Tape `v1:` replay tokens, `sim.Network` / `sim.Actions`, `sim.Disk` / `sim.DiskActions`, generated `homun gen` suites, and `homun.trace.v1` JSON artifacts remain 100% schema-compatible. `WithSwarm()` and `WithCoverageGuided()` never alter `Choice.Max` or `SchemaHash`.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added
