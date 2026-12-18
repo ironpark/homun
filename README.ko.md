@@ -299,6 +299,7 @@ homun corpus list [-dir=testdata/homun]                       # 커밋된 .repla
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
 homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 / 디스크 인스펙터 실행
+homun test -inject=os,time [-inject-deps] -v -race ./...      # 무수정 stdlib os/time 코드를 -overlay로 sim.Disk / sim.Clock에 연결 실행
 ```
 
 ---

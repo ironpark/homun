@@ -1,0 +1,405 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ironpark/homun/cmd/homun/internal/overlay"
+)
+
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e *exitCodeError) Error() string { return e.msg }
+
+type testCLIOptions struct {
+	injectOS    bool
+	injectTime  bool
+	injectDeps  bool
+	injectPkgs  []string
+	buildFlags  []string
+	keepOverlay bool
+	dryRun      bool
+	help        bool
+	goTestArgs  []string
+}
+
+// goTestValueFlags lists standard `go test` flags that consume the following argument
+// when written without `=` (e.g. `-run TestFoo`).
+var goTestValueFlags = map[string]bool{
+	"asmflags":             true,
+	"bench":                true,
+	"benchtime":            true,
+	"blockprofile":         true,
+	"blockprofilerate":     true,
+	"buildmode":            true,
+	"compiler":             true,
+	"count":                true,
+	"covermode":            true,
+	"coverpkg":             true,
+	"coverprofile":         true,
+	"cpu":                  true,
+	"cpuprofile":           true,
+	"exec":                 true,
+	"fuzz":                 true,
+	"fuzzminimizetime":     true,
+	"fuzztime":             true,
+	"gccgoflags":           true,
+	"gcflags":              true,
+	"installsuffix":        true,
+	"ldflags":              true,
+	"list":                 true,
+	"memprofile":           true,
+	"memprofilerate":       true,
+	"mod":                  true,
+	"modfile":              true,
+	"mutexprofile":         true,
+	"mutexprofilefraction": true,
+	"o":                    true,
+	"outputdir":            true,
+	"p":                    true,
+	"parallel":             true,
+	"pgo":                  true,
+	"pkgdir":               true,
+	"run":                  true,
+	"shuffle":              true,
+	"skip":                 true,
+	"tags":                 true,
+	"timeout":              true,
+	"toolexec":             true,
+	"trace":                true,
+	"vet":                  true,
+}
+
+// mirroredBuildBoolFlags are `go test` boolean flags that change build constraints or
+// compiled file sets and must be mirrored into packages.Config.BuildFlags.
+var mirroredBuildBoolFlags = map[string]bool{
+	"race": true,
+	"msan": true,
+	"asan": true,
+}
+
+// mirroredBuildValueFlags are `go test` value flags that change build constraints or
+// module resolution and must be mirrored into packages.Config.BuildFlags.
+var mirroredBuildValueFlags = map[string]bool{
+	"tags":    true,
+	"mod":     true,
+	"modfile": true,
+}
+
+func runTest(args []string, stdout, stderr io.Writer) error {
+	return runTestInDir(args, ".", stdout, stderr)
+}
+
+func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
+	if goflagsHasOverlay(os.Getenv("GOFLAGS")) {
+		return errors.New("homun test: GOFLAGS contains -overlay, which conflicts with homun test -inject")
+	}
+
+	opts, err := parseTestArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.help {
+		printTestUsage(stderr)
+		return nil
+	}
+	if !opts.injectOS && !opts.injectTime {
+		return errors.New("homun test: -inject is required (e.g. -inject=os, -inject=time, or -inject=os,time)")
+	}
+
+	testPkgs := extractPackageArgs(opts.goTestArgs)
+	if len(testPkgs) == 0 {
+		testPkgs = []string{"."}
+	}
+	targetPkgs := opts.injectPkgs
+	if len(targetPkgs) == 0 {
+		targetPkgs = testPkgs
+	}
+
+	tmpDir, err := os.MkdirTemp("", "homun-overlay-*")
+	if err != nil {
+		return fmt.Errorf("homun test: create temp dir: %w", err)
+	}
+	if !opts.keepOverlay {
+		defer os.RemoveAll(tmpDir)
+	}
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:        dir,
+		Packages:   targetPkgs,
+		TestPkgs:   testPkgs,
+		BuildFlags: opts.buildFlags,
+		InjectOS:   opts.injectOS,
+		InjectTime: opts.injectTime,
+		InjectDeps: opts.injectDeps,
+		OutDir:     tmpDir,
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stderr, "homun test: warning: %s\n", w)
+	}
+
+	if opts.dryRun {
+		printOverlaySummary(stdout, res, opts.keepOverlay)
+		return nil
+	}
+
+	goArgs := make([]string, 0, len(opts.goTestArgs)+2)
+	goArgs = append(goArgs, "test", "-overlay="+res.OverlayFile)
+	goArgs = append(goArgs, opts.goTestArgs...)
+
+	cmd := exec.Command("go", goArgs...)
+	cmd.Dir = dir
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.Stdin = os.Stdin
+	runErr := cmd.Run()
+
+	if opts.keepOverlay {
+		printOverlaySummary(stderr, res, true)
+	}
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			code := exitErr.ExitCode()
+			return &exitCodeError{
+				code: code,
+				msg:  fmt.Sprintf("homun test: go test failed (exit %d)", code),
+			}
+		}
+		return fmt.Errorf("homun test: run go test: %w", runErr)
+	}
+	return nil
+}
+
+func goflagsHasOverlay(goflags string) bool {
+	for _, f := range strings.Fields(goflags) {
+		name, _, _, isFlag := splitFlag(f)
+		if isFlag && name == "overlay" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTestArgs(args []string) (testCLIOptions, error) {
+	var opts testCLIOptions
+	stopHomunFlags := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		// `-args` / `--args` passes all remaining arguments directly to the test binary;
+		// never mirror or validate anything after it regardless of `--`.
+		if arg == "-args" || arg == "--args" {
+			opts.goTestArgs = append(opts.goTestArgs, args[i:]...)
+			break
+		}
+		if !stopHomunFlags && arg == "--" {
+			stopHomunFlags = true
+			continue
+		}
+
+		name, val, hasEq, isFlag := splitFlag(arg)
+		if !isFlag {
+			opts.goTestArgs = append(opts.goTestArgs, arg)
+			continue
+		}
+
+		// Always enforce conflicting go-test flag checks even after `--`.
+		if name == "overlay" {
+			return opts, errors.New("homun test: cannot combine user -overlay flag with homun test -inject")
+		}
+		if name == "C" {
+			return opts, errors.New("homun test: -C is not supported; run homun test from the target directory")
+		}
+
+		if stopHomunFlags {
+			if mirroredBuildValueFlags[name] && !hasEq && i+1 >= len(args) {
+				return opts, fmt.Errorf("homun test: -%s requires a value", name)
+			}
+			opts.goTestArgs = append(opts.goTestArgs, arg)
+			mirrorGoTestFlag(&opts, args, &i)
+			continue
+		}
+
+		switch name {
+		case "h", "help":
+			opts.help = true
+			return opts, nil
+		case "inject":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return opts, errors.New("homun test: -inject requires a value (e.g. -inject=os,time)")
+				}
+				i++
+				val = args[i]
+			}
+			for _, tok := range splitCSV(val) {
+				switch strings.ToLower(tok) {
+				case "os":
+					opts.injectOS = true
+				case "time":
+					opts.injectTime = true
+				default:
+					return opts, fmt.Errorf("homun test: unknown -inject target %q (supported: os, time)", tok)
+				}
+			}
+		case "inject-pkg":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return opts, errors.New("homun test: -inject-pkg requires a value (e.g. -inject-pkg=./...)")
+				}
+				i++
+				val = args[i]
+			}
+			opts.injectPkgs = append(opts.injectPkgs, splitCSV(val)...)
+		case "inject-deps":
+			b, err := parseBoolFlag(name, val, hasEq)
+			if err != nil {
+				return opts, err
+			}
+			opts.injectDeps = b
+		case "keep-overlay":
+			b, err := parseBoolFlag(name, val, hasEq)
+			if err != nil {
+				return opts, err
+			}
+			opts.keepOverlay = b
+		case "dry-run":
+			b, err := parseBoolFlag(name, val, hasEq)
+			if err != nil {
+				return opts, err
+			}
+			opts.dryRun = b
+		default:
+			if mirroredBuildValueFlags[name] && !hasEq && i+1 >= len(args) {
+				return opts, fmt.Errorf("homun test: -%s requires a value", name)
+			}
+			opts.goTestArgs = append(opts.goTestArgs, arg)
+			mirrorGoTestFlag(&opts, args, &i)
+		}
+	}
+	return opts, nil
+}
+
+// mirrorGoTestFlag mirrors build-affecting `go test` flags (-race, -msan, -asan, -tags,
+// -mod, -modfile) into opts.buildFlags and advances *idx past space-separated flag values.
+func mirrorGoTestFlag(opts *testCLIOptions, args []string, idx *int) {
+	arg := args[*idx]
+	name, _, hasEq, isFlag := splitFlag(arg)
+	if !isFlag {
+		return
+	}
+	if mirroredBuildBoolFlags[name] {
+		opts.buildFlags = append(opts.buildFlags, arg)
+		return
+	}
+	if mirroredBuildValueFlags[name] {
+		if hasEq {
+			opts.buildFlags = append(opts.buildFlags, arg)
+		} else if *idx+1 < len(args) {
+			*idx++
+			val := args[*idx]
+			opts.goTestArgs = append(opts.goTestArgs, val)
+			opts.buildFlags = append(opts.buildFlags, arg, val)
+		}
+		return
+	}
+	if !hasEq && goTestValueFlags[name] && *idx+1 < len(args) {
+		*idx++
+		opts.goTestArgs = append(opts.goTestArgs, args[*idx])
+	}
+}
+
+func splitFlag(arg string) (name, val string, hasEq, isFlag bool) {
+	if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+		return "", "", false, false
+	}
+	trimmed := strings.TrimPrefix(arg, "--")
+	if trimmed == arg {
+		trimmed = strings.TrimPrefix(arg, "-")
+	}
+	if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+		return trimmed[:eq], trimmed[eq+1:], true, true
+	}
+	return trimmed, "", false, true
+}
+
+func parseBoolFlag(name, val string, hasEq bool) (bool, error) {
+	if !hasEq {
+		return true, nil
+	}
+	b, err := strconv.ParseBool(val)
+	if err != nil {
+		return false, fmt.Errorf("homun test: invalid boolean value %q for -%s", val, name)
+	}
+	return b, nil
+}
+
+func extractPackageArgs(goTestArgs []string) []string {
+	var pkgs []string
+	for i := 0; i < len(goTestArgs); i++ {
+		arg := goTestArgs[i]
+		if arg == "-args" || arg == "--args" {
+			break
+		}
+		name, _, hasEq, isFlag := splitFlag(arg)
+		if isFlag {
+			if !hasEq && goTestValueFlags[name] && i+1 < len(goTestArgs) {
+				i++
+			}
+			continue
+		}
+		pkgs = append(pkgs, arg)
+	}
+	return pkgs
+}
+
+func printOverlaySummary(w io.Writer, res *overlay.Result, keep bool) {
+	if keep {
+		fmt.Fprintf(w, "homun test: overlay written to %s\n", res.OverlayFile)
+	}
+	fmt.Fprintf(w, "homun test: instrumented %d file(s), %d rewrite(s)\n", len(res.Replaced), res.RewriteCount)
+	origs := make([]string, 0, len(res.Replaced))
+	for orig := range res.Replaced {
+		origs = append(origs, orig)
+	}
+	slices.Sort(origs)
+	for _, orig := range origs {
+		if keep {
+			fmt.Fprintf(w, "  %s -> %s\n", orig, res.Replaced[orig])
+		} else {
+			fmt.Fprintf(w, "  %s\n", orig)
+		}
+	}
+}
+
+func printTestUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage:
+  homun test -inject=os,time [homun test flags] [--] [go test flags & packages...]
+
+Runs `+"`go test -overlay=...`"+` with type-checked AST overlays that redirect stdlib os
+filesystem calls and/or time calls in production packages to github.com/ironpark/homun/inject/*
+without modifying source files on disk (preserving exact line numbers and embedded field names).
+
+Flags:
+  -inject=<targets>          Comma-separated stdlib targets to inject: os, time (required)
+  -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
+  -inject-deps               Also instrument same-module non-stdlib transitive dependencies
+  -keep-overlay              Keep temporary overlay directory and print overlay.json path
+  -dry-run                   Generate overlay and print instrumented files without running go test
+
+All other flags (e.g. -v, -race, -run, -count, -tags, -cover) are forwarded to go test.`)
+}

@@ -1,0 +1,679 @@
+// Package overlay builds type-checked Go compiler overlays (`go test -overlay`) that
+// transparently redirect stdlib os and time calls in target production packages to
+// github.com/ironpark/homun/inject/{os,time} without modifying source files on disk.
+package overlay
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+// Options configures overlay generation for `homun test -inject`.
+type Options struct {
+	Dir        string   // Working directory for package loading (default ".").
+	Packages   []string // Package patterns to instrument (e.g. ["./internal/wal"]).
+	TestPkgs   []string // Optional test package patterns to re-typecheck (defaults to Packages).
+	BuildFlags []string // Build-affecting flags mirrored from `go test` (-tags, -race, -mod, ...).
+	InjectOS   bool     // Rewrite stdlib os filesystem calls & os.File -> inject/os.
+	InjectTime bool     // Rewrite stdlib time calls & time.Timer -> inject/time.
+	InjectDeps bool     // Also instrument same-module non-stdlib transitive dependencies.
+	OutDir     string   // Directory where rewritten files & overlay.json are written.
+}
+
+// Result describes the generated Go compiler overlay.
+type Result struct {
+	OverlayFile  string            // Path to generated overlay.json (`go test -overlay=...`).
+	Replaced     map[string]string // Original abs path -> rewritten abs path.
+	RewriteCount int               // Total AST references rewritten across all files.
+	Warnings     []string          // Non-fatal diagnostics (e.g. skipped cgo packages).
+}
+
+type bytePatch struct {
+	start int
+	end   int
+	repl  string
+}
+
+// Build loads opts.Packages with full type information, rewrites matching stdlib os/time
+// references in production .go files into opts.OutDir while preserving exact line numbers,
+// writes opts.OutDir/overlay.json, and re-typechecks the overlaid package graph (including tests).
+func Build(opts Options) (*Result, error) {
+	if !opts.InjectOS && !opts.InjectTime {
+		return nil, fmt.Errorf("overlay: at least one injection target (os or time) must be enabled")
+	}
+	if len(opts.Packages) == 0 {
+		return nil, fmt.Errorf("overlay: at least one target package pattern is required")
+	}
+	if opts.OutDir == "" {
+		return nil, fmt.Errorf("overlay: OutDir must not be empty")
+	}
+	dir := opts.Dir
+	if dir == "" {
+		dir = "."
+	}
+
+	mode := packages.NeedName |
+		packages.NeedFiles |
+		packages.NeedCompiledGoFiles |
+		packages.NeedSyntax |
+		packages.NeedTypes |
+		packages.NeedTypesInfo |
+		packages.NeedImports |
+		packages.NeedModule
+	loadPatterns := slices.Clone(opts.Packages)
+	loadTests := false
+	if opts.InjectDeps {
+		mode |= packages.NeedDeps
+		loadTests = true
+		loadPatterns = mergePatterns(opts.Packages, opts.TestPkgs)
+	}
+
+	cfg := &packages.Config{
+		Mode:       mode,
+		Dir:        dir,
+		Tests:      loadTests,
+		BuildFlags: slices.Clone(opts.BuildFlags),
+	}
+	loadedPkgs, err := packages.Load(cfg, loadPatterns...)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: load packages: %w", err)
+	}
+	if len(loadedPkgs) == 0 {
+		return nil, fmt.Errorf("overlay: no packages matched %v", loadPatterns)
+	}
+
+	targetPkgs := collectTargetPackages(loadedPkgs, opts.InjectDeps)
+	for _, pkg := range targetPkgs {
+		if len(pkg.Errors) > 0 {
+			return nil, fmt.Errorf("overlay: package %s has errors: %v", pkg.PkgPath, pkg.Errors[0])
+		}
+	}
+	// Also surface root load errors even if a root package was test-only.
+	for _, pkg := range loadedPkgs {
+		if len(pkg.Errors) > 0 {
+			return nil, fmt.Errorf("overlay: package %s has errors: %v", pkg.PkgPath, pkg.Errors[0])
+		}
+	}
+
+	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+		return nil, fmt.Errorf("overlay: create output dir: %w", err)
+	}
+
+	replaced := make(map[string]string)
+	reverseMap := make(map[string]string) // absOut -> absOrig for diagnostic remapping
+	var warnings []string
+	totalRewrites := 0
+	fileSeq := 0
+
+	for _, pkg := range targetPkgs {
+		if shouldSkipPackage(pkg.PkgPath) {
+			continue
+		}
+		if pkg.TypesInfo == nil || pkg.Fset == nil {
+			continue
+		}
+		isCgo, err := packageUsesCgo(pkg)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: inspect cgo imports in %s: %w", pkg.PkgPath, err)
+		}
+		if isCgo {
+			warnings = append(warnings, fmt.Sprintf("skipping cgo package %s", pkg.PkgPath))
+			continue
+		}
+
+		// Map real source files by cleaned absolute path so we never rewrite cache files.
+		realGoFiles := make(map[string]bool, len(pkg.GoFiles))
+		for _, gf := range pkg.GoFiles {
+			if abs, err := filepath.Abs(gf); err == nil {
+				realGoFiles[abs] = true
+			}
+		}
+
+		pkgUsedNames := collectPackageIdentNames(pkg)
+
+		for _, syntaxFile := range pkg.Syntax {
+			tf := pkg.Fset.File(syntaxFile.Pos())
+			if tf == nil {
+				continue
+			}
+			origPath := tf.Name()
+			if strings.HasSuffix(origPath, "_test.go") {
+				continue
+			}
+			absOrig, err := filepath.Abs(origPath)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: abs path %q: %w", origPath, err)
+			}
+			if len(realGoFiles) > 0 && !realGoFiles[absOrig] {
+				warnings = append(warnings, fmt.Sprintf("skipping non-source compiled file %s in %s", origPath, pkg.PkgPath))
+				continue
+			}
+			if _, already := replaced[absOrig]; already {
+				continue
+			}
+
+			rewritten, count, err := rewriteFile(pkg.Fset, syntaxFile, pkg.TypesInfo, absOrig, pkgUsedNames, opts)
+			if err != nil {
+				return nil, err
+			}
+			if count == 0 {
+				continue
+			}
+
+			fileSeq++
+			outPath := filepath.Join(opts.OutDir, fmt.Sprintf("%03d_%s", fileSeq, filepath.Base(absOrig)))
+			absOut, err := filepath.Abs(outPath)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: abs out path: %w", err)
+			}
+			if err := os.WriteFile(absOut, rewritten, 0o644); err != nil {
+				return nil, fmt.Errorf("overlay: write %s: %w", absOut, err)
+			}
+			replaced[absOrig] = absOut
+			reverseMap[absOut] = absOrig
+			totalRewrites += count
+		}
+	}
+
+	// Re-typecheck the union of instrumented packages and test packages (plus transitive deps)
+	// so cross-package *os.File / *time.Timer escapes, CLI/library skew, or missing
+	// github.com/ironpark/homun go.mod requirements fail immediately at original file:line positions.
+	if totalRewrites > 0 {
+		verifyPkgs := mergePatterns(opts.Packages, opts.TestPkgs)
+		if err := verifyOverlaidPackages(dir, verifyPkgs, opts.BuildFlags, replaced, reverseMap); err != nil {
+			return nil, err
+		}
+	}
+
+	overlayDoc := struct {
+		Replace map[string]string `json:"Replace"`
+	}{
+		Replace: replaced,
+	}
+	rawJSON, err := json.MarshalIndent(overlayDoc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("overlay: marshal overlay.json: %w", err)
+	}
+	overlayPath := filepath.Join(opts.OutDir, "overlay.json")
+	if err := os.WriteFile(overlayPath, rawJSON, 0o644); err != nil {
+		return nil, fmt.Errorf("overlay: write overlay.json: %w", err)
+	}
+	return &Result{
+		OverlayFile:  overlayPath,
+		Replaced:     replaced,
+		RewriteCount: totalRewrites,
+		Warnings:     warnings,
+	}, nil
+}
+
+func mergePatterns(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isProdPackage(p *packages.Package) bool {
+	if p == nil || p.ForTest != "" {
+		return false
+	}
+	// Test binary main packages generated by `go/packages` have Name == "main" and ID ending in ".test".
+	if strings.HasSuffix(p.ID, ".test") {
+		return false
+	}
+	return true
+}
+
+func collectTargetPackages(loadedPkgs []*packages.Package, includeDeps bool) []*packages.Package {
+	if !includeDeps {
+		var out []*packages.Package
+		seen := make(map[string]bool)
+		for _, p := range loadedPkgs {
+			if isProdPackage(p) && !seen[p.PkgPath] {
+				seen[p.PkgPath] = true
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+
+	allowedMods := make(map[string]bool)
+	for _, p := range loadedPkgs {
+		if p != nil && p.Module != nil && p.Module.Path != "" {
+			allowedMods[p.Module.Path] = true
+		}
+	}
+	seenProd := make(map[string]bool)
+	seenVisited := make(map[string]bool)
+	var out []*packages.Package
+
+	var visit func(p *packages.Package)
+	visit = func(p *packages.Package) {
+		if p == nil || seenVisited[p.ID] {
+			return
+		}
+		seenVisited[p.ID] = true
+		if isProdPackage(p) && !seenProd[p.PkgPath] {
+			seenProd[p.PkgPath] = true
+			out = append(out, p)
+		}
+		impKeys := make([]string, 0, len(p.Imports))
+		for k := range p.Imports {
+			impKeys = append(impKeys, k)
+		}
+		slices.Sort(impKeys)
+		for _, k := range impKeys {
+			dep := p.Imports[k]
+			if dep != nil && dep.Module != nil && allowedMods[dep.Module.Path] {
+				visit(dep)
+			}
+		}
+	}
+	for _, p := range loadedPkgs {
+		visit(p)
+	}
+	return out
+}
+
+// packageUsesCgo inspects the raw source files listed in pkg.GoFiles via parser.ImportsOnly.
+// go/packages strips "C" from pkg.Imports and compiles cgo files into preprocessed cache files
+// whose Syntax no longer contains `import "C"`, so raw source inspection is required.
+func packageUsesCgo(pkg *packages.Package) (bool, error) {
+	fset := token.NewFileSet()
+	for _, gf := range pkg.GoFiles {
+		f, err := parser.ParseFile(fset, gf, nil, parser.ImportsOnly)
+		if err != nil {
+			return false, fmt.Errorf("parse imports of %s: %w", gf, err)
+		}
+		for _, imp := range f.Imports {
+			if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "C" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func shouldSkipPackage(pkgPath string) bool {
+	if pkgPath == "github.com/ironpark/homun" {
+		return true
+	}
+	if strings.HasPrefix(pkgPath, "github.com/ironpark/homun/") {
+		return !strings.HasPrefix(pkgPath, "github.com/ironpark/homun/examples/")
+	}
+	return false
+}
+
+func verifyOverlaidPackages(
+	dir string,
+	patterns []string,
+	buildFlags []string,
+	replaced map[string]string,
+	reverseMap map[string]string,
+) error {
+	overlayBytes := make(map[string][]byte, len(replaced))
+	for orig, repl := range replaced {
+		b, err := os.ReadFile(repl)
+		if err != nil {
+			return fmt.Errorf("overlay: read rewritten file %s: %w", repl, err)
+		}
+		overlayBytes[orig] = b
+	}
+
+	cfg := &packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedTypes |
+			packages.NeedTypesInfo |
+			packages.NeedFiles |
+			packages.NeedImports |
+			packages.NeedDeps,
+		Dir:        dir,
+		Tests:      true,
+		BuildFlags: slices.Clone(buildFlags),
+		Overlay:    overlayBytes,
+	}
+	pkgs, err := packages.Load(cfg, patterns...)
+	if err != nil {
+		return fmt.Errorf("overlay: re-typecheck failed: %w", err)
+	}
+
+	seenErr := make(map[string]bool)
+	var errs []string
+	packages.Visit(pkgs, nil, func(pkg *packages.Package) {
+		for _, pe := range pkg.Errors {
+			msg := pe.Error()
+			for outPath, origPath := range reverseMap {
+				msg = strings.ReplaceAll(msg, outPath, origPath)
+			}
+			if strings.Contains(msg, "no required module provides package github.com/ironpark/homun/inject/") {
+				msg += " (hint: ensure github.com/ironpark/homun is required in go.mod via `go get github.com/ironpark/homun`)"
+			} else if strings.Contains(msg, "inconsistent vendoring") || strings.Contains(msg, "cannot find package") && strings.Contains(msg, "github.com/ironpark/homun/inject/") {
+				msg += " (hint: when using -mod=vendor, vendor github.com/ironpark/homun/inject/{os,time} or run with -mod=readonly)"
+			}
+			if !seenErr[msg] {
+				seenErr[msg] = true
+				errs = append(errs, msg)
+			}
+		}
+	})
+	if len(errs) > 0 {
+		return fmt.Errorf("overlay: type-check after instrumentation failed:\n  %s", strings.Join(errs, "\n  "))
+	}
+	return nil
+}
+
+func collectPackageIdentNames(pkg *packages.Package) map[string]bool {
+	used := make(map[string]bool)
+	if pkg.Types != nil && pkg.Types.Scope() != nil {
+		for _, name := range pkg.Types.Scope().Names() {
+			used[name] = true
+		}
+	}
+	for _, f := range pkg.Syntax {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id != nil {
+				used[id.Name] = true
+			}
+			return true
+		})
+	}
+	return used
+}
+
+func pickHygienicAlias(base string, used map[string]bool) string {
+	if !used[base] {
+		return base
+	}
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
+// collectTypeAssertSelectors collects every *ast.SelectorExpr appearing inside a type assertion
+// (`x.(*os.File)`) or a type switch case (`switch x.(type) { case *os.File: }`) so rewriting
+// never silently changes runtime type-assertion behavior on passthrough or uninstrumented values.
+func collectTypeAssertSelectors(file *ast.File) map[*ast.SelectorExpr]bool {
+	out := make(map[*ast.SelectorExpr]bool)
+	markExpr := func(expr ast.Expr) {
+		if expr == nil {
+			return
+		}
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				out[sel] = true
+			}
+			return true
+		})
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.TypeAssertExpr:
+			markExpr(node.Type)
+		case *ast.TypeSwitchStmt:
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					if cc, ok := stmt.(*ast.CaseClause); ok {
+						for _, expr := range cc.List {
+							markExpr(expr)
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func rewriteFile(
+	fset *token.FileSet,
+	file *ast.File,
+	info *types.Info,
+	origPath string,
+	pkgUsedNames map[string]bool,
+	opts Options,
+) ([]byte, int, error) {
+	src, err := os.ReadFile(origPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("overlay: read %s: %w", origPath, err)
+	}
+	tf := fset.File(file.Pos())
+	if tf == nil {
+		return nil, 0, fmt.Errorf("overlay: missing token.File for %s", origPath)
+	}
+	if tf.Size() != len(src) {
+		return nil, 0, fmt.Errorf("overlay: source file %s changed on disk during analysis (parsed %d bytes, read %d bytes)", origPath, tf.Size(), len(src))
+	}
+
+	// Reject dot imports of instrumented stdlib packages and bypass packages.
+	for _, imp := range file.Imports {
+		if imp.Name == nil || imp.Name.Name != "." {
+			continue
+		}
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if (opts.InjectOS && (impPath == "os" || osBypassPackages[impPath] != nil)) ||
+			(opts.InjectTime && impPath == "time") {
+			pos := fset.Position(imp.Pos())
+			return nil, 0, fmt.Errorf("overlay: %s:%d: dot import of %q is unsupported under -inject", origPath, pos.Line, impPath)
+		}
+	}
+
+	osAlias := pickHygienicAlias("__homun_os", pkgUsedNames)
+	timeAlias := pickHygienicAlias("__homun_time", pkgUsedNames)
+	typeAssertSelectors := collectTypeAssertSelectors(file)
+
+	var patches []bytePatch
+	rewrittenIdents := make(map[*ast.Ident]bool)
+	usedOSImport := false
+	usedTimeImport := false
+	var firstErr error
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		if firstErr != nil {
+			return false
+		}
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+
+		if id, ok := sel.X.(*ast.Ident); ok {
+			if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil {
+				impPath := pkgName.Imported().Path()
+				sym := sel.Sel.Name
+
+				if opts.InjectOS {
+					if bypassSyms, ok := osBypassPackages[impPath]; ok && bypassSyms[sym] {
+						pos := fset.Position(sel.Pos())
+						firstErr = fmt.Errorf("overlay: %s:%d: %s.%s bypasses sim.Disk and is unsupported under -inject=os", origPath, pos.Line, impPath, sym)
+						return false
+					}
+				}
+
+				var policy symbolAction
+				var alias string
+				switch {
+				case opts.InjectOS && impPath == "os":
+					policy = osSymbolPolicy[sym]
+					alias = osAlias
+				case opts.InjectTime && impPath == "time":
+					policy = timeSymbolPolicy[sym]
+					alias = timeAlias
+				default:
+					return true
+				}
+
+				switch policy {
+				case symPassthrough:
+					return true
+				case symUnsupported:
+					pos := fset.Position(sel.Pos())
+					firstErr = fmt.Errorf("overlay: %s:%d: %s.%s is unsupported under -inject=%s (would diverge from simulated runtime)", origPath, pos.Line, impPath, sym, impPath)
+					return false
+				case symUnknown:
+					pos := fset.Position(sel.Pos())
+					firstErr = fmt.Errorf("overlay: %s:%d: unclassified stdlib symbol %s.%s under -inject=%s", origPath, pos.Line, impPath, sym, impPath)
+					return false
+				case symRewrite:
+					if typeAssertSelectors[sel] {
+						pos := fset.Position(sel.Pos())
+						firstErr = fmt.Errorf("overlay: %s:%d: type assertion/switch on %s.%s is unsupported under -inject=%s (would silently diverge for passthrough/uninstrumented handles)", origPath, pos.Line, impPath, sym, impPath)
+						return false
+					}
+					// Patch ONLY the qualifier sel.X so newlines/comments between qualifier
+					// and selector (`os.\nOpen`) and embedded field names (`*os.File`) are preserved.
+					start := tf.Offset(id.Pos())
+					end := tf.Offset(id.End())
+					if start < 0 || end > len(src) || start >= end {
+						return true
+					}
+					patches = append(patches, bytePatch{
+						start: start,
+						end:   end,
+						repl:  alias,
+					})
+					rewrittenIdents[id] = true
+					if impPath == "os" {
+						usedOSImport = true
+					} else {
+						usedTimeImport = true
+					}
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	if firstErr != nil {
+		return nil, 0, firstErr
+	}
+	rewriteCount := len(patches)
+	if rewriteCount == 0 {
+		return nil, 0, nil
+	}
+
+	// Count any remaining non-rewritten references to each imported PkgName so imports that
+	// became completely unused can be blanked in-place on the exact same line.
+	remainingPkgUses := make(map[*types.PkgName]int)
+	ast.Inspect(file, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || rewrittenIdents[id] {
+			return true
+		}
+		if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil {
+			remainingPkgUses[pkgName]++
+		}
+		return true
+	})
+
+	for _, imp := range file.Imports {
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if !((opts.InjectOS && impPath == "os") || (opts.InjectTime && impPath == "time")) {
+			continue
+		}
+		if imp.Name != nil && imp.Name.Name == "_" {
+			continue
+		}
+		var obj types.Object
+		if imp.Name != nil {
+			obj = info.Defs[imp.Name]
+		} else {
+			obj = info.Implicits[imp]
+		}
+		pkgName, ok := obj.(*types.PkgName)
+		if !ok || pkgName == nil {
+			continue
+		}
+		if remainingPkgUses[pkgName] == 0 {
+			start := tf.Offset(imp.Pos())
+			end := tf.Offset(imp.End())
+			if start >= 0 && end <= len(src) && start < end {
+				// Wrap preserved newlines in a block comment so Go's automatic semicolon
+				// insertion after `_` never turns a multiline import spec into `_ ; "os"`.
+				nlCount := bytes.Count(src[start:end], []byte("\n"))
+				repl := "_ " + imp.Path.Value
+				if nlCount > 0 {
+					repl = "_ /*" + strings.Repeat("\n", nlCount) + "*/ " + imp.Path.Value
+				}
+				patches = append(patches, bytePatch{
+					start: start,
+					end:   end,
+					repl:  repl,
+				})
+			}
+		}
+	}
+
+	// Inject aliased shim imports right after `package <name>` on the exact same line so
+	// every subsequent line number in the file remains 100% identical to the original source.
+	var importStmts strings.Builder
+	if usedOSImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", osAlias, injectOSImportPath)
+	}
+	if usedTimeImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", timeAlias, injectTimeImportPath)
+	}
+	pkgEnd := tf.Offset(file.Name.End())
+	patches = append(patches, bytePatch{
+		start: pkgEnd,
+		end:   pkgEnd,
+		repl:  importStmts.String(),
+	})
+
+	// Apply patches in descending offset order (non-overlapping).
+	slices.SortFunc(patches, func(a, b bytePatch) int {
+		if c := cmp.Compare(b.start, a.start); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.end, a.end)
+	})
+
+	out := slices.Clone(src)
+	for _, p := range patches {
+		updated := make([]byte, 0, len(out)-(p.end-p.start)+len(p.repl))
+		updated = append(updated, out[:p.start]...)
+		updated = append(updated, p.repl...)
+		updated = append(updated, out[p.end:]...)
+		out = updated
+	}
+
+	// Hard invariant: exact newline count preservation.
+	if origNL, outNL := bytes.Count(src, []byte("\n")), bytes.Count(out, []byte("\n")); origNL != outNL {
+		return nil, 0, fmt.Errorf("overlay: internal error: newline count drifted in %s (%d -> %d)", origPath, origNL, outNL)
+	}
+	return out, rewriteCount, nil
+}

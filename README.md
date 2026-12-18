@@ -299,6 +299,7 @@ homun corpus list [-dir=testdata/homun]                       # Inspect committe
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
 homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk inspector
+homun test -inject=os,time [-inject-deps] -v -race ./...      # Run unmodified stdlib os/time code against sim.Disk / sim.Clock via -overlay
 ```
 
 ---

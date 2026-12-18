@@ -36,6 +36,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Deterministic network/HTTP/TCP DST | `homun.SyncTest(t, stateful.Property(cfg))` + `sim.New` / `sim.NewTransport` (`net.Conn`/`net.Listener`) / `sim.Actions` | [references/dst-sim.md](references/dst-sim.md) |
 | Crash-consistent virtual disk & per-node clock DST | `sim.NewDisk` / `sim.DiskActions` / `CrashStates` & `sim.NewClock` / `sim.ClockActions` | [references/dst-sim.md](references/dst-sim.md) |
 | Async DST linearizability & bundles | `stateful.NewHistory` / `Config.Final` / `net.Elapsed` / `disk.AttachTrace` | [references/dst-sim.md](references/dst-sim.md) |
+| Zero-leak stdlib `os`/`time` DST injection | `homun test -inject=os,time [-inject-deps]` + `sim.MountDisk` / `BindDisk` / `BindClock` | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen -type=... / -stateful=... / -bundle=... -out=..._homun_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
@@ -63,7 +64,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 - **[references/generators.md](references/generators.md)** — `homun/gen` catalog, Choice-Tape shrinking, `Custom`, `Cover`, `Target`, `WithSwarm`, `WithCoverageGuided`.
 - **[references/stateful-parallel.md](references/stateful-parallel.md)** — `StaticRule`/`Rule`/`BundleRule`/`Bundle[T]`, `RunParallel`, `BestPrefix`/`Blocked`, `UseSyncTest`, `FinalSnapshot`.
-- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), async `stateful.History`, `AttachTrace`, `homun ui`.
+- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), `homun test -inject=os,time`, async `stateful.History`, `AttachTrace`, `homun ui`.
 - **[references/cli-codegen-debug.md](references/cli-codegen-debug.md)** — `homun gen` (tags, generics, mutual recursion, `-bundle?`), `CheckDiff`, `Fuzz`, `SyncTest`, `homun ui`/`replay`/`corpus`, `HOMUN_*` env vars.
 - **[references/migration-triage.md](references/migration-triage.md)** — Failure symptom → root cause → fix playbook and `pgregory.net/rapid` / `testing/quick` migration map.
 

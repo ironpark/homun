@@ -199,3 +199,21 @@ Go's `testing/synctest` bubble shares one global virtual clock across all gorout
 - **Fault injection & shrink-friendly rules**: `clk.SetRate(id, rate)` (`[0.1, 10.0]`), `clk.JumpWall(id, delta)` (positive or negative NTP step), `clk.JumpMono(id, delta)` (forward VM jump), `clk.ResetNode(id)`, `clk.ResetAll()`, and `sim.ClockActions(getClock, sim.DefaultClockFaultConfig(nodes, jumpStep))`.
 - **Production zero-leak**: inject a tiny local `Clock` interface (`Now`, `Mono`, `NewTimer`/`Sleep`) into production code and bind `*sim.NodeClock` in tests.
 - See [`examples/e2e/dst_clock_lease_e2e_test.go`](../examples/e2e/dst_clock_lease_e2e_test.go) for an E2E showcase catching both wall-clock NTP backward-jump split-brain and monotonic clock-drift lease overlap split-brain with 3x strict `homun.Replay`.
+
+---
+
+## 9. Zero-Leak Overlay Injection (`homun test -inject=os,time`)
+
+Run unmodified Go production packages (importing only stdlib `os` and/or `time`) directly against `sim.Disk` and `sim.NodeClock` without editing source files on disk:
+
+```bash
+homun test -inject=os,time -v -race ./...
+homun test -inject=os -inject-pkg=./internal/wal -inject-deps -v ./...
+```
+
+- **How it works**: `homun test` builds a temporary Go compiler overlay (`go test -overlay=<tmp>/overlay.json`) using type-checked qualifier swaps (`os` → `github.com/ironpark/homun/inject/os`, `time` → `github.com/ironpark/homun/inject/time`), preserving exact line numbers and embedded field names (`struct{ *os.File }`).
+- **Binding disks in tests**:
+  - **Multi-node / parallel**: `defer sim.MountDisk(absDir, disk)()` routes all paths under `absDir` to `disk` (disjoint absolute clean roots, cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`, `..` escape returns `sim.ErrMountEscape`). Enable `sim.SetStrictDiskMount(true)` to fail on unmounted paths instead of falling back to host OS.
+  - **Single-node / relative paths**: `defer sim.BindDisk(disk)()` binds a default fallback disk (panics on nested bind).
+- **Binding clocks in tests**: `defer sim.BindClock(clk.Node("n0"))()` routes injected `time.Now`/`Since`/`Until`/`Sleep`/`After`/`NewTimer` to `n0` (single-node sequential; note that because `NodeClock.Now()` strips Go's hidden monotonic reading, `Since`/`Until` and `t1.Sub(t0)` measure wall-clock deltas).
+- **Closed-world safety**: Unsupported bypass APIs (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and cross-package `*os.File` / `*time.Timer` escapes fail upfront during overlay re-typecheck at original `file:line` positions.

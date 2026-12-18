@@ -27,6 +27,10 @@ func resolvedVersion() string {
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		var ec *exitCodeError
+		if errors.As(err, &ec) && ec.code != 0 {
+			os.Exit(ec.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -45,6 +49,8 @@ func run(args []string) error {
 		return runReplay(args[1:], os.Stdout)
 	case "ui":
 		return runUI(args[1:])
+	case "test":
+		return runTest(args[1:], os.Stdout, os.Stderr)
 	case "version", "-v", "--version":
 		fmt.Printf("homun %s\n", resolvedVersion())
 		return nil
@@ -52,7 +58,7 @@ func run(args []string) error {
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", or \"version\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", \"test\", or \"version\")", args[0])
 	}
 }
 
@@ -137,6 +143,7 @@ Usage:
   homun corpus <list|prune> [flags]
   homun replay [flags] <token-or-file>
   homun ui [flags] [trace.json]
+  homun test -inject=os,time [flags] [go test args...]
   homun version
 
 gen Flags:
@@ -166,5 +173,12 @@ replay Flags:
 ui Flags:
   -demo                      Launch with built-in DST, linearizability, and corpus demo data
   -corpus=<dir>              Corpus directory to scan for *.replay files (default: "testdata/homun")
-  -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit`)
+  -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit
+
+test Flags:
+  -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time
+  -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
+  -inject-deps               Also instrument same-module non-stdlib transitive dependencies
+  -keep-overlay              Keep temporary overlay directory and print overlay.json path
+  -dry-run                   Print instrumented files without executing go test`)
 }

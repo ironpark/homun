@@ -127,3 +127,11 @@ Simulate clock skew, drift rates, and NTP step jumps across cluster nodes inside
 - Each node handle `nc := clk.Node(id)` provides dual clocks: `nc.Now()` (wall clock with hidden monotonic reading stripped so `JumpWall` affects wall comparisons), `nc.Mono()` / `nc.SinceMono(start)` (monotonic clock immune to `JumpWall`), and rate-aware `nc.NewTimer(d)` / `nc.After(d)` / `nc.Sleep(d)` / `nc.SleepContext(ctx, d)`.
 - Driver faults (sequential on the bubble root goroutine): `clk.SetRate(id, rate)` (`[0.1, 10.0]`, re-arms active timers), `clk.JumpWall(id, delta)` (forward/backward NTP jump), `clk.JumpMono(id, delta)` (forward jump firing newly due timers), `clk.ResetNode(id)`, `clk.ResetAll()`, and `sim.ClockActions(getClock, sim.DefaultClockFaultConfig(nodes, jumpStep))`.
 - Always call `clk.Close()` in `CloseSUT`. See `examples/e2e/dst_clock_lease_e2e_test.go`.
+
+## 8. Zero-Leak Overlay Injection (`homun test -inject=os,time`)
+
+Run unmodified stdlib `os`/`time` production packages against `sim.Disk` and `sim.NodeClock` via `go test -overlay`:
+
+- CLI: `homun test -inject=os,time [-inject-pkg=./...] [-inject-deps] [-keep-overlay] [-dry-run] [--] [go test flags...]` (mirrors `-tags`, `-race`, `-msan`, `-asan`, `-mod`, `-modfile` and re-typechecks overlaid packages + tests).
+- Test bindings: `defer sim.MountDisk(absDir, d)()` (multi-node/parallel disjoint absolute roots; optional `sim.SetStrictDiskMount(true)`), `defer sim.BindDisk(d)()` (single-node/relative fallback, panics on double bind), `defer sim.BindClock(clk.Node("n0"))()` (single-node sequential; `Now()` strips monotonic so `Since`/`Until` reflect wall deltas).
+- Closed-world enforcement rejects silent bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and `*os.File`/`*time.Timer` boundary escapes upfront.

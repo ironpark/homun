@@ -240,17 +240,26 @@ func TestClock_ReviewRegressions(t *testing.T) {
 			t.Fatalf("expected 10ns timer to fire at exact 20ns true time after odd-ns JumpWall")
 		}
 
-		// 2. Timer.Stop() must drain already-buffered unread ticks (Go 1.27 time.Timer semantics).
+		// 2. Timer.Stop() must drain unread ticks and return true (Go 1.23+/1.27 time.Timer semantics),
+		// returning false only after the tick was already received or the timer was already stopped.
 		tmUnread := n1.NewTimer(5 * time.Millisecond)
 		time.Sleep(5 * time.Millisecond)
 		synctest.Wait()
+		if !tmUnread.Stop() {
+			t.Fatalf("expected Stop()=true when draining an unread fired timer (Go 1.27 semantics)")
+		}
 		if tmUnread.Stop() {
-			t.Fatalf("expected Stop()=false after timer already fired")
+			t.Fatalf("expected second Stop()=false after timer already stopped")
 		}
 		select {
 		case <-tmUnread.C():
 			t.Fatalf("Stop() failed to drain stale unread tick from Timer.C()")
 		default:
+		}
+		tmRead := n1.NewTimer(5 * time.Millisecond)
+		<-tmRead.C()
+		if tmRead.Stop() {
+			t.Fatalf("expected Stop()=false after tick was already received from Timer.C()")
 		}
 
 		// 3. JumpMono must settle woken goroutines before returning (no race with driver reads).

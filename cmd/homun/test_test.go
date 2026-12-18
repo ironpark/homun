@@ -1,0 +1,164 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestParseTestArgs(t *testing.T) {
+	opts, err := parseTestArgs([]string{
+		"-inject=os,time",
+		"-inject-pkg=./internal/wal,./internal/kv",
+		"-inject-deps",
+		"-tags", "integration",
+		"-v",
+		"-race",
+		"-buildvcs",
+		"-mod=readonly",
+		"-run", "TestWAL",
+		"-count=1",
+		"./...",
+		"-args",
+		"-tags=ignored",
+		"-race",
+	})
+	if err != nil {
+		t.Fatalf("parseTestArgs: %v", err)
+	}
+	if !opts.injectOS || !opts.injectTime || !opts.injectDeps {
+		t.Fatalf("expected injectOS && injectTime && injectDeps, got os=%v time=%v deps=%v", opts.injectOS, opts.injectTime, opts.injectDeps)
+	}
+	wantInjectPkgs := []string{"./internal/wal", "./internal/kv"}
+	if !slices.Equal(opts.injectPkgs, wantInjectPkgs) {
+		t.Fatalf("injectPkgs = %v, want %v", opts.injectPkgs, wantInjectPkgs)
+	}
+	wantBuildFlags := []string{"-tags", "integration", "-race", "-mod=readonly"}
+	if !slices.Equal(opts.buildFlags, wantBuildFlags) {
+		t.Fatalf("buildFlags = %v, want %v", opts.buildFlags, wantBuildFlags)
+	}
+	wantGoArgs := []string{"-tags", "integration", "-v", "-race", "-buildvcs", "-mod=readonly", "-run", "TestWAL", "-count=1", "./...", "-args", "-tags=ignored", "-race"}
+	if !slices.Equal(opts.goTestArgs, wantGoArgs) {
+		t.Fatalf("goTestArgs = %v, want %v", opts.goTestArgs, wantGoArgs)
+	}
+	gotPkgs := extractPackageArgs(opts.goTestArgs)
+	if !slices.Equal(gotPkgs, []string{"./..."}) {
+		t.Fatalf("extractPackageArgs = %v, want [./...]", gotPkgs)
+	}
+
+	// Also verify `-- ./... -args -tags=ignored` stops mirroring at -args even after `--`.
+	opts2, err := parseTestArgs([]string{"-inject=os", "--", "./...", "-args", "-tags=ignored"})
+	if err != nil {
+		t.Fatalf("parseTestArgs after --: %v", err)
+	}
+	if len(opts2.buildFlags) != 0 {
+		t.Fatalf("expected no mirrored buildFlags after -args, got %v", opts2.buildFlags)
+	}
+}
+
+func TestParseTestArgsErrors(t *testing.T) {
+	cases := [][]string{
+		{"-inject=net"},
+		{"-inject=os", "-overlay=/tmp/x.json"},
+		{"-inject=os", "--", "-overlay=/tmp/x.json"},
+		{"-inject=os", "-C", "sub"},
+		{"-inject=os", "--", "-C", "sub"},
+		{"-inject"},
+		{"-inject-pkg"},
+		{"-dry-run=maybe"},
+		{"-inject-deps=maybe"},
+		{"-tags"},
+		{"-inject=os", "--", "-tags"},
+	}
+	for _, tc := range cases {
+		if _, err := parseTestArgs(tc); err == nil {
+			t.Errorf("parseTestArgs(%v) expected error, got nil", tc)
+		}
+	}
+}
+
+func TestRunTestCLI(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	modDir := t.TempDir()
+	goMod := fmt.Sprintf(`module example.com/homuntestcli
+
+go 1.27
+
+require github.com/ironpark/homun v0.0.0
+
+replace github.com/ironpark/homun => %q
+`, filepath.ToSlash(root))
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	prodSrc := `package demo
+
+import (
+	"os"
+	"time"
+)
+
+func WriteNow(name string) error {
+	return os.WriteFile(name, []byte(time.Now().Format(time.RFC3339)), 0o644)
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "demo.go"), []byte(prodSrc), 0o644); err != nil {
+		t.Fatalf("write demo.go: %v", err)
+	}
+	testSrc := `package demo_test
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"example.com/homuntestcli"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestCLIInjection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disk := sim.NewDisk(sim.DiskConfig{})
+		clk := sim.NewClock(sim.ClockConfig{Nodes: []sim.NodeID{"n0"}})
+		defer clk.Close()
+		defer sim.BindDisk(disk)()
+		defer sim.BindClock(clk.Node("n0"))()
+
+		clk.JumpWall("n0", 2*time.Hour)
+		if err := demo.WriteNow("ts.txt"); err != nil {
+			t.Fatalf("WriteNow: %v", err)
+		}
+		got, err := disk.ReadFile("ts.txt")
+		if err != nil || len(got) == 0 {
+			t.Fatalf("disk.ReadFile = %q err=%v", got, err)
+		}
+	})
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "demo_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatalf("write demo_test.go: %v", err)
+	}
+
+	var dryOut, dryErr bytes.Buffer
+	if err := runTestInDir([]string{"-inject=os,time", "-dry-run", "."}, modDir, &dryOut, &dryErr); err != nil {
+		t.Fatalf("runTestInDir dry-run: %v\nstderr=%s", err, dryErr.String())
+	}
+	if !strings.Contains(dryOut.String(), "instrumented 1 file(s), 2 rewrite(s)") {
+		t.Fatalf("unexpected dry-run output:\n%s", dryOut.String())
+	}
+
+	var runOut, runErr bytes.Buffer
+	if err := runTestInDir([]string{"-inject=os,time", "-v", "-count=1", "./..."}, modDir, &runOut, &runErr); err != nil {
+		t.Fatalf("runTestInDir exec: %v\nstdout=%s\nstderr=%s", err, runOut.String(), runErr.String())
+	}
+	if !strings.Contains(runOut.String(), "PASS: TestCLIInjection") {
+		t.Fatalf("expected PASS: TestCLIInjection in output:\n%s", runOut.String())
+	}
+}

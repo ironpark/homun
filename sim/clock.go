@@ -838,16 +838,18 @@ func (tm *Timer) Stop() bool {
 		tm.inner.Stop()
 		tm.inner = nil
 	}
+	drained := false
 	select {
 	case <-tm.ch:
+		drained = true
 	default:
 	}
 	delete(st.timers, tm)
-	return wasActive
+	return wasActive || drained
 }
 
 // Reset changes Timer to expire after local monotonic duration d. Returns true if the timer
-// had been active, false if it had expired or been stopped.
+// had been active or had an unread buffered tick, false if it had already been read or stopped.
 func (tm *Timer) Reset(d time.Duration) bool {
 	nowTrue := time.Now()
 	st := tm.st
@@ -861,10 +863,13 @@ func (tm *Timer) Reset(d time.Duration) bool {
 		tm.inner = nil
 	}
 	// Drain any stale unread fire value from tm.ch.
+	drained := false
 	select {
 	case <-tm.ch:
+		drained = true
 	default:
 	}
+	wasActive = wasActive || drained
 	tm.gen++
 	tm.neverFire = false
 	if st.closed {

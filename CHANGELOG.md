@@ -4,6 +4,17 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Zero-Leak Compiler Overlay Injection (`homun test -inject=os,time`, `inject/os`, `inject/time`, `sim`)**:
+  - Added `homun test -inject=os,time [-inject-pkg=...] [-inject-deps] [-keep-overlay] [-dry-run]` subcommand in `cmd/homun` generating type-checked, line-number-preserving `go test -overlay` mappings backed by stdlib-shaped shim packages `github.com/ironpark/homun/inject/os` and `github.com/ironpark/homun/inject/time` (preserving embedded field names like `struct{ *os.File }`, closed-world stdlib classification, cgo package skipping, build-flag mirroring, and post-rewrite re-typechecking).
+  - Added `sim.MountDisk(absPrefix, d)` (disjoint absolute clean roots, component-wise traversal escape checks via `sim.ErrMountEscape`, cross-mount `*os.LinkError` wrapping `sim.ErrCrossDevice`), `sim.SetStrictDiskMount(bool)` (`sim.ErrUnmountedPath`), `sim.BindDisk(d)` / `sim.BoundDisk()`, and `sim.BindClock(nc)` / `sim.BoundClock()`.
+  - Added `Disk.Chmod`, `Disk.CreateTemp`, `Disk.MkdirTemp`, `File.Name`, `File.Chmod`, and `File.Readdirnames` (with crash-durable `Chmod` journaling and deterministic monotonic temp naming).
+
+### Fixed
+- `sim.Timer.Stop()` and `Reset()` now return `true` when draining an unread buffered tick (e.g., after `NewTimer(0)`), matching Go 1.23+ `time.Timer` semantics, and `sim.File.ReadDir(n)` avoids integer overflow for large `n`.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

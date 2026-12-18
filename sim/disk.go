@@ -152,6 +152,7 @@ const (
 	jMkdir
 	jRemove
 	jRename
+	jChmod
 )
 
 type journalRec struct {
@@ -200,6 +201,7 @@ type Disk struct {
 	mu            sync.Mutex
 	bootGen       uint64
 	opSeq         uint64
+	tempSeq       uint64
 	nextInodeID   uint64
 	durable       diskState
 	volatile      diskState
@@ -939,6 +941,115 @@ func (d *Disk) ReadDir(name string) ([]fs.DirEntry, error) {
 	return d.readDirInodeLocked(in), nil
 }
 
+const chmodModeMask = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+// Chmod updates the permission bits of the named file or directory and journals the metadata update.
+func (d *Disk) Chmod(name string, mode fs.FileMode) error {
+	cleaned, err := cleanDiskPath(name)
+	if err != nil {
+		return &fs.PathError{Op: "chmod", Path: name, Err: err}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if err := d.checkWritableLocked("chmod", name); err != nil {
+		return err
+	}
+	_, in, err := d.volatile.lookup(cleaned)
+	if err != nil {
+		return &fs.PathError{Op: "chmod", Path: name, Err: err}
+	}
+	if err := d.checkArmedPowerLossLocked("chmod", name); err != nil {
+		return err
+	}
+	perm := mode & chmodModeMask
+	if in.isDir {
+		in.mode = fs.ModeDir | perm
+	} else {
+		in.mode = perm
+	}
+	seq := d.nextSeqLocked()
+	in.modSeq = seq
+	d.journal = append(d.journal, journalRec{
+		seq:         seq,
+		kind:        jChmod,
+		inodeID:     in.id,
+		targetMode:  in.mode,
+		targetIsDir: in.isDir,
+	})
+	return nil
+}
+
+var errPatternHasSeparator = errors.New("pattern contains path separator")
+
+func splitTempPattern(pattern string) (prefix, suffix string, err error) {
+	if strings.ContainsRune(pattern, '/') || (os.PathSeparator != '/' && strings.ContainsRune(pattern, os.PathSeparator)) {
+		return "", "", errPatternHasSeparator
+	}
+	if idx := strings.LastIndexByte(pattern, '*'); idx >= 0 {
+		return pattern[:idx], pattern[idx+1:], nil
+	}
+	return pattern, "", nil
+}
+
+// CreateTemp creates a new file in dir using a deterministic monotonic suffix (no randomness)
+// so replay tokens remain 100% deterministic. When dir is empty, "." is used.
+func (d *Disk) CreateTemp(dir, pattern string) (*File, error) {
+	if dir == "" {
+		dir = "."
+	}
+	prefix, suffix, err := splitTempPattern(pattern)
+	if err != nil {
+		return nil, &fs.PathError{Op: "createtemp", Path: pattern, Err: err}
+	}
+	for range 10000 {
+		d.mu.Lock()
+		d.tempSeq++
+		seq := d.tempSeq
+		d.mu.Unlock()
+		name := fmt.Sprintf("%s%08d%s", prefix, seq, suffix)
+		full := path.Join(dir, name)
+		f, err := d.OpenFile(full, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return nil, err
+	}
+	return nil, &fs.PathError{Op: "createtemp", Path: path.Join(dir, prefix), Err: fs.ErrExist}
+}
+
+// MkdirTemp creates a new directory in dir using a deterministic monotonic suffix (no randomness).
+// When dir is empty, "." is used.
+func (d *Disk) MkdirTemp(dir, pattern string) (string, error) {
+	if dir == "" {
+		dir = "."
+	}
+	prefix, suffix, err := splitTempPattern(pattern)
+	if err != nil {
+		return "", &fs.PathError{Op: "mkdirtemp", Path: pattern, Err: err}
+	}
+	for range 10000 {
+		d.mu.Lock()
+		d.tempSeq++
+		seq := d.tempSeq
+		d.mu.Unlock()
+		name := fmt.Sprintf("%s%08d%s", prefix, seq, suffix)
+		full := path.Join(dir, name)
+		err := d.Mkdir(full, 0o700)
+		if err == nil {
+			return full, nil
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return "", err
+	}
+	return "", &fs.PathError{Op: "mkdirtemp", Path: path.Join(dir, prefix), Err: fs.ErrExist}
+}
+
 func (d *Disk) readDirInodeLocked(in *diskInode) []fs.DirEntry {
 	names := make([]string, 0, len(in.entries))
 	for k := range in.entries {
@@ -1571,10 +1682,75 @@ func (fl *File) ReadDir(n int) ([]fs.DirEntry, error) {
 	if fl.dirPos >= len(fl.dirEntries) {
 		return nil, io.EOF
 	}
-	end := min(fl.dirPos+n, len(fl.dirEntries))
-	out := slices.Clone(fl.dirEntries[fl.dirPos:end])
-	fl.dirPos = end
+	rem := len(fl.dirEntries) - fl.dirPos
+	if n > rem {
+		n = rem
+	}
+	out := slices.Clone(fl.dirEntries[fl.dirPos : fl.dirPos+n])
+	fl.dirPos += n
 	return out, nil
+}
+
+// Name returns the path passed when opening this file handle.
+func (fl *File) Name() string {
+	if fl == nil {
+		return ""
+	}
+	return fl.path
+}
+
+// Chmod updates the permission bits of the open file or directory handle and journals the update.
+func (fl *File) Chmod(mode fs.FileMode) error {
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	if err := fl.checkHandleLocked("chmod"); err != nil {
+		return err
+	}
+	fl.disk.mu.Lock()
+	defer fl.disk.mu.Unlock()
+	in, err := fl.checkDiskHandleLocked("chmod")
+	if err != nil {
+		return err
+	}
+	if err := fl.disk.checkWritableLocked("chmod", fl.path); err != nil {
+		return err
+	}
+	if err := fl.disk.checkArmedPowerLossLocked("chmod", fl.path); err != nil {
+		return err
+	}
+	perm := mode & chmodModeMask
+	if in.isDir {
+		in.mode = fs.ModeDir | perm
+	} else {
+		in.mode = perm
+	}
+	seq := fl.disk.nextSeqLocked()
+	in.modSeq = seq
+	fl.disk.journal = append(fl.disk.journal, journalRec{
+		seq:         seq,
+		kind:        jChmod,
+		inodeID:     in.id,
+		targetMode:  in.mode,
+		targetIsDir: in.isDir,
+	})
+	return nil
+}
+
+// Readdirnames reads the contents of the directory associated with fl and returns a slice
+// of up to n entry names in lexicographical order.
+func (fl *File) Readdirnames(n int) ([]string, error) {
+	entries, err := fl.ReadDir(n)
+	if len(entries) == 0 {
+		if err == nil && n <= 0 {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names, err
 }
 
 // Close closes the file handle, freeing an unlinked inode once its last open handle closes.

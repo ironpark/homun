@@ -190,6 +190,11 @@ func collectDirForwardClosure(journal []journalRec, dirID uint64) []bool {
 
 func (d *Disk) flushDirJournalLocked(dirID uint64) {
 	selected := collectDirClosure(d.journal, dirID)
+	for i, rec := range d.journal {
+		if rec.kind == jChmod && rec.inodeID == dirID {
+			selected[i] = true
+		}
+	}
 	rem := d.journal[:0]
 	for i, rec := range d.journal {
 		if selected[i] {
@@ -204,6 +209,11 @@ func (d *Disk) flushDirJournalLocked(dirID uint64) {
 
 func (d *Disk) dropDirJournalLocked(dirID uint64) {
 	dropped := collectDirForwardClosure(d.journal, dirID)
+	for i, rec := range d.journal {
+		if rec.kind == jChmod && rec.inodeID == dirID {
+			dropped[i] = true
+		}
+	}
 	rem := d.journal[:0]
 	for i, rec := range d.journal {
 		if !dropped[i] {
@@ -218,7 +228,7 @@ func (d *Disk) flushInodeDataJournalLocked(liveIn *diskInode) {
 	rem := d.journal[:0]
 	flushed := false
 	for _, rec := range d.journal {
-		if (rec.kind == jWrite || rec.kind == jTruncate) && rec.inodeID == liveIn.id {
+		if (rec.kind == jWrite || rec.kind == jTruncate || rec.kind == jChmod) && rec.inodeID == liveIn.id {
 			applyRecToState(&d.durable, rec, d.sectorSize, 0)
 			flushed = true
 		} else {
@@ -227,11 +237,12 @@ func (d *Disk) flushInodeDataJournalLocked(liveIn *diskInode) {
 	}
 	clear(d.journal[len(rem):])
 	d.journal = rem
-	// Preserve custom file mode (e.g. 0o600) and ensure even a 0-byte created file
-	// synced before SyncDir has a durable inode shell with its real mode.
+	// Preserve custom file mode (including 0o000 / 0o600 / special bits) and ensure even a
+	// 0-byte created file synced before SyncDir has a durable inode shell with its real mode.
 	if durIn, exists := d.durable.inodes[liveIn.id]; exists {
-		if liveIn.mode != 0 {
-			durIn.mode = liveIn.mode
+		durIn.mode = liveIn.mode
+		if liveIn.modSeq > durIn.modSeq {
+			durIn.modSeq = liveIn.modSeq
 		}
 	} else if !flushed {
 		d.durable.inodes[liveIn.id] = &diskInode{
@@ -245,7 +256,7 @@ func (d *Disk) flushInodeDataJournalLocked(liveIn *diskInode) {
 func (d *Disk) dropInodeDataJournalLocked(inodeID uint64) {
 	rem := d.journal[:0]
 	for _, rec := range d.journal {
-		if (rec.kind == jWrite || rec.kind == jTruncate) && rec.inodeID == inodeID {
+		if (rec.kind == jWrite || rec.kind == jTruncate || rec.kind == jChmod) && rec.inodeID == inodeID {
 			continue
 		}
 		rem = append(rem, rec)
@@ -298,14 +309,23 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 		if rec.truncGen > in.truncGen {
 			in.truncGen = rec.truncGen
 		}
+	case jChmod:
+		in := ensureInode(rec.inodeID, rec.targetIsDir, rec.targetMode)
+		if rec.seq >= in.modSeq {
+			in.mode = rec.targetMode
+			in.modSeq = rec.seq
+		}
 	case jCreate:
 		parent := st.inodes[rec.parentID]
 		if parent == nil || !parent.isDir {
 			return
 		}
 		in := ensureInode(rec.targetID, false, rec.targetMode)
-		if rec.targetMode != 0 {
+		if rec.targetMode != 0 && (in.modSeq == 0 || rec.seq >= in.modSeq) {
 			in.mode = rec.targetMode
+			if rec.seq > in.modSeq {
+				in.modSeq = rec.seq
+			}
 		}
 		if parent.entries == nil {
 			parent.entries = make(map[string]uint64)
@@ -318,8 +338,11 @@ func applyRecToState(st *diskState, rec journalRec, sectorSize int, tornBytes in
 			return
 		}
 		in := ensureInode(rec.targetID, true, rec.targetMode)
-		if rec.targetMode != 0 {
+		if rec.targetMode != 0 && (in.modSeq == 0 || rec.seq >= in.modSeq) {
 			in.mode = rec.targetMode
+			if rec.seq > in.modSeq {
+				in.modSeq = rec.seq
+			}
 		}
 		if parent.entries == nil {
 			parent.entries = make(map[string]uint64)
