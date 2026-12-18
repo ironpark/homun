@@ -83,657 +83,733 @@ func recordExplicitPropIDCallSite(propID string) (duplicated bool) {
 	return dup
 }
 
-// executeCheck is the shared find+shrink core used by both Check and Run.
-func executeCheck(outer testing.TB, propID, testName string, cfg config, prop func(*T)) checkExecution {
+const checkGoldenRatioFrac = 0.6180339887498949
+
+// checkStats tracks label distributions, coverage requirements/hits (split across
+// warmup and unbiased post-warmup samples when guided exploration is active), and
+// passive target observations for a single executeCheck invocation.
+type checkStats struct {
+	labelHits          map[string]int
+	coverReqs          map[string]float64
+	coverHits          map[string]int
+	unbiasedCoverReqs  map[string]float64
+	unbiasedCoverHits  map[string]int
+	passiveTargetBest  map[string]float64
+	preTargetingPassed int
+	unbiasedPostWarmup int
+}
+
+func (s *checkStats) recordLabels(labels map[string]int) {
+	if len(labels) == 0 {
+		return
+	}
+	if s.labelHits == nil {
+		s.labelHits = make(map[string]int)
+	}
+	for k, cnt := range labels {
+		if cnt > 0 {
+			s.labelHits[k]++
+		}
+	}
+}
+
+func (s *checkStats) recordCovers(covers map[string]coverEntry, unbiased bool) {
+	if len(covers) == 0 {
+		return
+	}
+	reqs, hits := &s.coverReqs, &s.coverHits
+	if unbiased {
+		reqs, hits = &s.unbiasedCoverReqs, &s.unbiasedCoverHits
+	}
+	if *reqs == nil {
+		*reqs = make(map[string]float64)
+		*hits = make(map[string]int)
+	}
+	for k, ce := range covers {
+		if prev, ok := (*reqs)[k]; !ok || ce.minPct > prev {
+			(*reqs)[k] = ce.minPct
+		}
+		if ce.hit {
+			(*hits)[k]++
+		}
+	}
+}
+
+func (s *checkStats) recordPassiveTargets(targets map[string]float64) {
+	if s.passiveTargetBest == nil {
+		s.passiveTargetBest = make(map[string]float64)
+	}
+	for k, sc := range targets {
+		if prev, exists := s.passiveTargetBest[k]; !exists || sc > prev {
+			s.passiveTargetBest[k] = sc
+		}
+	}
+}
+
+func (s *checkStats) hasCover() bool {
+	return len(s.coverReqs) > 0 || len(s.unbiasedCoverReqs) > 0
+}
+
+func (s *checkStats) effectiveCoverStats(passed int, te *targetEngine, ce *coverageEngine) (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
+	guidedActive := (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0)
+	if guidedActive {
+		if s.unbiasedPostWarmup > 0 {
+			if len(s.coverReqs) == 0 {
+				return s.unbiasedCoverReqs, s.unbiasedCoverHits, s.unbiasedPostWarmup, true
+			}
+			// Merge warmup ModeCheck Cover requirements so conditional Cover seen during
+			// warmup is never silently dropped if that branch is missed post-warmup.
+			merged := make(map[string]float64, len(s.coverReqs)+len(s.unbiasedCoverReqs))
+			for k, v := range s.coverReqs {
+				merged[k] = v
+			}
+			for k, v := range s.unbiasedCoverReqs {
+				if prev, ok := merged[k]; !ok || v > prev {
+					merged[k] = v
+				}
+			}
+			return merged, s.unbiasedCoverHits, s.unbiasedPostWarmup, true
+		}
+		// Defense-in-depth: never silently drop Cover requirements if no post-warmup
+		// unbiased run occurred (e.g., early failure or late activation).
+		return s.coverReqs, s.coverHits, s.preTargetingPassed, false
+	}
+	return s.coverReqs, s.coverHits, passed, false
+}
+
+func (s *checkStats) snapshotTargetBest(te *targetEngine) map[string]float64 {
+	if te != nil {
+		return te.bestSnapshot()
+	}
+	if len(s.passiveTargetBest) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(s.passiveTargetBest))
+	for k, v := range s.passiveTargetBest {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine, ce *coverageEngine) string {
+	if !enabled {
+		return ""
+	}
+	var parts []string
+	cReqs, cHits, cDenom, guidedActive := s.effectiveCoverStats(passed, te, ce)
+	targetActive := te != nil && te.targetedRuns > 0
+	modeLabel := "guided"
+	preLabel := "pre-guided"
+	if targetActive {
+		modeLabel = "targeted"
+		preLabel = "pre-targeting"
+	}
+	if guidedActive {
+		if len(cReqs) > 0 {
+			rep, _ := formatDistributionReport("homun: coverage (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
+			parts = append(parts, rep)
+		}
+		if len(s.labelHits) > 0 {
+			rep, _ := formatDistributionReport(fmt.Sprintf("homun: label distribution (all passing checks, %s)", modeLabel), passed, s.labelHits, nil, nil)
+			parts = append(parts, rep)
+		}
+	} else {
+		if cDenom != passed {
+			if len(cReqs) > 0 {
+				rep, _ := formatDistributionReport(fmt.Sprintf("homun: coverage (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
+				parts = append(parts, rep)
+			}
+			if len(s.labelHits) > 0 {
+				rep, _ := formatDistributionReport("homun: label distribution", passed, s.labelHits, nil, nil)
+				parts = append(parts, rep)
+			}
+		} else if len(s.labelHits) > 0 || len(cReqs) > 0 {
+			rep, _ := formatDistributionReport("homun: label distribution", passed, s.labelHits, cReqs, cHits)
+			parts = append(parts, rep)
+		}
+	}
+	best := s.passiveTargetBest
+	targetedRuns := 0
+	skipped := 0
+	if te != nil && len(te.bestScores) > 0 {
+		best = te.bestScores
+		targetedRuns = te.targetedRuns
+		skipped = te.skippedOversized
+	}
+	if ts := formatTargetSummary(best, targetedRuns, skipped); ts != "" {
+		parts = append(parts, ts)
+	}
+	if cs := ce.formatSummary(); cs != "" {
+		parts = append(parts, cs)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (s *checkStats) evaluateCoverThresholds(passed int, seed uint64, te *targetEngine, ce *coverageEngine) (coverReport string, failed bool) {
+	cReqs, cHits, cDenom, targetedActive := s.effectiveCoverStats(passed, te, ce)
+	if len(cReqs) == 0 {
+		return "", false
+	}
+	var rep string
+	if targetedActive {
+		rep, failed = formatDistributionReport("homun: coverage thresholds not met (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
+	} else if cDenom != passed {
+		preLabel := "pre-guided"
+		if te != nil && te.targetedRuns > 0 {
+			preLabel = "pre-targeting"
+		}
+		rep, failed = formatDistributionReport(fmt.Sprintf("homun: coverage thresholds not met (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
+	} else {
+		rep, failed = formatDistributionReport("homun: coverage thresholds not met", passed, s.labelHits, cReqs, cHits)
+	}
+	if !failed {
+		return "", false
+	}
+	return fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", rep, seed), true
+}
+
+type checkRunner struct {
+	outer     testing.TB
+	propID    string
+	testName  string
+	cfg       config
+	prop      func(*T)
+	limits    tape.Limits
+	rng       *rand.Rand
+	multiFail bool
+
+	stats          checkStats
+	te             *targetEngine
+	ce             *coverageEngine
+	passed         int
+	discards       int
+	consecDiscards int
+	failedAttempts int
+	seenOrigSigs   map[string]bool
+	reportedSigs   map[string]bool
+	collected      []collectedFailure
+}
+
+func newCheckRunner(outer testing.TB, propID, testName string, cfg config, prop func(*T)) *checkRunner {
 	if !cfg.hasSeed {
 		cfg.seed = rand.Uint64()
 	}
 	if cfg.maxDiscards <= 0 {
 		cfg.maxDiscards = max(cfg.checks*10, 1000)
 	}
-	limits := tape.Limits{MaxDraws: cfg.maxDraws}
-	rng := rand.New(rand.NewPCG(cfg.seed, cfg.seed^0x9e3779b97f4a7c15))
-
-	goexitCheckHint := func() string {
-		if testName == "" {
-			return ""
-		}
-		return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s", cfg.seed, formatGoTestRunPattern(testName))
+	r := &checkRunner{
+		outer:     outer,
+		propID:    propID,
+		testName:  testName,
+		cfg:       cfg,
+		prop:      prop,
+		limits:    tape.Limits{MaxDraws: cfg.maxDraws},
+		rng:       rand.New(rand.NewPCG(cfg.seed, cfg.seed^0x9e3779b97f4a7c15)),
+		multiFail: cfg.maxFailures > 1,
 	}
-
-	const goldenRatioFrac = 0.6180339887498949
-
-	passed := 0
-	discards := 0
-	preTargetingPassed := 0
-	unbiasedPostWarmup := 0
-	var (
-		labelHits         map[string]int
-		coverReqs         map[string]float64
-		coverHits         map[string]int
-		unbiasedCoverReqs map[string]float64
-		unbiasedCoverHits map[string]int
-		passiveTargetBest map[string]float64
-		te                *targetEngine
-		ce                *coverageEngine
-	)
 	if cfg.coverageGuided {
-		ce = newCoverageEngine(cfg.seed, cfg.checks, cfg.maxDraws)
+		r.ce = newCoverageEngine(cfg.seed, cfg.checks, cfg.maxDraws)
 	}
+	if r.multiFail {
+		r.seenOrigSigs = make(map[string]bool, cfg.maxFailures)
+		r.reportedSigs = make(map[string]bool, cfg.maxFailures)
+	}
+	return r
+}
 
-	recordLabels := func(labels map[string]int) {
-		if len(labels) == 0 {
-			return
-		}
-		if labelHits == nil {
-			labelHits = make(map[string]int)
-		}
-		for k, cnt := range labels {
-			if cnt > 0 {
-				labelHits[k]++
-			}
-		}
+func (r *checkRunner) goexitCheckHint() string {
+	if r.testName == "" {
+		return ""
 	}
-	recordCovers := func(covers map[string]coverEntry, unbiased bool) {
-		if len(covers) == 0 {
-			return
-		}
-		reqs, hits := &coverReqs, &coverHits
-		if unbiased {
-			reqs, hits = &unbiasedCoverReqs, &unbiasedCoverHits
-		}
-		if *reqs == nil {
-			*reqs = make(map[string]float64)
-			*hits = make(map[string]int)
-		}
-		for k, ce := range covers {
-			if prev, ok := (*reqs)[k]; !ok || ce.minPct > prev {
-				(*reqs)[k] = ce.minPct
-			}
-			if ce.hit {
-				(*hits)[k]++
-			}
-		}
-	}
-	recordPassiveTargets := func(targets map[string]float64) {
-		if passiveTargetBest == nil {
-			passiveTargetBest = make(map[string]float64)
-		}
-		for k, sc := range targets {
-			if prev, exists := passiveTargetBest[k]; !exists || sc > prev {
-				passiveTargetBest[k] = sc
-			}
-		}
-	}
+	return fmt.Sprintf("\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s", r.cfg.seed, formatGoTestRunPattern(r.testName))
+}
 
-	effectiveCoverStats := func() (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
-		guidedActive := (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0)
-		if guidedActive {
-			if unbiasedPostWarmup > 0 {
-				if len(coverReqs) == 0 {
-					return unbiasedCoverReqs, unbiasedCoverHits, unbiasedPostWarmup, true
-				}
-				// Merge warmup ModeCheck Cover requirements so conditional Cover seen during
-				// warmup is never silently dropped if that branch is missed post-warmup.
-				merged := make(map[string]float64, len(coverReqs)+len(unbiasedCoverReqs))
-				for k, v := range coverReqs {
-					merged[k] = v
-				}
-				for k, v := range unbiasedCoverReqs {
-					if prev, ok := merged[k]; !ok || v > prev {
-						merged[k] = v
-					}
-				}
-				return merged, unbiasedCoverHits, unbiasedPostWarmup, true
-			}
-			// Defense-in-depth: never silently drop Cover requirements if no post-warmup
-			// unbiased run occurred (e.g., early failure or late activation).
-			return coverReqs, coverHits, preTargetingPassed, false
-		}
-		return coverReqs, coverHits, passed, false
+func (r *checkRunner) baseExec() checkExecution {
+	_, cHits, cDenom, _ := r.stats.effectiveCoverStats(r.passed, r.te, r.ce)
+	return checkExecution{
+		seed:        r.cfg.seed,
+		checks:      r.passed,
+		discards:    r.discards,
+		labelCounts: r.stats.labelHits,
+		coverCounts: cHits,
+		coverChecks: cDenom,
+		targetBest:  r.stats.snapshotTargetBest(r.te),
+		statsReport: r.stats.buildStatsReport(r.cfg.stats, r.passed, r.te, r.ce),
 	}
+}
 
-	buildStatsReport := func() string {
-		if !cfg.stats {
-			return ""
-		}
-		var parts []string
-		cReqs, cHits, cDenom, guidedActive := effectiveCoverStats()
-		targetActive := te != nil && te.targetedRuns > 0
-		modeLabel := "guided"
-		preLabel := "pre-guided"
-		if targetActive {
-			modeLabel = "targeted"
-			preLabel = "pre-targeting"
-		}
-		if guidedActive {
-			if len(cReqs) > 0 {
-				rep, _ := formatDistributionReport("homun: coverage (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
-				parts = append(parts, rep)
+func (r *checkRunner) shrinkAndReportSingle(orig runOutcome) checkExecution {
+	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop)
+	exec := r.baseExec()
+	exec.origOut = orig
+	exec.shrinkRes = sRes
+	exec.failures = []collectedFailure{{origOut: orig, shrinkRes: sRes}}
+	return exec
+}
+
+func (r *checkRunner) shrinkAndCollect(orig runOutcome) {
+	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop)
+	bestKey := sRes.BestSig.String()
+	if r.reportedSigs[bestKey] {
+		return
+	}
+	r.reportedSigs[bestKey] = true
+	r.collected = append(r.collected, collectedFailure{origOut: orig, shrinkRes: sRes})
+}
+
+func (r *checkRunner) reportCollected() checkExecution {
+	exec := r.baseExec()
+	exec.origOut = r.collected[0].origOut
+	exec.shrinkRes = r.collected[0].shrinkRes
+	exec.failures = r.collected
+	return exec
+}
+
+type parallelCommitState struct {
+	failOut          *runOutcome
+	pendingOrigFails []runOutcome
+	otherOut         *runOutcome
+	gaveUp           bool
+	handoffTarget    bool
+	doneCommit       bool
+	stopDispatch     bool
+}
+
+func (r *checkRunner) runParallelAttempt(attemptIdx int) runOutcome {
+	var attemptSize float64
+	if attemptIdx < r.cfg.checks {
+		attemptSize = float64(attemptIdx) / float64(r.cfg.checks-1)
+	} else {
+		attemptSize = math.Mod(float64(attemptIdx-r.cfg.checks+1)*checkGoldenRatioFrac, 1.0)
+	}
+	wRNG := rand.New(rand.NewPCG(
+		r.cfg.seed^0x9e3779b97f4a7c15,
+		uint64(attemptIdx+1)*0xbf58476d1ce4e5b9,
+	))
+	src := tape.NewCheckSource(wRNG, attemptSize, r.limits)
+	if r.cfg.swarm {
+		src.EnableSwarm(r.cfg.seed ^ (uint64(attemptIdx+1) * 0x9e3779b97f4a7c15))
+	}
+	return runSingle(r.outer, r.propID, src, r.prop, r.goexitCheckHint)
+}
+
+func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitState) {
+	switch out.outcome {
+	case tape.OutcomePass:
+		r.passed++
+		r.consecDiscards = 0
+		r.stats.preTargetingPassed++
+		r.stats.recordLabels(out.payload.labels)
+		r.stats.recordCovers(out.payload.covers, false)
+		if len(out.payload.targets) > 0 {
+			if r.cfg.noTarget {
+				r.stats.recordPassiveTargets(out.payload.targets)
+			} else {
+				r.te = newTargetEngine(r.cfg.seed, r.cfg.checks, r.cfg.maxDraws)
+				r.te.observeRandom(out)
+				st.handoffTarget = true
+				st.doneCommit = true
+				st.stopDispatch = true
 			}
-			if len(labelHits) > 0 {
-				rep, _ := formatDistributionReport(fmt.Sprintf("homun: label distribution (all passing checks, %s)", modeLabel), passed, labelHits, nil, nil)
-				parts = append(parts, rep)
+		}
+		if r.passed+r.failedAttempts >= r.cfg.checks {
+			st.doneCommit = true
+			st.stopDispatch = true
+		}
+	case tape.OutcomeDiscard:
+		r.discards++
+		r.consecDiscards++
+		if r.discards > r.cfg.maxDiscards {
+			st.gaveUp = true
+			st.doneCommit = true
+			st.stopDispatch = true
+		}
+	case tape.OutcomeFail:
+		if r.multiFail {
+			r.failedAttempts++
+			r.consecDiscards = 0
+			sigKey := out.sig.String()
+			if !r.seenOrigSigs[sigKey] {
+				r.seenOrigSigs[sigKey] = true
+				st.pendingOrigFails = append(st.pendingOrigFails, out)
+			}
+			if len(st.pendingOrigFails) >= r.cfg.maxFailures || r.passed+r.failedAttempts >= r.cfg.checks {
+				st.doneCommit = true
+				st.stopDispatch = true
 			}
 		} else {
-			if cDenom != passed {
-				if len(cReqs) > 0 {
-					rep, _ := formatDistributionReport(fmt.Sprintf("homun: coverage (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
-					parts = append(parts, rep)
-				}
-				if len(labelHits) > 0 {
-					rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, nil, nil)
-					parts = append(parts, rep)
-				}
-			} else if len(labelHits) > 0 || len(cReqs) > 0 {
-				rep, _ := formatDistributionReport("homun: label distribution", passed, labelHits, cReqs, cHits)
-				parts = append(parts, rep)
-			}
+			o := out
+			st.failOut = &o
+			st.doneCommit = true
+			st.stopDispatch = true
 		}
-		best := passiveTargetBest
-		targetedRuns := 0
-		skipped := 0
-		if te != nil && len(te.bestScores) > 0 {
-			best = te.bestScores
-			targetedRuns = te.targetedRuns
-			skipped = te.skippedOversized
-		}
-		if ts := formatTargetSummary(best, targetedRuns, skipped); ts != "" {
-			parts = append(parts, ts)
-		}
-		if cs := ce.formatSummary(); cs != "" {
-			parts = append(parts, cs)
-		}
-		return strings.Join(parts, "\n")
+	default:
+		o := out
+		st.otherOut = &o
+		st.doneCommit = true
+		st.stopDispatch = true
 	}
+}
 
-	snapshotTargetBest := func() map[string]float64 {
-		if te != nil {
-			return te.bestSnapshot()
+func (r *checkRunner) finishParallel(st *parallelCommitState, goexitedCommitted, anyGoexit bool) (checkExecution, bool) {
+	if len(st.pendingOrigFails) > 0 {
+		for _, orig := range st.pendingOrigFails {
+			r.shrinkAndCollect(orig)
 		}
-		if len(passiveTargetBest) == 0 {
-			return nil
-		}
-		out := make(map[string]float64, len(passiveTargetBest))
-		for k, v := range passiveTargetBest {
-			out[k] = v
-		}
-		return out
-	}
-
-	baseExec := func() checkExecution {
-		_, cHits, cDenom, _ := effectiveCoverStats()
-		return checkExecution{
-			seed:        cfg.seed,
-			checks:      passed,
-			discards:    discards,
-			labelCounts: labelHits,
-			coverCounts: cHits,
-			coverChecks: cDenom,
-			targetBest:  snapshotTargetBest(),
-			statsReport: buildStatsReport(),
+		if len(r.collected) > 0 && (!st.handoffTarget || len(r.collected) >= r.cfg.maxFailures || r.passed+r.failedAttempts >= r.cfg.checks) {
+			return r.reportCollected(), true
 		}
 	}
-
-	consecDiscards := 0
-	multiFail := cfg.maxFailures > 1
-	failedAttempts := 0
-	var (
-		seenOrigSigs map[string]bool
-		reportedSigs map[string]bool
-		collected    []collectedFailure
-	)
-	if multiFail {
-		seenOrigSigs = make(map[string]bool, cfg.maxFailures)
-		reportedSigs = make(map[string]bool, cfg.maxFailures)
+	if st.failOut != nil {
+		return r.shrinkAndReportSingle(*st.failOut), true
 	}
-	if cfg.workers > 1 && cfg.checks > 1 && !cfg.coverageGuided {
-		// Deterministic parallel ModeCheck phase:
-		// Each logical attempt index gets an independent deterministic PRNG and size, and
-		// results commit strictly in index order 0, 1, 2, ... so findings, LabelCounts,
-		// CoverCounts, and TargetBest are identical across all parallel worker counts (n >= 2).
-		numWorkers := min(cfg.workers, cfg.checks)
-		maxInFlight := numWorkers
-		maxWindow := min(numWorkers*2, max(cfg.checks, numWorkers))
+	if goexitedCommitted || (anyGoexit && (!st.doneCommit || (r.outer != nil && r.outer.Failed()))) {
+		exec := r.baseExec()
+		exec.goexited = true
+		return exec, true
+	}
+	if st.gaveUp {
+		exec := r.baseExec()
+		exec.gaveUp = true
+		return exec, true
+	}
+	if st.otherOut != nil {
+		exec := r.baseExec()
+		exec.origOut = *st.otherOut
+		return exec, true
+	}
+	return checkExecution{}, false
+}
 
-		type workerResult struct {
-			idx      int
-			out      runOutcome
-			skipped  bool
-			goexited bool
-		}
-		jobsCh := make(chan int, maxInFlight)
-		resultsCh := make(chan workerResult, maxInFlight)
+// runParallel executes the deterministic parallel ModeCheck phase.
+// Each logical attempt index gets an independent deterministic PRNG and size, and
+// results commit strictly in index order 0, 1, 2, ... so findings, LabelCounts,
+// CoverCounts, and TargetBest are identical across all parallel worker counts (n >= 2).
+func (r *checkRunner) runParallel() (checkExecution, bool) {
+	numWorkers := min(r.cfg.workers, r.cfg.checks)
+	maxInFlight := numWorkers
+	maxWindow := min(numWorkers*2, max(r.cfg.checks, numWorkers))
 
-		var stopped atomic.Bool
-		var wg sync.WaitGroup
-		for range numWorkers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range jobsCh {
-					if stopped.Load() {
-						resultsCh <- workerResult{idx: idx, skipped: true}
-						continue
-					}
-					func(attemptIdx int) {
-						sent := false
-						defer func() {
-							if !sent {
-								stopped.Store(true)
-								resultsCh <- workerResult{idx: attemptIdx, goexited: true}
-							}
-						}()
-						var attemptSize float64
-						if attemptIdx < cfg.checks {
-							attemptSize = float64(attemptIdx) / float64(cfg.checks-1)
-						} else {
-							attemptSize = math.Mod(float64(attemptIdx-cfg.checks+1)*goldenRatioFrac, 1.0)
-						}
-						wRNG := rand.New(rand.NewPCG(
-							cfg.seed^0x9e3779b97f4a7c15,
-							uint64(attemptIdx+1)*0xbf58476d1ce4e5b9,
-						))
-						src := tape.NewCheckSource(wRNG, attemptSize, limits)
-						if cfg.swarm {
-							src.EnableSwarm(cfg.seed ^ (uint64(attemptIdx+1) * 0x9e3779b97f4a7c15))
-						}
-						out := runSingle(outer, propID, src, prop, goexitCheckHint)
-						resultsCh <- workerResult{idx: attemptIdx, out: out}
-						sent = true
-					}(idx)
-				}
-			}()
-		}
+	type workerResult struct {
+		idx      int
+		out      runOutcome
+		skipped  bool
+		goexited bool
+	}
+	jobsCh := make(chan int, maxInFlight)
+	resultsCh := make(chan workerResult, maxInFlight)
 
-		type completedEntry struct {
-			out      runOutcome
-			goexited bool
-		}
-		completed := collections.NewReorderBuffer[completedEntry](maxWindow)
-		nextDispatch := 0
-		inFlight := 0
-		activeWorkers := numWorkers
-		stopDispatch := false
-		doneCommit := false
-		jobsClosed := false
-
-		var (
-			failOut           *runOutcome
-			pendingOrigFails  []runOutcome
-			otherOut          *runOutcome
-			gaveUp            bool
-			goexitedCommitted bool
-			anyGoexit         bool
-			handoffTarget     bool
-		)
-
-		dispatchMore := func() {
-			for !stopDispatch && inFlight < maxInFlight && nextDispatch-completed.Next() < maxWindow {
-				jobsCh <- nextDispatch
-				nextDispatch++
-				inFlight++
-			}
-		}
-
-		dispatchMore()
-		for inFlight > 0 && activeWorkers > 0 {
-			wr := <-resultsCh
-			inFlight--
-			if wr.skipped {
-				continue
-			}
-			if wr.goexited {
-				activeWorkers--
-				anyGoexit = true
-				stopDispatch = true
-				stopped.Store(true)
-				if !jobsClosed {
-					close(jobsCh)
-					jobsClosed = true
-				}
-			}
-			if !doneCommit {
-				completed.Put(wr.idx, completedEntry{out: wr.out, goexited: wr.goexited})
-				for {
-					entry, ok := completed.Pop()
-					if !ok {
-						break
-					}
-
-					if entry.goexited {
-						goexitedCommitted = true
-						doneCommit = true
-						stopDispatch = true
-						stopped.Store(true)
-						break
-					}
-					out := entry.out
-					switch out.outcome {
-					case tape.OutcomePass:
-						passed++
-						consecDiscards = 0
-						preTargetingPassed++
-						recordLabels(out.payload.labels)
-						recordCovers(out.payload.covers, false)
-						if len(out.payload.targets) > 0 {
-							if cfg.noTarget {
-								recordPassiveTargets(out.payload.targets)
-							} else {
-								te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
-								te.observeRandom(out)
-								handoffTarget = true
-								doneCommit = true
-								stopDispatch = true
-							}
-						}
-						if passed+failedAttempts >= cfg.checks {
-							doneCommit = true
-							stopDispatch = true
-						}
-					case tape.OutcomeDiscard:
-						discards++
-						consecDiscards++
-						if discards > cfg.maxDiscards {
-							gaveUp = true
-							doneCommit = true
-							stopDispatch = true
-						}
-					case tape.OutcomeFail:
-						if multiFail {
-							failedAttempts++
-							consecDiscards = 0
-							sigKey := out.sig.String()
-							if !seenOrigSigs[sigKey] {
-								seenOrigSigs[sigKey] = true
-								pendingOrigFails = append(pendingOrigFails, out)
-							}
-							if len(pendingOrigFails) >= cfg.maxFailures || passed+failedAttempts >= cfg.checks {
-								doneCommit = true
-								stopDispatch = true
-							}
-						} else {
-							o := out
-							failOut = &o
-							doneCommit = true
-							stopDispatch = true
-						}
-					default:
-						o := out
-						otherOut = &o
-						doneCommit = true
-						stopDispatch = true
-					}
-					if doneCommit {
-						stopped.Store(true)
-						break
-					}
-				}
-			}
-			if stopDispatch {
-				stopped.Store(true)
-				if !jobsClosed {
-					close(jobsCh)
-					jobsClosed = true
-				}
-			} else {
-				dispatchMore()
-			}
-		}
-		stopped.Store(true)
-		if !jobsClosed {
-			close(jobsCh)
-			jobsClosed = true
-		}
-		wg.Wait()
-
-		if len(pendingOrigFails) > 0 {
-			for _, orig := range pendingOrigFails {
-				sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, orig, prop)
-				bestKey := sRes.BestSig.String()
-				if reportedSigs[bestKey] {
+	var stopped atomic.Bool
+	var wg sync.WaitGroup
+	for range numWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobsCh {
+				if stopped.Load() {
+					resultsCh <- workerResult{idx: idx, skipped: true}
 					continue
 				}
-				reportedSigs[bestKey] = true
-				collected = append(collected, collectedFailure{origOut: orig, shrinkRes: sRes})
+				func(attemptIdx int) {
+					sent := false
+					defer func() {
+						if !sent {
+							stopped.Store(true)
+							resultsCh <- workerResult{idx: attemptIdx, goexited: true}
+						}
+					}()
+					out := r.runParallelAttempt(attemptIdx)
+					resultsCh <- workerResult{idx: attemptIdx, out: out}
+					sent = true
+				}(idx)
 			}
-			if len(collected) > 0 && (!handoffTarget || len(collected) >= cfg.maxFailures || passed+failedAttempts >= cfg.checks) {
-				exec := baseExec()
-				exec.origOut = collected[0].origOut
-				exec.shrinkRes = collected[0].shrinkRes
-				exec.failures = collected
-				return exec
-			}
-		}
-		if failOut != nil {
-			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, *failOut, prop)
-			exec := baseExec()
-			exec.origOut = *failOut
-			exec.shrinkRes = sRes
-			exec.failures = []collectedFailure{{origOut: *failOut, shrinkRes: sRes}}
-			return exec
-		}
-		if goexitedCommitted || (anyGoexit && (!doneCommit || (outer != nil && outer.Failed()))) {
-			exec := baseExec()
-			exec.goexited = true
-			return exec
-		}
-		if gaveUp {
-			exec := baseExec()
-			exec.gaveUp = true
-			return exec
-		}
-		if otherOut != nil {
-			exec := baseExec()
-			exec.origOut = *otherOut
-			return exec
-		}
-		_ = handoffTarget
+		}()
 	}
 
+	type completedEntry struct {
+		out      runOutcome
+		goexited bool
+	}
+	completed := collections.NewReorderBuffer[completedEntry](maxWindow)
+	nextDispatch := 0
+	inFlight := 0
+	activeWorkers := numWorkers
+	jobsClosed := false
+	var (
+		st                parallelCommitState
+		goexitedCommitted bool
+		anyGoexit         bool
+	)
+
+	dispatchMore := func() {
+		for !st.stopDispatch && inFlight < maxInFlight && nextDispatch-completed.Next() < maxWindow {
+			jobsCh <- nextDispatch
+			nextDispatch++
+			inFlight++
+		}
+	}
+
+	dispatchMore()
+	for inFlight > 0 && activeWorkers > 0 {
+		wr := <-resultsCh
+		inFlight--
+		if wr.skipped {
+			continue
+		}
+		if wr.goexited {
+			activeWorkers--
+			anyGoexit = true
+			st.stopDispatch = true
+			stopped.Store(true)
+			if !jobsClosed {
+				close(jobsCh)
+				jobsClosed = true
+			}
+		}
+		if !st.doneCommit {
+			completed.Put(wr.idx, completedEntry{out: wr.out, goexited: wr.goexited})
+			for {
+				entry, ok := completed.Pop()
+				if !ok {
+					break
+				}
+				if entry.goexited {
+					goexitedCommitted = true
+					st.doneCommit = true
+					st.stopDispatch = true
+					stopped.Store(true)
+					break
+				}
+				r.commitParallelOutcome(entry.out, &st)
+				if st.doneCommit {
+					stopped.Store(true)
+					break
+				}
+			}
+		}
+		if st.stopDispatch {
+			stopped.Store(true)
+			if !jobsClosed {
+				close(jobsCh)
+				jobsClosed = true
+			}
+		} else {
+			dispatchMore()
+		}
+	}
+	stopped.Store(true)
+	if !jobsClosed {
+		close(jobsCh)
+		jobsClosed = true
+	}
+	wg.Wait()
+
+	return r.finishParallel(&st, goexitedCommitted, anyGoexit)
+}
+
+type seqAttemptPlan struct {
+	src                  *tape.Source
+	isTargetMut          bool
+	isCovMut             bool
+	isMutated            bool
+	isUnbiasedPostWarmup bool
+	activeLabel          string
+	activeMove           tape.ChoiceMove
+	covParentIdx         int
+}
+
+func (r *checkRunner) prepareSequentialAttempt(seqAttempt int) seqAttemptPlan {
+	size := 0.0
+	if r.cfg.checks > 1 {
+		size = float64(r.passed+r.failedAttempts) / float64(r.cfg.checks-1)
+	}
+	if r.consecDiscards >= 3 {
+		// When consecutive Assume/Filter discards stall progress (whether rejecting
+		// small inputs at size=0 like `Assume(len(xs) >= 30)` OR rejecting large inputs
+		// at size=1 like `Assume(len(xs) <= 2)` / `Assume(IsSorted(xs))`), sweep
+		// bidirectionally across [0, 1) via golden-ratio low-discrepancy steps.
+		// Leaves zero-discard runs bit-for-bit identical and preserves unbiased Cover
+		// distributions for size-independent Assume predicates.
+		size = math.Mod(size+float64(r.consecDiscards-2)*checkGoldenRatioFrac, 1.0)
+	}
+
+	plan := seqAttemptPlan{covParentIdx: -1}
+	hasCover := r.stats.hasCover()
+	remaining := max(r.cfg.checks-(r.passed+r.failedAttempts), 1)
+	wantTarget := r.te != nil && r.te.shouldMutate(r.passed, remaining, hasCover, r.stats.unbiasedPostWarmup)
+	wantCov := r.ce != nil && r.ce.shouldMutate(r.passed, remaining, hasCover, r.stats.unbiasedPostWarmup)
+	preferCov := wantCov && (!wantTarget || (seqAttempt&1) == 1)
+
+	if wantTarget && !preferCov {
+		if lbl, seedVals, mv, ok := r.te.propose(remaining); ok {
+			plan.isTargetMut = true
+			plan.activeLabel = lbl
+			plan.activeMove = mv
+			plan.src = tape.NewMutateSource(seedVals, r.te.rng, size, r.limits)
+			if r.cfg.swarm {
+				plan.src.EnableSwarm(r.cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+			}
+			plan.src.EnableRepeatTracking()
+		}
+	}
+	if !plan.isTargetMut && wantCov {
+		if pIdx, seedVals, ok := r.ce.propose(); ok {
+			plan.isCovMut = true
+			plan.covParentIdx = pIdx
+			plan.src = tape.NewMutateSource(seedVals, r.ce.rng, size, r.limits)
+			if r.cfg.swarm {
+				plan.src.EnableSwarm(r.cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+			}
+			plan.src.EnableRepeatTracking()
+		}
+	}
+	plan.isMutated = plan.isTargetMut || plan.isCovMut
+	if !plan.isMutated {
+		runSize := size
+		if (r.te != nil && r.te.targetedRuns > 0) || (r.ce != nil && r.ce.guidedRuns > 0) {
+			// Use a golden-ratio low-discrepancy sequence over [0, 1) so post-warmup
+			// unbiased ModeCheck checks span the full size ramp without warmup bias.
+			plan.isUnbiasedPostWarmup = true
+			runSize = math.Mod(0.5+float64(r.stats.unbiasedPostWarmup)*checkGoldenRatioFrac, 1.0)
+		}
+		plan.src = tape.NewCheckSource(r.rng, runSize, r.limits)
+		// Keep post-warmup unbiased t.Cover samples free of Swarm subset bias when Cover is active.
+		if r.cfg.swarm && !(plan.isUnbiasedPostWarmup && hasCover) {
+			plan.src.EnableSwarm(r.cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
+		}
+		if r.te != nil || r.ce != nil {
+			plan.src.EnableRepeatTracking()
+		}
+	}
+	return plan
+}
+
+func (r *checkRunner) recordSequentialPass(plan seqAttemptPlan, out runOutcome) {
+	r.passed++
+	r.consecDiscards = 0
+	if plan.isUnbiasedPostWarmup {
+		r.stats.unbiasedPostWarmup++
+	} else if !plan.isMutated {
+		r.stats.preTargetingPassed++
+	}
+	r.stats.recordLabels(out.payload.labels)
+	if !plan.isMutated {
+		r.stats.recordCovers(out.payload.covers, plan.isUnbiasedPostWarmup)
+	}
+	if r.ce != nil {
+		r.ce.observePass(out, plan.isCovMut, plan.covParentIdx)
+	}
+	if plan.isTargetMut {
+		r.te.observeMutationPass(plan.activeLabel, plan.activeMove, out, max(r.cfg.checks-(r.passed+r.failedAttempts), 0))
+	} else if len(out.payload.targets) > 0 {
+		if r.cfg.noTarget {
+			r.stats.recordPassiveTargets(out.payload.targets)
+		} else {
+			if r.te == nil {
+				r.te = newTargetEngine(r.cfg.seed, r.cfg.checks, r.cfg.maxDraws)
+			}
+			r.te.observeRandom(out)
+		}
+	}
+}
+
+func (r *checkRunner) handleSequentialDiscard(plan seqAttemptPlan) (gaveUp bool) {
+	if plan.isTargetMut {
+		r.te.observeMutationDiscard(plan.activeLabel, max(r.cfg.checks-(r.passed+r.failedAttempts), 0))
+		if r.ce != nil {
+			r.ce.observeDiscard(false)
+		}
+		return false
+	}
+	if plan.isCovMut {
+		r.ce.observeDiscard(true)
+		return false
+	}
+	if r.ce != nil {
+		r.ce.observeDiscard(false)
+	}
+	r.discards++
+	r.consecDiscards++
+	return r.discards > r.cfg.maxDiscards
+}
+
+func (r *checkRunner) runSequential() (checkExecution, bool) {
 	seqAttempt := 0
-seqLoop:
-	for passed+failedAttempts < cfg.checks {
+	for r.passed+r.failedAttempts < r.cfg.checks {
 		seqAttempt++
-		size := 0.0
-		if cfg.checks > 1 {
-			size = float64(passed+failedAttempts) / float64(cfg.checks-1)
-		}
-		if consecDiscards >= 3 {
-			// When consecutive Assume/Filter discards stall progress (whether rejecting
-			// small inputs at size=0 like `Assume(len(xs) >= 30)` OR rejecting large inputs
-			// at size=1 like `Assume(len(xs) <= 2)` / `Assume(IsSorted(xs))`), sweep
-			// bidirectionally across [0, 1) via golden-ratio low-discrepancy steps.
-			// Leaves zero-discard runs bit-for-bit identical and preserves unbiased Cover
-			// distributions for size-independent Assume predicates.
-			size = math.Mod(size+float64(consecDiscards-2)*goldenRatioFrac, 1.0)
-		}
+		plan := r.prepareSequentialAttempt(seqAttempt)
 
-		isTargetMut := false
-		isCovMut := false
-		isUnbiasedPostWarmup := false
-		hasCover := len(coverReqs) > 0 || len(unbiasedCoverReqs) > 0
-		remaining := max(cfg.checks-(passed+failedAttempts), 1)
-		var (
-			activeLabel  string
-			activeMove   tape.ChoiceMove
-			covParentIdx = -1
-			src          *tape.Source
-		)
-		wantTarget := te != nil && te.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup)
-		wantCov := ce != nil && ce.shouldMutate(passed, remaining, hasCover, unbiasedPostWarmup)
-		preferCov := wantCov && (!wantTarget || (seqAttempt&1) == 1)
-
-		if wantTarget && !preferCov {
-			if lbl, seedVals, mv, ok := te.propose(remaining); ok {
-				isTargetMut = true
-				activeLabel = lbl
-				activeMove = mv
-				src = tape.NewMutateSource(seedVals, te.rng, size, limits)
-				if cfg.swarm {
-					src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
-				}
-				src.EnableRepeatTracking()
-			}
+		if r.ce != nil {
+			r.ce.beginIteration()
 		}
-		if !isTargetMut && wantCov {
-			if pIdx, seedVals, ok := ce.propose(); ok {
-				isCovMut = true
-				covParentIdx = pIdx
-				src = tape.NewMutateSource(seedVals, ce.rng, size, limits)
-				if cfg.swarm {
-					src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
-				}
-				src.EnableRepeatTracking()
-			}
-		}
-		isMutated := isTargetMut || isCovMut
-		if !isMutated {
-			runSize := size
-			if (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0) {
-				// Use a golden-ratio low-discrepancy sequence over [0, 1) so post-warmup
-				// unbiased ModeCheck checks span the full size ramp without warmup bias.
-				isUnbiasedPostWarmup = true
-				runSize = math.Mod(0.5+float64(unbiasedPostWarmup)*goldenRatioFrac, 1.0)
-			}
-			src = tape.NewCheckSource(rng, runSize, limits)
-			// Keep post-warmup unbiased t.Cover samples free of Swarm subset bias when Cover is active.
-			if cfg.swarm && !(isUnbiasedPostWarmup && hasCover) {
-				src.EnableSwarm(cfg.seed ^ (uint64(seqAttempt) * 0x9e3779b97f4a7c15))
-			}
-			if te != nil || ce != nil {
-				src.EnableRepeatTracking()
-			}
-		}
-
-		if ce != nil {
-			ce.beginIteration()
-		}
-		out := runSingle(outer, propID, src, prop, goexitCheckHint)
+		out := runSingle(r.outer, r.propID, plan.src, r.prop, r.goexitCheckHint)
 
 		switch out.outcome {
 		case tape.OutcomePass:
-			passed++
-			consecDiscards = 0
-			if isUnbiasedPostWarmup {
-				unbiasedPostWarmup++
-			} else if !isMutated {
-				preTargetingPassed++
-			}
-			recordLabels(out.payload.labels)
-			if !isMutated {
-				recordCovers(out.payload.covers, isUnbiasedPostWarmup)
-			}
-			if ce != nil {
-				ce.observePass(out, isCovMut, covParentIdx)
-			}
-			if isTargetMut {
-				te.observeMutationPass(activeLabel, activeMove, out, max(cfg.checks-(passed+failedAttempts), 0))
-			} else if len(out.payload.targets) > 0 {
-				if cfg.noTarget {
-					recordPassiveTargets(out.payload.targets)
-				} else {
-					if te == nil {
-						te = newTargetEngine(cfg.seed, cfg.checks, cfg.maxDraws)
-					}
-					te.observeRandom(out)
-				}
-			}
+			r.recordSequentialPass(plan, out)
 		case tape.OutcomeDiscard:
-			if isTargetMut {
-				te.observeMutationDiscard(activeLabel, max(cfg.checks-(passed+failedAttempts), 0))
-				if ce != nil {
-					ce.observeDiscard(false)
+			if r.handleSequentialDiscard(plan) {
+				if len(r.collected) > 0 {
+					return checkExecution{}, false
 				}
-				continue
-			}
-			if isCovMut {
-				ce.observeDiscard(true)
-				continue
-			}
-			if ce != nil {
-				ce.observeDiscard(false)
-			}
-			discards++
-			consecDiscards++
-			if discards > cfg.maxDiscards {
-				if len(collected) > 0 {
-					break seqLoop
-				}
-				exec := baseExec()
+				exec := r.baseExec()
 				exec.gaveUp = true
-				return exec
+				return exec, true
 			}
 		case tape.OutcomeFail:
-			if multiFail {
-				failedAttempts++
-				consecDiscards = 0
+			if r.multiFail {
+				r.failedAttempts++
+				r.consecDiscards = 0
 				sigKey := out.sig.String()
-				if !seenOrigSigs[sigKey] && !reportedSigs[sigKey] {
-					seenOrigSigs[sigKey] = true
-					sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
-					bestKey := sRes.BestSig.String()
-					if !reportedSigs[bestKey] {
-						reportedSigs[bestKey] = true
-						collected = append(collected, collectedFailure{origOut: out, shrinkRes: sRes})
-					}
-					if len(collected) >= cfg.maxFailures {
-						break seqLoop
+				if !r.seenOrigSigs[sigKey] && !r.reportedSigs[sigKey] {
+					r.seenOrigSigs[sigKey] = true
+					r.shrinkAndCollect(out)
+					if len(r.collected) >= r.cfg.maxFailures {
+						return checkExecution{}, false
 					}
 				}
 				continue
 			}
-			sRes := shrinkFailure(outer, propID, testName, cfg.seed, cfg, out, prop)
-			exec := baseExec()
-			exec.origOut = out
-			exec.shrinkRes = sRes
-			exec.failures = []collectedFailure{{origOut: out, shrinkRes: sRes}}
-			return exec
+			return r.shrinkAndReportSingle(out), true
 		default:
-			if len(collected) > 0 {
-				break seqLoop
+			if len(r.collected) > 0 {
+				return checkExecution{}, false
 			}
-			exec := baseExec()
+			exec := r.baseExec()
 			exec.origOut = out
-			return exec
+			return exec, true
 		}
 	}
+	return checkExecution{}, false
+}
 
-	if len(collected) > 0 {
-		exec := baseExec()
-		exec.origOut = collected[0].origOut
-		exec.shrinkRes = collected[0].shrinkRes
-		exec.failures = collected
-		return exec
+func (r *checkRunner) finalize() checkExecution {
+	if len(r.collected) > 0 {
+		return r.reportCollected()
 	}
 
-	cReqs, cHits, cDenom, targetedActive := effectiveCoverStats()
-	exec := baseExec()
+	exec := r.baseExec()
 	exec.passed = true
-	if len(cReqs) > 0 {
-		var (
-			rep    string
-			failed bool
-		)
-		if targetedActive {
-			rep, failed = formatDistributionReport("homun: coverage thresholds not met (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
-		} else if cDenom != passed {
-			preLabel := "pre-guided"
-			if te != nil && te.targetedRuns > 0 {
-				preLabel = "pre-targeting"
-			}
-			rep, failed = formatDistributionReport(fmt.Sprintf("homun: coverage thresholds not met (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
-		} else {
-			rep, failed = formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, cReqs, cHits)
-		}
-		if failed {
-			exec.passed = false
-			exec.coverFailed = true
-			exec.coverReport = fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", rep, cfg.seed)
-			return exec
-		}
+	if coverReport, failed := r.stats.evaluateCoverThresholds(r.passed, r.cfg.seed, r.te, r.ce); failed {
+		exec.passed = false
+		exec.coverFailed = true
+		exec.coverReport = coverReport
 	}
 	return exec
+}
+
+// executeCheck is the shared find+shrink core used by both Check and Run.
+func executeCheck(outer testing.TB, propID, testName string, cfg config, prop func(*T)) checkExecution {
+	r := newCheckRunner(outer, propID, testName, cfg, prop)
+	if r.cfg.workers > 1 && r.cfg.checks > 1 && !r.cfg.coverageGuided {
+		if exec, done := r.runParallel(); done {
+			return exec
+		}
+	}
+	if exec, done := r.runSequential(); done {
+		return exec
+	}
+	return r.finalize()
 }
 
 // FailureSummary holds the shrunk diagnostics for a single distinct failure signature

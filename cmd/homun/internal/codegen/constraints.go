@@ -79,6 +79,18 @@ type statefulTarget struct {
 	bundles     []bundlePoolSpec
 }
 
+type bundleSelectorSpec struct {
+	method string
+	param  string
+	mixed  bool
+}
+
+type bundlePoolSpec struct {
+	rawName      string
+	exportedName string
+	selectors    []bundleSelectorSpec
+}
+
 // effectiveFieldConstraint returns the effective FieldConstraint for field i of tgt.
 func effectiveFieldConstraint(tgt *structTarget, i int) FieldConstraint {
 	if fc, ok := tgt.constraints[i]; ok {

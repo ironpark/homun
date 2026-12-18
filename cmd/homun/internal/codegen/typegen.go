@@ -86,6 +86,65 @@ func (c *selfRecCtx) matchesUniformSelf(unaliased types.Type) bool {
 	return true
 }
 
+type stdlibTypeKey struct {
+	pkgPath string
+	objName string
+}
+
+type stdlibValueDomain struct {
+	errLabel     string
+	genCall      string
+	derefPkg     string
+	derefPkgName string
+	derefVar     string
+}
+
+var stdlibValueDomains = map[stdlibTypeKey]stdlibValueDomain{
+	{"uuid", "UUID"}:                    {errLabel: "uuid.UUID", genCall: ".UUIDv4()"},
+	{"net/netip", "Addr"}:               {errLabel: "netip.Addr", genCall: ".IPAddr()"},
+	{"net/netip", "Prefix"}:             {errLabel: "netip.Prefix", genCall: ".IPPrefix()"},
+	{"net/netip", "AddrPort"}:           {errLabel: "netip.AddrPort", genCall: ".AddrPort()"},
+	{"encoding/json", "RawMessage"}:     {errLabel: "json.RawMessage", genCall: ".JSONRawMessage(3)"},
+	{"encoding/json/jsontext", "Value"}: {errLabel: "jsontext.Value", genCall: ".JSONTextValue(3)"},
+	{"net/url", "URL"}:                  {errLabel: "url.URL", genCall: ".ParsedURL()", derefPkg: "net/url", derefPkgName: "url", derefVar: "u"},
+	{"net/url", "Values"}:               {errLabel: "url.Values", genCall: ".URLValues()"},
+	{"net/http", "Header"}:              {errLabel: "http.Header", genCall: ".HTTPHeader()"},
+	{"net/http", "Cookie"}:              {errLabel: "http.Cookie", genCall: ".HTTPCookie()", derefPkg: "net/http", derefPkgName: "http", derefVar: "c"},
+	{"net/mail", "Address"}:             {errLabel: "mail.Address", genCall: ".MailAddress()", derefPkg: "net/mail", derefPkgName: "mail", derefVar: "a"},
+	{"net", "IP"}:                       {errLabel: "net.IP", genCall: ".NetIP()"},
+	{"net", "IPNet"}:                    {errLabel: "net.IPNet", genCall: ".NetIPNet()", derefPkg: "net", derefPkgName: "net", derefVar: "n"},
+	{"net", "HardwareAddr"}:             {errLabel: "net.HardwareAddr", genCall: ".MACAddr()"},
+	{"io/fs", "FileMode"}:               {errLabel: "fs.FileMode", genCall: ".FileMode()"},
+}
+
+type sqlNullWrapperSpec struct {
+	fieldName string
+	elemType  string
+	innerCall string
+	isTime    bool
+}
+
+var sqlNullWrapperSpecs = map[string]sqlNullWrapperSpec{
+	"NullString":  {fieldName: "String", elemType: "string", innerCall: ".StringAlphaNum(0, 16)"},
+	"NullInt64":   {fieldName: "Int64", elemType: "int64", innerCall: ".IntRange[int64](-1000, 1000)"},
+	"NullInt32":   {fieldName: "Int32", elemType: "int32", innerCall: ".IntRange[int32](-1000, 1000)"},
+	"NullInt16":   {fieldName: "Int16", elemType: "int16", innerCall: ".IntRange[int16](-1000, 1000)"},
+	"NullByte":    {fieldName: "Byte", elemType: "byte", innerCall: ".UintRange[byte](0, 255)"},
+	"NullFloat64": {fieldName: "Float64", elemType: "float64", innerCall: ".FloatRange[float64](-1000, 1000)"},
+	"NullBool":    {fieldName: "Bool", elemType: "bool", innerCall: ".Bool()"},
+	"NullTime":    {fieldName: "Time", isTime: true},
+}
+
+var stdlibPtrDomains = map[stdlibTypeKey]string{
+	{"math/big", "Int"}:     ".BigInt(128)",
+	{"math/big", "Rat"}:     ".BigRat(64)",
+	{"net/url", "URL"}:      ".ParsedURL()",
+	{"net", "IPNet"}:        ".NetIPNet()",
+	{"net/http", "Cookie"}:  ".HTTPCookie()",
+	{"net/mail", "Address"}: ".MailAddress()",
+	{"time", "Location"}:    ".TimeZone()",
+}
+
 func (g *generator) genExprForType(t types.Type, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool) (string, error) {
 	return g.genExprForTypeRec(t, fc, visiting, isStructField, nil)
 }
@@ -194,223 +253,8 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 
 	// Recognize well-known Go 1.27 standard library types and sibling structs after unwrapping type aliases.
 	if named, ok := unaliased.(*types.Named); ok && named.Obj().Pkg() != nil {
-		pkgPath := named.Obj().Pkg().Path()
-		objName := named.Obj().Name()
-		switch {
-		case pkgPath == "uuid" && objName == "UUID":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on uuid.UUID")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".UUIDv4()", nil
-		case pkgPath == "net/netip" && objName == "Addr":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on netip.Addr")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".IPAddr()", nil
-		case pkgPath == "net/netip" && objName == "Prefix":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on netip.Prefix")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".IPPrefix()", nil
-		case pkgPath == "net/netip" && objName == "AddrPort":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on netip.AddrPort")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".AddrPort()", nil
-		case pkgPath == "time" && objName == "Time":
-			if fc.HasMinLen || fc.HasMaxLen || fc.HasRegex || fc.HasOneOf || fc.HasComplexRange {
-				return "", fmt.Errorf("only spec.TimeRange/TimeMin/TimeMax constraints are valid on time.Time")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			timeAlias := g.imports.add("time", "time")
-			lo := time.Unix(0, 0).UTC()
-			hi := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
-			if !fc.HasTimeMin && !fc.HasTimeMax {
-				return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
-					genAlias, timeAlias, timeAlias, timeAlias), nil
-			}
-			if fc.HasTimeMin {
-				lo = fc.TimeMin.UTC()
-				if !fc.HasTimeMax && lo.After(hi) {
-					return "", fmt.Errorf("time min (%s) exceeds default max (%s); specify an explicit TimeMax", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
-				}
-			}
-			if fc.HasTimeMax {
-				hi = fc.TimeMax.UTC()
-				if !fc.HasTimeMin && hi.Before(lo) {
-					return "", fmt.Errorf("time max (%s) is below default min (%s); specify an explicit TimeMin", hi.Format(time.RFC3339), lo.Format(time.RFC3339))
-				}
-			}
-			if lo.After(hi) {
-				return "", fmt.Errorf("time min (%s) > max (%s)", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
-			}
-			return fmt.Sprintf("%s.Time(%s.Unix(%d, %d).UTC(), %s.Unix(%d, %d).UTC())",
-				genAlias, timeAlias, lo.Unix(), lo.Nanosecond(), timeAlias, hi.Unix(), hi.Nanosecond()), nil
-		case pkgPath == "time" && objName == "Duration":
-			if fc.HasMinLen || fc.HasMaxLen || fc.HasRegex || fc.HasTimeMin || fc.HasTimeMax || fc.HasComplexRange {
-				return "", fmt.Errorf("only spec.Range/Min/Max/OneOf constraints are valid on time.Duration")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			timeAlias := g.imports.add("time", "time")
-			if fc.HasOneOf {
-				vals := make([]string, 0, len(fc.OneOfConst))
-				for _, c := range fc.OneOfConst {
-					ns, ok := constant.Int64Val(constant.ToInt(c))
-					if !ok {
-						return "", fmt.Errorf("invalid time.Duration oneof option %v (out of int64 range)", c)
-					}
-					vals = append(vals, fmt.Sprintf("%s.Duration(%d)", timeAlias, ns))
-				}
-				return fmt.Sprintf("%s.OneOf[%s.Duration](%s)", genAlias, timeAlias, strings.Join(vals, ", ")), nil
-			}
-			lo := -24 * time.Hour
-			hi := 24 * time.Hour
-			if fc.HasMin {
-				ns, ok := constant.Int64Val(constant.ToInt(fc.MinConst))
-				if !ok {
-					return "", fmt.Errorf("invalid duration min %v (out of int64 range)", fc.MinConst)
-				}
-				lo = time.Duration(ns)
-				if !fc.HasMax && lo > hi {
-					return "", fmt.Errorf("duration min (%s) exceeds default max (%s); specify an explicit Max", lo, hi)
-				}
-			}
-			if fc.HasMax {
-				ns, ok := constant.Int64Val(constant.ToInt(fc.MaxConst))
-				if !ok {
-					return "", fmt.Errorf("invalid duration max %v (out of int64 range)", fc.MaxConst)
-				}
-				hi = time.Duration(ns)
-				if !fc.HasMin && hi < lo {
-					return "", fmt.Errorf("duration max (%s) is below default min (%s); specify an explicit Min", hi, lo)
-				}
-			}
-			if lo > hi {
-				return "", fmt.Errorf("duration min (%s) > max (%s)", lo, hi)
-			}
-			return fmt.Sprintf("%s.Duration(%s.Duration(%d), %s.Duration(%d))", genAlias, timeAlias, int64(lo), timeAlias, int64(hi)), nil
-		case pkgPath == "database/sql" && objName == "Null" && named.TypeArgs() != nil && named.TypeArgs().Len() == 1:
-			ta := named.TypeArgs().At(0)
-			innerFC := fc
-			innerFC.WrapElem = false
-			childSelf := selfRec.child(true, "")
-			elemExpr, err := g.genExprForTypeRec(ta, innerFC, visiting, isStructField, childSelf)
-			if err != nil {
-				return "", err
-			}
-			if childSelf != nil && childSelf.usedSelf {
-				selfRec.usedSelf = true
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return fmt.Sprintf("%s.SQLNull(0.3, %s)", genAlias, elemExpr), nil
-		case pkgPath == "database/sql" && (objName == "NullString" || objName == "NullInt64" || objName == "NullInt32" ||
-			objName == "NullInt16" || objName == "NullByte" || objName == "NullFloat64" || objName == "NullBool" || objName == "NullTime"):
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on sql.%s", objName)
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			sqlAlias := g.imports.add("database/sql", "sql")
-			switch objName {
-			case "NullString":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.StringAlphaNum(0, 16)).Map(func(n %s.Null[string]) %s.NullString { return %s.NullString{String: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullInt64":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int64](-1000, 1000)).Map(func(n %s.Null[int64]) %s.NullInt64 { return %s.NullInt64{Int64: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullInt32":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int32](-1000, 1000)).Map(func(n %s.Null[int32]) %s.NullInt32 { return %s.NullInt32{Int32: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullInt16":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.IntRange[int16](-1000, 1000)).Map(func(n %s.Null[int16]) %s.NullInt16 { return %s.NullInt16{Int16: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullByte":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.UintRange[byte](0, 255)).Map(func(n %s.Null[byte]) %s.NullByte { return %s.NullByte{Byte: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullFloat64":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.FloatRange[float64](-1000, 1000)).Map(func(n %s.Null[float64]) %s.NullFloat64 { return %s.NullFloat64{Float64: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullBool":
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.Bool()).Map(func(n %s.Null[bool]) %s.NullBool { return %s.NullBool{Bool: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, sqlAlias, sqlAlias, sqlAlias), nil
-			case "NullTime":
-				timeAlias := g.imports.add("time", "time")
-				return fmt.Sprintf("%s.SQLNull(0.3, %s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))).Map(func(n %s.Null[%s.Time]) %s.NullTime { return %s.NullTime{Time: n.V, Valid: n.Valid} })",
-					genAlias, genAlias, timeAlias, timeAlias, timeAlias, sqlAlias, timeAlias, sqlAlias, sqlAlias), nil
-			}
-		case pkgPath == "encoding/json" && objName == "RawMessage":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on json.RawMessage")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".JSONRawMessage(3)", nil
-		case pkgPath == "encoding/json/jsontext" && objName == "Value":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on jsontext.Value")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".JSONTextValue(3)", nil
-		case pkgPath == "net/url" && objName == "URL":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on url.URL")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			urlAlias := g.imports.add("net/url", "url")
-			return fmt.Sprintf("%s.ParsedURL().Map(func(u *%s.URL) %s.URL { return *u })", genAlias, urlAlias, urlAlias), nil
-		case pkgPath == "net/url" && objName == "Values":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on url.Values")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".URLValues()", nil
-		case pkgPath == "net/http" && objName == "Header":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on http.Header")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".HTTPHeader()", nil
-		case pkgPath == "net/http" && objName == "Cookie":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on http.Cookie")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			httpAlias := g.imports.add("net/http", "http")
-			return fmt.Sprintf("%s.HTTPCookie().Map(func(c *%s.Cookie) %s.Cookie { return *c })", genAlias, httpAlias, httpAlias), nil
-		case pkgPath == "net/mail" && objName == "Address":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on mail.Address")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			mailAlias := g.imports.add("net/mail", "mail")
-			return fmt.Sprintf("%s.MailAddress().Map(func(a *%s.Address) %s.Address { return *a })", genAlias, mailAlias, mailAlias), nil
-		case pkgPath == "net" && objName == "IP":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on net.IP")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".NetIP()", nil
-		case pkgPath == "net" && objName == "IPNet":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on net.IPNet")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			netAlias := g.imports.add("net", "net")
-			return fmt.Sprintf("%s.NetIPNet().Map(func(n *%s.IPNet) %s.IPNet { return *n })", genAlias, netAlias, netAlias), nil
-		case pkgPath == "net" && objName == "HardwareAddr":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on net.HardwareAddr")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".MACAddr()", nil
-		case pkgPath == "io/fs" && objName == "FileMode":
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on fs.FileMode")
-			}
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			return genAlias + ".FileMode()", nil
+		if expr, handled, err := g.genExprForNamedStdlib(named, fc, visiting, isStructField, selfRec); handled || err != nil {
+			return expr, err
 		}
 
 		if sib := g.lookupSiblingNamed(named); sib != nil {
@@ -464,38 +308,8 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 		// Recognize pointer-idiomatic Go standard library domain types directly before generic PtrOrNil,
 		// unless the user explicitly wrapped the element via spec.Elem(&x.PtrField).
 		if !fc.WrapElem {
-			if elemNamed, ok := types.Unalias(u.Elem()).(*types.Named); ok && elemNamed.Obj().Pkg() != nil {
-				pkgPath := elemNamed.Obj().Pkg().Path()
-				objName := elemNamed.Obj().Name()
-				var ptrBase string
-				switch {
-				case pkgPath == "math/big" && objName == "Int":
-					ptrBase = ".BigInt(128)"
-				case pkgPath == "math/big" && objName == "Rat":
-					ptrBase = ".BigRat(64)"
-				case pkgPath == "net/url" && objName == "URL":
-					ptrBase = ".ParsedURL()"
-				case pkgPath == "net" && objName == "IPNet":
-					ptrBase = ".NetIPNet()"
-				case pkgPath == "net/http" && objName == "Cookie":
-					ptrBase = ".HTTPCookie()"
-				case pkgPath == "net/mail" && objName == "Address":
-					ptrBase = ".MailAddress()"
-				case pkgPath == "time" && objName == "Location":
-					ptrBase = ".TimeZone()"
-				}
-				if ptrBase != "" {
-					if fc.HasAnyConstraint() {
-						return "", fmt.Errorf("constraints are not valid on %s", typeExpr)
-					}
-					genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-					base := genAlias + ptrBase
-					if isDefined {
-						underExpr := g.typeString(u)
-						return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
-					}
-					return base, nil
-				}
+			if expr, handled, err := g.genExprForPtrStdlib(u, typeExpr, isDefined, fc); handled || err != nil {
+				return expr, err
 			}
 		}
 		innerFC := fc
@@ -635,6 +449,174 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 		}
 		return "", fmt.Errorf("unsupported parameter type %s (declare a sibling spec.Struct or use spec.CustomArgs)", typeExpr)
 	}
+}
+
+func (g *generator) genExprForNamedStdlib(named *types.Named, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, bool, error) {
+	pkgPath := named.Obj().Pkg().Path()
+	objName := named.Obj().Name()
+	key := stdlibTypeKey{pkgPath: pkgPath, objName: objName}
+
+	if spec, ok := stdlibValueDomains[key]; ok {
+		if fc.HasAnyConstraint() {
+			return "", true, fmt.Errorf("constraints are not valid on %s", spec.errLabel)
+		}
+		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+		if spec.derefPkg != "" {
+			pkgAlias := g.imports.add(spec.derefPkg, spec.derefPkgName)
+			return fmt.Sprintf("%s%s.Map(func(%s *%s.%s) %s.%s { return *%s })",
+				genAlias, spec.genCall, spec.derefVar, pkgAlias, objName, pkgAlias, objName, spec.derefVar), true, nil
+		}
+		return genAlias + spec.genCall, true, nil
+	}
+
+	switch {
+	case pkgPath == "time" && objName == "Time":
+		expr, err := g.genExprForTime(fc)
+		return expr, true, err
+	case pkgPath == "time" && objName == "Duration":
+		expr, err := g.genExprForDuration(fc)
+		return expr, true, err
+	case pkgPath == "database/sql" && objName == "Null" && named.TypeArgs() != nil && named.TypeArgs().Len() == 1:
+		expr, err := g.genExprForSQLNull(named, fc, visiting, isStructField, selfRec)
+		return expr, true, err
+	case pkgPath == "database/sql":
+		if spec, ok := sqlNullWrapperSpecs[objName]; ok {
+			expr, err := g.genExprForSQLNullWrapper(objName, spec, fc)
+			return expr, true, err
+		}
+	}
+	return "", false, nil
+}
+
+func (g *generator) genExprForPtrStdlib(u *types.Pointer, typeExpr string, isDefined bool, fc FieldConstraint) (string, bool, error) {
+	elemNamed, ok := types.Unalias(u.Elem()).(*types.Named)
+	if !ok || elemNamed.Obj().Pkg() == nil {
+		return "", false, nil
+	}
+	ptrBase, ok := stdlibPtrDomains[stdlibTypeKey{
+		pkgPath: elemNamed.Obj().Pkg().Path(),
+		objName: elemNamed.Obj().Name(),
+	}]
+	if !ok {
+		return "", false, nil
+	}
+	if fc.HasAnyConstraint() {
+		return "", true, fmt.Errorf("constraints are not valid on %s", typeExpr)
+	}
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	base := genAlias + ptrBase
+	if isDefined {
+		underExpr := g.typeString(u)
+		return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), true, nil
+	}
+	return base, true, nil
+}
+
+func (g *generator) genExprForTime(fc FieldConstraint) (string, error) {
+	if fc.HasMinLen || fc.HasMaxLen || fc.HasRegex || fc.HasOneOf || fc.HasComplexRange {
+		return "", fmt.Errorf("only spec.TimeRange/TimeMin/TimeMax constraints are valid on time.Time")
+	}
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	timeAlias := g.imports.add("time", "time")
+	lo := time.Unix(0, 0).UTC()
+	hi := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+	if !fc.HasTimeMin && !fc.HasTimeMax {
+		return fmt.Sprintf("%s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))",
+			genAlias, timeAlias, timeAlias, timeAlias), nil
+	}
+	if fc.HasTimeMin {
+		lo = fc.TimeMin.UTC()
+		if !fc.HasTimeMax && lo.After(hi) {
+			return "", fmt.Errorf("time min (%s) exceeds default max (%s); specify an explicit TimeMax", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
+		}
+	}
+	if fc.HasTimeMax {
+		hi = fc.TimeMax.UTC()
+		if !fc.HasTimeMin && hi.Before(lo) {
+			return "", fmt.Errorf("time max (%s) is below default min (%s); specify an explicit TimeMin", hi.Format(time.RFC3339), lo.Format(time.RFC3339))
+		}
+	}
+	if lo.After(hi) {
+		return "", fmt.Errorf("time min (%s) > max (%s)", lo.Format(time.RFC3339), hi.Format(time.RFC3339))
+	}
+	return fmt.Sprintf("%s.Time(%s.Unix(%d, %d).UTC(), %s.Unix(%d, %d).UTC())",
+		genAlias, timeAlias, lo.Unix(), lo.Nanosecond(), timeAlias, hi.Unix(), hi.Nanosecond()), nil
+}
+
+func (g *generator) genExprForDuration(fc FieldConstraint) (string, error) {
+	if fc.HasMinLen || fc.HasMaxLen || fc.HasRegex || fc.HasTimeMin || fc.HasTimeMax || fc.HasComplexRange {
+		return "", fmt.Errorf("only spec.Range/Min/Max/OneOf constraints are valid on time.Duration")
+	}
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	timeAlias := g.imports.add("time", "time")
+	if fc.HasOneOf {
+		vals := make([]string, 0, len(fc.OneOfConst))
+		for _, c := range fc.OneOfConst {
+			ns, ok := constant.Int64Val(constant.ToInt(c))
+			if !ok {
+				return "", fmt.Errorf("invalid time.Duration oneof option %v (out of int64 range)", c)
+			}
+			vals = append(vals, fmt.Sprintf("%s.Duration(%d)", timeAlias, ns))
+		}
+		return fmt.Sprintf("%s.OneOf[%s.Duration](%s)", genAlias, timeAlias, strings.Join(vals, ", ")), nil
+	}
+	lo := -24 * time.Hour
+	hi := 24 * time.Hour
+	if fc.HasMin {
+		ns, ok := constant.Int64Val(constant.ToInt(fc.MinConst))
+		if !ok {
+			return "", fmt.Errorf("invalid duration min %v (out of int64 range)", fc.MinConst)
+		}
+		lo = time.Duration(ns)
+		if !fc.HasMax && lo > hi {
+			return "", fmt.Errorf("duration min (%s) exceeds default max (%s); specify an explicit Max", lo, hi)
+		}
+	}
+	if fc.HasMax {
+		ns, ok := constant.Int64Val(constant.ToInt(fc.MaxConst))
+		if !ok {
+			return "", fmt.Errorf("invalid duration max %v (out of int64 range)", fc.MaxConst)
+		}
+		hi = time.Duration(ns)
+		if !fc.HasMin && hi < lo {
+			return "", fmt.Errorf("duration max (%s) is below default min (%s); specify an explicit Min", hi, lo)
+		}
+	}
+	if lo > hi {
+		return "", fmt.Errorf("duration min (%s) > max (%s)", lo, hi)
+	}
+	return fmt.Sprintf("%s.Duration(%s.Duration(%d), %s.Duration(%d))", genAlias, timeAlias, int64(lo), timeAlias, int64(hi)), nil
+}
+
+func (g *generator) genExprForSQLNull(named *types.Named, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, error) {
+	ta := named.TypeArgs().At(0)
+	innerFC := fc
+	innerFC.WrapElem = false
+	childSelf := selfRec.child(true, "")
+	elemExpr, err := g.genExprForTypeRec(ta, innerFC, visiting, isStructField, childSelf)
+	if err != nil {
+		return "", err
+	}
+	if childSelf != nil && childSelf.usedSelf {
+		selfRec.usedSelf = true
+	}
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	return fmt.Sprintf("%s.SQLNull(0.3, %s)", genAlias, elemExpr), nil
+}
+
+func (g *generator) genExprForSQLNullWrapper(objName string, spec sqlNullWrapperSpec, fc FieldConstraint) (string, error) {
+	if fc.HasAnyConstraint() {
+		return "", fmt.Errorf("constraints are not valid on sql.%s", objName)
+	}
+	genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+	sqlAlias := g.imports.add("database/sql", "sql")
+	if spec.isTime {
+		timeAlias := g.imports.add("time", "time")
+		return fmt.Sprintf("%s.SQLNull(0.3, %s.Time(%s.Unix(0, 0).UTC(), %s.Date(2035, 1, 1, 0, 0, 0, 0, %s.UTC))).Map(func(n %s.Null[%s.Time]) %s.NullTime { return %s.NullTime{Time: n.V, Valid: n.Valid} })",
+			genAlias, genAlias, timeAlias, timeAlias, timeAlias, sqlAlias, timeAlias, sqlAlias, sqlAlias), nil
+	}
+	return fmt.Sprintf("%s.SQLNull(0.3, %s%s).Map(func(n %s.Null[%s]) %s.%s { return %s.%s{%s: n.V, Valid: n.Valid} })",
+		genAlias, genAlias, spec.innerCall, sqlAlias, spec.elemType, sqlAlias, objName, sqlAlias, objName, spec.fieldName), nil
 }
 
 func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeExpr, genAlias string, fc FieldConstraint) (string, error) {
