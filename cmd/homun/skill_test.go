@@ -1,0 +1,182 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// TestSkillIntegrity verifies that .agents/skills/homun stays concise, link-clean,
+// and synchronized with public HOMUN_* environment variables and CLI flags.
+func TestSkillIntegrity(t *testing.T) {
+	skillDir := filepath.Join("..", "..", ".agents", "skills", "homun")
+	skillMDPath := filepath.Join(skillDir, "SKILL.md")
+	skillRaw, err := os.ReadFile(skillMDPath)
+	if os.IsNotExist(err) {
+		t.Skip("skipping skill integrity check outside repository checkout")
+	}
+	if err != nil {
+		t.Fatalf("read SKILL.md: %v", err)
+	}
+	skillText := string(skillRaw)
+
+	// 1. Progressive disclosure line budget: keep SKILL.md <= 100 lines.
+	lines := strings.Split(strings.TrimRight(skillText, "\n"), "\n")
+	if len(lines) > 100 {
+		t.Errorf("SKILL.md has %d lines; keep <= 100 lines and move details to references/", len(lines))
+	}
+
+	// 2. Frontmatter name & key trigger terms in description.
+	if !strings.HasPrefix(skillText, "---\n") {
+		t.Fatalf("SKILL.md missing YAML frontmatter")
+	}
+	fmEnd := strings.Index(skillText[4:], "\n---\n")
+	if fmEnd < 0 {
+		t.Fatalf("SKILL.md unterminated YAML frontmatter")
+	}
+	fm := skillText[4 : 4+fmEnd]
+	for _, want := range []string{
+		"name: homun",
+		"description:",
+		"homun.Check",
+		"WithWorkers",
+		"sim.Network",
+		"homun ui",
+		"HOMUN_TRACE_JSON",
+		"rapid",
+	} {
+		if !strings.Contains(fm, want) {
+			t.Errorf("SKILL.md frontmatter missing expected trigger %q", want)
+		}
+	}
+
+	// 3. Verify all relative markdown links and ensure no orphaned reference files.
+	refDir := filepath.Join(skillDir, "references")
+	refEntries, err := os.ReadDir(refDir)
+	if err != nil {
+		t.Fatalf("read references dir: %v", err)
+	}
+	var allSkillFiles []string
+	allSkillFiles = append(allSkillFiles, skillMDPath)
+	expectedRefs := make(map[string]bool)
+	for _, e := range refEntries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			allSkillFiles = append(allSkillFiles, filepath.Join(refDir, e.Name()))
+			expectedRefs["references/"+e.Name()] = false
+		}
+	}
+
+	fencedRe := regexp.MustCompile("(?s)```.*?```")
+	inlineCodeRe := regexp.MustCompile("`[^`]+`")
+	linkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)]+)\)`)
+
+	var combined strings.Builder
+	for _, path := range allSkillFiles {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		text := string(data)
+		combined.WriteString(text)
+		combined.WriteByte('\n')
+
+		stripped := inlineCodeRe.ReplaceAllString(fencedRe.ReplaceAllString(text, ""), "")
+		for _, m := range linkRe.FindAllStringSubmatch(stripped, -1) {
+			link := strings.TrimSpace(m[1])
+			if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") ||
+				strings.HasPrefix(link, "#") || strings.HasPrefix(link, "mailto:") {
+				continue
+			}
+			target := strings.SplitN(link, "#", 2)[0]
+			if target == "" {
+				continue
+			}
+			if path == skillMDPath {
+				if _, tracked := expectedRefs[target]; tracked {
+					expectedRefs[target] = true
+				}
+			}
+			resolved := filepath.Join(filepath.Dir(path), target)
+			if _, statErr := os.Stat(resolved); statErr != nil {
+				t.Errorf("%s: broken relative link %q (%v)", path, link, statErr)
+			}
+		}
+	}
+	for ref, linked := range expectedRefs {
+		if !linked {
+			t.Errorf("orphaned reference file %q is not linked from SKILL.md", ref)
+		}
+	}
+	allSkillText := combined.String()
+
+	// 4. Verify every public HOMUN_* env var in root homun.go is documented in the skill.
+	homunGo, err := os.ReadFile(filepath.Join("..", "..", "homun.go"))
+	if err != nil {
+		t.Fatalf("read ../../homun.go: %v", err)
+	}
+	internalEnvs := map[string]bool{
+		"HOMUN_REPLAY_EVENTS":       true,
+		"HOMUN_CORPUS_PRUNE_REPORT": true,
+		"HOMUN_CORPUS_PRUNE_EVENTS": true,
+	}
+	envRe := regexp.MustCompile(`os\.Getenv\("(HOMUN_[A-Z0-9_]+)"\)`)
+	seenEnvs := make(map[string]bool)
+	for _, m := range envRe.FindAllStringSubmatch(string(homunGo), -1) {
+		env := m[1]
+		if internalEnvs[env] || seenEnvs[env] {
+			continue
+		}
+		seenEnvs[env] = true
+		if !strings.Contains(allSkillText, env) {
+			t.Errorf("public env var %s in homun.go is missing from .agents/skills/homun/", env)
+		}
+	}
+
+	// 5. Verify CLI subcommands and real homun gen / homun ui flags stay in sync.
+	mainGo, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	uiGo, err := os.ReadFile("ui.go")
+	if err != nil {
+		t.Fatalf("read ui.go: %v", err)
+	}
+
+	flagDeclRe := regexp.MustCompile(`fs\.(?:String|Bool|Int|Var)\([^"]*"([a-z0-9-]+)"`)
+	genFlags := make(map[string]bool)
+	for _, m := range flagDeclRe.FindAllStringSubmatch(string(mainGo), -1) {
+		genFlags[m[1]] = true
+	}
+	for f := range genFlags {
+		if !strings.Contains(allSkillText, "-"+f) {
+			t.Errorf("homun gen flag -%s from main.go is missing from .agents/skills/homun/", f)
+		}
+	}
+
+	uiFlags := make(map[string]bool)
+	for _, m := range flagDeclRe.FindAllStringSubmatch(string(uiGo), -1) {
+		uiFlags[m[1]] = true
+	}
+	// Ensure any `homun ui ... -flag` invocation in the skill only uses real ui.go flags.
+	uiCmdRe := regexp.MustCompile(`homun ui([^\n` + "`" + `|)]*)`)
+	uiFlagUseRe := regexp.MustCompile(`(?:^|[\s\[])-([a-z][a-z0-9-]*)`)
+	for _, m := range uiCmdRe.FindAllStringSubmatch(allSkillText, -1) {
+		for _, fm := range uiFlagUseRe.FindAllStringSubmatch(m[1], -1) {
+			if !uiFlags[fm[1]] {
+				t.Errorf("skill references unknown `homun ui` flag -%s (valid: %v)", fm[1], sortedKeys(uiFlags))
+			}
+		}
+	}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

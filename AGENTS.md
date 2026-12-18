@@ -6,9 +6,10 @@ Go 1.27+ zero-reflection property-based, differential, stateful, and concurrent 
 
 ```bash
 make fmt              # gofmt -w .
-make ci               # Full CI: fmt-check, vet (3 modules), zero-dep-check, codegen-check, -race tests
+make ci               # Full CI: fmt-check, vet (3 modules), zero-dep-check, codegen-check, skill-check, -race tests
 make zero-dep-check   # Verify root module is 100% Go stdlib only
 make codegen-check    # Verify checked-in examples/codegen/*_homun_test.go have zero drift
+make skill-check      # Verify .agents/skills/homun/ line budget, links, env vars, and CLI flags
 make bench-shrinking  # Re-run jlink + Hypothesis shrinking benchmarks vs rapid (bench/shrinking)
 ```
 

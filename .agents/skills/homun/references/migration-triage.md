@@ -1,0 +1,28 @@
+# homun Failure Triage & Migration Guide
+
+## 1. Failure Triage Playbook (Symptom → Cause → Fix)
+
+| Symptom / Error | Likely Root Cause | Fix |
+| --- | --- | --- |
+| `status=flaky` or strict `Replay` passes | Unseeded randomness / Go `map` iteration order in SUT or generator; shared state across iterations; wall-clock `time.Now()` outside `SyncTest`; missing `net.Settle()` or concurrent same-link `Send` in `sim` | Sort map keys before branching; isolate per-iteration state; wrap virtual-time code in `homun.SyncTest`; settle at `NewSUT`/client `Invoke` boundaries and keep 1 event loop per `sim` node |
+| `gave up after N discarded inputs` | Heavy `.Filter` / `t.Assume` rejection (>90% discarded), or `Pre`-starved stateful rules | Construct valid values directly via `FlatMap` or `homun.Custom`; run `HOMUN_STATS=1` to check `stateful:all_pre_skipped` and `action:<name>` counts |
+| `DATA RACE` only under `HOMUN_WORKERS` / `WithWorkers(n)` | Property closure mutates test-local variables across concurrent workers | Synchronize shared test state (or remove it), or pin `homun.WithWorkers(1)` on that test |
+| `property exited via runtime.Goexit` | Called outer `*testing.T.Fatal` / `SkipNow` instead of shadowed `t *homun.T` | Shadow parameter as `func(t *homun.T)` and call `t.Fatalf` / `t.Assume` on `*homun.T` |
+| `synctest` hang / `go test -timeout` or `deadlock: all goroutines in bubble are blocked` | Holding `sync.Mutex` across `time.Sleep`/channel wait, `time.After(0)` spin loop, or leaked goroutine in `CloseSUT`/`OnCrash` | Replace lock-across-sleep with a 1-buffered channel semaphore; remove `time.After(0)` loops; stop & join all goroutines before `CloseSUT`/`OnCrash` returns |
+| `schema_mismatch` on `Replay` or `HOMUN_CORPUS_STRICT=1` | Generator draw order/bounds changed after the `.replay` token was recorded | Re-capture failing token if regression still reproduces, then clean stale entries via `homun corpus prune -stale -dry-run` (and `-stale` without `-dry-run`) |
+| High `Unknown` ratio in `stateful.RunParallel` | Linearizer DFS hitting `MaxLinearizeNodes` or `LinearizeTimeout` | Provide `EqualModel` + `HashModel` (10×+ memoization speedup), keep `MaxParallelSteps <= 5`, and ensure `FinalSnapshot` clones `finalM` before crash mutation |
+| `With<Method>Args cannot be combined with -bundle` | Method is bound by `-bundle=Pool:Method.param` and also customized with `With<Method>Args` | Use `With<Method>UnboundArgs` for unbound/fallback params, or append `?` (`-bundle=Pool:Method.param?`) + `With<Method>MixedProb` for live+synthetic `GenOr` |
+
+## 2. Migrating from `pgregory.net/rapid` & `testing/quick`
+
+| `pgregory.net/rapid` / `testing/quick` | `homun` Equivalent | Notes |
+| --- | --- | --- |
+| `rapid.Check(t, func(t *rapid.T) { ... })` | `homun.Check(t, func(t *homun.T) { ... })` | Shadow `t *homun.T`; local failure cache + strict `v1:` replay |
+| `rapid.IntRange(a, b).Draw(t, "x")` | `t.Draw("x", gen.IntRange(a, b))` | Go 1.27 generic method on `*homun.T` |
+| `rapid.Map(g, fn)` / `rapid.Filter(g, pred)` | `g.Map(fn)` / `g.Filter(pred)` / `g.FlatMap(fn)` | Transformations are methods on `homun.Gen[T]`; constructors live in `homun/gen` |
+| `rapid.Custom(func(t *rapid.T) T { ... })` | `homun.Custom(func(s *homun.Source) T { ... })` | Use `s.Draw(...)`; never put test assertions inside `Custom` |
+| `rapid.Make[MyStruct]()` | `//go:generate homun gen -type=MyStruct -out=..._homun_test.go` | Zero-reflection static codegen with `homun:"..."` tags, generics, self & mutual recursion |
+| `rapid.StateMachine` + `t.Repeat(actions)` | `stateful.StaticRule` / `Rule` / `BundleRule` + `stateful.Run` / `RunParallel` | Same rules drive sequential checks AND concurrent linearizability |
+| `rapid.SyncTest(t, fn)` | `homun.SyncTest(t, fn)` (or `ParallelConfig.UseSyncTest: true`) | Plus `homun/sim` for multi-node deterministic network/fault simulation |
+| `rapid.MakeFuzz(prop)` | `homun.Fuzz(f, prop, homun.WithPropID("id"))` | Shares `testdata/homun/*.replay` corpus with `homun.Check` via matching `WithPropID` |
+| `quick.Check(fn, nil)` | `homun.Check(t, func(t *homun.T) { ... })` | Choice-Tape shrinking, `t.Cover`, `t.Target`, and `homun.CheckDiff` oracle comparisons |
