@@ -37,7 +37,7 @@
 - **Go 1.27+ 인체공학적 API & 무리플렉션 핫패스**: 구체 타입의 제네릭 메서드(`t.Draw("xs", gen.SliceOf(...))`, `g.Map`, `g.FlatMap`, `g.Filter`)를 쓰며 생성·축소 경로에서 런타임 리플렉션을 사용하지 않습니다.
 - **통합 Choice-Tape 축소 & 엄격 리플레이**: 단일 2단계 shortlex 축소기가 스칼라·재귀·차등·상태·병렬·DST 테스트 전체에 일관 동작하며, 결정론적 `v1:` 리플레이 토큰, 로컬 실패 캐시, `testdata/homun/` 회귀 코퍼스를 지원합니다.
 - **깊은 버그 자동 탐색 모드**:
-  - **멀티코어**: 워커 수에 관계없이 동일한 결과를 보장하는 `WithWorkers` / `HOMUN_WORKERS` 및 다중 버그 수집 `WithMaxFailures`.
+  - **멀티코어**: 병렬 워커 수에 관계없이 동일한 결과를 보장하는 `WithWorkers` / `HOMUN_WORKERS` 및 다중 버그 수집 `WithMaxFailures`.
   - **Swarm & 커버리지 유도 탐색**: `WithSwarm()`(시도별 분기 서브셋)과 `WithCoverageGuided()`(실시간 `testing.Coverage()` + 구조/라벨 신규성 + `SpliceTape` 교차)로 수동 휴리스틱 없이 깊은 버그를 자동 탐색합니다.
   - **타깃·차등·퍼징**: `t.Target`/`t.TargetNamed` 힐클라이밍, `homun.CheckDiff` 경로 단위 구조적 diff, 네이티브 `homun.Fuzz`(`testing.F`) 연동.
 

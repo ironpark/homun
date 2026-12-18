@@ -503,9 +503,6 @@ func (c *Clock) FormatTrace() string {
 // (or prefer SleepContext) before Close so the synctest bubble exits cleanly.
 // Safe to call multiple times (for example, inside CloseSUT or t.Cleanup).
 func (c *Clock) Close() {
-	c.closeOnce.Do(func() {
-		close(c.closedCh)
-	})
 	for _, id := range c.nodes {
 		st := c.byID[id]
 		st.mu.Lock()
@@ -521,6 +518,11 @@ func (c *Clock) Close() {
 		clear(st.timers)
 		st.mu.Unlock()
 	}
+	// Close closedCh AFTER marking every node closed so goroutines woken from SleepContext
+	// observe st.closed == true immediately on any subsequent check.
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
 }
 
 func formatSignedDuration(d time.Duration) string {
@@ -589,13 +591,18 @@ func scaleLocalToTrueCeil(localDelta time.Duration, ratePPM int64, fracPPM uint6
 	return time.Duration(q)
 }
 
-func (st *nodeClockState) monoLocked(nowTrue time.Time) time.Duration {
+func (st *nodeClockState) monoFracLocked(nowTrue time.Time) (time.Duration, uint64) {
 	dt := nowTrue.Sub(st.anchorTrue)
 	if dt <= 0 {
-		return st.anchorMono
+		return st.anchorMono, st.fracPPM
 	}
-	localDelta, _ := scaleTrueToLocalFrac(dt, st.ratePPM, st.fracPPM)
-	return addDurationSat(st.anchorMono, localDelta)
+	localDelta, curFrac := scaleTrueToLocalFrac(dt, st.ratePPM, st.fracPPM)
+	return addDurationSat(st.anchorMono, localDelta), curFrac
+}
+
+func (st *nodeClockState) monoLocked(nowTrue time.Time) time.Duration {
+	m, _ := st.monoFracLocked(nowTrue)
+	return m
 }
 
 func (st *nodeClockState) nowLocked(nowTrue time.Time) time.Time {
@@ -727,7 +734,7 @@ func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
 		tm.ch <- curWall
 		return tm
 	}
-	curMono := st.monoLocked(nowTrue)
+	curMono, curFrac := st.monoFracLocked(nowTrue)
 	tm.active = true
 	tm.gen = 1
 	if d == time.Duration(math.MaxInt64) || curMono > time.Duration(math.MaxInt64)-d {
@@ -739,7 +746,7 @@ func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
 	}
 	tm.deadlineMono = curMono + d
 	st.timers[tm] = struct{}{}
-	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, st.fracPPM)
+	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
 	gen := tm.gen
 	tm.inner = time.AfterFunc(trueDelay, func() {
 		tm.onFire(gen)
@@ -754,8 +761,9 @@ func (nc *NodeClock) After(d time.Duration) <-chan time.Time {
 }
 
 // Sleep blocks the calling goroutine for local monotonic duration d on this node.
-// Panics if called after Clock.Close() to prevent silent synctest bubble deadlocks; prefer
-// SleepContext in long-lived worker goroutines that need clean shutdown on Close().
+// Like time.Sleep, Sleep is uninterruptible: callers must ensure goroutines in Sleep finish
+// before Clock.Close() (or prefer SleepContext for cancellable worker loops). Panics if
+// called after Clock.Close() to prevent silent synctest bubble deadlocks.
 func (nc *NodeClock) Sleep(d time.Duration) {
 	if d <= 0 {
 		return
@@ -767,11 +775,7 @@ func (nc *NodeClock) Sleep(d time.Duration) {
 		panic("sim.NodeClock.Sleep: clock is closed")
 	}
 	tm := nc.NewTimer(d)
-	select {
-	case <-tm.C():
-	case <-nc.st.parent.closedCh:
-		tm.Stop()
-	}
+	<-tm.C()
 }
 
 // SleepContext blocks until local monotonic duration d elapses on this node, ctx is cancelled,
@@ -876,7 +880,7 @@ func (tm *Timer) Reset(d time.Duration) bool {
 		tm.ch <- curWall
 		return wasActive
 	}
-	curMono := st.monoLocked(nowTrue)
+	curMono, curFrac := st.monoFracLocked(nowTrue)
 	tm.active = true
 	if d == time.Duration(math.MaxInt64) || curMono > time.Duration(math.MaxInt64)-d {
 		tm.deadlineMono = time.Duration(math.MaxInt64)
@@ -886,7 +890,7 @@ func (tm *Timer) Reset(d time.Duration) bool {
 	}
 	tm.deadlineMono = curMono + d
 	st.timers[tm] = struct{}{}
-	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, st.fracPPM)
+	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
 	gen := tm.gen
 	tm.inner = time.AfterFunc(trueDelay, func() {
 		tm.onFire(gen)
@@ -903,11 +907,11 @@ func (tm *Timer) onFire(gen uint64) {
 	if !tm.active || tm.neverFire || tm.gen != gen || st.closed {
 		return
 	}
-	curMono := st.monoLocked(nowTrue)
+	curMono, curFrac := st.monoFracLocked(nowTrue)
 	if curMono < tm.deadlineMono {
 		// Re-arm for remaining local duration (e.g. if rate slowed right before callback).
 		rem := tm.deadlineMono - curMono
-		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, st.fracPPM)
+		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, curFrac)
 		tm.inner = time.AfterFunc(trueDelay, func() {
 			tm.onFire(gen)
 		})

@@ -310,6 +310,34 @@ func TestClock_ReviewRegressions(t *testing.T) {
 	})
 }
 
+func TestClock_CurrentFracPPMExactTimerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes: []sim.NodeID{"slow"},
+			InitialRates: map[sim.NodeID]float64{
+				"slow": 0.1,
+			},
+		})
+		defer clk.Close()
+		slow := clk.Node("slow")
+
+		// After 9ns true time at 0.1x, Mono()==0ns and actual curFrac==900_000 (0.9ns).
+		// NewTimer(1ns) must fire in exactly 1ns true time (t=10ns), NOT 10ns (t=19ns)!
+		time.Sleep(9 * time.Nanosecond)
+		tm := slow.NewTimer(1 * time.Nanosecond)
+		time.Sleep(1 * time.Nanosecond)
+		synctest.Wait()
+		if got := slow.Mono(); got != 1*time.Nanosecond {
+			t.Fatalf("slow.Mono()=%s, want 1ns", got)
+		}
+		select {
+		case <-tm.C():
+		default:
+			t.Fatalf("NewTimer(1ns) after 9ns at 0.1x did not fire at exact t=10ns (used stale anchor fracPPM)")
+		}
+	})
+}
+
 func TestClockActions_ZeroTapeNoOpsAndFormatting(t *testing.T) {
 	cfg := sim.DefaultClockFaultConfig([]sim.NodeID{"n0", "n1"}, 50*time.Millisecond)
 	specs := sim.ClockActions[*sim.Clock, struct{}](func(c *sim.Clock) *sim.Clock { return c }, cfg)

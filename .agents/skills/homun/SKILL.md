@@ -4,14 +4,15 @@ description: >-
   Writes, migrates (from pgregory.net/rapid or testing/quick), and debugs Go 1.27+
   property-based, differential, stateful, concurrent linearizability, and
   deterministic simulation (DST) tests with github.com/ironpark/homun. Use when
-  writing homun.Check, homun.WithWorkers / HOMUN_WORKERS, homun.CheckDiff,
+  writing homun.Check, homun.WithWorkers / HOMUN_WORKERS, homun.WithSwarm /
+  HOMUN_SWARM, homun.WithCoverageGuided / HOMUN_COVERAGE_GUIDED, homun.CheckDiff,
   homun.Fuzz, homun.SyncTest, t.Target, t.Cover, stateful.Run, stateful.RunParallel
   (StaticRule, Rule, BundleRule, Bundle, IndeterminateResult, UseSyncTest),
-  sim.Network / sim.Actions / sim.Disk / sim.DiskActions / stateful.History /
-  AttachTrace, running homun gen (-type, -stateful, -bundle including '?' GenOr,
-  mutual recursion, homun struct tags), inspecting HOMUN_TRACE_JSON /
-  HOMUN_HTML_TIMELINE in homun ui, or reproducing failures with HOMUN_REPLAY,
-  homun replay, and homun corpus.
+  sim.Network / sim.Transport / sim.Actions / sim.Disk / sim.DiskActions /
+  sim.Clock / sim.ClockActions / stateful.History / AttachTrace, running homun
+  gen (-type, -stateful, -bundle including '?' GenOr, mutual recursion, homun
+  struct tags), inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in homun ui,
+  or reproducing failures with HOMUN_REPLAY, homun replay, and homun corpus.
 license: MIT
 compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally github.com/ironpark/homun/cmd/homun CLI).
 ---
@@ -60,9 +61,9 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 ## 3. References (Load Only What You Need)
 
-- **[references/generators.md](references/generators.md)** — `homun/gen` catalog, Choice-Tape shrinking, `Custom`, `Cover`, `Target`.
+- **[references/generators.md](references/generators.md)** — `homun/gen` catalog, Choice-Tape shrinking, `Custom`, `Cover`, `Target`, `WithSwarm`, `WithCoverageGuided`.
 - **[references/stateful-parallel.md](references/stateful-parallel.md)** — `StaticRule`/`Rule`/`BundleRule`/`Bundle[T]`, `RunParallel`, `BestPrefix`/`Blocked`, `UseSyncTest`, `FinalSnapshot`.
-- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic network (`sim.Network`) & virtual disk (`sim.Disk`, `DiskActions`, `CrashStates`) simulation, `Endpoint[M]`, quiescent sealing, `AttachTrace`, `homun ui`.
+- **[references/dst-sim.md](references/dst-sim.md)** — `homun/sim` deterministic `Network`, TCP/HTTP `Transport`, `Disk` (`DiskActions`, `CrashStates`), per-node `Clock` (`ClockActions`), async `stateful.History`, `AttachTrace`, `homun ui`.
 - **[references/cli-codegen-debug.md](references/cli-codegen-debug.md)** — `homun gen` (tags, generics, mutual recursion, `-bundle?`), `CheckDiff`, `Fuzz`, `SyncTest`, `homun ui`/`replay`/`corpus`, `HOMUN_*` env vars.
 - **[references/migration-triage.md](references/migration-triage.md)** — Failure symptom → root cause → fix playbook and `pgregory.net/rapid` / `testing/quick` migration map.
 

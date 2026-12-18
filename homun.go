@@ -718,7 +718,11 @@ seqLoop:
 		if targetedActive {
 			rep, failed = formatDistributionReport("homun: coverage thresholds not met (unbiased post-warmup random sample)", cDenom, nil, cReqs, cHits)
 		} else if cDenom != passed {
-			rep, failed = formatDistributionReport("homun: coverage thresholds not met (pre-targeting sample)", cDenom, nil, cReqs, cHits)
+			preLabel := "pre-guided"
+			if te != nil && te.targetedRuns > 0 {
+				preLabel = "pre-targeting"
+			}
+			rep, failed = formatDistributionReport(fmt.Sprintf("homun: coverage thresholds not met (%s sample)", preLabel), cDenom, nil, cReqs, cHits)
 		} else {
 			rep, failed = formatDistributionReport("homun: coverage thresholds not met", passed, labelHits, cReqs, cHits)
 		}
