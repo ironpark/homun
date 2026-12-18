@@ -4,6 +4,37 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-18
+
+### Added
+- **Deterministic Crash-Consistent Virtual Disk (`github.com/ironpark/homun/sim`)**:
+  - Added zero-dependency two-plane copy-on-write virtual disk `sim.Disk` / `sim.File` (`sim.NewDisk(DiskConfig)`) with volatile page cache, inode-keyed durable plane, ordered dirty journal, separate `File.Sync()` vs `SyncDir(dir)` / `Open(dir).Sync()` durability boundaries, atomic single-record `Rename`, strict unsupported-flag validation, and `AsFS()` (`io/fs.FS` view verified with `testing/fstest.TestFS` and `homun.CheckDiff` against real `os`).
+  - Unified pure crash projection shared by `PowerLoss(plan)`, intra-operation `ArmPowerLoss(after, plan)` + `Reboot()`, `CloneAfterPowerLoss(plan)`, and tape-free `CrashStates()` iterator (`iter.Seq2[CrashPlan, *Disk]`) with monotone shrink-friendly `CrashPlan{Keep, Skip, Torn}`, metadata dependency closure, forward-closure `FsyncClearDirty` (Linux 4.13+ default) / `FsyncKeepDirty`, truncate-generation fencing, and unreachable-inode GC.
+  - Added runtime fault injection (`SetReadOnly`, `SetCapacity`/`ErrNoSpace`, `FailNextWrite`, `FailNextSync`, `FailNextRead`, `CorruptByte`, `ClearFaults`), `DiskStats`, `DiskTraceEvent`, `FormatTrace`, `TraceSnapshot`, `AttachTrace(t, node)`, and shrink-friendly `sim.DiskActions` / `DefaultDiskFaultConfig`.
+  - Added zero-leak WAL + atomic checkpoint compaction KV E2E showcase in `examples/e2e/dst_wal_disk_e2e_test.go` covering 4 seeded durability bugs (missing `SyncDir`, rename before `fsync(tmp)`, ignored `fsync` error, and mid-checkpoint power loss) with converged shrinking and strict replay.
+- **Deterministic DST Linearizability & Unified Trace Bundles (`stateful`, `sim`, `homun`)**:
+  - Added `stateful.History[M]` (`NewHistory`, `HistoryConfig[M]`, `Call`, `Return`, `Record`, `Check`, `Verify`, `Reset`, `Len`, `Snapshot`, `TraceSnapshot`) for recording asynchronous client histories on the DST driver goroutine (guarded against concurrent misuse and stale `OpID` reuse across `Reset`) and verifying linearizability via `internal/linearize` with monotonic `MaxNodes` budget (default `200_000`), omitted unresolved read filtering with original-index remapping, and optional virtual-time `Now` stamps (`call_at`/`return_at` + `"clock":"virtual"`).
+  - Added `stateful.Config.Final func(t *homun.T, sut S, m M)` for sequential end-of-iteration verification (e.g., settling a simulated cluster and calling `h.Check(t, final)`; rejected in `ParallelConfig` where `FinalSnapshot` applies) and lock-free `(*sim.Network[M]).Elapsed() time.Duration`.
+  - Replaced single-slot trace export overwrite with keyed lazy trace sections (`trace_registry.go`), composing `sim.Network.AttachTrace`, `sim.Disk.AttachTrace`, and `stateful.History.Check` automatically into `homun.trace.v1` `kind: "bundle"` JSON (while preserving byte-identical flat `"dst"` / `"linearize"` documents when only one section is registered) and snapshotting live traces via `t.Cleanup` on failure.
+  - Added `examples/e2e/dst_linearize_bundle_e2e_test.go` demonstrating ACK-before-stale-read linearizability violation discovery, bundle trace emission, and strict replay stability.
+- **`homun ui` Disk Trace Tab & Bidirectional Virtual-Time Cross-Linking (`cmd/homun`)**:
+  - Added the **Disk Trace (`Ctrl+4`)** tab to `homun ui` for inspecting `kind: "bundle"` `disks` traces with per-node switching, generation/boot tags, filterable op rows, failure banner, and detail inspector.
+  - Added bidirectional virtual-time cross-linking between **DST Sequence (`Ctrl+1`)** and **Linearize Timeline (`Ctrl+2`)** when traces carry `"clock": "virtual"` and `call_at`/`return_at` stamps.
+
+### Changed
+- **Performance & Internal Data Structures (`homun`, `internal/collections`, `internal/tape`, `internal/runeset`, `stateful`, `sim`)**:
+  - Replaced `map[int]` reordering in parallel `WithWorkers` execution with fixed-window `internal/collections.ReorderBuffer[T]` (~18% faster, -34% allocated bytes, -12% allocs on worker benchmarks).
+  - Combined duplicate shrinker cache hash lookups into `tapeCache.SeenOrAdd` (-4% to -8% shrink time), consolidated shared `internal/collections.RingBuffer[T]` and `internal/runeset`, extracted zero-alloc identity `stateful/history_projection.go`, and decomposed large monoliths across root `homun`, `internal/tape`, `sim`, `stateful`, and `cmd/homun`.
+  - Removed the remaining `reflect` dependency from `gen/numbers.go` (unifying `Float64`/`Float32`) and refined documentation (`README.md`, `README.ko.md`, `homun.go`, `.agents/skills/homun/SKILL.md`) to accurately describe zero-reflection generation & shrinking (noting reflection is used only in `internal/valfmt` failure formatting/diffing).
+  - Added hero banner artwork to `README.md` and `README.ko.md`.
+
+### Fixed
+- Hardened `homun.SyncTest` scope restoration, cleanup error propagation, `Assume`/`Skip`/`Overrun` parity, `shrinkFailure` best-so-far replay tracking, `HOMUN_TRACE_JSON` wiring across all failure paths, `os.Root` corpus size bounds, `valfmt` NaN map keys and output budgets, `gen` defensive slice copies and `RuneFrom` `Range32.Hi` clamping, `linearize` incomplete-first-op timeline scaling, and `cmd/homun` POSIX tag parsing and UI focus/scroll/truncation edge cases.
+- Hardened `sim.Disk` `jRename` stale-source and subtree-cycle checks, dead-disk `CloneAfterPowerLoss`/`CrashStates` handling, torn-write overflow safety, and `stateful.History` panic atomicity and remapped `ModelPanic` diagnostics.
+
+### Schema Compatibility
+Existing `v0.8.0` Choice-Tape `v1:` replay tokens, `sim.Network` / `sim.Actions`, generated `homun gen` suites, and single-section `homun.trace.v1` `"dst"` / `"linearize"` JSON artifacts remain 100% schema-compatible.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added
