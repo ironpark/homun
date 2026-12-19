@@ -3,6 +3,9 @@ package sched_test
 import (
 	"context"
 	"math"
+	"os"
+	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -404,4 +407,201 @@ func TestSchedCond_ConcurrentFirstUseOutsideRun(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+}
+
+func TestSchedCond_SequentialReuseAcrossRuns(t *testing.T) {
+	// A single shared/package-level sched.Cond must release ownership at teardown
+	// (both normal completion and aborted/deadlocked runs) so sequential iterations succeed.
+	var sharedMu sched.Mutex
+	sharedCond := sched.NewCond(&sharedMu)
+
+	// 1. Multiple sequential passing iterations with Wait/Signal/Broadcast.
+	homun.Check(t, func(ht *homun.T) {
+		ready := false
+		var woke atomic.Int32
+		sched.Run(ht, sched.Config{MaxSteps: 400}, func(_ context.Context) {
+			var wg sched.WaitGroup
+			wg.Add(3)
+			for range 2 {
+				sched.Go(func() {
+					defer wg.Done()
+					sharedMu.Lock()
+					for !ready {
+						sharedCond.Wait()
+					}
+					woke.Add(1)
+					sharedMu.Unlock()
+				})
+			}
+			sched.Go(func() {
+				defer wg.Done()
+				sharedMu.Lock()
+				ready = true
+				sharedCond.Broadcast()
+				sharedMu.Unlock()
+			})
+			wg.Wait()
+		})
+		if got := woke.Load(); got != 2 {
+			ht.Fatalf("expected 2 woken waiters, got %d", got)
+		}
+	}, homun.WithChecks(10), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 2. Aborted/deadlocked run must also sweep Cond ownership so subsequent sequential runs succeed.
+	t.Run("reuse_after_deadlock", func(t *testing.T) {
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			var subMu sched.Mutex
+			subCond := sched.NewCond(&subMu)
+			t.Run("deadlock", func(t *testing.T) {
+				homun.Check(t, func(ht *homun.T) {
+					sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+						subMu.Lock()
+						subCond.Wait()
+						subMu.Unlock()
+					})
+				}, homun.WithChecks(1), homun.WithWorkers(1), homun.WithMaxShrinks(0), homun.WithSeed(1), homun.WithNoCache())
+			})
+			t.Run("reuse", func(t *testing.T) {
+				homun.Check(t, func(ht *homun.T) {
+					ready := false
+					sched.Run(ht, sched.Config{MaxSteps: 400}, func(_ context.Context) {
+						var wg sched.WaitGroup
+						wg.Add(2)
+						sched.Go(func() {
+							defer wg.Done()
+							subMu.Lock()
+							for !ready {
+								subCond.Wait()
+							}
+							subMu.Unlock()
+						})
+						sched.Go(func() {
+							defer wg.Done()
+							subMu.Lock()
+							ready = true
+							subCond.Signal()
+							subMu.Unlock()
+						})
+						wg.Wait()
+					})
+				}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+			})
+			return
+		}
+
+		cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+		cmd.Env = append(os.Environ(), "HOMUN_SCHED_SUBPROC=1")
+		out, err := cmd.CombinedOutput()
+		report := string(out)
+		if err == nil {
+			t.Fatalf("expected deadlock subtest to fail:\n%s", report)
+		}
+		if !strings.Contains(report, sched.FailureDeadlock) {
+			t.Fatalf("expected %s in deadlock subtest:\n%s", sched.FailureDeadlock, report)
+		}
+		if strings.Contains(report, sched.FailureSharedLock) {
+			t.Fatalf("unexpected %s during sequential reuse after deadlock:\n%s", sched.FailureSharedLock, report)
+		}
+		if !strings.Contains(report, "--- PASS: "+t.Name()+"/reuse") {
+			t.Fatalf("expected sequential reuse subtest to PASS after deadlock teardown:\n%s", report)
+		}
+	})
+}
+
+func TestSchedCond_CrossBubbleSharedLock(t *testing.T) {
+	t.Run("signal_broadcast", func(t *testing.T) {
+		var sharedCond sched.Cond
+		var arrived atomic.Int32
+		claimed := make(chan struct{})
+		release := make(chan struct{})
+		var claimedOnce, releaseOnce sync.Once
+
+		report, _ := runExpectFail(t, func(ht *homun.T) {
+			sched.Run(ht, sched.Config{MaxSteps: 400}, func(_ context.Context) {
+				switch arrived.Add(1) {
+				case 1:
+					sharedCond.Signal()
+					claimedOnce.Do(func() { close(claimed) })
+					<-release
+				case 2:
+					<-claimed
+					defer releaseOnce.Do(func() { close(release) })
+					sharedCond.Broadcast()
+				}
+			})
+		}, homun.WithChecks(10), homun.WithWorkers(2), homun.WithMaxShrinks(0), homun.WithSeed(1))
+
+		if !strings.Contains(report, sched.FailureSharedLock) {
+			t.Fatalf("expected %s for cross-bubble Cond Signal/Broadcast, got:\n%s", sched.FailureSharedLock, report)
+		}
+	})
+
+	t.Run("wait", func(t *testing.T) {
+		var sharedCond sched.Cond
+		var arrived atomic.Int32
+		claimed := make(chan struct{})
+		release := make(chan struct{})
+		var claimedOnce, releaseOnce sync.Once
+
+		report, _ := runExpectFail(t, func(ht *homun.T) {
+			var localMu sched.Mutex
+			sched.Run(ht, sched.Config{MaxSteps: 400}, func(_ context.Context) {
+				switch arrived.Add(1) {
+				case 1:
+					sharedCond.Signal()
+					claimedOnce.Do(func() { close(claimed) })
+					<-release
+				case 2:
+					<-claimed
+					defer releaseOnce.Do(func() { close(release) })
+					localMu.Lock()
+					defer localMu.Unlock()
+					// Bubble 2 tries Wait on sharedCond owned by Bubble 1.
+					sharedCond.Wait()
+				}
+			})
+		}, homun.WithChecks(10), homun.WithWorkers(2), homun.WithMaxShrinks(0), homun.WithSeed(1))
+
+		if !strings.Contains(report, sched.FailureSharedLock) {
+			t.Fatalf("expected %s for cross-bubble Cond.Wait, got:\n%s", sched.FailureSharedLock, report)
+		}
+	})
+}
+
+func TestSchedCond_ConcurrentOutsideUseReportsUntracked(t *testing.T) {
+	report, _ := runExpectFail(t, func(ht *homun.T) {
+		var outerMu sync.Mutex
+		sharedCond := sched.NewCond(&outerMu)
+		waiting := make(chan struct{})
+		done := make(chan struct{})
+
+		outerMu.Lock()
+		go func() {
+			defer close(done)
+			outerMu.Lock()
+			close(waiting)
+			sharedCond.Wait()
+			outerMu.Unlock()
+		}()
+		outerMu.Unlock()
+		<-waiting
+		// Acquire and release outerMu so the outside goroutine is guaranteed inside stdCond.Wait.
+		outerMu.Lock()
+		outerMu.Unlock()
+
+		defer func() {
+			outerMu.Lock()
+			sharedCond.Broadcast()
+			outerMu.Unlock()
+			<-done
+		}()
+
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			sharedCond.Signal()
+		})
+	}, homun.WithChecks(1), homun.WithWorkers(1), homun.WithMaxShrinks(0), homun.WithSeed(1))
+
+	if !strings.Contains(report, sched.FailureUntracked) {
+		t.Fatalf("expected %s when Cond is concurrently active outside sched.Run, got:\n%s", sched.FailureUntracked, report)
+	}
 }

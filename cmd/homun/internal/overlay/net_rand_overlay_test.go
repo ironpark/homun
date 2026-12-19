@@ -395,6 +395,80 @@ func F() (net.Listener, error) { return tls.Listen("tcp", ":443", nil) }
 			wantErrSub: "crypto/tls.Listen bypasses sim.Transport and is unsupported under -inject=net",
 		},
 		{
+			name: "http.Server.ListenAndServe method call rejected",
+			prodSrc: `package bad
+import "net/http"
+func F(srv *http.Server) error { return srv.ListenAndServe() }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServe bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "http.Server.ListenAndServeTLS method call rejected",
+			prodSrc: `package bad
+import "net/http"
+func F(srv *http.Server) error { return srv.ListenAndServeTLS("cert.pem", "key.pem") }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServeTLS bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "http.Server.ListenAndServe method expression rejected",
+			prodSrc: `package bad
+import "net/http"
+var F = (*http.Server).ListenAndServe
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServe bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "http.Server.ListenAndServeTLS method expression rejected",
+			prodSrc: `package bad
+import "net/http"
+var F = (*http.Server).ListenAndServeTLS
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServeTLS bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "embedded http.Server.ListenAndServe rejected",
+			prodSrc: `package bad
+import "net/http"
+type Wrapped struct{ *http.Server }
+func F(w *Wrapped) error { return w.ListenAndServe() }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:4: (*net/http.Server).ListenAndServe bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "aliased http.Server.ListenAndServe rejected",
+			prodSrc: `package bad
+import "net/http"
+type SrvAlias = http.Server
+func F(s *SrvAlias) error { return s.ListenAndServe() }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:4: (*net/http.Server).ListenAndServe bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "addressable value http.Server.ListenAndServe rejected",
+			prodSrc: `package bad
+import "net/http"
+func F() error { var srv http.Server; return srv.ListenAndServe() }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServe bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)",
+		},
+		{
+			name: "package-level http.ListenAndServe still rejected via netBypassPackages",
+			prodSrc: `package bad
+import "net/http"
+func F() error { return http.ListenAndServe(":8080", nil) }
+`,
+			injectNet:  true,
+			wantErrSub: "bad.go:3: net/http.ListenAndServe bypasses sim.Transport and is unsupported under -inject=net",
+		},
+		{
 			name: "dot import net rejected",
 			prodSrc: `package bad
 import . "net"
@@ -486,6 +560,143 @@ func Probe(v any) bool {
 			}
 		})
 	}
+
+	t.Run("allows_http_serve_client_methods_and_custom_server", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeGoMod(t, modDir, "example.com/httpok")
+
+		mustWrite(t, filepath.Join(modDir, "ok.go"), `package httpok
+
+import (
+	"io"
+	"net"
+	"net/http"
+)
+
+type CustomServer struct{}
+
+func (*CustomServer) ListenAndServe() error { return nil }
+
+func ServeWithListener(srv *http.Server, addr string) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return ln, nil
+}
+
+func Fetch(c *http.Client, url string) (string, error) {
+	if c == nil {
+		c = http.DefaultClient
+	}
+	resp, err := c.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return string(b), err
+}
+
+func RunCustom(cs *CustomServer) error { return cs.ListenAndServe() }
+`)
+
+		mustWrite(t, filepath.Join(modDir, "ok_test.go"), `package httpok_test
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"testing"
+	"testing/synctest"
+
+	"example.com/httpok"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestHTTPServeAndSimClientUnderInjectNet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{Nodes: []sim.NodeID{"srv", "cli"}})
+		defer tr.Close()
+
+		srvEnv := &sim.NodeEnv{ID: "srv", Transport: tr.Node("srv")}
+		cliEnv := &sim.NodeEnv{ID: "cli", Transport: tr.Node("cli")}
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = fmt.Fprint(w, "pong")
+		})
+		srv := &http.Server{Handler: sim.WrapHTTPHandler(srvEnv, mux)}
+
+		var ln net.Listener
+		var err error
+		sim.WithNode(srvEnv, func() {
+			ln, err = httpok.ServeWithListener(srv, ":8080")
+		})
+		if err != nil {
+			t.Fatalf("ServeWithListener: %v", err)
+		}
+		defer srv.Close()
+		defer ln.Close()
+
+		cli := sim.NewHTTPClient(cliEnv)
+		defer cli.CloseIdleConnections()
+
+		type res struct {
+			body string
+			err  error
+		}
+		ch := make(chan res, 1)
+		sim.WithNode(cliEnv, func() {
+			sim.Go(func() {
+				body, err := httpok.Fetch(cli, "http://srv:8080/ping")
+				ch <- res{body, err}
+			})
+		})
+
+		for range 32 {
+			tr.Network().DeliverDue(64)
+			synctest.Wait()
+			if len(ch) > 0 {
+				break
+			}
+		}
+
+		got := <-ch
+		if got.err != nil || got.body != "pong" {
+			t.Fatalf("Fetch = (%q, %v), want pong", got.body, got.err)
+		}
+		if err := httpok.RunCustom(&httpok.CustomServer{}); err != nil {
+			t.Fatalf("RunCustom: %v", err)
+		}
+	})
+}
+`)
+
+		res, err := overlay.Build(overlay.Options{
+			Dir:        modDir,
+			Packages:   []string{"."},
+			BuildFlags: []string{"-race"},
+			InjectNet:  true,
+			OutDir:     filepath.Join(t.TempDir(), "overlay"),
+		})
+		if err != nil {
+			t.Fatalf("overlay.Build(-inject=net): %v", err)
+		}
+		if len(res.Replaced) != 1 {
+			t.Fatalf("expected 1 replaced file, got %v", res.Replaced)
+		}
+		assertOverlayPreservesLinesAndNoSimImport(t, res, true)
+
+		cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./...")
+		cmd.Dir = modDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go test -overlay failed: %v\n%s", err, string(out))
+		}
+	})
 }
 
 func TestOverlayNodeEnvInheritanceWithoutSched(t *testing.T) {

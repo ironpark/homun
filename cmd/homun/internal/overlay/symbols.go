@@ -277,6 +277,10 @@ var osBypassPackages = map[string]map[string]bool{
 		"TempFile":  true,
 		"WriteFile": true,
 	},
+	"net/http": {
+		"Dir":       true,
+		"ServeFile": true,
+	},
 }
 
 // syncSymbolPolicy classifies every exported symbol in Go 1.27's stdlib sync package.
@@ -503,5 +507,15 @@ var netBypassPackages = map[string]map[string]bool{
 		"Dial":         true,
 		"DialHTTP":     true,
 		"DialHTTPPath": true,
+	},
+}
+
+// netBypassMethods lists stdlib methods that unconditionally dial or listen on real host
+// sockets and bypass sim.Transport when InjectNet is active.
+// Keys are "<pkgpath>.<TypeName>" (receiver pointer stripped).
+var netBypassMethods = map[string]map[string]bool{
+	"net/http.Server": {
+		"ListenAndServe":    true,
+		"ListenAndServeTLS": true,
 	},
 }

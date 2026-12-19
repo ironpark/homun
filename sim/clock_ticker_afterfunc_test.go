@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ironpark/homun"
+	injecttime "github.com/ironpark/homun/inject/time"
 	"github.com/ironpark/homun/sched"
 	"github.com/ironpark/homun/sim"
 )
@@ -288,4 +289,80 @@ func TestNodeClock_SlowRateOverflowRearmAndConcurrentTickerStopReset(t *testing.
 		wg.Wait()
 		tk.Stop()
 	})
+}
+
+func TestClock_SyncTestBubbleExitAutoTeardown(t *testing.T) {
+	// 1. Unstopped NodeClock.NewTicker (including parked unread tick) exits homun.SyncTest cleanly
+	//    without calling tk.Stop() or clk.Close().
+	homun.Check(t, func(ht *homun.T) {
+		homun.SyncTest(ht, func(ht *homun.T) {
+			clk := sim.NewClock(sim.ClockConfig{
+				Nodes:    []sim.NodeID{"n1"},
+				BaseTime: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC),
+			})
+			nc := clk.Node("n1")
+			tk1 := nc.NewTicker(10 * time.Millisecond)
+			_ = nc.NewTicker(time.Hour) // unfired ticker
+
+			// Let tk1 fire and park a tick on its unbuffered channel, and deliberately do NOT
+			// read it, stop it, or call clk.Close().
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+			_ = tk1
+		})
+	}, homun.WithPropID("unstopped_ticker"), homun.WithChecks(5), homun.WithNoCache())
+
+	// 2. Unstopped inject/time.Tick bound to sim.NodeClock exits homun.SyncTest cleanly
+	//    without calling clk.Close().
+	homun.Check(t, func(ht *homun.T) {
+		homun.SyncTest(ht, func(ht *homun.T) {
+			clk := sim.NewClock(sim.ClockConfig{
+				Nodes:    []sim.NodeID{"n1"},
+				BaseTime: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC),
+			})
+			unbind := sim.BindClock(clk.Node("n1"))
+			defer unbind()
+
+			ch := injecttime.Tick(10 * time.Millisecond)
+			// Read one tick, then let a second tick fire and park unread before returning cleanly.
+			<-ch
+			time.Sleep(15 * time.Millisecond)
+			synctest.Wait()
+		})
+	}, homun.WithPropID("unstopped_inject_tick"), homun.WithChecks(5), homun.WithNoCache())
+
+	// 3. Explicit clk.Close() unregisters the teardown cleanly and is idempotent.
+	homun.Check(t, func(ht *homun.T) {
+		homun.SyncTest(ht, func(ht *homun.T) {
+			clk := sim.NewClock(sim.ClockConfig{Nodes: []sim.NodeID{"n1"}})
+			_ = clk.Node("n1").NewTicker(5 * time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+			clk.Close()
+			clk.Close()
+		})
+	}, homun.WithPropID("explicit_close"), homun.WithChecks(3), homun.WithNoCache())
+
+	// 4. Unstopped inject/time.Tick + deadlocked goroutine STILL preserves synctest deadlock detection.
+	var panicked atomic.Bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil && strings.Contains(fmt.Sprint(r), "deadlock") {
+				panicked.Store(true)
+			} else if r != nil {
+				panic(r)
+			}
+		}()
+		synctest.Test(t, func(t *testing.T) {
+			clk := sim.NewClock(sim.ClockConfig{Nodes: []sim.NodeID{"n1"}})
+			unbind := sim.BindClock(clk.Node("n1"))
+			defer unbind()
+			_ = injecttime.Tick(time.Second)
+			ch := make(chan struct{})
+			<-ch
+		})
+	}()
+	if !panicked.Load() {
+		t.Fatalf("expected unstopped inject/time.Tick + blocked root to trigger synctest deadlock")
+	}
 }

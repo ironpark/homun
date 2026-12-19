@@ -405,15 +405,72 @@ func (d *Disk) liveAllocatedBytesLocked() int64 {
 	return sectors * int64(d.sectorSize)
 }
 
+// isVolatileReachableLocked reports whether target is reachable in d.volatile from either
+// rootInodeID or any currently open directory inode (such as an unlinked pinned *Root).
+func (d *Disk) isVolatileReachableLocked(target uint64) bool {
+	if isReachableInState(d.volatile, target) {
+		return true
+	}
+	for openID, cnt := range d.openCount {
+		if cnt <= 0 {
+			continue
+		}
+		if in := d.volatile.inodes[openID]; in != nil && in.isDir && isInSubtree(&d.volatile, openID, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Disk) gcVolatileIfUnlinkedLocked(id uint64) {
 	if id == rootInodeID || d.openCount[id] > 0 {
 		return
 	}
-	// Check if id is still linked anywhere in volatile dir tree.
-	if isReachableInState(d.volatile, id) {
+	in := d.volatile.inodes[id]
+	if in == nil {
 		return
 	}
-	delete(d.volatile.inodes, id)
+	// Check if id is still linked anywhere in volatile dir tree or under an open directory.
+	if d.isVolatileReachableLocked(id) {
+		return
+	}
+	if !in.isDir {
+		delete(d.volatile.inodes, id)
+		return
+	}
+	// Unlinked directory whose last open reference was released: reclaim its entire
+	// unreachable volatile subtree (preserving inodes with open handles or reachable
+	// from rootInodeID or another still-open directory inode).
+	var subtree []uint64
+	walkReachableInodes(&d.volatile, id, func(subID uint64) bool {
+		subtree = append(subtree, subID)
+		return true
+	})
+	reachable := make(map[uint64]struct{})
+	markReachable := func(startID uint64) {
+		walkReachableInodes(&d.volatile, startID, func(cur uint64) bool {
+			reachable[cur] = struct{}{}
+			return true
+		})
+	}
+	markReachable(rootInodeID)
+	for openID, cnt := range d.openCount {
+		if cnt <= 0 {
+			continue
+		}
+		if openIn := d.volatile.inodes[openID]; openIn != nil && openIn.isDir {
+			markReachable(openID)
+		}
+	}
+	for _, subID := range subtree {
+		if subID == rootInodeID || d.openCount[subID] > 0 {
+			continue
+		}
+		if _, ok := reachable[subID]; ok {
+			continue
+		}
+		delete(d.volatile.inodes, subID)
+	}
 }
 
 func isReachableInState(st diskState, target uint64) bool {

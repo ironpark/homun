@@ -398,6 +398,33 @@ func F() error { return Walk(".", nil) }
 			wantErrSub: `dot import of "path/filepath" is unsupported`,
 		},
 		{
+			name: "net/http.Dir bypass rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+func F() http.FileSystem { return http.Dir("/tmp") }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: net/http.Dir bypasses sim.Disk and is unsupported under -inject=os",
+		},
+		{
+			name: "net/http.ServeFile bypass rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+func F(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "a.txt") }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: net/http.ServeFile bypasses sim.Disk and is unsupported under -inject=os",
+		},
+		{
+			name: "dot import of net/http rejected under -inject=os",
+			prodSrc: `package bad
+import . "net/http"
+func F() FileSystem { return Dir("/tmp") }
+`,
+			injectOS:   true,
+			wantErrSub: `dot import of "net/http" is unsupported`,
+		},
+		{
 			name: "type assertion on *os.File rejected",
 			prodSrc: `package bad
 import "os"
@@ -731,5 +758,71 @@ func main() {}
 	}
 	if len(res2.Replaced) != 1 {
 		t.Fatalf("expected main.go in module example.test to be instrumented, got %v", res2.Replaced)
+	}
+}
+
+func TestOverlayAllowsHTTPServeFileFSUnderInjectOS(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/httpfsmod")
+
+	mustWrite(t, filepath.Join(modDir, "handler.go"), `package httpfsmod
+
+import (
+	"net/http"
+	"os"
+)
+
+func ServeStatic(w http.ResponseWriter, r *http.Request, name string) {
+	http.ServeFileFS(w, r, os.DirFS("."), name)
+}
+`)
+	mustWrite(t, filepath.Join(modDir, "handler_test.go"), `package httpfsmod_test
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"example.com/httpfsmod"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestServeFileFSUsesSimDisk(t *testing.T) {
+	disk := sim.NewDisk(sim.DiskConfig{})
+	if err := disk.WriteFile("hello.txt", []byte("from-sim-disk"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	defer sim.BindDisk(disk)()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/hello.txt", nil)
+	httpfsmod.ServeStatic(rec, req, "hello.txt")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Body.String(); got != "from-sim-disk" {
+		t.Fatalf("body = %q, want %q", got, "from-sim-disk")
+	}
+}
+`)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:      modDir,
+		Packages: []string{"."},
+		InjectOS: true,
+		OutDir:   filepath.Join(t.TempDir(), "overlay"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build(-inject=os) with http.ServeFileFS failed: %v", err)
+	}
+	if len(res.Replaced) != 1 {
+		t.Fatalf("expected handler.go to be instrumented, got %v", res.Replaced)
+	}
+
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./...")
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test -overlay failed: %v\n%s", err, string(out))
 	}
 }

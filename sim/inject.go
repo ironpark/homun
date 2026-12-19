@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/ironpark/homun/internal/goregistry"
 	"github.com/ironpark/homun/internal/injectrt"
 )
 
@@ -60,6 +61,9 @@ var (
 )
 
 func init() {
+	injectrt.RegisterBubbleIDFunc(func() uint64 {
+		return goregistry.CurrentInfo().BubbleID
+	})
 	injectrt.RegisterDiskHooks(&injectrt.DiskHooks{
 		ResolvePath:   resolveInjectDiskPath,
 		ResolveRename: resolveInjectDiskRename,

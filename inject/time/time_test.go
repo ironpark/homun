@@ -1,6 +1,8 @@
 package time_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	stdtime "time"
@@ -8,6 +10,21 @@ import (
 	injecttime "github.com/ironpark/homun/inject/time"
 	"github.com/ironpark/homun/sim"
 )
+
+func assertPanicsContains(t *testing.T, wantSub string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("expected panic containing %q, got no panic", wantSub)
+		}
+		got := fmt.Sprint(r)
+		if !strings.Contains(got, wantSub) {
+			t.Fatalf("panic = %q, want substring %q", got, wantSub)
+		}
+	}()
+	fn()
+}
 
 func TestInjectTimeBoundAndUnbound(t *testing.T) {
 	// Unbound fallback sanity check.
@@ -21,10 +38,6 @@ func TestInjectTimeBoundAndUnbound(t *testing.T) {
 	tm := injecttime.NewTimer(stdtime.Hour)
 	if !tm.Stop() {
 		t.Fatalf("expected unbound timer Stop() == true")
-	}
-	var nilTimer *injecttime.Timer
-	if nilTimer.Stop() || nilTimer.Reset(stdtime.Second) {
-		t.Fatalf("nil Timer Stop/Reset must return false")
 	}
 
 	// Bound sim.NodeClock inside synctest bubble.
@@ -68,4 +81,46 @@ func TestInjectTimeBoundAndUnbound(t *testing.T) {
 			t.Fatalf("expected Stop on fired timer == false")
 		}
 	})
+}
+
+func TestInjectTimeTimerAndTickerPanicOrderParity(t *testing.T) {
+	var nilTimer *injecttime.Timer
+	var zeroTimer injecttime.Timer
+	assertPanicsContains(t, "nil Timer", func() { nilTimer.Stop() })
+	assertPanicsContains(t, "nil Timer", func() { nilTimer.Reset(stdtime.Second) })
+	assertPanicsContains(t, "time: Stop called on uninitialized Timer", func() { zeroTimer.Stop() })
+	assertPanicsContains(t, "time: Reset called on uninitialized Timer", func() { zeroTimer.Reset(stdtime.Second) })
+
+	// Verify stdlib parity for uninitialized Timer.
+	var stdZeroTimer stdtime.Timer
+	assertPanicsContains(t, "time: Stop called on uninitialized Timer", func() { stdZeroTimer.Stop() })
+	assertPanicsContains(t, "time: Reset called on uninitialized Timer", func() { stdZeroTimer.Reset(stdtime.Second) })
+
+	var nilTicker *injecttime.Ticker
+	var zeroTicker injecttime.Ticker
+	assertPanicsContains(t, "nil Ticker", func() { nilTicker.Stop() })
+	// Non-nil zero-value Ticker.Stop is a safe no-op (matching Go 1.27 src/time/tick.go, issue 21874).
+	zeroTicker.Stop()
+
+	// Ticker.Reset checks d <= 0 BEFORE checking nil or uninitialized receiver (matching Go 1.27 src/time/tick.go:66-72).
+	assertPanicsContains(t, "non-positive interval", func() { nilTicker.Reset(0) })
+	assertPanicsContains(t, "non-positive interval", func() { nilTicker.Reset(-stdtime.Millisecond) })
+	assertPanicsContains(t, "non-positive interval", func() { zeroTicker.Reset(0) })
+	assertPanicsContains(t, "non-positive interval", func() { zeroTicker.Reset(-stdtime.Millisecond) })
+	assertPanicsContains(t, "nil Ticker", func() { nilTicker.Reset(stdtime.Second) })
+	assertPanicsContains(t, "uninitialized", func() { zeroTicker.Reset(stdtime.Second) })
+
+	// Verify stdlib parity for Ticker.
+	var stdNilTicker *stdtime.Ticker
+	var stdZeroTicker stdtime.Ticker
+	stdZeroTicker.Stop()
+	assertPanicsContains(t, "non-positive interval", func() { stdNilTicker.Reset(0) })
+	assertPanicsContains(t, "non-positive interval", func() { stdZeroTicker.Reset(0) })
+	assertPanicsContains(t, "uninitialized", func() { stdZeroTicker.Reset(stdtime.Second) })
+
+	// Active unbound Ticker.Reset(<=0) also panics with non-positive interval.
+	tk := injecttime.NewTicker(stdtime.Hour)
+	defer tk.Stop()
+	assertPanicsContains(t, "non-positive interval", func() { tk.Reset(0) })
+	assertPanicsContains(t, "non-positive interval", func() { tk.Reset(-stdtime.Second) })
 }

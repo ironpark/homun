@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ironpark/homun/internal/injectrt"
 	"github.com/ironpark/homun/internal/tape"
 )
 
@@ -111,6 +112,7 @@ func SyncTest(t *T, fn func(t *T)) {
 		bodyFailedBeforeCleanup bool
 		cleanupOut              cleanupOutcome
 		bubbleDeadlock          string
+		bubbleID                uint64
 		innerTeardownRan        bool
 		restored                bool
 	)
@@ -120,6 +122,9 @@ func SyncTest(t *T, fn func(t *T)) {
 			return
 		}
 		restored = true
+		if !innerTeardownRan && bubbleID != 0 {
+			injectrt.DiscardBubbleTeardowns(bubbleID)
+		}
 		dropped := 0
 		t.mu.Lock()
 		// Never run bubble-scoped cleanups outside the bubble (whether because fn deadlocked
@@ -167,6 +172,7 @@ func SyncTest(t *T, fn func(t *T)) {
 		}
 
 		synctest.Test(realT, func(st *testing.T) {
+			bubbleID = injectrt.CurrentBubbleID()
 			t.mu.Lock()
 			t.baseCtx = st.Context()
 			t.mu.Unlock()
@@ -186,6 +192,10 @@ func SyncTest(t *T, fn func(t *T)) {
 					cancel()
 				}
 				cleanupOut = t.runCleanupsSince(cleanupBase)
+				// Deterministically run bubble-scoped resource teardowns (e.g., closing
+				// sim.Clock instances whose unread Tickers would otherwise remain parked)
+				// after user cleanups and before synctest.Test verifies quiescence.
+				injectrt.RunBubbleTeardowns(bubbleID)
 				innerTeardownRan = true
 			}()
 
@@ -282,6 +292,39 @@ func Advance(d time.Duration) {
 	// outside a bubble panics in O(1) without ever sleeping in real time.
 	synctest.Wait()
 	if d > 0 {
+		synctest.Sleep(d)
+	}
+}
+
+// Settle waits until all other goroutines in the current testing/synctest bubble are durably
+// blocked without advancing virtual time (self-documenting alias for Advance(0)).
+// Panics if called outside a homun.SyncTest or testing/synctest.Test bubble.
+func Settle() {
+	defer func() {
+		if r := recover(); r != nil {
+			if strings.Contains(fmt.Sprint(r), "not in a bubble") {
+				panic("homun.Settle: must be called inside homun.SyncTest or testing/synctest.Test")
+			}
+			panic(r)
+		}
+	}()
+	synctest.Wait()
+}
+
+// AdvanceUntil advances the current testing/synctest bubble's virtual clock until target
+// (sleeping target.Sub(time.Now()) if target is in the future, otherwise settling without
+// advancing time). Panics if called outside a homun.SyncTest or testing/synctest.Test bubble.
+func AdvanceUntil(target time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			if strings.Contains(fmt.Sprint(r), "not in a bubble") {
+				panic("homun.AdvanceUntil: must be called inside homun.SyncTest or testing/synctest.Test")
+			}
+			panic(r)
+		}
+	}()
+	synctest.Wait()
+	if d := target.Sub(time.Now()); d > 0 {
 		synctest.Sleep(d)
 	}
 }

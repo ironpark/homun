@@ -36,25 +36,33 @@ type Timer struct {
 }
 
 // Stop prevents the timer from firing and drains any unread tick.
+// Panics if t is nil or uninitialized (matching Go 1.27 time.Timer.Stop).
 func (t *Timer) Stop() bool {
 	if t == nil {
-		return false
+		panic("time: Stop called on nil Timer")
 	}
 	if t.simTmr != nil {
 		return t.simTmr.Stop()
 	}
-	return t.stdTmr.Stop()
+	if t.stdTmr != nil {
+		return t.stdTmr.Stop()
+	}
+	panic("time: Stop called on uninitialized Timer")
 }
 
 // Reset changes the timer to expire after duration d.
+// Panics if t is nil or uninitialized (matching Go 1.27 time.Timer.Reset).
 func (t *Timer) Reset(d stdtime.Duration) bool {
 	if t == nil {
-		return false
+		panic("time: Reset called on nil Timer")
 	}
 	if t.simTmr != nil {
 		return t.simTmr.Reset(d)
 	}
-	return t.stdTmr.Reset(d)
+	if t.stdTmr != nil {
+		return t.stdTmr.Reset(d)
+	}
+	panic("time: Reset called on uninitialized Timer")
 }
 
 // Now routes time.Now to the bound *sim.NodeClock or falls back to real time.Now.
@@ -131,10 +139,11 @@ type Ticker struct {
 	stdTkr *stdtime.Ticker
 }
 
-// Stop turns off the ticker without closing C. Safe on zero/stopped Tickers.
+// Stop turns off the ticker without closing C. Safe on non-nil zero/stopped Tickers
+// (matching Go 1.27 time.Ticker.Stop / issue 21874); panics on a nil Ticker.
 func (t *Ticker) Stop() {
 	if t == nil {
-		return
+		panic("time: Stop called on nil Ticker")
 	}
 	if t.simTkr != nil {
 		t.simTkr.Stop()
@@ -145,10 +154,14 @@ func (t *Ticker) Stop() {
 	}
 }
 
-// Reset stops the ticker and resets its period to d (> 0). Panics if d <= 0.
+// Reset stops the ticker and resets its period to d (> 0).
+// Checks d <= 0 before checking receiver initialization (matching Go 1.27 time.Ticker.Reset).
 func (t *Ticker) Reset(d stdtime.Duration) {
+	if d <= 0 {
+		panic("non-positive interval for Ticker.Reset")
+	}
 	if t == nil {
-		panic("time: Reset called on uninitialized Ticker")
+		panic("time: Reset called on nil Ticker")
 	}
 	if t.simTkr != nil {
 		t.simTkr.Reset(d)

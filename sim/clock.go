@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
+	"github.com/ironpark/homun/internal/goregistry"
+	"github.com/ironpark/homun/internal/injectrt"
 )
 
 const (
@@ -103,8 +105,9 @@ type Clock struct {
 	timersCreated atomic.Int64
 	timersFired   atomic.Int64
 
-	closeOnce sync.Once
-	closedCh  chan struct{}
+	closeOnce     sync.Once
+	closedCh      chan struct{}
+	unregTeardown func()
 
 	mu           sync.Mutex
 	stats        ClockStats
@@ -124,6 +127,7 @@ func NewClock(cfg ClockConfig) *Clock {
 	}
 	nodes := canonicalNodes("sim.NewClock: Nodes", cfg.Nodes)
 	verifyInBubble("sim.NewClock")
+	bubbleID := goregistry.CurrentInfo().BubbleID
 
 	maxTrace := cfg.MaxTraceEvents
 	if maxTrace == 0 {
@@ -174,6 +178,9 @@ func NewClock(cfg ClockConfig) *Clock {
 		}
 		st.ratePPM = mustRateToPPM("sim.NewClock", rate)
 	}
+	c.unregTeardown = injectrt.RegisterBubbleTeardown(bubbleID, func() {
+		c.Close()
+	})
 	return c
 }
 
@@ -513,6 +520,7 @@ func (c *Clock) FormatTrace() string {
 // (or prefer SleepContext) before Close so the synctest bubble exits cleanly.
 // Safe to call multiple times (for example, inside CloseSUT or t.Cleanup).
 func (c *Clock) Close() {
+	var tickerDones []chan struct{}
 	for _, id := range c.nodes {
 		st := c.byID[id]
 		st.mu.Lock()
@@ -527,7 +535,9 @@ func (c *Clock) Close() {
 		}
 		clear(st.timers)
 		for tk := range st.tickers {
-			tk.cancelCurrentLocked()
+			if done := tk.cancelCurrentLocked(); done != nil {
+				tickerDones = append(tickerDones, done)
+			}
 		}
 		clear(st.tickers)
 		st.mu.Unlock()
@@ -535,8 +545,14 @@ func (c *Clock) Close() {
 	// Close closedCh AFTER marking every node closed so goroutines woken from SleepContext
 	// observe st.closed == true immediately on any subsequent check.
 	c.closeOnce.Do(func() {
+		if c.unregTeardown != nil {
+			c.unregTeardown()
+		}
 		close(c.closedCh)
 	})
+	for _, done := range tickerDones {
+		<-done
+	}
 }
 
 func formatSignedDuration(d time.Duration) string {

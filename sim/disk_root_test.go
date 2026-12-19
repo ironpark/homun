@@ -332,3 +332,103 @@ func TestDisk_SameFile(t *testing.T) {
 		t.Fatal("SameFile must return false across live disk and cloned disk")
 	}
 }
+
+func TestDiskRoot_UnlinkedPinnedRootGCAndMaxFilesRecovery(t *testing.T) {
+	// MaxFiles = 5: root(1) + pinnedDir(2) + orphan.txt(3) + sub(4) + deep.txt(5).
+	// CapacityBytes = 16384 (4 sectors of 4096B): verifies BOTH MaxFiles and CapacityBytes recover!
+	d := sim.NewDisk(sim.DiskConfig{
+		MaxFiles:      5,
+		CapacityBytes: 4 * 4096,
+	})
+	if err := d.Mkdir("orphan_dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, err := d.OpenRoot("orphan_dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unlink "orphan_dir" while r still pins its directory inode.
+	if err := d.Remove("orphan_dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Stat("orphan_dir"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected unlinked dir to be absent from root, err=%v", err)
+	}
+
+	// Creating, closing, and re-reading files inside an unlinked pinned *Root must NOT GC them prematurely.
+	if err := r.WriteFile("orphan.txt", []byte("still-alive"), 0o644); err != nil {
+		t.Fatalf("r.WriteFile on unlinked root: %v", err)
+	}
+	got, err := r.ReadFile("orphan.txt")
+	if err != nil || string(got) != "still-alive" {
+		t.Fatalf("r.ReadFile(orphan.txt) = (%q, %v), want (%q, nil)", got, err, "still-alive")
+	}
+
+	if err := r.Mkdir("sub", 0o755); err != nil {
+		t.Fatalf("r.Mkdir on unlinked root: %v", err)
+	}
+	if err := r.WriteFile("sub/deep.txt", []byte("nested-payload"), 0o644); err != nil {
+		t.Fatalf("r.WriteFile(sub/deep.txt): %v", err)
+	}
+	if got, err := r.ReadFile("sub/deep.txt"); err != nil || string(got) != "nested-payload" {
+		t.Fatalf("r.ReadFile(sub/deep.txt) = (%q, %v), want (%q, nil)", got, err, "nested-payload")
+	}
+
+	// Disk is now at MaxFiles (5/5 inodes): creating another file must fail with ErrNoSpace.
+	if err := d.WriteFile("overflow.txt", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("expected ErrNoSpace at MaxFiles=5, got %v", err)
+	}
+
+	// Removing orphan.txt inside the unlinked root immediately frees 1 inode slot.
+	if err := r.Remove("orphan.txt"); err != nil {
+		t.Fatalf("r.Remove(orphan.txt): %v", err)
+	}
+	if err := r.WriteFile("reused.txt", []byte("reused"), 0o644); err != nil {
+		t.Fatalf("expected freed inode slot after r.Remove, got %v", err)
+	}
+	if got, err := r.ReadFile("reused.txt"); err != nil || string(got) != "reused" {
+		t.Fatalf("r.ReadFile(reused.txt) = (%q, %v), want (%q, nil)", got, err, "reused")
+	}
+
+	// Open a nested *Root on "sub" and an open *File on "reused.txt" BEFORE closing outer r!
+	subRoot, err := r.OpenRoot("sub")
+	if err != nil {
+		t.Fatalf("r.OpenRoot(sub): %v", err)
+	}
+	heldFile, err := r.Open("reused.txt")
+	if err != nil {
+		t.Fatalf("r.Open(reused.txt): %v", err)
+	}
+
+	// Closing outer r reclaims orphan_dir (1 slot freed), while preserving sub + sub/deep.txt
+	// (reachable from open subRoot) and heldFile (openCount > 0)!
+	if err := r.Close(); err != nil {
+		t.Fatalf("r.Close: %v", err)
+	}
+	if got, err := subRoot.ReadFile("deep.txt"); err != nil || string(got) != "nested-payload" {
+		t.Fatalf("subRoot.ReadFile after outer Close = (%q, %v), want (%q, nil)", got, err, "nested-payload")
+	}
+	buf := make([]byte, len("reused"))
+	if n, err := heldFile.ReadAt(buf, 0); err != nil || string(buf[:n]) != "reused" {
+		t.Fatalf("heldFile.ReadAt after outer Close = (%q, %v), want (%q, nil)", buf[:n], err, "reused")
+	}
+
+	// Closing heldFile and subRoot must reclaim all remaining unlinked inodes (back to 1/5 = root only).
+	if err := heldFile.Close(); err != nil {
+		t.Fatalf("heldFile.Close: %v", err)
+	}
+	if err := subRoot.Close(); err != nil {
+		t.Fatalf("subRoot.Close: %v", err)
+	}
+
+	// Verify full MaxFiles recovery: we can now create 4 fresh files (inodes 2..5).
+	for i := range 4 {
+		name := string(rune('a'+i)) + ".txt"
+		if err := d.WriteFile(name, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("after unlinked root GC, WriteFile(%q) failed: %v", name, err)
+		}
+	}
+	if err := d.WriteFile("fifth.txt", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("expected ErrNoSpace on 5th file (6th inode), got %v", err)
+	}
+}

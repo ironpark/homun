@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ironpark/homun/internal/injectrt"
 	"github.com/ironpark/homun/internal/tape"
 )
 
@@ -373,6 +374,74 @@ func TestSyncTestCleanupContractAndTeardownIsolation(t *testing.T) {
 		}
 		if leakedLateCleanupRan {
 			t.Fatal("late bubble cleanup leaked and executed outside the synctest bubble")
+		}
+	})
+}
+
+func TestSettleAdvanceUntilAndBubbleTeardownHooks(t *testing.T) {
+	// Outside a synctest bubble, Settle and AdvanceUntil must panic with clear messages.
+	for _, tc := range []struct {
+		name string
+		fn   func()
+		want string
+	}{
+		{"Settle", Settle, "homun.Settle: must be called inside"},
+		{"AdvanceUntil", func() { AdvanceUntil(time.Now().Add(time.Second)) }, "homun.AdvanceUntil: must be called inside"},
+	} {
+		t.Run("outside_bubble_"+tc.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), tc.want) {
+					t.Fatalf("%s panic = %v, want substring %q", tc.name, r, tc.want)
+				}
+			}()
+			tc.fn()
+		})
+	}
+
+	t.Run("settle_advance_until_and_lifo_teardown", func(t *testing.T) {
+		injectrt.RegisterBubbleIDFunc(func() uint64 { return 9001 })
+		defer injectrt.RegisterBubbleIDFunc(nil)
+
+		var order []string
+		Check(t, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				order = nil
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					time.Sleep(5 * time.Second)
+				}()
+				Settle()
+				select {
+				case <-done:
+					ht.Fatal("goroutine finished before AdvanceUntil")
+				default:
+				}
+				AdvanceUntil(start.Add(5 * time.Second))
+				<-done
+				if got := time.Since(start); got != 5*time.Second {
+					ht.Fatalf("elapsed = %v, want 5s", got)
+				}
+				// Past target must settle without moving time backwards or sleeping.
+				AdvanceUntil(start)
+				if got := time.Since(start); got != 5*time.Second {
+					ht.Fatalf("elapsed after past AdvanceUntil = %v, want 5s", got)
+				}
+
+				bid := injectrt.CurrentBubbleID()
+				ht.Cleanup(func() { order = append(order, "user_cleanup") })
+				_ = injectrt.RegisterBubbleTeardown(bid, func() { order = append(order, "teardown_1") })
+				unreg2 := injectrt.RegisterBubbleTeardown(bid, func() { order = append(order, "teardown_2_canceled") })
+				_ = injectrt.RegisterBubbleTeardown(bid, func() { order = append(order, "teardown_3") })
+				unreg2()
+			})
+		}, WithChecks(1), WithNoCache())
+
+		want := "user_cleanup,teardown_3,teardown_1"
+		if got := strings.Join(order, ","); got != want {
+			t.Fatalf("teardown order = %q, want %q", got, want)
 		}
 	})
 }

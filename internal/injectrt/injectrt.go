@@ -3,7 +3,10 @@
 // the inject/os, inject/time, inject/math/rand*, and inject/net shims.
 package injectrt
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // DiskHooks holds the disk resolution callbacks registered by package sim at init time.
 type DiskHooks struct {
@@ -83,4 +86,105 @@ func RegisterNetHooks(h *NetHooks) {
 // GetNetHooks returns the registered NetHooks, or nil if sim has not been initialized.
 func GetNetHooks() *NetHooks {
 	return netHooks.Load()
+}
+
+type bubbleTeardownEntry struct {
+	id uint64
+	fn func()
+}
+
+var (
+	bubbleIDFn           atomic.Pointer[func() uint64]
+	bubbleTeardownMu     sync.Mutex
+	bubbleTeardownNextID uint64
+	bubbleTeardowns      = make(map[uint64][]bubbleTeardownEntry)
+)
+
+// RegisterBubbleIDFunc installs a provider that returns the calling goroutine's synctest
+// bubble ID (0 when outside a bubble). Called by sim init so root homun.SyncTest can query
+// bubble IDs without importing internal/goregistry directly.
+func RegisterBubbleIDFunc(fn func() uint64) {
+	if fn == nil {
+		bubbleIDFn.Store(nil)
+		return
+	}
+	bubbleIDFn.Store(&fn)
+}
+
+// CurrentBubbleID returns the calling goroutine's synctest bubble ID if a provider has been
+// registered, or 0 otherwise.
+func CurrentBubbleID() uint64 {
+	if p := bubbleIDFn.Load(); p != nil && *p != nil {
+		return (*p)()
+	}
+	return 0
+}
+
+// RegisterBubbleTeardown registers fn to run deterministically (in LIFO order) when the
+// homun.SyncTest bubble identified by bubbleID exits cleanly, before synctest.Test verifies
+// bubble quiescence. Returns an idempotent unregister function (intended to be called on
+// explicit Close to prevent map retention). If bubbleID == 0 or fn == nil, returns a no-op.
+func RegisterBubbleTeardown(bubbleID uint64, fn func()) func() {
+	if bubbleID == 0 || fn == nil {
+		return func() {}
+	}
+	bubbleTeardownMu.Lock()
+	bubbleTeardownNextID++
+	id := bubbleTeardownNextID
+	bubbleTeardowns[bubbleID] = append(bubbleTeardowns[bubbleID], bubbleTeardownEntry{id: id, fn: fn})
+	bubbleTeardownMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			bubbleTeardownMu.Lock()
+			list := bubbleTeardowns[bubbleID]
+			for i := len(list) - 1; i >= 0; i-- {
+				if list[i].id == id {
+					list = append(list[:i], list[i+1:]...)
+					break
+				}
+			}
+			if len(list) == 0 {
+				delete(bubbleTeardowns, bubbleID)
+			} else {
+				bubbleTeardowns[bubbleID] = list
+			}
+			bubbleTeardownMu.Unlock()
+		})
+	}
+}
+
+// DiscardBubbleTeardowns drops any registered teardown hooks for bubbleID without invoking
+// them (used when a synctest bubble deadlocks and its bubbled channels cannot be touched
+// from outside the bubble).
+func DiscardBubbleTeardowns(bubbleID uint64) {
+	if bubbleID == 0 {
+		return
+	}
+	bubbleTeardownMu.Lock()
+	delete(bubbleTeardowns, bubbleID)
+	bubbleTeardownMu.Unlock()
+}
+
+// RunBubbleTeardowns pops and runs all teardown hooks registered for bubbleID in LIFO order.
+func RunBubbleTeardowns(bubbleID uint64) {
+	if bubbleID == 0 {
+		return
+	}
+	for {
+		bubbleTeardownMu.Lock()
+		list := bubbleTeardowns[bubbleID]
+		if len(list) == 0 {
+			delete(bubbleTeardowns, bubbleID)
+			bubbleTeardownMu.Unlock()
+			return
+		}
+		delete(bubbleTeardowns, bubbleID)
+		bubbleTeardownMu.Unlock()
+
+		for i := len(list) - 1; i >= 0; i-- {
+			list[i].fn()
+		}
+	}
 }

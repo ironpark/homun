@@ -22,9 +22,10 @@ import (
 type Cond struct {
 	L sync.Locker
 
-	checker condCopyChecker
-	once    sync.Once
-	stdCond sync.Cond
+	checker       condCopyChecker
+	once          sync.Once
+	stdCond       sync.Cond
+	outsideActive atomic.Int64
 }
 
 type condCopyChecker uintptr
@@ -54,6 +55,7 @@ type condWaiter struct {
 type condModel struct {
 	id      string
 	waiters []*condWaiter
+	owned   bool
 }
 
 // NewCond returns a new Cond with Locker l (matching sync.NewCond).
@@ -67,7 +69,57 @@ func (c *Cond) initStd() {
 	})
 }
 
-func (s *Scheduler) getCondModelLocked(c *Cond) *condModel {
+func (c *Cond) enterOutside(op string) func() {
+	c.outsideActive.Add(1)
+	if activeBubbleCount.Load() > 0 {
+		globalLockMu.Lock()
+		var ownerBubble uint64
+		for bid, cnt := range globalLockOwners[c] {
+			if cnt > 0 {
+				ownerBubble = bid
+				break
+			}
+		}
+		globalLockMu.Unlock()
+		if ownerBubble != 0 {
+			if ownerSched, ok := lookupSchedulerForBubble(ownerBubble); ok {
+				ownerSched.recordUntracked(captureUserPC(), op+" (used concurrently outside sched.Run)")
+			}
+		}
+	}
+	return func() {
+		c.outsideActive.Add(-1)
+	}
+}
+
+// claimCondLocked claims bubble ownership of c in globalLockOwners while preserving the
+// strict s.mu -> globalLockMu lock order. If another active WithWorkers bubble owns c,
+// it records FailureSharedLock and returns (nil, false).
+func (s *Scheduler) claimCondLocked(c *Cond, pc uintptr, op string) (*condModel, bool) {
+	if s.aborted || s.finished {
+		return nil, false
+	}
+	if cm, ok := s.condModels[c]; ok && cm.owned {
+		return cm, true
+	}
+	globalLockMu.Lock()
+	if ownedByOtherBubbleLocked(c, s.bubbleID) {
+		globalLockMu.Unlock()
+		s.recordViolationLocked(
+			FailureSharedLock,
+			pc,
+			fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level Conds)", op),
+		)
+		return nil, false
+	}
+	if c.outsideActive.Load() > 0 {
+		globalLockMu.Unlock()
+		s.recordUntrackedLocked(pc, op+" (used concurrently outside sched.Run)")
+		return nil, false
+	}
+	trackGlobalLockAcquireLocked(c, s.bubbleID)
+	globalLockMu.Unlock()
+
 	cm, ok := s.condModels[c]
 	if !ok {
 		var id string
@@ -78,7 +130,8 @@ func (s *Scheduler) getCondModelLocked(c *Cond) *condModel {
 		cm = &condModel{id: id}
 		s.condModels[c] = cm
 	}
-	return cm
+	cm.owned = true
+	return cm, true
 }
 
 // Wait atomically unlocks c.L, suspends execution until Signal/Broadcast wakes the caller,
@@ -87,6 +140,7 @@ func (c *Cond) Wait() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Wait")
 	if !active {
+		defer c.enterOutside("Cond.Wait")()
 		c.initStd()
 		c.stdCond.Wait()
 		return
@@ -102,7 +156,12 @@ func (c *Cond) Wait() {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
-	condID := s.getCondModelLocked(c).id
+	cm, ok := s.claimCondLocked(c, pc, "Cond.Wait")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	condID := cm.id
 	s.mu.Unlock()
 
 	// Pre-point before waiter registration allows unlocked-predicate lost-wakeup bugs to surface.
@@ -113,7 +172,11 @@ func (c *Cond) Wait() {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
-	cm := s.getCondModelLocked(c)
+	cm, ok = s.claimCondLocked(c, pc, "Cond.Wait")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
 	cw := &condWaiter{w: w}
 	cm.waiters = append(cm.waiters, cw)
 	s.mu.Unlock()
@@ -173,6 +236,7 @@ func (c *Cond) Signal() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Signal")
 	if !active {
+		defer c.enterOutside("Cond.Signal")()
 		c.initStd()
 		c.stdCond.Signal()
 		return
@@ -188,7 +252,12 @@ func (c *Cond) Signal() {
 		s.mu.Unlock()
 		return
 	}
-	condID := s.getCondModelLocked(c).id
+	cm, ok := s.claimCondLocked(c, pc, "Cond.Signal")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	condID := cm.id
 	s.mu.Unlock()
 
 	w.parkRunnableWithLock("cond_signal_pre", condID, pc)
@@ -198,7 +267,11 @@ func (c *Cond) Signal() {
 		s.mu.Unlock()
 		return
 	}
-	cm := s.getCondModelLocked(c)
+	cm, ok = s.claimCondLocked(c, pc, "Cond.Signal")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
 	s.recordTraceWithLockLocked(w.pathStr, "cond_signal", cm.id, pc)
 	if len(cm.waiters) > 0 {
 		cw := cm.waiters[0]
@@ -222,6 +295,7 @@ func (c *Cond) Broadcast() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Broadcast")
 	if !active {
+		defer c.enterOutside("Cond.Broadcast")()
 		c.initStd()
 		c.stdCond.Broadcast()
 		return
@@ -237,7 +311,12 @@ func (c *Cond) Broadcast() {
 		s.mu.Unlock()
 		return
 	}
-	condID := s.getCondModelLocked(c).id
+	cm, ok := s.claimCondLocked(c, pc, "Cond.Broadcast")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	condID := cm.id
 	s.mu.Unlock()
 
 	w.parkRunnableWithLock("cond_broadcast_pre", condID, pc)
@@ -247,7 +326,11 @@ func (c *Cond) Broadcast() {
 		s.mu.Unlock()
 		return
 	}
-	cm := s.getCondModelLocked(c)
+	cm, ok = s.claimCondLocked(c, pc, "Cond.Broadcast")
+	if !ok {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
 	s.recordTraceWithLockLocked(w.pathStr, "cond_broadcast", cm.id, pc)
 	woke := false
 	for _, cw := range cm.waiters {

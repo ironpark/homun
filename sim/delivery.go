@@ -546,3 +546,86 @@ func (n *Network[M]) Duplicate(id uint64) (Envelope[M], bool) {
 	n.mu.Unlock()
 	return n.toEnvelope(dup, true), true
 }
+
+const defaultPumpMaxSteps = 1000
+
+// DeliverAll settles the network and delivers all currently deliverable envelopes
+// (including cascades emitted by delivery handlers) up to maxSteps envelopes
+// (defaults to 1000 when maxSteps <= 0). Returns the total number of delivered envelopes.
+func (n *Network[M]) DeliverAll(maxSteps int) int {
+	if maxSteps <= 0 {
+		maxSteps = defaultPumpMaxSteps
+	}
+	delivered, _ := n.DeliverDue(maxSteps)
+	return delivered
+}
+
+// Pump repeatedly settles and delivers due envelopes, advancing virtual time by idleStep
+// whenever no envelope is currently deliverable, until until() returns true, no further
+// progress can be made, or maxSteps iterations have run (defaults to 1000 when maxSteps <= 0).
+// Returns the total number of delivered envelopes.
+func (n *Network[M]) Pump(maxSteps int, idleStep time.Duration, until func() bool) int {
+	if maxSteps <= 0 {
+		maxSteps = defaultPumpMaxSteps
+	}
+	n.Settle()
+	delivered := 0
+	for range maxSteps {
+		if until != nil && until() {
+			return delivered
+		}
+		if cnt, _ := n.DeliverDue(1); cnt > 0 {
+			delivered += cnt
+			continue
+		}
+		if idleStep <= 0 {
+			break
+		}
+		if until == nil && len(n.Pending()) == 0 {
+			break
+		}
+		n.Advance(idleStep)
+	}
+	return delivered
+}
+
+// PumpFiltered behaves like Pump, except it only delivers currently deliverable envelopes
+// for which allow returns true (or any deliverable envelope when allow == nil).
+// Filtered-out envelopes remain pending on the network. Returns the total number of
+// delivered envelopes.
+func (n *Network[M]) PumpFiltered(maxSteps int, idleStep time.Duration, allow func(Envelope[M]) bool, until func() bool) int {
+	if allow == nil {
+		return n.Pump(maxSteps, idleStep, until)
+	}
+	if maxSteps <= 0 {
+		maxSteps = defaultPumpMaxSteps
+	}
+	n.Settle()
+	delivered := 0
+	for range maxSteps {
+		if until != nil && until() {
+			return delivered
+		}
+		var targetID uint64
+		for _, env := range n.Deliverable() {
+			if allow(env) {
+				targetID = env.ID
+				break
+			}
+		}
+		if targetID != 0 {
+			if _, ok := n.Deliver(targetID); ok {
+				delivered++
+				continue
+			}
+		}
+		if idleStep <= 0 {
+			break
+		}
+		if until == nil && len(n.Pending()) == 0 {
+			break
+		}
+		n.Advance(idleStep)
+	}
+	return delivered
+}

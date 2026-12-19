@@ -787,6 +787,21 @@ func rewriteFile(
 			return true
 		}
 
+		if opts.InjectNet {
+			var fn *types.Func
+			if selInfo := info.Selections[sel]; selInfo != nil {
+				fn, _ = selInfo.Obj().(*types.Func)
+			}
+			if fn == nil {
+				fn, _ = info.Uses[sel.Sel].(*types.Func)
+			}
+			if typeKey, methodName, ok := matchNetBypassMethod(fn); ok {
+				pos := fset.Position(sel.Pos())
+				firstErr = fmt.Errorf("overlay: %s:%d: (*%s).%s bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)", origPath, pos.Line, typeKey, methodName)
+				return false
+			}
+		}
+
 		if id, ok := sel.X.(*ast.Ident); ok {
 			if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil {
 				impPath := pkgName.Imported().Path()
@@ -1044,4 +1059,33 @@ func rewriteFile(
 		return nil, 0, fmt.Errorf("overlay: internal error: newline count drifted in %s (%d -> %d)", origPath, origNL, outNL)
 	}
 	return out, rewriteCount, nil
+}
+
+// matchNetBypassMethod reports whether fn is a stdlib method listed in netBypassMethods.
+func matchNetBypassMethod(fn *types.Func) (typeKey, methodName string, ok bool) {
+	if fn == nil {
+		return "", "", false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return "", "", false
+	}
+	recvType := types.Unalias(sig.Recv().Type())
+	if ptr, ok := recvType.(*types.Pointer); ok {
+		recvType = types.Unalias(ptr.Elem())
+	}
+	named, ok := recvType.(*types.Named)
+	if !ok {
+		return "", "", false
+	}
+	obj := named.Obj()
+	if obj == nil || obj.Pkg() == nil {
+		return "", "", false
+	}
+	typeKey = obj.Pkg().Path() + "." + obj.Name()
+	methodName = fn.Name()
+	if methods := netBypassMethods[typeKey]; methods[methodName] {
+		return typeKey, methodName, true
+	}
+	return "", "", false
 }

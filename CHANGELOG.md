@@ -24,6 +24,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added per-worker lifecycle fixtures `homun.CheckWithFixture` / `homun.RunWithFixture` (one fixture per worker under `WithWorkers(n > 1)`, zero contention, deterministic cleanup).
   - Added bounded finite-domain exhaustive mode `homun.Exhaust` / `homun.RunExhaust` (lexicographic Choice-Tape DFS odometer supporting 0-draw properties, `Assume` subtree pruning, and strict `v1:` replay tokens) and verified 0-draw `Check`/`SyncTest`/`Replay`/corpus support.
   - Added a one-time diagnostic log when a single test invokes `homun.Check` multiple times without explicit `homun.WithPropID(...)` (keeping single-`Check` tests silent).
+- **DST & `SyncTest` Helpers (`homun`, `sim`)**:
+  - Added `homun.Settle()` and `homun.AdvanceUntil(target)` virtual-time helpers.
+  - Added `sim.PipeHTTP` (`NewPipeHTTP`, `RoundTrip`, `Client`, `Wait`, `Close`) for zero-socket streaming HTTP tests inside `homun.SyncTest`, `(*sim.Network).DeliverAll`/`Pump`/`PumpFiltered` packet-pumping helpers, and `(*sim.Transport).ServeHTTP`/`HTTPClient` bubble-safe HTTP server fixtures.
+
+### Fixed
+- **Stdlib Compatibility Parity & Safety (`sim`, `sched`, `inject/time`, `overlay`)**:
+  - Registered deterministic `homun.SyncTest` bubble-exit teardown hooks (`internal/injectrt`) so unstopped `sim.Ticker` / `inject/time.Tick` instances exit `homun.SyncTest` cleanly while still preserving `synctest` deadlock detection during the test.
+  - Extended `sim.Disk` volatile GC reachability to include open directory inodes, keeping files created inside unlinked pinned `*sim.Root` handles alive until `Root.Close()` and reclaiming the unreachable subtree cleanly upon close.
+  - Aligned `inject/time` `(*Timer).Stop`/`Reset` and `(*Ticker).Stop`/`Reset` nil-receiver and `d <= 0` panic ordering with Go 1.27 stdlib, and wired `sched.Cond` cross-bubble ownership tracking under `globalLockMu` (`FailureSharedLock` across parallel `WithWorkers` bubbles and `FailureUntracked` on concurrent outside-bubble use).
+  - Blocked `net/http.{Dir,ServeFile}` under `-inject=os` and `(*net/http.Server).{ListenAndServe,ListenAndServeTLS}` method calls/expressions under `-inject=net` (while keeping `http.ServeFileFS`, `srv.Serve(ln)`, and `sim.NewHTTPClient(env).Get(...)` working).
 
 ### Changed
 - Expanded `.agents/skills/homun/` documentation (`SKILL.md`, `references/{generators,diff-fuzz-synctest,dst-network,dst-history-chaos}.md`) covering `gen.Time`/`Duration` signatures, `t.TB()`, `t.Assume` vs bare `return`, `WithWorkers(1)` criteria, `SyncTest`/`Target` patterns, `TransportConfig{RetransmitInterval: 0}`, and all new core/gen/chaos APIs.

@@ -51,6 +51,10 @@ func TestInjectTime_TickerTickAndAfterFunc(t *testing.T) {
 			if want := base.Add(2*stdtime.Hour + 10*stdtime.Second); !gotTick.Equal(want) {
 				t.Fatalf("Ticker tick = %v, want %v", gotTick, want)
 			}
+
+			// Bound Ticker.Reset(<=0) panics with non-positive interval.
+			assertPanicsContains(t, "non-positive interval", func() { tk.Reset(0) })
+			assertPanicsContains(t, "non-positive interval", func() { tk.Reset(-stdtime.Second) })
 		})
 	})
 }

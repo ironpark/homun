@@ -197,9 +197,10 @@ func (w *worker) releaseAllHeldLocks() {
 	}
 }
 
-// sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex/Once still owned by
-// this Scheduler at teardown (e.g. locks left held by a worker that exited without unlocking
-// or by an unabortable native-blocked worker) so package-level locks never stay locked across runs.
+// sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex/Once and releases
+// Cond bubble ownership still held by this Scheduler at teardown (e.g. locks left held by a
+// worker that exited without unlocking or by an unabortable native-blocked worker) so
+// package-level primitives can be cleanly reused across sequential runs.
 func (s *Scheduler) sweepResidualLocksLocked() {
 	for m, lm := range s.mutexModels {
 		if lm.owner != nil {
@@ -243,6 +244,14 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 			globalLockMu.Lock()
 			trackGlobalLockReleaseLocked(o, s.bubbleID)
 			o.execMu.Unlock()
+			globalLockMu.Unlock()
+		}
+	}
+	for c, cm := range s.condModels {
+		if cm.owned {
+			cm.owned = false
+			globalLockMu.Lock()
+			trackGlobalLockReleaseLocked(c, s.bubbleID)
 			globalLockMu.Unlock()
 		}
 	}
