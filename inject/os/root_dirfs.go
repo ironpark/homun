@@ -111,6 +111,16 @@ func (r *Root) Close() error {
 	return nil
 }
 
+func joinRootPath(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	if stdos.IsPathSeparator(dir[len(dir)-1]) {
+		return dir + name
+	}
+	return dir + string(filepath.Separator) + name
+}
+
 func (r *Root) Open(name string) (*File, error) {
 	if err := r.checkNil("openat", name); err != nil {
 		return nil, err
@@ -120,7 +130,7 @@ func (r *Root) Open(name string) (*File, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &File{rawName: filepath.Join(r.rawName, name), simFile: sf}, nil
+		return &File{rawName: joinRootPath(r.rawName, name), simFile: sf}, nil
 	}
 	of, err := r.osRoot.Open(name)
 	if err != nil {
@@ -138,7 +148,7 @@ func (r *Root) Create(name string) (*File, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &File{rawName: filepath.Join(r.rawName, name), simFile: sf}, nil
+		return &File{rawName: joinRootPath(r.rawName, name), simFile: sf}, nil
 	}
 	of, err := r.osRoot.Create(name)
 	if err != nil {
@@ -156,7 +166,7 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 		if err != nil {
 			return nil, err
 		}
-		return &File{rawName: filepath.Join(r.rawName, name), simFile: sf}, nil
+		return &File{rawName: joinRootPath(r.rawName, name), simFile: sf}, nil
 	}
 	of, err := r.osRoot.OpenFile(name, flag, perm)
 	if err != nil {
@@ -174,7 +184,7 @@ func (r *Root) OpenRoot(name string) (*Root, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Root{rawName: filepath.Join(r.rawName, name), simRoot: sr}, nil
+		return &Root{rawName: joinRootPath(r.rawName, name), simRoot: sr}, nil
 	}
 	or, err := r.osRoot.OpenRoot(name)
 	if err != nil {
@@ -299,6 +309,9 @@ func (r *Root) Chown(name string, uid, gid int) error {
 		return err
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("chownat", name); err != nil {
+			return err
+		}
 		return &fs.PathError{Op: "chownat", Path: name, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Chown(name, uid, gid)
@@ -309,6 +322,9 @@ func (r *Root) Lchown(name string, uid, gid int) error {
 		return err
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("lchownat", name); err != nil {
+			return err
+		}
 		return &fs.PathError{Op: "lchownat", Path: name, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Lchown(name, uid, gid)
@@ -319,6 +335,9 @@ func (r *Root) Chtimes(name string, atime, mtime stdtime.Time) error {
 		return err
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("chtimesat", name); err != nil {
+			return err
+		}
 		return &fs.PathError{Op: "chtimesat", Path: name, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Chtimes(name, atime, mtime)
@@ -329,6 +348,12 @@ func (r *Root) Link(oldname, newname string) error {
 		return &stdos.LinkError{Op: "link", Old: oldname, New: newname, Err: stdos.ErrInvalid}
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("link", oldname); err != nil {
+			if pe, ok := errors.AsType[*fs.PathError](err); ok {
+				err = pe.Err
+			}
+			return &stdos.LinkError{Op: "link", Old: oldname, New: newname, Err: err}
+		}
 		return &stdos.LinkError{Op: "link", Old: oldname, New: newname, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Link(oldname, newname)
@@ -339,6 +364,12 @@ func (r *Root) Symlink(oldname, newname string) error {
 		return &stdos.LinkError{Op: "symlink", Old: oldname, New: newname, Err: stdos.ErrInvalid}
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("symlink", oldname); err != nil {
+			if pe, ok := errors.AsType[*fs.PathError](err); ok {
+				err = pe.Err
+			}
+			return &stdos.LinkError{Op: "symlink", Old: oldname, New: newname, Err: err}
+		}
 		return &stdos.LinkError{Op: "symlink", Old: oldname, New: newname, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Symlink(oldname, newname)
@@ -349,6 +380,9 @@ func (r *Root) Readlink(name string) (string, error) {
 		return "", err
 	}
 	if r.simRoot != nil {
+		if err := r.simRoot.CheckAlive("readlinkat", name); err != nil {
+			return "", err
+		}
 		return "", &fs.PathError{Op: "readlinkat", Path: name, Err: errors.ErrUnsupported}
 	}
 	return r.osRoot.Readlink(name)
@@ -382,10 +416,7 @@ func (dir dirFS) join(op, name string) (string, error) {
 	if err != nil {
 		return "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
 	}
-	if name == "." {
-		return string(dir) + string(filepath.Separator) + ".", nil
-	}
-	return filepath.Join(string(dir), localized), nil
+	return joinRootPath(string(dir), localized), nil
 }
 
 func (dir dirFS) Open(name string) (fs.File, error) {
@@ -482,21 +513,40 @@ func CopyFS(dir string, fsys fs.FS) error {
 	if d == nil {
 		return stdos.CopyFS(dir, fsys)
 	}
-	if err := d.MkdirAll(diskPath, 0o777); err != nil {
-		return remapPathErr(err, dir)
-	}
-	dstRoot, err := d.OpenRoot(diskPath)
-	if err != nil {
-		return remapPathErr(err, dir)
-	}
-	defer dstRoot.Close()
+	var dstRoot *sim.Root
+	defer func() {
+		if dstRoot != nil {
+			dstRoot.Close()
+		}
+	}()
 
 	return fs.WalkDir(fsys, ".", func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if p == "." {
-			return nil
+			switch entry.Type() {
+			case fs.ModeDir:
+				if err := d.MkdirAll(diskPath, 0o777); err != nil {
+					return remapPathErr(err, dir)
+				}
+				root, err := d.OpenRoot(diskPath)
+				if err != nil {
+					return remapPathErr(err, dir)
+				}
+				dstRoot = root
+				return nil
+			case fs.ModeSymlink:
+				if d.IsDead() {
+					return &fs.PathError{Op: "CopyFS", Path: filepath.Join(dir, p), Err: sim.ErrPowerLoss}
+				}
+				return &fs.PathError{Op: "CopyFS", Path: filepath.Join(dir, p), Err: errors.ErrUnsupported}
+			default:
+				return &fs.PathError{Op: "CopyFS", Path: filepath.Join(dir, p), Err: fs.ErrInvalid}
+			}
+		}
+		if dstRoot == nil {
+			return &fs.PathError{Op: "CopyFS", Path: filepath.Join(dir, p), Err: fs.ErrInvalid}
 		}
 		fpath, err := filepath.Localize(p)
 		if err != nil {
@@ -507,6 +557,9 @@ func CopyFS(dir string, fsys fs.FS) error {
 		case fs.ModeDir:
 			return remapPathErr(dstRoot.MkdirAll(fpath, 0o777), fullDst)
 		case fs.ModeSymlink:
+			if d.IsDead() {
+				return &fs.PathError{Op: "Copy", Path: fullDst, Err: sim.ErrPowerLoss}
+			}
 			return &fs.PathError{Op: "Copy", Path: fullDst, Err: errors.ErrUnsupported}
 		case 0:
 			r, err := fsys.Open(p)
@@ -527,11 +580,15 @@ func CopyFS(dir string, fsys fs.FS) error {
 			_, cerr := io.Copy(w, r)
 			werr := w.Close()
 			if cerr != nil {
-				return remapPathErr(cerr, fullDst)
+				var pe *fs.PathError
+				if errors.As(cerr, &pe) {
+					return remapPathErr(cerr, fullDst)
+				}
+				return &fs.PathError{Op: "Copy", Path: fullDst, Err: cerr}
 			}
 			return remapPathErr(werr, fullDst)
 		default:
-			return &fs.PathError{Op: "Copy", Path: fullDst, Err: fs.ErrInvalid}
+			return &fs.PathError{Op: "CopyFS", Path: fullDst, Err: fs.ErrInvalid}
 		}
 	})
 }

@@ -1,5 +1,7 @@
 package collections
 
+import "math"
+
 const minQueueCap = 8
 
 // Queue is a growable, zero-value-ready circular FIFO queue with amortized O(1) Push and O(1) Pop.
@@ -21,6 +23,9 @@ func (q *Queue[T]) Push(v T) {
 }
 
 func (q *Queue[T]) grow() {
+	if len(q.buf) > math.MaxInt/2 {
+		panic("collections.Queue: capacity overflow")
+	}
 	newCap := len(q.buf) * 2
 	if newCap < minQueueCap {
 		newCap = minQueueCap

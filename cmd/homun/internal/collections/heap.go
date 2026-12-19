@@ -26,6 +26,9 @@ func (h *Heap[T]) Len() int {
 
 // Push inserts v into the heap in O(log n) time.
 func (h *Heap[T]) Push(v T) {
+	if h.less == nil {
+		panic("collections.Heap: must be constructed with NewHeap")
+	}
 	h.items = append(h.items, v)
 	h.up(len(h.items) - 1)
 }

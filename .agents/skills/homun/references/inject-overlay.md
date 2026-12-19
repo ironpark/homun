@@ -16,7 +16,7 @@ homun test -inject=os -keep-overlay -v ./...              # retain generated ove
 
 - **Flags**: `-inject=os,time,sched,net,rand|all` (required), `-inject-pkg=<patterns>`, `-inject-deps`, `-inject-granularity=sync|atomic` (default `sync`; `atomic` requires `-inject=sched` and injects type-preserving `sched.Wrap*` callee wrappers with `sched.AtomicPoint()` spin demotion), `-keep-overlay`, `-dry-run`, followed by optional `--` and normal `go test` flags.
 - Mirrors build-affecting flags (`-race`, `-msan`, `-asan`, `-tags`, `-mod`, `-modfile`) into `go/packages` and re-typechecks overlaid packages before running `go test`. Rejects user `-overlay`, `-C`, and `-cover`/`-coverpkg`/`-coverprofile`/`-covermode` (CLI or `GOFLAGS`, because Go's cover tool bypasses `-overlay`). Target modules must require `github.com/ironpark/homun` so injected shim imports resolve (and vendor it under `-mod=vendor`).
-- **Combine `-inject=time,sched` for `NodeClock` inside `sched.Run`**: Without `-inject=time`, stdlib `time.Now()` / `time.Sleep()` hit the true `synctest` bubble clock instead of `NodeEnv.Clock`. When using `-inject=sched` alone, `time.AfterFunc` callbacks are still automatically wrapped with `sched.Tracked`.
+- **Combine `-inject=time,sched` for `NodeClock` inside `sched.Run`**: Without `-inject=time`, stdlib `time.Now()` / `time.Sleep()` hit the true `synctest` bubble clock instead of `NodeEnv.Clock`. When using `-inject=sched` without `-inject=time`, `time.AfterFunc` callbacks are still automatically wrapped via nil-safe `sched.TimeAfterFunc`.
 - **In-package vs external tests under `-inject=sched`**: In-package `*_test.go` files of instrumented packages are rewritten for `sched` so shared `sync` types and spawned goroutines stay tracked; external `package foo_test` files stay uninstrumented (use `sched.Go` / `sched.Tracked` when spawning directly from external tests).
 - **Multi-ready `select` & `-race`**: `select` with `>= 2` communication clauses is lowered via fair, shrink-monotone `sched.SelectStart(n)` rotation inside `sched.Run` (zero extra `Point()` steps; native `select` outside `sched.Run`). Run regular `go test -race ./...` alongside `-inject=sched` because cooperative token serialization can mask low-level races.
 
@@ -40,7 +40,7 @@ sim.WithNode(envA, func() {
 })
 ```
 
-- **Automatic `NodeEnv` inheritance without `-inject=sched`**: Rewrites `go ...` → `sim.Go(...)`, `wg.Go(fn)` → `wg.Go(sim.BindFunc(fn))`, `context.AfterFunc` → `sim.AfterFunc`, and `time.AfterFunc` callbacks (when `-inject=time` is off) via `sim.BindFunc(fn)`. Wrap third-party spawners/iterators explicitly with `sim.BindFunc(fn)`.
+- **Automatic `NodeEnv` inheritance without `-inject=sched`**: Rewrites `go ...` → `sim.Go(...)`, `wg.Go(fn)` → `wg.Go(sim.BindFunc(fn))`, `context.AfterFunc` → `sim.AfterFunc`, and `time.AfterFunc` (when `-inject=time` is off) via nil-safe `sim.TimeAfterFunc`. Wrap third-party spawners/iterators explicitly with `sim.BindFunc(fn)`.
 - **Global single-node helpers** (require `homun.WithWorkers(1)`):
   - `defer sim.MountDisk(absDir, d)()`: disjoint clean absolute prefixes; `..` escape returns `sim.ErrMountEscape`; cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`; optional `sim.SetStrictDiskMount(true)` (`sim.ErrUnmountedPath`).
   - `sim.BindDisk(d)`, `sim.BindClock(clk.Node("n0"))`, `sim.BindRand(sim.NewRand(seed))`, `sim.BindTransport(tr.Node("n0"))` (panic on double bind).
@@ -48,7 +48,7 @@ sim.WithNode(envA, func() {
 ## 3. Closed-World Shim Coverage & Bypass Policy
 
 - **Supported shims**:
-  - `inject/time`: `Now`, `Since`, `Until`, `Sleep`, `After`, `NewTimer`/`Timer`, `NewTicker`/`Ticker`/`Tick` (unbuffered, phase-aligned, canceling `Stop`/`Reset`, preserves `synctest` deadlock detection), `AfterFunc` (unlocked across all 4 fire sites, wrapped via `sched.Tracked`; when `-inject=time` is off, `time.AfterFunc` selectors rewrite to nil-safe `sched.TimeAfterFunc` / `sim.TimeAfterFunc`).
+  - `inject/time`: `Now`, `Since`, `Until`, `Sleep`, `After`, `NewTimer`/`Timer`, `NewTicker`/`Ticker`/`Tick` (unbuffered, phase-aligned, canceling `Stop`/`Reset`, preserves `synctest` deadlock detection), `AfterFunc` (always invokes `fn` unlocked, including immediate `d <= 0` and `Reset(<= 0)`, wrapped via `sched.Tracked`; when `-inject=time` is off, `time.AfterFunc` selectors rewrite to nil-safe `sched.TimeAfterFunc` / `sim.TimeAfterFunc`).
   - `inject/os`: `Open`/`Create`/`OpenFile`/`File`/`ReadFile`/`WriteFile`/`ReadDir`/`Stat`/`Lstat`/`Mkdir`/`MkdirAll`/`Remove`/`RemoveAll`/`Rename`/`Chmod`/`CreateTemp`/`MkdirTemp`, plus `Truncate`, `SameFile`, `DirFS` (call-time, `*inject/os.File`, `fs.ReadLinkFS`), `OpenRoot`/`OpenInRoot`/`Root` (inode- & `BootGen`-pinned, component-wise checks, `fs.ReadLinkFS`; `Chown`/`Lchown`/`Chtimes`/`Link`/`Symlink`/`Readlink` return `errors.ErrUnsupported` on `sim.Disk` and delegate when host-backed), and `CopyFS` (destination-pinned, symlink `errors.ErrUnsupported` on `sim.Disk`).
   - `inject/path/filepath`: `Walk`, `WalkDir` (mount-root basename remapping).
   - `inject/sync`: `Mutex`, `RWMutex`, `Cond`/`NewCond`, `Map`, `Pool`, `WaitGroup`, `Once`/`OnceFunc`/`OnceValue`/`OnceValues`.

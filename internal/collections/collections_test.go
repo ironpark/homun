@@ -265,4 +265,9 @@ func TestHeapOrderReplaceTopFixResetAndRelease(t *testing.T) {
 	}
 	assertPanics("nil less", func() { _ = NewHeap[int](nil) })
 	assertPanics("Fix out of range", func() { h.Fix(0) })
+	var zeroHeap Heap[int]
+	assertPanics("zero-value Push", func() { zeroHeap.Push(1) })
+	if zeroHeap.Len() != 0 {
+		t.Fatalf("zeroHeap.Len() after panicked Push = %d, want 0", zeroHeap.Len())
+	}
 }

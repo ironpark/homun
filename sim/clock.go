@@ -667,7 +667,7 @@ func (st *nodeClockState) rearmTimersLocked(nowTrue time.Time) (int, []func()) {
 			tm.inner = nil
 		}
 		tm.gen++
-		if tm.neverFire {
+		if tm.neverFire && tm.deadlineMono == time.Duration(math.MaxInt64) {
 			continue
 		}
 		if curMono >= tm.deadlineMono {
@@ -682,9 +682,6 @@ func (st *nodeClockState) rearmTimersLocked(nowTrue time.Time) (int, []func()) {
 		tm.inner, tm.neverFire = armAfterFuncLocked(st, nowTrue, rem, st.fracPPM, func() {
 			tm.onFire(gen)
 		})
-		if tm.neverFire {
-			tm.deadlineMono = time.Duration(math.MaxInt64)
-		}
 	}
 	return fired, deferredFns
 }
@@ -989,17 +986,12 @@ func (tm *Timer) armLocked(nowTrue time.Time, d time.Duration) {
 		return
 	}
 	gen := tm.gen
-	inner, neverFire := armAfterFuncLocked(st, nowTrue, d, curFrac, func() {
+	// Preserve real deadlineMono even if scaled trueDelay overflows at a slow drift rate,
+	// so a later SetRate speedup can re-arm it instead of latching neverFire permanently.
+	tm.deadlineMono = curMono + d
+	tm.inner, tm.neverFire = armAfterFuncLocked(st, nowTrue, d, curFrac, func() {
 		tm.onFire(gen)
 	})
-	if neverFire {
-		tm.deadlineMono = time.Duration(math.MaxInt64)
-		tm.neverFire = true
-		return
-	}
-	tm.deadlineMono = curMono + d
-	tm.neverFire = false
-	tm.inner = inner
 }
 
 func (tm *Timer) onFire(gen uint64) {
@@ -1017,9 +1009,6 @@ func (tm *Timer) onFire(gen uint64) {
 		tm.inner, tm.neverFire = armAfterFuncLocked(st, nowTrue, rem, curFrac, func() {
 			tm.onFire(gen)
 		})
-		if tm.neverFire {
-			tm.deadlineMono = time.Duration(math.MaxInt64)
-		}
 		st.mu.Unlock()
 		return
 	}

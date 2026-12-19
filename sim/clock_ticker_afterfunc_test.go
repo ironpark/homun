@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -217,4 +218,74 @@ func TestNewClockInsideSchedRunWithRateAndOffset(t *testing.T) {
 			}
 		})
 	}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+}
+
+func TestNodeClock_SlowRateOverflowRearmAndConcurrentTickerStopReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:        []sim.NodeID{"n1"},
+			BaseTime:     base,
+			InitialRates: map[sim.NodeID]float64{"n1": 0.1},
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+
+		// 200y overflows int64 true duration at 0.1x rate, but fits (20y) once sped up to 10x.
+		const longDur = 200 * 365 * 24 * time.Hour
+		var timerFired atomic.Bool
+		nc.AfterFunc(longDur, func() {
+			timerFired.Store(true)
+		})
+		tk := nc.NewTicker(longDur)
+		defer tk.Stop()
+
+		clk.SetRate("n1", 10.0)
+		time.Sleep(longDur/10 + time.Second)
+		synctest.Wait()
+
+		if !timerFired.Load() {
+			t.Fatalf("AfterFunc armed during slow-rate overflow did not fire after SetRate(10.0)")
+		}
+		select {
+		case <-tk.C():
+		default:
+			t.Fatalf("Ticker armed during slow-rate overflow did not deliver after SetRate(10.0)")
+		}
+	})
+
+	// Concurrent Stop/Reset cycles while ticks deliver must remain race-free and deadlock-free.
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1"},
+			BaseTime: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC),
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+		tk := nc.NewTicker(10 * time.Millisecond)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range 20 {
+				time.Sleep(10 * time.Millisecond)
+				tk.Reset(10 * time.Millisecond)
+			}
+		})
+		wg.Go(func() {
+			for range 20 {
+				time.Sleep(15 * time.Millisecond)
+				tk.Reset(5 * time.Millisecond)
+			}
+		})
+		wg.Go(func() {
+			for range 10 {
+				select {
+				case <-tk.C():
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		})
+		wg.Wait()
+		tk.Stop()
+	})
 }

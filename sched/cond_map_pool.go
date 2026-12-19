@@ -30,9 +30,11 @@ type Cond struct {
 type condCopyChecker uintptr
 
 func (cc *condCopyChecker) check() {
-	if uintptr(*cc) != uintptr(unsafe.Pointer(cc)) &&
-		!atomic.CompareAndSwapUintptr((*uintptr)(cc), 0, uintptr(unsafe.Pointer(cc))) &&
-		uintptr(*cc) != uintptr(unsafe.Pointer(cc)) {
+	ptr := (*uintptr)(cc)
+	self := uintptr(unsafe.Pointer(cc))
+	if atomic.LoadUintptr(ptr) != self &&
+		!atomic.CompareAndSwapUintptr(ptr, 0, self) &&
+		atomic.LoadUintptr(ptr) != self {
 		panic("sync.Cond is copied")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -386,4 +387,21 @@ func TestSchedCond_CopyCheckerAndPanickingUnlockCleanup(t *testing.T) {
 	if !panicked.Load() {
 		t.Fatalf("expected copied sched.Cond to panic inside sched.Run")
 	}
+}
+
+func TestSchedCond_ConcurrentFirstUseOutsideRun(t *testing.T) {
+	var c sched.Cond
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				c.Signal()
+				c.Broadcast()
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
 }

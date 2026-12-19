@@ -169,7 +169,7 @@ func (f *File) Stat() (fs.FileInfo, error) {
 	}
 	if f.simFile != nil {
 		info, err := f.simFile.Stat()
-		return info, remapPathErr(err, f.rawName)
+		return remapRootInfoName(info, f.rawName), remapPathErr(err, f.rawName)
 	}
 	return f.osFile.Stat()
 }

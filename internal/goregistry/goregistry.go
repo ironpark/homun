@@ -63,14 +63,16 @@ func CurrentInfo() Info {
 	if hasCompleteHeader(stackBuf[:n]) {
 		return parseStackHeader(stackBuf[:n])
 	}
+	last := stackBuf[:n]
 	for size := 1024; size <= 16384; size *= 2 {
 		buf := make([]byte, size)
 		n = runtime.Stack(buf, false)
-		if hasCompleteHeader(buf[:n]) || n < len(buf) {
-			return parseStackHeader(buf[:n])
+		last = buf[:n]
+		if hasCompleteHeader(last) || n < len(buf) {
+			return parseStackHeader(last)
 		}
 	}
-	return parseStackHeader(stackBuf[:n])
+	return parseStackHeader(last)
 }
 
 func hasCompleteHeader(b []byte) bool {

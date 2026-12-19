@@ -216,6 +216,15 @@ func TestDiskRoot_PathValidationAndEdgeCases(t *testing.T) {
 	if err := root.Rename("tree/a", "tree/a/b/c/loop"); err == nil {
 		t.Fatal("Rename dir into deep descendant succeeded, want error")
 	}
+	if info, err := root.Stat("tree/a/b/.."); err != nil || info.Name() != "a" {
+		t.Fatalf("Stat(tree/a/b/..) = (%v, %v), want Name()=%q", info, err, "a")
+	}
+	if err := root.Mkdir("missing/.", 0o755); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Mkdir(missing/.) err=%v, want fs.ErrNotExist", err)
+	}
+	if err := d.Truncate("jail/file.txt/.", 0); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("Truncate(file.txt/.) err=%v, want ENOTDIR", err)
+	}
 
 	// Root.FS implements fs.ReadLinkFS (Lstat works, ReadLink returns ErrUnsupported).
 	fsys := root.FS()

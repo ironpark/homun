@@ -71,18 +71,17 @@ func (tk *Ticker) armPeriodLocked(nowTrue time.Time, d time.Duration) {
 		return
 	}
 	gen := tk.gen
+	// Preserve real deadlineMono even if scaled trueDelay overflows at a slow drift rate,
+	// so a later SetRate speedup can re-arm it instead of latching neverFire permanently.
+	tk.deadlineMono = curMono + d
 	inner, neverFire := armAfterFuncLocked(st, nowTrue, d, curFrac, func() {
 		tk.onFire(gen)
 	})
-	if neverFire {
-		tk.deadlineMono = time.Duration(math.MaxInt64)
-		tk.neverFire = true
-		return
-	}
-	st.parent.timersCreated.Add(1)
-	tk.deadlineMono = curMono + d
-	tk.neverFire = false
+	tk.neverFire = neverFire
 	tk.inner = inner
+	if !neverFire {
+		st.parent.timersCreated.Add(1)
+	}
 }
 
 func (tk *Ticker) cancelCurrentLocked() chan struct{} {
@@ -98,9 +97,9 @@ func (tk *Ticker) cancelCurrentLocked() chan struct{} {
 		close(tk.cancelCh)
 		tk.cancelCh = nil
 	}
-	done := tk.doneCh
-	tk.doneCh = nil
-	return done
+	// Keep tk.doneCh non-nil until deliverAndRearm clears it before closing, so concurrent
+	// Stop/Reset callers all wait for the same in-flight delivery goroutine to exit.
+	return tk.doneCh
 }
 
 // Stop turns off the ticker. After Stop, no more ticks will be delivered; C() is not closed.
@@ -169,9 +168,6 @@ func (tk *Ticker) onFire(gen uint64) {
 		tk.inner, tk.neverFire = armAfterFuncLocked(st, nowTrue, rem, curFrac, func() {
 			tk.onFire(gen)
 		})
-		if tk.neverFire {
-			tk.deadlineMono = time.Duration(math.MaxInt64)
-		}
 		st.mu.Unlock()
 		return
 	}
@@ -187,8 +183,24 @@ func (tk *Ticker) onFire(gen uint64) {
 }
 
 func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-chan struct{}, doneCh chan struct{}) {
-	defer close(doneCh)
 	st := tk.st
+	defer func() {
+		st.mu.Lock()
+		if tk.doneCh == doneCh {
+			tk.doneCh = nil
+		}
+		st.mu.Unlock()
+		close(doneCh)
+	}()
+	// Pre-check cancellation/close before the blocking select so a stale tick cannot win
+	// a simultaneous ready tie when Stop/Reset/Close ran before this goroutine started.
+	select {
+	case <-cancelCh:
+		return
+	case <-st.parent.closedCh:
+		return
+	default:
+	}
 	// Block durably on unbuffered tk.ch so an unread ticker never spins or defeats
 	// synctest/sched deadlock detection. Closing cancelCh (Stop/Reset) or closedCh
 	// (Clock.Close) unwinds this goroutine immediately; Stop/Reset wait on doneCh.
@@ -207,7 +219,9 @@ func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-ch
 		return
 	}
 	tk.delivering = false
-	tk.doneCh = nil
+	if tk.doneCh == doneCh {
+		tk.doneCh = nil
+	}
 	st.parent.timersFired.Add(1)
 	curMono, curFrac := st.monoFracLocked(nowTrue)
 	nextDeadline, neverFire := advanceGridDeadline(tk.deadlineMono, curMono, tk.period)
@@ -220,9 +234,8 @@ func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-ch
 	inner, overflow := armAfterFuncLocked(st, nowTrue, rem, curFrac, func() {
 		tk.onFire(gen)
 	})
+	tk.neverFire = overflow
 	if overflow {
-		tk.deadlineMono = time.Duration(math.MaxInt64)
-		tk.neverFire = true
 		return
 	}
 	st.parent.timersCreated.Add(1)
@@ -258,7 +271,7 @@ func (st *nodeClockState) rearmTickersLocked(nowTrue time.Time) int {
 			tk.inner = nil
 		}
 		tk.gen++
-		if tk.neverFire {
+		if tk.neverFire && tk.deadlineMono == time.Duration(math.MaxInt64) {
 			continue
 		}
 		gen := tk.gen
@@ -276,9 +289,6 @@ func (st *nodeClockState) rearmTickersLocked(nowTrue time.Time) int {
 		tk.inner, tk.neverFire = armAfterFuncLocked(st, nowTrue, rem, curFrac, func() {
 			tk.onFire(gen)
 		})
-		if tk.neverFire {
-			tk.deadlineMono = time.Duration(math.MaxInt64)
-		}
 	}
 	return fired
 }

@@ -24,7 +24,14 @@ func (d *Disk) Truncate(name string, size int64) error {
 	if size < 0 {
 		return &fs.PathError{Op: "truncate", Path: name, Err: fs.ErrInvalid}
 	}
-	trailingSlash := strings.HasSuffix(filepath.ToSlash(name), "/")
+	slash := filepath.ToSlash(name)
+	trailingSlash := strings.HasSuffix(slash, "/")
+	trailingDot := false
+	for _, seg := range strings.Split(slash, "/") {
+		if seg != "" {
+			trailingDot = seg == "."
+		}
+	}
 	cleaned, err := cleanDiskPath(name)
 	if err != nil {
 		return &fs.PathError{Op: "truncate", Path: name, Err: err}
@@ -42,7 +49,7 @@ func (d *Disk) Truncate(name string, size int64) error {
 	if in.isDir {
 		return &fs.PathError{Op: "truncate", Path: name, Err: fs.ErrInvalid}
 	}
-	if trailingSlash {
+	if trailingSlash || trailingDot {
 		return &fs.PathError{Op: "truncate", Path: name, Err: errNotDirectory}
 	}
 	if err := d.checkArmedPowerLossLocked("truncate", name); err != nil {
@@ -209,13 +216,37 @@ func splitLocalRootComponents(op, rawName string) (parts []string, trailingSlash
 	return parts, trailingSlash, trailingDot, nil
 }
 
+// CheckAlive reports whether r is still open on a live, un-rebooted disk generation
+// (without requiring the pinned directory to remain linked).
+func (r *Root) CheckAlive(op, rawPath string) error {
+	if err := checkNilRoot(r, op, rawPath); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d := r.disk
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r.closed {
+		return &fs.PathError{Op: op, Path: rawPath, Err: fs.ErrClosed}
+	}
+	if err := d.checkAliveLocked(op, rawPath); err != nil {
+		return err
+	}
+	if d.bootGen != r.bootGen {
+		return &fs.PathError{Op: op, Path: rawPath, Err: ErrFileClosed}
+	}
+	return nil
+}
+
 type rootWalkFrame struct {
-	id uint64
-	in *diskInode
+	id   uint64
+	in   *diskInode
+	name string
 }
 
 func (r *Root) walkComponentsLocked(op, rawName string, rootIn *diskInode, parts []string) (stack []rootWalkFrame, parentID uint64, parentIn *diskInode, base string, err error) {
-	stack = []rootWalkFrame{{id: r.inodeID, in: rootIn}}
+	stack = []rootWalkFrame{{id: r.inodeID, in: rootIn, name: "."}}
 	for _, seg := range parts {
 		cur := stack[len(stack)-1]
 		if !cur.in.isDir {
@@ -236,8 +267,14 @@ func (r *Root) walkComponentsLocked(op, rawName string, rootIn *diskInode, parts
 		if cin == nil {
 			return nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
 		}
-		stack = append(stack, rootWalkFrame{id: cid, in: cin})
-		parentID, parentIn, base = cur.id, cur.in, seg
+		stack = append(stack, rootWalkFrame{id: cid, in: cin, name: seg})
+	}
+	top := stack[len(stack)-1]
+	base = top.name
+	if len(stack) >= 2 {
+		par := stack[len(stack)-2]
+		parentID = par.id
+		parentIn = par.in
 	}
 	return stack, parentID, parentIn, base, nil
 }
@@ -518,8 +555,11 @@ func (r *Root) Mkdir(name string, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if existingID != 0 || dot {
+	if existingID != 0 {
 		return &fs.PathError{Op: "mkdirat", Path: name, Err: fs.ErrExist}
+	}
+	if dot {
+		return &fs.PathError{Op: "mkdirat", Path: name, Err: fs.ErrNotExist}
 	}
 	if d.maxFiles > 0 && len(d.volatile.inodes) >= d.maxFiles {
 		d.stats.InjectedErrors++
@@ -565,8 +605,9 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 		mode = 0o755
 	}
 	type frame struct {
-		id uint64
-		in *diskInode
+		id   uint64
+		in   *diskInode
+		path string
 	}
 	stack := []frame{{id: r.inodeID, in: rootIn}}
 	for _, seg := range parts {
@@ -581,12 +622,16 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 			stack = stack[:len(stack)-1]
 			continue
 		}
+		curPath := seg
+		if cur.path != "" {
+			curPath = cur.path + "/" + seg
+		}
 		if cid, ok := cur.in.entries[seg]; ok {
 			cin := d.volatile.inodes[cid]
 			if cin == nil || !cin.isDir {
 				return &fs.PathError{Op: "mkdirat", Path: name, Err: errNotDirectory}
 			}
-			stack = append(stack, frame{id: cid, in: cin})
+			stack = append(stack, frame{id: cid, in: cin, path: curPath})
 			continue
 		}
 		if d.maxFiles > 0 && len(d.volatile.inodes) >= d.maxFiles {
@@ -596,8 +641,8 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 		if err := d.checkArmedPowerLossLocked("mkdirat", name); err != nil {
 			return err
 		}
-		newID := d.mkdirOneLocked(cur.id, cur.in, seg, mode, seg)
-		stack = append(stack, frame{id: newID, in: d.volatile.inodes[newID]})
+		newID := d.mkdirOneLocked(cur.id, cur.in, seg, mode, curPath)
+		stack = append(stack, frame{id: newID, in: d.volatile.inodes[newID], path: curPath})
 	}
 	return nil
 }

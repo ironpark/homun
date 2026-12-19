@@ -246,3 +246,105 @@ func TestInjectOS_CopyFSPinnedAndSymlinkUnsupported(t *testing.T) {
 		t.Fatalf("pinned CopyFS leaked write to host OS: err=%v", err)
 	}
 }
+
+type failRootStatFS struct {
+	err error
+}
+
+func (f failRootStatFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: f.err}
+}
+
+func TestInjectOS_FileStatRemapDirFSJoinCopyFSAndRootAlive(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	if err := d.WriteFile("a.txt", []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.SyncAll()
+	mount := filepath.Join(t.TempDir(), "appfs")
+	unmount := sim.MountDisk(mount, d)
+	defer unmount()
+
+	// File.Stat() on a mounted root handle must report basename ("appfs"), not ".".
+	mf, err := injectos.Open(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := mf.Stat()
+	mf.Close()
+	if err != nil || info.Name() != "appfs" {
+		t.Fatalf("File.Stat() on mount root = (%v, %v), want Name()=%q", info, err, "appfs")
+	}
+
+	// CopyFS must not create dstDir when "." fails.
+	errSentinel := errors.New("root stat boom")
+	noCreate := filepath.Join(mount, "never-created")
+	if err := injectos.CopyFS(noCreate, failRootStatFS{err: errSentinel}); !errors.Is(err, errSentinel) {
+		t.Fatalf("CopyFS(failRootStatFS) err=%v, want %v", err, errSentinel)
+	}
+	if _, err := d.Stat("never-created"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("CopyFS created destination dir on failing '.': err=%v", err)
+	}
+
+	// Root unsupported ops must check closed/dead/rebooted state first.
+	r, err := injectos.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Readlink("a.txt"); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("closed Root.Readlink err=%v, want fs.ErrClosed", err)
+	}
+	if err := r.Chown("a.txt", 0, 0); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("closed Root.Chown err=%v, want fs.ErrClosed", err)
+	}
+	if err := r.Link("a.txt", "b.txt"); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("closed Root.Link err=%v, want fs.ErrClosed", err)
+	}
+	if err := r.Symlink("a.txt", "b.txt"); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("closed Root.Symlink err=%v, want fs.ErrClosed", err)
+	}
+
+	r2, err := injectos.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	d.PowerLoss(sim.CrashPlan{})
+	if _, err := r2.Readlink("a.txt"); !errors.Is(err, sim.ErrFileClosed) {
+		t.Fatalf("rebooted Root.Readlink err=%v, want sim.ErrFileClosed", err)
+	}
+	if err := r2.Chown("a.txt", 0, 0); !errors.Is(err, sim.ErrFileClosed) {
+		t.Fatalf("rebooted Root.Chown err=%v, want sim.ErrFileClosed", err)
+	}
+	var le *stdos.LinkError
+	if err := r2.Symlink("a.txt", "b.txt"); !errors.As(err, &le) || !errors.Is(err, sim.ErrFileClosed) {
+		t.Fatalf("rebooted Root.Symlink err=%v, want *os.LinkError wrapping sim.ErrFileClosed", err)
+	}
+
+	// DirFS join must not double separator on "/" and must preserve "./" on ".".
+	unbind := sim.BindDisk(d)
+	defer unbind()
+	fSlash, err := injectos.DirFS("/").Open("a.txt")
+	if err != nil {
+		t.Fatalf("DirFS(/).Open(a.txt): %v", err)
+	}
+	if got := fSlash.(*injectos.File).Name(); got != "/a.txt" {
+		fSlash.Close()
+		t.Fatalf("DirFS(/).Open(a.txt).Name() = %q, want %q", got, "/a.txt")
+	}
+	fSlash.Close()
+
+	fDot, err := injectos.DirFS(".").Open("a.txt")
+	if err != nil {
+		t.Fatalf("DirFS(.).Open(a.txt): %v", err)
+	}
+	wantDot := "." + string(filepath.Separator) + "a.txt"
+	if got := fDot.(*injectos.File).Name(); got != wantDot {
+		fDot.Close()
+		t.Fatalf("DirFS(.).Open(a.txt).Name() = %q, want %q", got, wantDot)
+	}
+	fDot.Close()
+}
