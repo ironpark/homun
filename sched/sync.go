@@ -18,6 +18,7 @@ type Mutex struct {
 }
 
 type mutexModel struct {
+	id      string
 	owner   *worker
 	waiters []*worker
 }
@@ -25,7 +26,12 @@ type mutexModel struct {
 func (s *Scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
 	lm, ok := s.mutexModels[m]
 	if !ok {
-		lm = &mutexModel{}
+		var id string
+		if !s.aborted && !s.traceFrozen {
+			s.nextMutexID++
+			id = fmt.Sprintf("M%d", s.nextMutexID)
+		}
+		lm = &mutexModel{id: id}
 		s.mutexModels[m] = lm
 	}
 	return lm
@@ -85,8 +91,17 @@ func (m *Mutex) Lock() {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("lock_pre", pc)
 
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getMutexModelLocked(m).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("lock_pre", lockID, pc)
+
+	recordedLockDep := false
 	for {
 		s.mu.Lock()
 		if s.aborted {
@@ -94,6 +109,10 @@ func (m *Mutex) Lock() {
 			panic(schedAbortSignal{})
 		}
 		lm := s.getMutexModelLocked(m)
+		if !recordedLockDep {
+			s.recordLockOrderAttemptLocked(w, m, lm.id, true, pc)
+			recordedLockDep = true
+		}
 		if lm.owner == nil {
 			if !s.tryAcquirePhysicalMutexLocked(m, pc, "Mutex.Lock") {
 				s.mu.Unlock()
@@ -101,8 +120,12 @@ func (m *Mutex) Lock() {
 			}
 			lm.owner = w
 			w.heldMutexes[m] = struct{}{}
+			if s.cfg.DetectLockOrder {
+				w.addHeldLock(m, lm.id, true, pc)
+			}
+			w.lastPC = pc
 			w.waitingLock = nil
-			s.recordTraceLocked(w.pathStr, "lock", pc)
+			s.recordTraceWithLockLocked(w.pathStr, "lock", lm.id, pc)
 			s.mu.Unlock()
 			return
 		}
@@ -113,7 +136,7 @@ func (m *Mutex) Lock() {
 		if s.tokenHolder == w {
 			s.tokenHolder = nil
 		}
-		s.recordTraceLocked(w.pathStr, "block_lock", pc)
+		s.recordTraceWithLockLocked(w.pathStr, "block_lock", lm.id, pc)
 		ch := w.resumeCh
 		s.mu.Unlock()
 
@@ -134,7 +157,15 @@ func (m *Mutex) TryLock() bool {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("trylock_pre", pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getMutexModelLocked(m).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("trylock_pre", lockID, pc)
 
 	s.mu.Lock()
 	if s.aborted {
@@ -152,7 +183,11 @@ func (m *Mutex) TryLock() bool {
 	}
 	lm.owner = w
 	w.heldMutexes[m] = struct{}{}
-	s.recordTraceLocked(w.pathStr, "trylock", pc)
+	if s.cfg.DetectLockOrder {
+		w.addHeldLock(m, lm.id, true, pc)
+	}
+	w.lastPC = pc
+	s.recordTraceWithLockLocked(w.pathStr, "trylock", lm.id, pc)
 	s.mu.Unlock()
 	return true
 }
@@ -172,6 +207,7 @@ func (m *Mutex) Unlock() {
 	s.mu.Lock()
 	if s.aborted {
 		if lm, ok := s.mutexModels[m]; ok && lm.owner != nil {
+			lm.owner.removeHeldLock(m, true)
 			delete(lm.owner.heldMutexes, m)
 			lm.owner = nil
 			globalLockMu.Lock()
@@ -195,18 +231,20 @@ func (m *Mutex) Unlock() {
 		s.reportUnlockWithNoLocalOwner(m, pc, "Mutex.Unlock")
 		panic(schedAbortSignal{})
 	}
+	lm.owner.removeHeldLock(m, true)
 	delete(lm.owner.heldMutexes, m)
 	lm.owner = nil
+	lockID := lm.id
 	globalLockMu.Lock()
 	trackGlobalLockReleaseLocked(m, s.bubbleID)
 	m.mu.Unlock()
 	globalLockMu.Unlock()
 	s.wakeAllLocked(lm.waiters)
 	lm.waiters = nil
-	s.recordTraceLocked(w.pathStr, "unlock", pc)
+	s.recordTraceWithLockLocked(w.pathStr, "unlock", lockID, pc)
 	s.mu.Unlock()
 
-	w.parkRunnable("unlock_post", pc)
+	w.parkRunnableWithLock("unlock_post", lockID, pc)
 }
 
 // RWMutex is a zero-value-safe controlled reader/writer mutual exclusion lock modeling
@@ -217,6 +255,7 @@ type RWMutex struct {
 }
 
 type rwModel struct {
+	id             string
 	writer         *worker
 	readers        map[*worker]int
 	readerCohort   map[*worker]struct{} // readers admitted by writer Unlock; bypass writerWaiters check
@@ -228,7 +267,13 @@ type rwModel struct {
 func (s *Scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
 	rm, ok := s.rwModels[rw]
 	if !ok {
+		var id string
+		if !s.aborted && !s.traceFrozen {
+			s.nextRWID++
+			id = fmt.Sprintf("RW%d", s.nextRWID)
+		}
 		rm = &rwModel{
+			id:           id,
 			readers:      make(map[*worker]int),
 			readerCohort: make(map[*worker]struct{}),
 		}
@@ -339,8 +384,17 @@ func (rw *RWMutex) Lock() {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("rwlock_pre", pc)
 
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getRWModelLocked(rw).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("rwlock_pre", lockID, pc)
+
+	recordedLockDep := false
 	for {
 		s.mu.Lock()
 		if s.aborted {
@@ -348,6 +402,10 @@ func (rw *RWMutex) Lock() {
 			panic(schedAbortSignal{})
 		}
 		rm := s.getRWModelLocked(rw)
+		if !recordedLockDep {
+			s.recordLockOrderAttemptLocked(w, rw, rm.id, true, pc)
+			recordedLockDep = true
+		}
 		if rm.writer == nil && len(rm.readers) == 0 && len(rm.readerCohort) == 0 {
 			if !s.tryAcquirePhysicalRWWriteLocked(rw, pc, "RWMutex.Lock") {
 				s.mu.Unlock()
@@ -356,9 +414,13 @@ func (rw *RWMutex) Lock() {
 			rm.writer = w
 			rm.writerReserved = false
 			w.heldRWWrite[rw] = struct{}{}
+			if s.cfg.DetectLockOrder {
+				w.addHeldLock(rw, rm.id, true, pc)
+			}
+			w.lastPC = pc
 			w.waitingLock = nil
 			w.waitingRead = false
-			s.recordTraceLocked(w.pathStr, "rwlock", pc)
+			s.recordTraceWithLockLocked(w.pathStr, "rwlock", rm.id, pc)
 			s.mu.Unlock()
 			return
 		}
@@ -370,7 +432,7 @@ func (rw *RWMutex) Lock() {
 		if s.tokenHolder == w {
 			s.tokenHolder = nil
 		}
-		s.recordTraceLocked(w.pathStr, "block_rwlock", pc)
+		s.recordTraceWithLockLocked(w.pathStr, "block_rwlock", rm.id, pc)
 		ch := w.resumeCh
 		s.mu.Unlock()
 
@@ -391,7 +453,15 @@ func (rw *RWMutex) TryLock() bool {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("rwtrylock_pre", pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getRWModelLocked(rw).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("rwtrylock_pre", lockID, pc)
 
 	s.mu.Lock()
 	if s.aborted {
@@ -410,6 +480,11 @@ func (rw *RWMutex) TryLock() bool {
 	rm.writer = w
 	rm.writerReserved = false
 	w.heldRWWrite[rw] = struct{}{}
+	if s.cfg.DetectLockOrder {
+		w.addHeldLock(rw, rm.id, true, pc)
+	}
+	w.lastPC = pc
+	s.recordTraceWithLockLocked(w.pathStr, "rwtrylock", rm.id, pc)
 	s.mu.Unlock()
 	return true
 }
@@ -429,6 +504,7 @@ func (rw *RWMutex) Unlock() {
 	s.mu.Lock()
 	if s.aborted {
 		if rm, ok := s.rwModels[rw]; ok && rm.writer != nil {
+			rm.writer.removeHeldLock(rw, true)
 			delete(rm.writer.heldRWWrite, rw)
 			rm.writer = nil
 			globalLockMu.Lock()
@@ -451,17 +527,19 @@ func (rw *RWMutex) Unlock() {
 		s.reportUnlockWithNoLocalOwner(rw, pc, "RWMutex.Unlock")
 		panic(schedAbortSignal{})
 	}
+	rm.writer.removeHeldLock(rw, true)
 	delete(rm.writer.heldRWWrite, rw)
 	rm.writer = nil
+	lockID := rm.id
 	globalLockMu.Lock()
 	trackGlobalLockReleaseLocked(rw, s.bubbleID)
 	rw.mu.Unlock()
 	globalLockMu.Unlock()
 	s.wakeRWAfterWriteUnlockLocked(rm)
-	s.recordTraceLocked(w.pathStr, "rwunlock", pc)
+	s.recordTraceWithLockLocked(w.pathStr, "rwunlock", lockID, pc)
 	s.mu.Unlock()
 
-	w.parkRunnable("rwunlock_post", pc)
+	w.parkRunnableWithLock("rwunlock_post", lockID, pc)
 }
 
 // RLock acquires rw for reading. Blocks when a writer holds rw, is pending, or is reserved,
@@ -477,8 +555,17 @@ func (rw *RWMutex) RLock() {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("rlock_pre", pc)
 
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getRWModelLocked(rw).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("rlock_pre", lockID, pc)
+
+	recordedLockDep := false
 	for {
 		s.mu.Lock()
 		if s.aborted {
@@ -486,6 +573,10 @@ func (rw *RWMutex) RLock() {
 			panic(schedAbortSignal{})
 		}
 		rm := s.getRWModelLocked(rw)
+		if !recordedLockDep {
+			s.recordLockOrderAttemptLocked(w, rw, rm.id, false, pc)
+			recordedLockDep = true
+		}
 		_, inCohort := rm.readerCohort[w]
 		if rm.writer == nil && (inCohort || (len(rm.writerWaiters) == 0 && !rm.writerReserved)) {
 			if !s.tryAcquirePhysicalRWReadLocked(rw, pc, "RWMutex.RLock") {
@@ -495,9 +586,13 @@ func (rw *RWMutex) RLock() {
 			delete(rm.readerCohort, w)
 			rm.readers[w]++
 			w.heldRWReadCnt[rw]++
+			if s.cfg.DetectLockOrder {
+				w.addHeldLock(rw, rm.id, false, pc)
+			}
+			w.lastPC = pc
 			w.waitingLock = nil
 			w.waitingRead = false
-			s.recordTraceLocked(w.pathStr, "rlock", pc)
+			s.recordTraceWithLockLocked(w.pathStr, "rlock", rm.id, pc)
 			s.mu.Unlock()
 			return
 		}
@@ -509,7 +604,7 @@ func (rw *RWMutex) RLock() {
 		if s.tokenHolder == w {
 			s.tokenHolder = nil
 		}
-		s.recordTraceLocked(w.pathStr, "block_rlock", pc)
+		s.recordTraceWithLockLocked(w.pathStr, "block_rlock", rm.id, pc)
 		ch := w.resumeCh
 		s.mu.Unlock()
 
@@ -530,7 +625,15 @@ func (rw *RWMutex) TryRLock() bool {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("rtrylock_pre", pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	lockID := s.getRWModelLocked(rw).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("rtrylock_pre", lockID, pc)
 
 	s.mu.Lock()
 	if s.aborted {
@@ -548,6 +651,11 @@ func (rw *RWMutex) TryRLock() bool {
 	}
 	rm.readers[w]++
 	w.heldRWReadCnt[rw]++
+	if s.cfg.DetectLockOrder {
+		w.addHeldLock(rw, rm.id, false, pc)
+	}
+	w.lastPC = pc
+	s.recordTraceWithLockLocked(w.pathStr, "rtrylock", rm.id, pc)
 	s.mu.Unlock()
 	return true
 }
@@ -566,6 +674,7 @@ func releaseOneReaderLocked(rm *rwModel, rw *RWMutex, w *worker) bool {
 	if holder == nil {
 		return false
 	}
+	holder.removeHeldLock(rw, false)
 	rm.readers[holder]--
 	if rm.readers[holder] == 0 {
 		delete(rm.readers, holder)
@@ -614,6 +723,7 @@ func (rw *RWMutex) RUnlock() {
 		s.reportUnlockWithNoLocalOwner(rw, pc, "RWMutex.RUnlock")
 		panic(schedAbortSignal{})
 	}
+	lockID := rm.id
 	globalLockMu.Lock()
 	trackGlobalLockReleaseLocked(rw, s.bubbleID)
 	rw.mu.RUnlock()
@@ -621,10 +731,10 @@ func (rw *RWMutex) RUnlock() {
 	if len(rm.readers) == 0 {
 		s.wakeRWAfterLastRUnlockLocked(rm)
 	}
-	s.recordTraceLocked(w.pathStr, "runlock", pc)
+	s.recordTraceWithLockLocked(w.pathStr, "runlock", lockID, pc)
 	s.mu.Unlock()
 
-	w.parkRunnable("runlock_post", pc)
+	w.parkRunnableWithLock("runlock_post", lockID, pc)
 }
 
 // RLocker returns a sync.Locker interface that implements Lock and Unlock by calling rw.RLock and rw.RUnlock.
@@ -643,6 +753,7 @@ type WaitGroup struct {
 }
 
 type wgModel struct {
+	id      string
 	counter int
 	gen     uint64
 	waiters []*worker
@@ -651,7 +762,12 @@ type wgModel struct {
 func (s *Scheduler) getWGModelLocked(wg *WaitGroup) *wgModel {
 	wm, ok := s.wgModels[wg]
 	if !ok {
-		wm = &wgModel{}
+		var id string
+		if !s.aborted && !s.traceFrozen {
+			s.nextWGID++
+			id = fmt.Sprintf("WG%d", s.nextWGID)
+		}
+		wm = &wgModel{id: id}
 		s.wgModels[wg] = wm
 	}
 	return wm
@@ -671,12 +787,13 @@ func (wg *WaitGroup) Add(delta int) {
 
 	s.mu.Lock()
 	if s.aborted {
-		wm := s.getWGModelLocked(wg)
-		wm.counter += delta
-		if wm.counter <= 0 {
-			wm.gen++
-			s.wakeAllLocked(wm.waiters)
-			wm.waiters = nil
+		if wm, ok := s.wgModels[wg]; ok {
+			wm.counter += delta
+			if wm.counter <= 0 {
+				wm.gen++
+				s.wakeAllLocked(wm.waiters)
+				wm.waiters = nil
+			}
 		}
 		s.mu.Unlock()
 		return
@@ -687,6 +804,8 @@ func (wg *WaitGroup) Add(delta int) {
 
 	s.mu.Lock()
 	wm := s.getWGModelLocked(wg)
+	wgID := wm.id
+	w.atomicStreak = 0
 	wm.counter += delta
 	if wm.counter < 0 {
 		s.mu.Unlock()
@@ -702,7 +821,7 @@ func (wg *WaitGroup) Add(delta int) {
 	s.mu.Unlock()
 
 	if woke || delta < 0 {
-		w.parkRunnable("wg_done", pc)
+		w.parkRunnableWithLock("wg_done", wgID, pc)
 	}
 }
 
@@ -729,6 +848,7 @@ func (wg *WaitGroup) Wait() {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
+	w.atomicStreak = 0
 	wm := s.getWGModelLocked(wg)
 	if wm.counter == 0 {
 		w.waitingLock = nil
@@ -758,7 +878,7 @@ func (wg *WaitGroup) Wait() {
 		if s.tokenHolder == w {
 			s.tokenHolder = nil
 		}
-		s.recordTraceLocked(w.pathStr, "block_wg", pc)
+		s.recordTraceWithLockLocked(w.pathStr, "block_wg", wm.id, pc)
 		ch := w.resumeCh
 		s.mu.Unlock()
 
@@ -786,6 +906,7 @@ type Once struct {
 }
 
 type onceModel struct {
+	id      string
 	running *worker
 	waiters []*worker
 }
@@ -793,7 +914,12 @@ type onceModel struct {
 func (s *Scheduler) getOnceModelLocked(o *Once) *onceModel {
 	om, ok := s.onceModels[o]
 	if !ok {
-		om = &onceModel{}
+		var id string
+		if !s.aborted && !s.traceFrozen {
+			s.nextOnceID++
+			id = fmt.Sprintf("O%d", s.nextOnceID)
+		}
+		om = &onceModel{id: id}
 		s.onceModels[o] = om
 	}
 	return om
@@ -819,7 +945,15 @@ func (o *Once) Do(f func()) {
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
-	w.parkRunnable("once_pre", pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	onceID := s.getOnceModelLocked(o).id
+	s.mu.Unlock()
+	w.parkRunnableWithLock("once_pre", onceID, pc)
 
 	for {
 		if o.done.Load() == 1 {
@@ -900,7 +1034,7 @@ func (o *Once) Do(f func()) {
 		if s.tokenHolder == w {
 			s.tokenHolder = nil
 		}
-		s.recordTraceLocked(w.pathStr, "block_once", pc)
+		s.recordTraceWithLockLocked(w.pathStr, "block_once", om.id, pc)
 		ch := w.resumeCh
 		s.mu.Unlock()
 
@@ -1018,8 +1152,9 @@ func appendUniqueWorker(ws []*worker, w *worker) []*worker {
 }
 
 // detectWaitForDeadlockLocked checks the exact wait-for graph over modeled Mutex, RWMutex,
-// and Once primitives for any cycle. Returns a descriptive cycle string when found.
-func (s *Scheduler) detectWaitForDeadlockLocked() string {
+// and Once primitives for any cycle. Returns a descriptive cycle string and canonical closed
+// worker path slice rotated to start at the minimum numeric path when found.
+func (s *Scheduler) detectWaitForDeadlockLocked() (string, []string) {
 	const (
 		unvisited = 0
 		visiting  = 1
@@ -1044,15 +1179,15 @@ func (s *Scheduler) detectWaitForDeadlockLocked() string {
 				}
 				var out []*worker
 				if w.waitingRead && len(rm.writerWaiters) > 0 {
-					out = append(out, rm.writerWaiters...)
+					out = slices.Clone(rm.writerWaiters)
 				} else {
 					for r := range rm.readers {
 						out = append(out, r)
 					}
-					slices.SortFunc(out, func(a, b *worker) int {
-						return comparePath(a.path, b.path)
-					})
 				}
+				slices.SortFunc(out, func(a, b *worker) int {
+					return comparePath(a.path, b.path)
+				})
 				return out
 			}
 		case *Once:
@@ -1063,8 +1198,8 @@ func (s *Scheduler) detectWaitForDeadlockLocked() string {
 		return nil
 	}
 
-	var dfs func(u *worker) string
-	dfs = func(u *worker) string {
+	var dfs func(u *worker) (string, []string)
+	dfs = func(u *worker) (string, []string) {
 		color[u] = visiting
 		stack = append(stack, u)
 		for _, v := range blockersOf(u) {
@@ -1076,30 +1211,43 @@ func (s *Scheduler) detectWaitForDeadlockLocked() string {
 						break
 					}
 				}
-				var parts []string
-				for _, x := range stack[start:] {
-					parts = append(parts, "worker["+x.pathStr+"]")
+				cyc := stack[start:]
+				minIdx := 0
+				for i := 1; i < len(cyc); i++ {
+					if comparePath(cyc[i].path, cyc[minIdx].path) < 0 {
+						minIdx = i
+					}
 				}
-				parts = append(parts, "worker["+v.pathStr+"]")
-				return "lock wait-for cycle: " + strings.Join(parts, " -> ")
+				cycle := make([]string, len(cyc)+1)
+				parts := make([]string, len(cyc)+1)
+				for i := range len(cyc) {
+					w := cyc[(minIdx+i)%len(cyc)]
+					cycle[i] = w.pathStr
+					parts[i] = "worker[" + w.pathStr + "]"
+				}
+				cycle[len(cyc)] = cyc[minIdx].pathStr
+				parts[len(cyc)] = "worker[" + cyc[minIdx].pathStr + "]"
+				return "lock wait-for cycle: " + strings.Join(parts, " -> "), cycle
 			}
 			if color[v] == unvisited {
-				if msg := dfs(v); msg != "" {
-					return msg
+				if msg, cyc := dfs(v); msg != "" {
+					return msg, cyc
 				}
 			}
 		}
 		stack = stack[:len(stack)-1]
 		color[u] = visited
-		return ""
+		return "", nil
 	}
 
-	for _, w := range s.workers {
+	ws := slices.Clone(s.workers)
+	slices.SortFunc(ws, func(a, b *worker) int { return comparePath(a.path, b.path) })
+	for _, w := range ws {
 		if w.state != stateExited && color[w] == unvisited {
-			if msg := dfs(w); msg != "" {
-				return msg
+			if msg, cyc := dfs(w); msg != "" {
+				return msg, cyc
 			}
 		}
 	}
-	return ""
+	return "", nil
 }

@@ -37,6 +37,7 @@ const (
 	FailureSharedLock     = "sched:shared_lock"
 	FailureUnlockUnlocked = "sched:unlock_of_unlocked"
 	FailureStuck          = "sched:stuck"
+	FailureLockOrder      = "sched:lock_order"
 )
 
 // Config configures a controlled concurrency run executed via Run.
@@ -64,26 +65,53 @@ type Config struct {
 	// MaxTraceEvents caps retained scheduling events in Report.Trace (default 256).
 	MaxTraceEvents int
 
+	// DetectLockOrder enables opt-in Goodlock potential lock-order inversion detection across
+	// Mutex and RWMutex acquisitions. Warnings are populated in Report.LockOrderWarnings and
+	// included in exported traces. Default false.
+	DetectLockOrder bool
+
+	// FailOnLockOrder fails a clean run with FailureLockOrder when any Goodlock lock-order
+	// warning is detected. Implies DetectLockOrder. Default false.
+	FailOnLockOrder bool
+
 	// onWatchdog is an internal test hook invoked instead of panicking on watchdog expiry.
 	onWatchdog func(msg string)
 }
 
 // Event describes a single scheduling step or synchronization transition in Report.Trace.
 type Event struct {
-	Step     int
-	Worker   string
-	Kind     string
-	Location string
+	Step       int
+	Worker     string
+	PrevWorker string
+	Kind       string
+	Preempted  bool
+	LockID     string
+	Location   string
+	Detail     string
+}
+
+// WorkerInfo summarizes a tracked worker goroutine's state at the end (or failure point) of Run.
+type WorkerInfo struct {
+	Path      string
+	Priority  int
+	State     string
+	WaitingOn string
+	Location  string
 }
 
 // Report summarizes a controlled concurrency run.
 type Report struct {
-	Steps       int
-	Preemptions int
-	Goroutines  int
-	Deadlock    bool
-	Schedule    Schedule
-	Trace       []Event
+	Steps             int
+	Preemptions       int
+	Goroutines        int
+	Deadlock          bool
+	DeadlockCycle     []string
+	PCTDepth          int
+	Schedule          Schedule
+	Workers           []WorkerInfo
+	Trace             []Event
+	OmittedEvents     int
+	LockOrderWarnings []LockOrderWarning
 }
 
 type workerState uint8
@@ -110,10 +138,35 @@ const (
 type schedAbortSignal struct{}
 
 type rawEvent struct {
-	step   int
-	worker string
-	kind   string
-	pc     uintptr
+	step       int
+	worker     string
+	prevWorker string
+	kind       string
+	preempted  bool
+	lockID     string
+	pc         uintptr
+	detail     string
+}
+
+type rawWorkerInfo struct {
+	path      string
+	priority  int
+	state     string
+	waitingOn string
+	pc        uintptr
+}
+
+type frozenSnapshot struct {
+	captured      bool
+	steps         int
+	preemptions   int
+	goroutines    int
+	deadlock      bool
+	deadlockCycle []string
+	omittedEvents int
+	rawWorkers    []rawWorkerInfo
+	rawEvents     []rawEvent
+	lockEdges     map[lockEdgeKey][]lockEdgeWitness
 }
 
 type worker struct {
@@ -129,6 +182,9 @@ type worker struct {
 	unbind     func()
 	unbindNode func()
 
+	selectCount  int
+	atomicStreak int
+
 	waitingLock any // *Mutex, *RWMutex, *WaitGroup, or *Once
 	waitingRead bool
 	waitWGGen   uint64
@@ -136,6 +192,7 @@ type worker struct {
 	heldMutexes   map[*Mutex]struct{}
 	heldRWWrite   map[*RWMutex]struct{}
 	heldRWReadCnt map[*RWMutex]int
+	heldOrder     []heldLock
 }
 
 // Scheduler coordinates deterministic 1-token goroutine execution inside a synctest bubble.
@@ -168,6 +225,13 @@ type Scheduler struct {
 	rwModels    map[*RWMutex]*rwModel
 	wgModels    map[*WaitGroup]*wgModel
 	onceModels  map[*Once]*onceModel
+	nextMutexID int
+	nextRWID    int
+	nextWGID    int
+	nextOnceID  int
+
+	// Goodlock lock-order dependency graph (populated when cfg.DetectLockOrder is true).
+	lockEdges map[lockEdgeKey][]lockEdgeWitness
 
 	// Failure / panic capture from workers or untracked goroutines.
 	workerPanic     bool
@@ -178,8 +242,15 @@ type Scheduler struct {
 	// Signaling channel for spontaneous wakes (timers, native channels, ctx.Done, exits).
 	anyArrival chan struct{}
 
-	traceRing collections.RingBuffer[rawEvent]
+	traceRing     collections.RingBuffer[rawEvent]
+	omittedEvents int
+	traceFrozen   bool
+	frozen        frozenSnapshot
 }
+
+// failingSchedRuns tracks *homun.T instances that already attached a failing "sched" trace
+// section in the current iteration so a later passing sched.Run does not overwrite it.
+var failingSchedRuns sync.Map // map[*homun.T]struct{}
 
 // activeBubbles maps Go 1.27 synctest bubble ID -> *Scheduler so goroutines inside a
 // controlled bubble can be checked for untracked access without global single-run locks.
@@ -338,6 +409,9 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.MaxTraceEvents <= 0 {
 		cfg.MaxTraceEvents = defaultMaxTraceEvents
 	}
+	if cfg.FailOnLockOrder {
+		cfg.DetectLockOrder = true
+	}
 	return cfg
 }
 
@@ -420,6 +494,17 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 
 	var rep Report
 
+	failedBefore := t.Failed()
+	_, alreadyHadFailingSched := failingSchedRuns.Load(t)
+	markFailingSched := false
+	defer func() {
+		if markFailingSched {
+			if _, loaded := failingSchedRuns.LoadOrStore(t, struct{}{}); !loaded {
+				t.Cleanup(func() { failingSchedRuns.Delete(t) })
+			}
+		}
+	}()
+
 	homun.SyncTest(t, func(bt *homun.T) {
 		bubbleInfo := goregistry.CurrentInfo()
 		if bubbleInfo.BubbleID == 0 {
@@ -495,6 +580,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 					failID = FailureUntracked
 				}
 				failMsg = s.untrackedMsg
+				s.freezeSnapshotLocked(false, nil)
 				s.mu.Unlock()
 				s.abortAndDrain(cancelRun)
 				break
@@ -504,6 +590,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			if s.workerPanic {
 				rethrowPanic = true
 				rethrowVal = s.workerPanicVal
+				s.freezeSnapshotLocked(false, nil)
 				s.mu.Unlock()
 				s.abortAndDrain(cancelRun)
 				break
@@ -519,6 +606,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 					failID = FailureMaxVirtualTime
 					failMsg = fmt.Sprintf("sched: exceeded MaxVirtualTime (%v; elapsed %v)\n%s", cfg.MaxVirtualTime, elapsed, s.formatWorkerDumpLocked())
 				}
+				s.freezeSnapshotLocked(false, nil)
 				s.mu.Unlock()
 				s.abortAndDrain(cancelRun)
 				break
@@ -537,6 +625,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 
 			liveCount := s.countLiveWorkersLocked()
 			if liveCount == 0 {
+				s.freezeSnapshotLocked(false, nil)
 				s.finished = true
 				s.mu.Unlock()
 				s.abortOnce.Do(func() { close(s.abortCh) })
@@ -571,17 +660,18 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 				if probeFired {
 					s.mu.Lock()
 					if s.countLiveWorkersLocked() > 0 && len(s.collectRunnableSortedLocked()) == 0 {
-						reason := s.detectWaitForDeadlockLocked()
+						reason, cycle := s.detectWaitForDeadlockLocked()
 						if reason == "" {
 							reason = fmt.Sprintf("all %d live goroutine(s) blocked, no pending timers", s.countLiveWorkersLocked())
 						}
 						if s.draining {
 							failID = FailureLeak
 							failMsg = fmt.Sprintf("sched: leaked goroutine(s) remain blocked after root returned (%s)\n%s", reason, s.formatWorkerDumpLocked())
+							s.freezeSnapshotLocked(false, nil)
 						} else {
-							rep.Deadlock = true
 							failID = FailureDeadlock
 							deadlockDetail = fmt.Sprintf("sched: deadlock detected (%s)\n%s", reason, s.formatWorkerDumpLocked())
+							s.freezeSnapshotLocked(true, cycle)
 						}
 						s.mu.Unlock()
 						s.abortAndDrain(cancelRun)
@@ -601,6 +691,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 					failID = FailureMaxSteps
 					failMsg = fmt.Sprintf("sched: exceeded MaxSteps (%d) (possible livelock)\n%s", cfg.MaxSteps, s.formatWorkerDumpLocked())
 				}
+				s.freezeSnapshotLocked(false, nil)
 				s.mu.Unlock()
 				s.abortAndDrain(cancelRun)
 				break
@@ -623,12 +714,29 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 
 			// 8. Pick highest-priority runnable worker (tie-break by lexicographic spawn path).
 			chosen := s.pickHighestPriorityLocked(runnable)
-			if s.lastDispatched != nil && s.lastDispatched != chosen {
+			if s.lastDispatched == nil {
+				s.recordTraceFullLocked(rawEvent{
+					step:       s.steps,
+					worker:     chosen.pathStr,
+					prevWorker: "",
+					kind:       "switch",
+					preempted:  false,
+					pc:         chosen.lastPC,
+				})
+			} else if s.lastDispatched != chosen {
 				// Count voluntary preemptions (when the previous worker was still runnable).
-				if s.lastDispatched.state == stateRunnable {
+				preempted := s.lastDispatched.state == stateRunnable
+				if preempted {
 					s.preemptions++
 				}
-				s.recordTraceLocked(chosen.pathStr, "switch", chosen.lastPC)
+				s.recordTraceFullLocked(rawEvent{
+					step:       s.steps,
+					worker:     chosen.pathStr,
+					prevWorker: s.lastDispatched.pathStr,
+					kind:       "switch",
+					preempted:  preempted,
+					pc:         chosen.lastPC,
+				})
 			}
 			s.lastDispatched = chosen
 			s.tokenHolder = chosen
@@ -645,25 +753,19 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			s.mu.Unlock()
 		}
 
-		// Snapshot report before exiting bubble.
-		s.mu.Lock()
-		rep.Steps = s.steps
-		rep.Preemptions = s.preemptions
-		rep.Goroutines = len(s.workers)
-		rep.Schedule = plan
-		rawEvents := s.traceRing.Snapshot()
-		s.mu.Unlock()
+		// Finalize report from the pre-abort frozen snapshot.
+		rep = s.finalizeReport(plan)
 
-		if len(rawEvents) > 0 {
-			rep.Trace = make([]Event, len(rawEvents))
-			for i, ev := range rawEvents {
-				rep.Trace[i] = Event{
-					Step:     ev.step,
-					Worker:   ev.worker,
-					Kind:     ev.kind,
-					Location: symbolizePC(ev.pc),
-				}
-			}
+		lockOrderFail := cfg.FailOnLockOrder && len(rep.LockOrderWarnings) > 0 &&
+			!rethrowPanic && deadlockDetail == "" && failID == "" && !bt.Failed()
+		thisRunFailed := rethrowPanic || deadlockDetail != "" || failID != "" || lockOrderFail || (!failedBefore && bt.Failed())
+		if thisRunFailed {
+			markFailingSched = true
+		}
+		// Automatically attach a frozen "sched" trace section before rethrow/Fatalf,
+		// preserving the first failing sched.Run section if multiple runs execute in one iteration.
+		if !alreadyHadFailingSched {
+			rep.AttachTrace(bt, "")
 		}
 
 		// Emit failure/panic INSIDE homun.SyncTest's callback (after abortAndDrain) so even if
@@ -681,6 +783,10 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			bt.FailureID(failID)
 			bt.Fatalf("%s", failMsg)
 		}
+		if lockOrderFail {
+			bt.FailureID(FailureLockOrder + ":" + minCanonicalLockOrderSitePair(rep.LockOrderWarnings))
+			bt.Fatalf("%s", formatLockOrderWarnings(rep.LockOrderWarnings))
+		}
 	})
 
 	return rep
@@ -689,6 +795,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func(), parentNode any) *worker {
 	pCopy := slices.Clone(path)
 	prio := s.plan.Priorities[hashSpawnPath(pCopy)]
+	spawnPC := captureUserPC()
 	w := &worker{
 		sched:         s,
 		path:          pCopy,
@@ -696,12 +803,13 @@ func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func(), pare
 		priority:      prio,
 		state:         stateSpawning,
 		resumeCh:      make(chan resumeAction, 1),
+		lastPC:        spawnPC,
 		heldMutexes:   make(map[*Mutex]struct{}),
 		heldRWWrite:   make(map[*RWMutex]struct{}),
 		heldRWReadCnt: make(map[*RWMutex]int),
 	}
 	s.workers = append(s.workers, w)
-	s.recordTraceLocked(w.pathStr, "spawn", captureUserPC())
+	s.recordTraceLocked(w.pathStr, "spawn", spawnPC)
 
 	go func() {
 		info, unbind := goregistry.Bind(w)
@@ -896,13 +1004,136 @@ func (s *Scheduler) signalArrivalLocked() {
 	}
 }
 
+func (s *Scheduler) lockIDOfLocked(obj any) string {
+	switch x := obj.(type) {
+	case *Mutex:
+		if lm := s.mutexModels[x]; lm != nil {
+			return lm.id
+		}
+	case *RWMutex:
+		if rm := s.rwModels[x]; rm != nil {
+			return rm.id
+		}
+	case *WaitGroup:
+		if wm := s.wgModels[x]; wm != nil {
+			return wm.id
+		}
+	case *Once:
+		if om := s.onceModels[x]; om != nil {
+			return om.id
+		}
+	}
+	return ""
+}
+
+func (s *Scheduler) freezeSnapshotLocked(deadlock bool, cycle []string) {
+	if s.frozen.captured {
+		return
+	}
+	s.traceFrozen = true
+	ws := slices.Clone(s.workers)
+	slices.SortFunc(ws, func(a, b *worker) int { return comparePath(a.path, b.path) })
+	rawWorkers := make([]rawWorkerInfo, len(ws))
+	for i, w := range ws {
+		rawWorkers[i] = rawWorkerInfo{
+			path:      w.pathStr,
+			priority:  w.priority,
+			state:     w.state.traceState(),
+			waitingOn: s.lockIDOfLocked(w.waitingLock),
+			pc:        w.lastPC,
+		}
+	}
+	s.frozen = frozenSnapshot{
+		captured:      true,
+		steps:         s.steps,
+		preemptions:   s.preemptions,
+		goroutines:    len(s.workers),
+		deadlock:      deadlock,
+		deadlockCycle: slices.Clone(cycle),
+		omittedEvents: s.omittedEvents,
+		rawWorkers:    rawWorkers,
+		rawEvents:     s.traceRing.Snapshot(),
+		lockEdges:     cloneLockEdgesLocked(s.lockEdges),
+	}
+}
+
+func (s *Scheduler) finalizeReport(plan Schedule) Report {
+	s.mu.Lock()
+	if !s.frozen.captured {
+		s.freezeSnapshotLocked(false, nil)
+	}
+	snap := s.frozen
+	s.mu.Unlock()
+
+	rep := Report{
+		Steps:         snap.steps,
+		Preemptions:   snap.preemptions,
+		Goroutines:    snap.goroutines,
+		Deadlock:      snap.deadlock,
+		DeadlockCycle: slices.Clone(snap.deadlockCycle),
+		PCTDepth:      s.cfg.PCTDepth,
+		Schedule:      plan,
+		OmittedEvents: snap.omittedEvents,
+	}
+	if len(snap.rawWorkers) > 0 {
+		rep.Workers = make([]WorkerInfo, len(snap.rawWorkers))
+		for i, rw := range snap.rawWorkers {
+			rep.Workers[i] = WorkerInfo{
+				Path:      rw.path,
+				Priority:  rw.priority,
+				State:     rw.state,
+				WaitingOn: rw.waitingOn,
+				Location:  symbolizePC(rw.pc),
+			}
+		}
+	}
+	if len(snap.rawEvents) > 0 {
+		rep.Trace = make([]Event, len(snap.rawEvents))
+		for i, ev := range snap.rawEvents {
+			rep.Trace[i] = Event{
+				Step:       ev.step,
+				Worker:     ev.worker,
+				PrevWorker: ev.prevWorker,
+				Kind:       ev.kind,
+				Preempted:  ev.preempted,
+				LockID:     ev.lockID,
+				Location:   symbolizePC(ev.pc),
+				Detail:     ev.detail,
+			}
+		}
+	}
+	if len(snap.lockEdges) > 0 {
+		rep.LockOrderWarnings = computeLockOrderWarnings(snap.lockEdges)
+	}
+	return rep
+}
+
+func (s *Scheduler) recordTraceFullLocked(ev rawEvent) {
+	if s.aborted || s.traceFrozen {
+		return
+	}
+	if s.traceRing.Push(ev, s.cfg.MaxTraceEvents) {
+		s.omittedEvents++
+	}
+}
+
 func (s *Scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
-	s.traceRing.Push(rawEvent{
+	s.recordTraceFullLocked(rawEvent{
 		step:   s.steps,
 		worker: workerPath,
 		kind:   kind,
 		pc:     pc,
-	}, s.cfg.MaxTraceEvents)
+	})
+}
+
+func (s *Scheduler) recordTraceWithLockLocked(workerPath, kind, lockID string, pc uintptr) {
+	s.recordTraceFullLocked(rawEvent{
+		step:   s.steps,
+		worker: workerPath,
+		kind:   kind,
+		lockID: lockID,
+		pc:     pc,
+	})
 }
 
 func (s *Scheduler) recordViolationLocked(failID string, pc uintptr, msg string) {
@@ -966,12 +1197,17 @@ func lookupCurrent(op string) (*Scheduler, *worker, bool) {
 // parkRunnable transitions w to stateRunnable, parks on w.resumeCh, and panics with
 // schedAbortSignal if the coordinator aborts the run.
 func (w *worker) parkRunnable(kind string, pc uintptr) {
+	w.parkRunnableWithLock(kind, "", pc)
+}
+
+func (w *worker) parkRunnableWithLock(kind, lockID string, pc uintptr) {
 	s := w.sched
 	s.mu.Lock()
 	if s.aborted {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
+	w.atomicStreak = 0
 	w.lastPC = pc
 	w.state = stateRunnable
 	if s.tokenHolder == w {
@@ -979,7 +1215,7 @@ func (w *worker) parkRunnable(kind string, pc uintptr) {
 	} else {
 		s.signalArrivalLocked()
 	}
-	s.recordTraceLocked(w.pathStr, kind, pc)
+	s.recordTraceWithLockLocked(w.pathStr, kind, lockID, pc)
 	ch := w.resumeCh
 	s.mu.Unlock()
 
@@ -1021,6 +1257,7 @@ func (w *worker) releaseAllHeldLocks() {
 
 	for m := range w.heldMutexes {
 		if lm, ok := s.mutexModels[m]; ok && lm.owner == w {
+			w.removeHeldLock(m, true)
 			lm.owner = nil
 			globalLockMu.Lock()
 			trackGlobalLockReleaseLocked(m, s.bubbleID)
@@ -1033,6 +1270,7 @@ func (w *worker) releaseAllHeldLocks() {
 	}
 	for rw := range w.heldRWWrite {
 		if rm, ok := s.rwModels[rw]; ok && rm.writer == w {
+			w.removeHeldLock(rw, true)
 			rm.writer = nil
 			globalLockMu.Lock()
 			trackGlobalLockReleaseLocked(rw, s.bubbleID)
@@ -1043,6 +1281,7 @@ func (w *worker) releaseAllHeldLocks() {
 		delete(w.heldRWWrite, rw)
 	}
 	for rw, cnt := range w.heldRWReadCnt {
+		w.removeAllHeldLock(rw, false)
 		if rm, ok := s.rwModels[rw]; ok {
 			delete(rm.readerCohort, w)
 			if cur := rm.readers[w]; cur > 0 {
@@ -1067,6 +1306,7 @@ func (w *worker) releaseAllHeldLocks() {
 		}
 		delete(w.heldRWReadCnt, rw)
 	}
+	w.heldOrder = nil
 	// Remove w from any readerCohort it may have been admitted to before abort.
 	for _, rm := range s.rwModels {
 		if _, in := rm.readerCohort[w]; in {
@@ -1084,6 +1324,7 @@ func (w *worker) releaseAllHeldLocks() {
 func (s *Scheduler) sweepResidualLocksLocked() {
 	for m, lm := range s.mutexModels {
 		if lm.owner != nil {
+			lm.owner.removeHeldLock(m, true)
 			delete(lm.owner.heldMutexes, m)
 			lm.owner = nil
 			globalLockMu.Lock()
@@ -1094,6 +1335,7 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 	}
 	for rw, rm := range s.rwModels {
 		if rm.writer != nil {
+			rm.writer.removeHeldLock(rw, true)
 			delete(rm.writer.heldRWWrite, rw)
 			rm.writer = nil
 			globalLockMu.Lock()
@@ -1104,6 +1346,7 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 		if len(rm.readers) > 0 {
 			globalLockMu.Lock()
 			for r, cnt := range rm.readers {
+				r.removeAllHeldLock(rw, false)
 				delete(r.heldRWReadCnt, rw)
 				for range cnt {
 					trackGlobalLockReleaseLocked(rw, s.bubbleID)
@@ -1141,6 +1384,31 @@ func (s *Scheduler) formatWorkerDumpLocked() string {
 		fmt.Fprintf(&b, "  worker[%s] state=%s prio=%d at %s\n", w.pathStr, w.state.String(), w.priority, loc)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func (st workerState) traceState() string {
+	switch st {
+	case stateSpawning:
+		return "spawning"
+	case stateRunnable:
+		return "runnable"
+	case stateRunning:
+		return "running"
+	case stateBlockedLock:
+		return "blocked_lock"
+	case stateBlockedRWL:
+		return "blocked_rwl"
+	case stateBlockedWG:
+		return "blocked_wg"
+	case stateBlockedOnce:
+		return "blocked_once"
+	case stateBlockedNative:
+		return "blocked_native"
+	case stateExited:
+		return "exited"
+	default:
+		return "unknown"
+	}
 }
 
 func (st workerState) String() string {

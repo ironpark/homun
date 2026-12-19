@@ -7,13 +7,14 @@ Run unmodified Go stdlib `os`/`time`/`net`/`math/rand`/`math/rand/v2`/`sync`/`ru
 ```bash
 homun test -inject=os,time,net,rand -v -race ./...        # multi-node DST without sched.Run
 homun test -inject=os,time,sched -v -race ./...           # controlled concurrency + disk/clock
+homun test -inject=sched -inject-granularity=atomic ./... # include sync/atomic preemption points
 homun test -inject=all -v -race ./...                     # enables os, time, sched, net, rand
 homun test -inject=sched -inject-pkg=./internal/cache -inject-deps -v ./...
 homun test -inject=all -dry-run ./...                     # inspect overlay without running go test
 homun test -inject=os -keep-overlay -v ./...              # retain generated overlay dir for debugging
 ```
 
-- **Flags**: `-inject=os,time,sched,net,rand|all` (required), `-inject-pkg=<patterns>`, `-inject-deps`, `-keep-overlay`, `-dry-run`, followed by optional `--` and normal `go test` flags.
+- **Flags**: `-inject=os,time,sched,net,rand|all` (required), `-inject-pkg=<patterns>`, `-inject-deps`, `-inject-granularity=sync|atomic` (default `sync`; `atomic` requires `-inject=sched` and injects type-preserving `sched.Wrap*` callee wrappers around `sync/atomic` ops with spin-wait demotion via `sched.AtomicPoint()`), `-keep-overlay`, `-dry-run`, followed by optional `--` and normal `go test` flags.
 - Automatically mirrors build-affecting flags (`-race`, `-msan`, `-asan`, `-tags`, `-mod`, `-modfile`) into `go/packages` and re-typechecks all overlaid packages before invoking `go test`. Rejects user `-overlay` and `-C`.
 - **Automatic `NodeEnv` inheritance without `-inject=sched`**: When any of `os`/`time`/`net`/`rand` is enabled without `sched`, the overlay automatically rewrites `go ...` → `sim.Go(...)`, `wg.Go(fn)` → `wg.Go(sim.BindFunc(fn))`, and `context.AfterFunc(ctx, fn)` → `sim.AfterFunc(ctx, fn)` so spawned goroutines inherit `sim.CurrentNode()`.
 - **In-package vs external tests under `-inject=sched`**: in-package `*_test.go` files of instrumented packages are rewritten for `sched` so shared `sync` types and spawned goroutines stay tracked; external `package foo_test` files stay uninstrumented (use `sched.Go` / `sched.Tracked` when spawning directly from external tests).
@@ -52,21 +53,22 @@ func TestConcurrentCache(t *testing.T) {
 
 ## 3. `sched.Config`, Primitives & Binding Rules
 
-- **`sched.Config` defaults**: `PCTDepth: 2` (`<0` disables drops, clamped to `8`), `MaxSteps: 10_000`, `MaxVirtualTime: time.Hour`, `WatchdogTimeout: 10 * time.Second` (progress-based real-time stall guard; `<0` disables), `MaxTraceEvents: 256`.
-- **Direct primitives**: `sched.Go`, `sched.Tracked`, `sched.AfterFunc`, `sched.Point`, `sched.Yield` (demotes priority to avoid spin starvation), `sched.Recv`/`Recv2`/`Send`, `sched.Sleep`, `sched.Mutex`, `sched.RWMutex` (writer-pending fairness), `sched.WaitGroup`, `sched.Once`/`OnceFunc`/`OnceValue`/`OnceValues`.
+- **`sched.Config` defaults**: `PCTDepth: 2` (`<0` disables drops, clamped to `8`), `MaxSteps: 10_000`, `MaxVirtualTime: time.Hour`, `WatchdogTimeout: 10 * time.Second` (progress-based real-time stall guard; `<0` disables), `MaxTraceEvents: 256`, `DetectLockOrder: false` (opt-in Goodlock potential AB-BA lock-order detector across `Mutex`/`RWMutex`), `FailOnLockOrder: false` (fails clean runs with `sched:lock_order:<sites>`).
+- **Direct primitives & trace export**: `sched.Go`, `sched.Tracked`, `sched.AfterFunc`, `sched.Point`, `sched.Yield` (demotes priority to avoid spin starvation), `sched.AtomicPoint`, `sched.Recv`/`Recv2`/`Send`, `sched.Sleep`, `sched.Mutex`, `sched.RWMutex` (writer-pending fairness), `sched.WaitGroup`, `sched.Once`/`OnceFunc`/`OnceValue`/`OnceValues`. `sched.Run` automatically attaches a `"sched"` `homun.trace.v1` JSON section (flat `kind: "sched"` or inside `kind: "bundle"`) viewable in `homun ui` Tab 5 (`Ctrl+5` Concurrency).
 - **Node & fallback bindings** (resolution precedence: `MountDisk` [disk only] → `sim.CurrentNode().*` → `sim.Bound*()` → host stdlib):
   - `sim.WithNode(env, fn)` / `sim.Go(fn)` / `sim.BindFunc(fn)` / `sim.AfterFunc(ctx, fn)`: goroutine-scoped & parallel-safe (`WithWorkers(n > 1)` safe); supports `Disk`, `Clock`, `Transport` (`tr.Node(id)`), and `Rand` (`sim.NewRand(seed)`). Use `sim.WrapHTTPHandler(env, h)` and `sim.NewHTTPTransport(env)` / `sim.NewHTTPClient(env)` for stdlib `net/http` goroutines.
   - `defer sim.MountDisk(absDir, d)()`: disjoint clean absolute prefixes, longest-prefix match, `..` escape returns `sim.ErrMountEscape`, cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`, optional `sim.SetStrictDiskMount(true)` (`sim.ErrUnmountedPath`).
   - Process-global single-node fallbacks (panics on double bind; require `homun.WithWorkers(1)`): `sim.BindDisk(d)`, `sim.BindClock(clk.Node("n0"))`, `sim.BindRand(sim.NewRand(seed))`, `sim.BindTransport(tr.Node("n0"))`.
 - **Closed-world guard & caveats**:
   - Silent bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, `net.LookupHost`/`DialTCP`/`ListenUDP`/`Interfaces`, `crypto/tls.Dial`/`Listen`, dot imports) and cross-package `*os.File` / `*time.Timer` / `*net.Dialer` / `*net.ListenConfig` / `*sync.*` escapes fail upfront during overlay re-typecheck. (`net.Conn`/`net.Listener`/`net.Addr` and `*rand.Rand` are passthroughs with zero boundary friction.)
-  - Native `select` with multiple simultaneously ready cases still uses Go runtime random choice; run standard `go test -race ./...` alongside `homun test -inject=sched` because token serialization can mask raw memory races.
+  - Multi-ready `select` (`>= 2` communication clauses) is deterministically lowered via fair, shrink-monotone `sched.SelectStart(n)` rotation with zero extra `Point()` steps; run standard `go test -race ./...` alongside `homun test -inject=sched` because token serialization can mask raw memory races.
 
 ## 4. `sched` FailureID Quick Reference
 
 | `FailureID` | Root Cause | Fix |
 | --- | --- | --- |
-| `sched:deadlock` | All tracked workers blocked (wait-for cycle, channel, `WaitGroup`, forgotten `Unlock`) with no timer | Inspect symbolized worker dump; fix lock order, missing `Unlock`, or channel close |
+| `sched:deadlock` | All tracked workers blocked (wait-for cycle, channel, `WaitGroup`, forgotten `Unlock`) with no timer | Inspect symbolized worker dump or `homun ui` `Ctrl+5`; fix lock order, missing `Unlock`, or channel close |
+| `sched:lock_order` | Opt-in Goodlock (`FailOnLockOrder: true`) detected unguarded cross-worker lock-order inversion (A→B vs B→A) | Enforce consistent lock acquisition order or guard with a shared outer lock |
 | `sched:leak` | Background goroutines remained blocked or timed out after root `fn` returned and `ctx` canceled | Respect `ctx.Done()` and join all background goroutines before returning |
 | `sched:untracked` | Goroutine inside bubble hit a `sched` hook without a tracked spawn | Spawn via `sched.Go` / `wg.Go` / `sched.AfterFunc` / `sched.Tracked(fn)` or add `-inject-deps` |
 | `sched:shared_lock` | Parallel `WithWorkers(n > 1)` bubbles contended on a package-level lock/`Once` | Pin `homun.WithWorkers(1)` or move lock state inside the iteration |

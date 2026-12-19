@@ -67,6 +67,32 @@ func TestParseTestArgs(t *testing.T) {
 	if !optsAll.injectOS || !optsAll.injectTime || !optsAll.injectSched || !optsAll.injectNet || !optsAll.injectRand {
 		t.Fatalf("expected -inject=all to enable os, time, sched, net, and rand; got %+v", optsAll)
 	}
+	if optsAll.injectGranularity != "sync" {
+		t.Fatalf("expected default injectGranularity=sync, got %q", optsAll.injectGranularity)
+	}
+
+	// Verify -inject-granularity=sync and -inject-granularity=atomic (in either flag order).
+	optsSync, err := parseTestArgs([]string{"-inject=sched", "-inject-granularity=sync", "./..."})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-inject-granularity=sync): %v", err)
+	}
+	if optsSync.injectGranularity != "sync" {
+		t.Fatalf("injectGranularity = %q, want sync", optsSync.injectGranularity)
+	}
+	optsAtomic, err := parseTestArgs([]string{"-inject-granularity", "atomic", "-inject=sched", "./..."})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-inject-granularity atomic): %v", err)
+	}
+	if optsAtomic.injectGranularity != "atomic" {
+		t.Fatalf("injectGranularity = %q, want atomic", optsAtomic.injectGranularity)
+	}
+	optsAllAtomic, err := parseTestArgs([]string{"-inject=all", "-inject-granularity=atomic", "./..."})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-inject=all -inject-granularity=atomic): %v", err)
+	}
+	if optsAllAtomic.injectGranularity != "atomic" {
+		t.Fatalf("injectGranularity = %q, want atomic", optsAllAtomic.injectGranularity)
+	}
 
 	// Also verify `-- ./... -args -tags=ignored` stops mirroring at -args even after `--`.
 	opts2, err := parseTestArgs([]string{"-inject=os", "--", "./...", "-args", "-tags=ignored"})
@@ -87,6 +113,10 @@ func TestParseTestArgsErrors(t *testing.T) {
 		{"-inject=os", "--", "-C", "sub"},
 		{"-inject"},
 		{"-inject-pkg"},
+		{"-inject-granularity"},
+		{"-inject=sched", "-inject-granularity=bogus"},
+		{"-inject=os", "-inject-granularity=atomic"},
+		{"-inject-granularity=atomic"},
 		{"-dry-run=maybe"},
 		{"-inject-deps=maybe"},
 		{"-tags"},
@@ -238,5 +268,14 @@ func TestCLISchedInjection(t *testing.T) {
 	}
 	if !strings.Contains(allOut.String(), "PASS: TestCLIInjection") || !strings.Contains(allOut.String(), "PASS: TestCLISchedInjection") {
 		t.Fatalf("expected both tests to pass under -inject=all:\n%s", allOut.String())
+	}
+
+	// Verify -inject-granularity=atomic works end-to-end through runTestInDir.
+	var atomicDryOut, atomicDryErr bytes.Buffer
+	if err := runTestInDir([]string{"-inject=sched", "-inject-granularity=atomic", "-dry-run", "."}, modDir, &atomicDryOut, &atomicDryErr); err != nil {
+		t.Fatalf("runTestInDir -inject-granularity=atomic -dry-run: %v\nstderr=%s", err, atomicDryErr.String())
+	}
+	if !strings.Contains(atomicDryOut.String(), "sched_demo.go") {
+		t.Fatalf("expected sched_demo.go in dry-run output:\n%s", atomicDryOut.String())
 	}
 }

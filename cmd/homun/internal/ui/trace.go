@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/ironpark/homun/cmd/homun/internal/replaytoken"
 )
+
+const maxTraceFileBytes = 32 << 20
 
 // TraceEvent mirrors sim.TraceEvent in homun.trace.v1 JSON files.
 type TraceEvent struct {
@@ -124,6 +127,55 @@ type DiskTrace struct {
 	ReplayToken string `json:"replay_token,omitempty"`
 }
 
+// SchedWorkerInfo mirrors a goroutine worker snapshot in homun.trace.v1 "sched" sections.
+type SchedWorkerInfo struct {
+	Path      string `json:"path"`
+	Priority  int    `json:"priority"`
+	State     string `json:"state"`
+	WaitingOn string `json:"waiting_on,omitempty"`
+	Location  string `json:"location,omitempty"`
+}
+
+// SchedEvent mirrors a scheduling event in homun.trace.v1 "sched" sections.
+type SchedEvent struct {
+	Step       int    `json:"step"`
+	Worker     string `json:"worker"`
+	PrevWorker string `json:"prev_worker,omitempty"`
+	Kind       string `json:"kind"`
+	Preempted  bool   `json:"preempted,omitempty"`
+	LockID     string `json:"lock_id,omitempty"`
+	Location   string `json:"location,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// SchedLockOrderWarning mirrors a Goodlock lock-order inversion warning in homun.trace.v1 "sched" sections.
+type SchedLockOrderWarning struct {
+	LockA   string `json:"lock_a"`
+	LockB   string `json:"lock_b"`
+	Worker1 string `json:"worker_1"`
+	Site1   string `json:"site_1"`
+	Worker2 string `json:"worker_2"`
+	Site2   string `json:"site_2"`
+}
+
+// SchedTrace represents a sealed sched.Run deterministic concurrency schedule trace snapshot.
+type SchedTrace struct {
+	Title             string                  `json:"title,omitempty"`
+	ReplayToken       string                  `json:"replay_token,omitempty"`
+	Failure           string                  `json:"failure,omitempty"`
+	Steps             int                     `json:"steps"`
+	Preemptions       int                     `json:"preemptions"`
+	Goroutines        int                     `json:"goroutines"`
+	Deadlock          bool                    `json:"deadlock"`
+	DeadlockCycle     []string                `json:"deadlock_cycle,omitempty"`
+	PCTDepth          int                     `json:"pct_depth"`
+	ChangeSteps       []int                   `json:"change_steps,omitempty"`
+	Workers           []SchedWorkerInfo       `json:"workers,omitempty"`
+	Events            []SchedEvent            `json:"events"`
+	OmittedEvents     int                     `json:"omitted_events,omitempty"`
+	LockOrderWarnings []SchedLockOrderWarning `json:"lock_order_warnings,omitempty"`
+}
+
 // CorpusEntry represents a parsed v1: replay token discovered in a corpus directory.
 type CorpusEntry struct {
 	ID         int
@@ -141,6 +193,7 @@ type Document struct {
 	DST       *DSTTrace
 	Linearize *LinearizeTrace
 	Disks     []DiskTrace
+	Sched     *SchedTrace
 	Corpus    []CorpusEntry
 }
 
@@ -213,45 +266,75 @@ type rawTraceEnvelope struct {
 	DST           *DSTTrace       `json:"dst,omitempty"`
 	Linearize     *LinearizeTrace `json:"linearize,omitempty"`
 	Disks         []DiskTrace     `json:"disks,omitempty"`
+	Sched         json.RawMessage `json:"sched,omitempty"`
 }
 
-// LoadFile loads a homun.trace.v1 JSON file ("dst", "linearize", or "bundle").
+// LoadFile loads a homun.trace.v1 JSON file ("dst", "linearize", "sched", or "bundle").
 func LoadFile(path string) (*Document, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("homun ui: read %s: %w", path, err)
 	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxTraceFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("homun ui: read %s: %w", path, err)
+	}
+	if len(data) > maxTraceFileBytes {
+		return nil, fmt.Errorf("homun ui: %s exceeds %d byte limit", path, maxTraceFileBytes)
+	}
+	return LoadBytes(data, filepath.Base(path))
+}
+
+// LoadBytes parses a homun.trace.v1 JSON payload ("dst", "linearize", "sched", or "bundle").
+func LoadBytes(data []byte, source string) (*Document, error) {
 	var env rawTraceEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
-		return nil, fmt.Errorf("homun ui: parse %s: %w", path, err)
+		return nil, fmt.Errorf("homun ui: parse %s: %w", source, err)
 	}
-	doc := &Document{Source: filepath.Base(path)}
+	doc := &Document{Source: source}
 	switch env.Kind {
 	case "dst", "":
 		var dst DSTTrace
 		if err := json.Unmarshal(data, &dst); err != nil {
-			return nil, fmt.Errorf("homun ui: parse dst trace %s: %w", path, err)
+			return nil, fmt.Errorf("homun ui: parse dst trace %s: %w", source, err)
 		}
 		if dst.Title == "" {
-			dst.Title = filepath.Base(path)
+			dst.Title = source
 		}
 		doc.DST = &dst
 	case "linearize":
 		var lin LinearizeTrace
 		if err := json.Unmarshal(data, &lin); err != nil {
-			return nil, fmt.Errorf("homun ui: parse linearize trace %s: %w", path, err)
+			return nil, fmt.Errorf("homun ui: parse linearize trace %s: %w", source, err)
 		}
 		if lin.Title == "" {
-			lin.Title = filepath.Base(path)
+			lin.Title = source
 		}
 		doc.Linearize = &lin
+	case "sched":
+		var sched SchedTrace
+		if err := json.Unmarshal(data, &sched); err != nil {
+			return nil, fmt.Errorf("homun ui: parse sched trace %s: %w", source, err)
+		}
+		if sched.Title == "" {
+			sched.Title = source
+		}
+		doc.Sched = &sched
 	case "bundle":
 		doc.DST = env.DST
 		doc.Linearize = env.Linearize
 		doc.Disks = env.Disks
+		if trimmed := bytes.TrimSpace(env.Sched); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var sched SchedTrace
+			if err := json.Unmarshal(trimmed, &sched); err != nil {
+				return nil, fmt.Errorf("homun ui: parse sched trace in bundle %s: %w", source, err)
+			}
+			doc.Sched = &sched
+		}
 		fallbackTitle := env.Title
 		if fallbackTitle == "" {
-			fallbackTitle = filepath.Base(path)
+			fallbackTitle = source
 		}
 		if doc.DST != nil {
 			if doc.DST.Title == "" {
@@ -286,8 +369,19 @@ func LoadFile(path string) (*Document, error) {
 				doc.Disks[i].Failure = env.Failure
 			}
 		}
+		if doc.Sched != nil {
+			if doc.Sched.Title == "" {
+				doc.Sched.Title = fallbackTitle
+			}
+			if doc.Sched.ReplayToken == "" {
+				doc.Sched.ReplayToken = env.ReplayToken
+			}
+			if doc.Sched.Failure == "" {
+				doc.Sched.Failure = env.Failure
+			}
+		}
 	default:
-		return nil, fmt.Errorf("homun ui: unsupported trace kind %q in %s", env.Kind, path)
+		return nil, fmt.Errorf("homun ui: unsupported trace kind %q in %s", env.Kind, source)
 	}
 	return doc, nil
 }
@@ -425,6 +519,51 @@ func DemoDocument() *Document {
 					{Seq: 4, Boot: 1, At: ms(0), Kind: "DIRSYNC", Path: ".", Detail: "ino=1"},
 					{Seq: 5, Boot: 1, At: ms(200), Kind: "WRITE", Path: "wal.log", Detail: "off=24 len=20 size=44"},
 					{Seq: 6, Boot: 2, At: ms(800), Kind: "POWERLOSS", Path: ".", Detail: "drop-all-dirty (kept 0/1)"},
+				},
+			},
+		},
+		Sched: &SchedTrace{
+			Title:         "Account Transfer — AB-BA Lock-Order Deadlock",
+			ReplayToken:   "v1:7c31b208:11:5e12a9804c33df10:0102000300010201000201",
+			Failure:       "deadlock detected: lock wait-for cycle 0.0 -> 0.1 -> 0.0 (M2 / M1)",
+			Steps:         10,
+			Preemptions:   2,
+			Goroutines:    3,
+			Deadlock:      true,
+			DeadlockCycle: []string{"0.0", "0.1", "0.0"},
+			PCTDepth:      2,
+			ChangeSteps:   []int{4, 8},
+			Workers: []SchedWorkerInfo{
+				{Path: "0", Priority: 12, State: "blocked_wg", WaitingOn: "WG1", Location: "transfer_test.go:28"},
+				{Path: "0.0", Priority: 4, State: "blocked_lock", WaitingOn: "M2", Location: "transfer_test.go:41"},
+				{Path: "0.1", Priority: 8, State: "blocked_lock", WaitingOn: "M1", Location: "transfer_test.go:53"},
+			},
+			Events: []SchedEvent{
+				{Step: 1, Worker: "0", Kind: "switch", Location: "transfer_test.go:18", Detail: "initial dispatch"},
+				{Step: 1, Worker: "0", Kind: "spawn", Location: "transfer_test.go:20", Detail: "spawned 0.0"},
+				{Step: 2, Worker: "0", Kind: "spawn", Location: "transfer_test.go:24", Detail: "spawned 0.1"},
+				{Step: 3, Worker: "0", Kind: "block_wg", LockID: "WG1", Location: "transfer_test.go:28", Detail: "waiting for 2 goroutines"},
+				{Step: 3, Worker: "0.0", PrevWorker: "0", Kind: "switch", Location: "transfer_test.go:35"},
+				{Step: 4, Worker: "0.0", Kind: "lock_pre", LockID: "M1", Location: "transfer_test.go:37"},
+				{Step: 4, Worker: "0.0", Kind: "lock", LockID: "M1", Location: "transfer_test.go:37", Detail: "acquired M1"},
+				{Step: 5, Worker: "0.1", PrevWorker: "0.0", Kind: "switch", Preempted: true, Location: "transfer_test.go:47", Detail: "PCT priority drop at step 4"},
+				{Step: 6, Worker: "0.1", Kind: "lock_pre", LockID: "M2", Location: "transfer_test.go:49"},
+				{Step: 6, Worker: "0.1", Kind: "lock", LockID: "M2", Location: "transfer_test.go:49", Detail: "acquired M2"},
+				{Step: 7, Worker: "0.1", Kind: "lock_pre", LockID: "M1", Location: "transfer_test.go:53"},
+				{Step: 7, Worker: "0.1", Kind: "block_lock", LockID: "M1", Location: "transfer_test.go:53", Detail: "waiting on M1 held by 0.0"},
+				{Step: 8, Worker: "0.0", PrevWorker: "0.1", Kind: "switch", Location: "transfer_test.go:41"},
+				{Step: 9, Worker: "0.0", Kind: "lock_pre", LockID: "M2", Location: "transfer_test.go:41"},
+				{Step: 9, Worker: "0.0", Kind: "block_lock", LockID: "M2", Location: "transfer_test.go:41", Detail: "waiting on M2 held by 0.1"},
+				{Step: 10, Worker: "0.0", Kind: "deadlock", LockID: "M2", Location: "transfer_test.go:41", Detail: "lock wait-for cycle: 0.0 -> 0.1 -> 0.0"},
+			},
+			LockOrderWarnings: []SchedLockOrderWarning{
+				{
+					LockA:   "M1",
+					LockB:   "M2",
+					Worker1: "0.0",
+					Site1:   "transfer_test.go:37 -> transfer_test.go:41",
+					Worker2: "0.1",
+					Site2:   "transfer_test.go:49 -> transfer_test.go:53",
 				},
 			},
 		},

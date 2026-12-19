@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -369,5 +370,443 @@ func TestBundleDiskTabAndBidirectionalCrossLinking(t *testing.T) {
 	}
 	if newModel(DemoDocument()).canCrossLink() {
 		t.Fatal("legacy RunParallel demo without clock=virtual must not enable cross-link")
+	}
+}
+
+func TestLoadBytesSchedAndBundle(t *testing.T) {
+	// 1. Flat kind="sched" matching the locked homun.trace.v1 wire schema.
+	flatJSON := `{
+  "schema_version": 1,
+  "kind": "sched",
+  "title": "TestABBA",
+  "replay_token": "v1:abcd1234:8:0123456789abcdef:0102030405060708",
+  "failure": "lock wait-for cycle: 0.0 -> 0.1 -> 0.0",
+  "steps": 14,
+  "preemptions": 2,
+  "goroutines": 3,
+  "deadlock": true,
+  "deadlock_cycle": ["0.0", "0.1", "0.0"],
+  "pct_depth": 2,
+  "change_steps": [4, 9],
+  "workers": [
+    {"path": "0", "priority": 12, "state": "blocked_wg", "waiting_on": "WG1", "location": "main_test.go:42"},
+    {"path": "0.0", "priority": 4, "state": "blocked_lock", "waiting_on": "M2", "location": "main_test.go:50"},
+    {"path": "0.1", "priority": 8, "state": "blocked_lock", "waiting_on": "M1", "location": "main_test.go:62"}
+  ],
+  "events": [
+    {"step": 1, "worker": "0", "prev_worker": "", "kind": "switch", "preempted": false, "lock_id": "", "location": "main_test.go:20", "detail": ""},
+    {"step": 4, "worker": "0.1", "prev_worker": "0.0", "kind": "switch", "preempted": true, "lock_id": "", "location": "main_test.go:58", "detail": "pct drop"},
+    {"step": 5, "worker": "0.1", "kind": "lock", "lock_id": "M2", "location": "main_test.go:60"}
+  ],
+  "omitted_events": 17,
+  "lock_order_warnings": [
+    {"lock_a": "M1", "lock_b": "M2", "worker_1": "0.0", "site_1": "a.go:10 -> a.go:12", "worker_2": "0.1", "site_2": "a.go:20 -> a.go:22"}
+  ]
+}`
+	doc, err := LoadBytes([]byte(flatJSON), "flat_sched.json")
+	if err != nil {
+		t.Fatalf("LoadBytes flat sched failed: %v", err)
+	}
+	if doc.Sched == nil || doc.DST != nil || doc.Linearize != nil || len(doc.Disks) != 0 {
+		t.Fatalf("expected sched-only document, got %+v", doc)
+	}
+	s := doc.Sched
+	if s.Title != "TestABBA" || s.Steps != 14 || s.Preemptions != 2 || s.Goroutines != 3 || !s.Deadlock || s.PCTDepth != 2 || s.OmittedEvents != 17 {
+		t.Fatalf("unexpected sched metadata: %+v", s)
+	}
+	if len(s.DeadlockCycle) != 3 || len(s.ChangeSteps) != 2 || len(s.Workers) != 3 || len(s.Events) != 3 || len(s.LockOrderWarnings) != 1 {
+		t.Fatalf("unexpected sched collections: %+v", s)
+	}
+	if !s.Events[1].Preempted || s.Events[1].PrevWorker != "0.0" || s.Events[2].LockID != "M2" {
+		t.Fatalf("unexpected sched events: %+v", s.Events)
+	}
+	if s.LockOrderWarnings[0].LockA != "M1" || s.LockOrderWarnings[0].Site2 != "a.go:20 -> a.go:22" {
+		t.Fatalf("unexpected lock order warning: %+v", s.LockOrderWarnings[0])
+	}
+
+	// 2. Bundle with "sched" inherits missing title, replay_token, failure from envelope.
+	bundleJSON := `{
+  "schema_version": 1,
+  "kind": "bundle",
+  "title": "Bundle Sched Title",
+  "replay_token": "v1:beefcafe:4:1111222233334444:01020304",
+  "failure": "bundle failure detail",
+  "sched": {
+    "steps": 5,
+    "preemptions": 1,
+    "goroutines": 2,
+    "deadlock": false,
+    "events": [
+      {"step": 1, "worker": "0", "kind": "lock", "lock_id": "M1", "location": "x.go:10"}
+    ]
+  }
+}`
+	bdoc, err := LoadBytes([]byte(bundleJSON), "bundle_sched.json")
+	if err != nil {
+		t.Fatalf("LoadBytes bundle sched failed: %v", err)
+	}
+	if bdoc.Sched == nil {
+		t.Fatal("expected bundle.Sched to be populated")
+	}
+	if bdoc.Sched.Title != "Bundle Sched Title" || bdoc.Sched.ReplayToken != "v1:beefcafe:4:1111222233334444:01020304" || bdoc.Sched.Failure != "bundle failure detail" {
+		t.Fatalf("expected bundle envelope metadata inheritance, got %+v", bdoc.Sched)
+	}
+
+	// 3. LoadFile delegates to LoadBytes cleanly.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(p, []byte(flatJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fdoc, err := LoadFile(p)
+	if err != nil || fdoc.Sched == nil || fdoc.Source != "sched.json" {
+		t.Fatalf("LoadFile sched failed: doc=%+v err=%v", fdoc, err)
+	}
+}
+
+func TestSchedTabAutoSelectNavigationFilteringAndSingleRowHeader(t *testing.T) {
+	// 1. Auto-select tab rules: sched-only -> 4, disk-only -> 3, empty -> 2.
+	schedDoc := &Document{
+		Source: "sched-only.json",
+		Sched: &SchedTrace{
+			Title:         "Omitted & Filtered Sched",
+			ReplayToken:   "v1:12345678:6:abcdef0123456789:010203040506",
+			Steps:         8,
+			Preemptions:   1,
+			Goroutines:    3,
+			Deadlock:      false,
+			PCTDepth:      2,
+			ChangeSteps:   []int{3},
+			OmittedEvents: 42,
+			Workers: []SchedWorkerInfo{
+				{Path: "0", Priority: 10, State: "runnable", Location: "app.go:12"},
+				{Path: "0.0", Priority: 8, State: "exited", Location: "app.go:24"},
+				{Path: "0.1", Priority: 6, State: "runnable", Location: "app.go:36"},
+			},
+			Events: []SchedEvent{
+				{Step: 1, Worker: "0", Kind: "switch", Location: "app.go:10"},
+				{Step: 2, Worker: "0.0", Kind: "lock", LockID: "M1", Location: "app.go:20"},
+				{Step: 3, Worker: "0.1", PrevWorker: "0.0", Kind: "switch", Preempted: true, Location: "app.go:30"},
+				{Step: 3, Worker: "0.1", Kind: "block_lock", LockID: "M1", Location: "app.go:32"},
+				{Step: 4, Worker: "0.0", Kind: "unlock", LockID: "M1", Location: "app.go:22"},
+				{Step: 5, Worker: "0.1", Kind: "rlock", LockID: "RW1", Location: "app.go:34"},
+				{Step: 6, Worker: "0.1", Kind: "recv_pre", Location: "app.go:36"},
+			},
+		},
+	}
+
+	// Verify wait intervals are derived BEFORE filtering.
+	blockedAt := computeSchedBlockedAt(schedDoc.Sched.Events)
+	if blockedAt[3]["0.1"] != "M1" || blockedAt[4]["0.1"] != "M1" || blockedAt[5]["0.1"] != "" {
+		t.Fatalf("unexpected pre-filter blocked intervals: [3]=%v [4]=%v [5]=%v", blockedAt[3], blockedAt[4], blockedAt[5])
+	}
+
+	// Verify initTab precedence across document shapes.
+	probeInitTab := func(doc *Document) int {
+		var pm *model
+		pr := ggui.ProbeBuilder(func() ggui.Widget {
+			pm = newModel(doc)
+			return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(pm), buildView(pm)))
+		}, ggui.Sz(1240, 820))
+		defer pr.Close()
+		pr.Frame()
+		return pr.Read(pm.Tab)
+	}
+	if got := probeInitTab(schedDoc); got != 4 {
+		t.Fatalf("expected sched-only doc to auto-select tab 4, got %d", got)
+	}
+	if got := probeInitTab(&Document{Disks: []DiskTrace{{Node: "n0"}}}); got != 3 {
+		t.Fatalf("expected disk-only doc to auto-select tab 3, got %d", got)
+	}
+	if got := probeInitTab(&Document{}); got != 2 {
+		t.Fatalf("expected empty doc to fall back to corpus tab 2, got %d", got)
+	}
+
+	// 2. Verify header stays strictly single-row at both 1240 and 1280 widths.
+	for _, width := range []float64{1240, 1280} {
+		var hm *model
+		hp := ggui.ProbeBuilder(func() ggui.Widget {
+			hm = newModel(DemoDocument())
+			return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(hm), buildView(hm)))
+		}, ggui.Sz(width, 820))
+		hp.Frame()
+		tabs := []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace", "Concurrency"}
+		var firstY float64
+		for i, lbl := range tabs {
+			found, ok := hp.Find(lbl)
+			if !ok {
+				hp.Close()
+				t.Fatalf("width=%.0f: missing tab button %q", width, lbl)
+			}
+			if i == 0 {
+				firstY = found.Rect.Origin.Y
+			} else if found.Rect.Origin.Y != firstY {
+				hp.Close()
+				t.Fatalf("width=%.0f: tab %q wrapped to Y=%.1f (expected single-row Y=%.1f)", width, lbl, found.Rect.Origin.Y, firstY)
+			}
+		}
+		hp.Close()
+	}
+
+	// 3. Headless Probe on sched-only doc: Ctrl+4 / Ctrl+5, OmittedEvents, filters & keyboard navigation.
+	var m *model
+	p := ggui.ProbeBuilder(func() ggui.Widget {
+		m = newModel(schedDoc)
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+	}, ggui.Sz(1280, 900))
+	defer p.Close()
+	p.Frame()
+
+	if p.Read(m.Tab) != 4 {
+		t.Fatalf("expected initial tab 4, got %d", p.Read(m.Tab))
+	}
+	if sem := p.Semantics().String(); !strings.Contains(sem, "Schedule Inspector") || !strings.Contains(sem, "Omitted 42") {
+		t.Fatalf("expected Schedule Inspector and Omitted 42 badge in semantics:\n%s", sem)
+	}
+
+	// Ctrl+4 -> tab 3 (Disk Trace), Ctrl+5 -> tab 4 (Concurrency).
+	p.Key("ctrl+4")
+	p.Frame()
+	if p.Read(m.Tab) != 3 {
+		t.Fatalf("expected ctrl+4 -> tab 3, got %d", p.Read(m.Tab))
+	}
+	p.Key("ctrl+5")
+	p.Frame()
+	if p.Read(m.Tab) != 4 {
+		t.Fatalf("expected ctrl+5 -> tab 4, got %d", p.Read(m.Tab))
+	}
+
+	// Home / Down / End / Up navigation under All filter.
+	p.Key("home")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 0 {
+		t.Fatalf("expected Home -> 0, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("down")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 1 {
+		t.Fatalf("expected Down -> 1, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("end")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != len(schedDoc.Sched.Events)-1 {
+		t.Fatalf("expected End -> %d, got %d", len(schedDoc.Sched.Events)-1, p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("up")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != len(schedDoc.Sched.Events)-2 {
+		t.Fatalf("expected Up -> %d, got %d", len(schedDoc.Sched.Events)-2, p.Read(m.SelectedSchedEvent))
+	}
+
+	// Filter: Preemptions -> only index 2 (switch + Preempted: true).
+	p.Tap("Preemptions")
+	p.Frame()
+	if rows := p.Read(m.VisibleSchedIndices); len(rows) != 1 || rows[0] != 2 {
+		t.Fatalf("expected Preemptions filter -> [2], got %v", rows)
+	}
+	if p.Read(m.SelectedSchedEvent) != 2 {
+		t.Fatalf("expected SelectedSchedEvent synced to 2, got %d", p.Read(m.SelectedSchedEvent))
+	}
+
+	// Filter: Locks -> indices [1, 3, 4, 5].
+	p.Tap("Locks")
+	p.Frame()
+	if rows := p.Read(m.VisibleSchedIndices); len(rows) != 4 || rows[0] != 1 || rows[3] != 5 {
+		t.Fatalf("expected Locks filter -> [1 3 4 5], got %v", rows)
+	}
+	// Click the 2nd visible row in the Concurrency Schedule Diagram (selects row index 1 -> orig event 3, and focuses canvas).
+	canvasFound, ok := p.Find("Concurrency Schedule Diagram")
+	if !ok {
+		t.Fatal("expected Concurrency Schedule Diagram in semantics")
+	}
+	p.Click(ggui.Pt(canvasFound.Rect.Origin.X+220, canvasFound.Rect.Origin.Y+schedTopH+schedRowH*1.5))
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 3 {
+		t.Fatalf("expected clicking 2nd Locks row to select event 3, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("end")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 5 {
+		t.Fatalf("expected End under Locks -> 5, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("home")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 1 {
+		t.Fatalf("expected Home under Locks -> 1, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("down")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 3 {
+		t.Fatalf("expected Down under Locks -> 3, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("up")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 1 {
+		t.Fatalf("expected Up under Locks -> 1, got %d", p.Read(m.SelectedSchedEvent))
+	}
+
+	// Filter: Blocked -> indices [3 (block_lock), 6 (recv_pre)].
+	p.Tap("Blocked")
+	p.Frame()
+	if rows := p.Read(m.VisibleSchedIndices); len(rows) != 2 || rows[0] != 3 || rows[1] != 6 {
+		t.Fatalf("expected Blocked filter -> [3 6], got %v", rows)
+	}
+
+	// Filter: Deadlock on non-deadlock trace -> empty result sets SelectedSchedEvent == -1!
+	p.Tap("Deadlock")
+	p.Frame()
+	if rows := p.Read(m.VisibleSchedIndices); len(rows) != 0 {
+		t.Fatalf("expected empty Deadlock filter, got %v", rows)
+	}
+	if p.Read(m.SelectedSchedEvent) != -1 {
+		t.Fatalf("expected SelectedSchedEvent == -1 for empty filter, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	// Focus canvas and verify navigation keys on empty filter remain safe and keep -1.
+	p.Click(ggui.Pt(canvasFound.Rect.Origin.X+220, canvasFound.Rect.Origin.Y+schedTopH+16))
+	p.Key("end")
+	p.Key("home")
+	p.Key("up")
+	p.Key("down")
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != -1 {
+		t.Fatalf("expected SelectedSchedEvent to stay -1 after nav on empty filter, got %d", p.Read(m.SelectedSchedEvent))
+	}
+
+	// Also verify DemoDocument() tab 4 (AB-BA deadlock cycle + Jump to Deadlock + light/dark toggle).
+	var dm *model
+	dp := ggui.ProbeBuilder(func() ggui.Widget {
+		dm = newModel(DemoDocument())
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(dm), buildView(dm)))
+	}, ggui.Sz(1280, 900))
+	defer dp.Close()
+	dp.StrictDiagnostics(t)
+	dp.Key("ctrl+5")
+	dp.Frame()
+	if dp.Read(dm.Tab) != 4 {
+		t.Fatalf("expected DemoDocument ctrl+5 -> tab 4, got %d", dp.Read(dm.Tab))
+	}
+	dp.Key("home")
+	dp.Frame()
+	if dp.Read(dm.SelectedSchedEvent) != 0 {
+		t.Fatalf("expected Home on demo sched -> 0, got %d", dp.Read(dm.SelectedSchedEvent))
+	}
+	dp.Tap("Jump to Deadlock")
+	dp.Frame()
+	if got := dp.Read(dm.SelectedSchedEvent); got != len(DemoDocument().Sched.Events)-1 {
+		t.Fatalf("expected Jump to Deadlock -> %d, got %d", len(DemoDocument().Sched.Events)-1, got)
+	}
+	dp.Set(dm.Dark, false)
+	dp.Frame()
+}
+
+func TestSchedStressLayout12Workers256Events(t *testing.T) {
+	// Build 12 workers ("0", "0.0" .. "0.10") x 256 events with missing Workers list,
+	// Deadlock == true with empty DeadlockCycle, self-loop switch, and Goodlock warnings.
+	workerPaths := []string{"0"}
+	for i := range 11 {
+		workerPaths = append(workerPaths, fmt.Sprintf("0.%d", i))
+	}
+	events := make([]SchedEvent, 0, 256)
+	kinds := []string{"switch", "lock_pre", "lock", "unlock", "block_lock", "rlock", "runlock", "block_wg"}
+	locks := []string{"", "M1", "M1", "M1", "M2", "RW1", "RW1", "WG1"}
+	for i := range 256 {
+		w := workerPaths[i%len(workerPaths)]
+		prev := workerPaths[(i+len(workerPaths)-1)%len(workerPaths)]
+		if i == 16 {
+			// Exercise self-loop switch handling cleanly.
+			prev = w
+		}
+		k := kinds[i%len(kinds)]
+		ev := SchedEvent{
+			Step:      i/2 + 1, // Multiple events sharing the same Step!
+			Worker:    w,
+			Kind:      k,
+			LockID:    locks[i%len(locks)],
+			Location:  fmt.Sprintf("stress_test.go:%d", 10+(i%90)),
+			Detail:    fmt.Sprintf("event #%d on %s", i, w),
+			Preempted: k == "switch" && i%3 == 0,
+		}
+		if k == "switch" {
+			ev.PrevWorker = prev
+		}
+		events = append(events, ev)
+	}
+
+	stressDoc := &Document{
+		Source: "stress-12x256.json",
+		Sched: &SchedTrace{
+			Title:         "Stress 12 Workers × 256 Events (Missing Workers + Empty Cycle)",
+			ReplayToken:   "v1:feedface:256:0123456789abcdef:01020304",
+			Failure:       "all 12 goroutines blocked (no lock cycle)",
+			Steps:         128,
+			Preemptions:   11,
+			Goroutines:    12,
+			Deadlock:      true,
+			DeadlockCycle: nil, // Explicitly empty cycle with Deadlock == true
+			PCTDepth:      3,
+			ChangeSteps:   []int{10, 42, 99},
+			Workers:       nil, // Explicitly missing Workers list!
+			Events:        events,
+			OmittedEvents: 128,
+			LockOrderWarnings: []SchedLockOrderWarning{
+				{
+					LockA:   "M1",
+					LockB:   "M2",
+					Worker1: "0.0",
+					Site1:   "stress_test.go:21 -> stress_test.go:25",
+					Worker2: "0.10",
+					Site2:   "stress_test.go:40 -> stress_test.go:44",
+				},
+			},
+		},
+	}
+
+	// Verify deterministic natural spawn-path derivation with missing Workers list.
+	lanes, idxMap := deriveSchedLanes(stressDoc.Sched)
+	if len(lanes) != 12 {
+		t.Fatalf("expected 12 derived lanes, got %d", len(lanes))
+	}
+	if lanes[0].Path != "0" || lanes[1].Path != "0.0" || lanes[10].Path != "0.9" || lanes[11].Path != "0.10" {
+		t.Fatalf("expected natural spawn-path ordering, got first=%q second=%q [10]=%q last=%q",
+			lanes[0].Path, lanes[1].Path, lanes[10].Path, lanes[11].Path)
+	}
+	if idxMap["0.10"] != 11 {
+		t.Fatalf("expected idxMap[0.10]=11, got %d", idxMap["0.10"])
+	}
+
+	var m *model
+	p := ggui.ProbeBuilder(func() ggui.Widget {
+		m = newModel(stressDoc)
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+	}, ggui.Sz(1240, 820))
+	defer p.Close()
+	p.StrictDiagnostics(t)
+
+	// Layout & paint in dark mode, pan horizontally & vertically, toggle light mode, and filter.
+	p.Frame()
+	if p.Read(m.Tab) != 4 {
+		t.Fatalf("expected auto-select tab 4, got %d", p.Read(m.Tab))
+	}
+	if sem := p.Semantics().String(); !strings.Contains(sem, "Lock-Order Warnings (1)") || !strings.Contains(sem, "Deadlock Cycle") {
+		t.Fatalf("expected Lock-Order Warnings and Deadlock Cycle in inspector semantics:\n%s", sem)
+	}
+
+	// Pan horizontally across the 12 worker lanes and vertically across 256 rows.
+	p.Set(m.SchedHOffset, 420)
+	p.Set(m.SchedOffset, 3600)
+	p.Frame()
+
+	// Scroll to bottom (deadlock banner) and toggle light mode.
+	p.Key("end")
+	p.Set(m.Dark, false)
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 255 {
+		t.Fatalf("expected End to select event 255, got %d", p.Read(m.SelectedSchedEvent))
+	}
+	p.Key("home")
+	p.Set(m.SchedHOffset, 0)
+	p.Frame()
+	if p.Read(m.SelectedSchedEvent) != 0 {
+		t.Fatalf("expected Home to select event 0, got %d", p.Read(m.SelectedSchedEvent))
 	}
 }

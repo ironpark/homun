@@ -10,8 +10,8 @@ import (
 // TraceRenderer lazily serializes a homun.trace.v1 JSON document or section on final failure.
 type TraceRenderer func(title, replayToken, failure string) ([]byte, error)
 
-// traceRegistry manages keyed lazy JSON trace sections ("dst", "linearize", "disk:<node>")
-// and composes them into a flat homun.trace.v1 document (single dst/linearize section) or a
+// traceRegistry manages keyed lazy JSON trace sections ("dst", "linearize", "sched", "disk:<node>")
+// and composes them into a flat homun.trace.v1 document (single dst/linearize/sched section) or a
 // kind="bundle" envelope (multiple sections or any disk section).
 type traceRegistry struct {
 	override TraceRenderer
@@ -56,6 +56,7 @@ type traceBundleEnvelope struct {
 	Failure       string            `json:"failure,omitempty"`
 	DST           json.RawMessage   `json:"dst,omitempty"`
 	Linearize     json.RawMessage   `json:"linearize,omitempty"`
+	Sched         json.RawMessage   `json:"sched,omitempty"`
 	Disks         []json.RawMessage `json:"disks,omitempty"`
 }
 
@@ -66,6 +67,9 @@ func composeTraceSections(sections map[string]TraceRenderer) TraceRenderer {
 				return fn(title, replayToken, failure)
 			}
 			if fn, ok := sections["linearize"]; ok {
+				return fn(title, replayToken, failure)
+			}
+			if fn, ok := sections["sched"]; ok {
 				return fn(title, replayToken, failure)
 			}
 		}
@@ -89,6 +93,13 @@ func composeTraceSections(sections map[string]TraceRenderer) TraceRenderer {
 				return nil, err
 			}
 			env.Linearize = json.RawMessage(raw)
+		}
+		if fn, ok := sections["sched"]; ok {
+			raw, err := fn(title, replayToken, failure)
+			if err != nil {
+				return nil, err
+			}
+			env.Sched = json.RawMessage(raw)
 		}
 		var diskKeys []string
 		for k := range sections {

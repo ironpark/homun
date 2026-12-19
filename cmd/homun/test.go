@@ -21,18 +21,19 @@ type exitCodeError struct {
 func (e *exitCodeError) Error() string { return e.msg }
 
 type testCLIOptions struct {
-	injectOS    bool
-	injectTime  bool
-	injectSched bool
-	injectNet   bool
-	injectRand  bool
-	injectDeps  bool
-	injectPkgs  []string
-	buildFlags  []string
-	keepOverlay bool
-	dryRun      bool
-	help        bool
-	goTestArgs  []string
+	injectOS          bool
+	injectTime        bool
+	injectSched       bool
+	injectNet         bool
+	injectRand        bool
+	injectDeps        bool
+	injectGranularity string
+	injectPkgs        []string
+	buildFlags        []string
+	keepOverlay       bool
+	dryRun            bool
+	help              bool
+	goTestArgs        []string
 }
 
 var injectTargetSetters = map[string]func(*testCLIOptions){
@@ -162,6 +163,7 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		InjectNet:   opts.injectNet,
 		InjectRand:  opts.injectRand,
 		InjectDeps:  opts.injectDeps,
+		Granularity: opts.injectGranularity,
 		OutDir:      tmpDir,
 	})
 	if err != nil {
@@ -289,6 +291,19 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 				return opts, err
 			}
 			opts.injectDeps = b
+		case "inject-granularity":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return opts, errors.New("homun test: -inject-granularity requires a value (supported: sync, atomic)")
+				}
+				i++
+				val = args[i]
+			}
+			g := strings.ToLower(strings.TrimSpace(val))
+			if g != "sync" && g != "atomic" {
+				return opts, fmt.Errorf("homun test: unknown -inject-granularity %q (supported: sync, atomic)", val)
+			}
+			opts.injectGranularity = g
 		case "keep-overlay":
 			b, err := parseBoolFlag(name, val, hasEq)
 			if err != nil {
@@ -308,6 +323,12 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 			opts.goTestArgs = append(opts.goTestArgs, arg)
 			mirrorGoTestFlag(&opts, args, &i)
 		}
+	}
+	if opts.injectGranularity == "" {
+		opts.injectGranularity = "sync"
+	}
+	if opts.injectGranularity == "atomic" && !opts.injectSched {
+		return opts, errors.New("homun test: -inject-granularity=atomic requires -inject=sched")
 	}
 	return opts, nil
 }
@@ -414,11 +435,12 @@ to github.com/ironpark/homun/{inject/*,sched,sim} without modifying source files
 (preserving exact line numbers and embedded field names).
 
 Flags:
-  -inject=<targets>          Comma-separated stdlib targets to inject: os, time, sched, net, rand, all (required)
-  -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
-  -inject-deps               Also instrument same-module non-stdlib transitive dependencies
-  -keep-overlay              Keep temporary overlay directory and print overlay.json path
-  -dry-run                   Generate overlay and print instrumented files without running go test
+  -inject=<targets>             Comma-separated stdlib targets to inject: os, time, sched, net, rand, all (required)
+  -inject-granularity=<level>   Scheduling preemption granularity under -inject=sched: sync (default) or atomic
+  -inject-pkg=<patterns>        Comma-separated package patterns to instrument (default: go test packages or ".")
+  -inject-deps                  Also instrument same-module non-stdlib transitive dependencies
+  -keep-overlay                 Keep temporary overlay directory and print overlay.json path
+  -dry-run                      Generate overlay and print instrumented files without running go test
 
 All other flags (e.g. -v, -race, -run, -count, -tags, -cover) are forwarded to go test.`)
 }

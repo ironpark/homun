@@ -33,6 +33,7 @@ type Options struct {
 	InjectNet   bool     // Rewrite stdlib net Listen/Dial/DialTimeout/Dialer/ListenConfig -> inject/net.
 	InjectRand  bool     // Rewrite stdlib math/rand & math/rand/v2 top-level calls -> inject/math/rand*.
 	InjectDeps  bool     // Also instrument same-module non-stdlib transitive dependencies.
+	Granularity string   // Scheduling granularity under InjectSched: "" or "sync" (default), or "atomic".
 	OutDir      string   // Directory where rewritten files & overlay.json are written.
 }
 
@@ -69,6 +70,15 @@ type bytePatch struct {
 func Build(opts Options) (*Result, error) {
 	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched && !opts.InjectNet && !opts.InjectRand {
 		return nil, fmt.Errorf("overlay: at least one injection target (os, time, sched, net, or rand) must be enabled")
+	}
+	switch opts.Granularity {
+	case "", "sync":
+	case "atomic":
+		if !opts.InjectSched {
+			return nil, fmt.Errorf("overlay: Granularity=%q requires InjectSched", opts.Granularity)
+		}
+	default:
+		return nil, fmt.Errorf("overlay: unknown Granularity %q (supported: sync, atomic)", opts.Granularity)
 	}
 	if len(opts.Packages) == 0 {
 		return nil, fmt.Errorf("overlay: at least one target package pattern is required")
@@ -746,6 +756,7 @@ func rewriteFile(
 			(opts.InjectNet && (impPath == "net" || netBypassPackages[impPath] != nil)) ||
 			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
 			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||
+			(opts.InjectSched && opts.Granularity == "atomic" && impPath == "sync/atomic") ||
 			(needsNodeEnv && impPath == "context") {
 			pos := fset.Position(imp.Pos())
 			return nil, 0, fmt.Errorf("overlay: %s:%d: dot import of %q is unsupported under -inject", origPath, pos.Line, impPath)
@@ -765,6 +776,7 @@ func rewriteFile(
 	schedAlias := pickHygienicAlias("__homun_sched", pkgUsedNames)
 	simAlias := pickHygienicAlias("__homun_sim", pkgUsedNames)
 	goVarPrefix := pickHygienicPrefix("__homun_go", pkgUsedNames)
+	selectVarPrefix := pickHygienicPrefix("__homun_s", pkgUsedNames)
 
 	var patches []bytePatch
 	rewrittenIdents := make(map[*ast.Ident]bool)
@@ -888,7 +900,7 @@ func rewriteFile(
 		var schedRewritten map[*ast.Ident]bool
 		patches, usedSyncImport, usedSchedImport, schedRewritten, extraFileAliases, err = collectSchedRewrites(
 			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames,
-			opts, osAlias, timeAlias, syncAlias, netAlias, schedAlias, goVarPrefix,
+			opts, osAlias, timeAlias, syncAlias, netAlias, schedAlias, goVarPrefix, selectVarPrefix,
 			&usedOSImport, &usedTimeImport, &usedNetImport, patches,
 		)
 		if err != nil {

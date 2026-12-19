@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Concurrency Schedule Visualization, Goodlock, Deterministic `select` & Atomic Granularity (`sched`, `trace_registry`, `overlay`, `homun ui`)**:
+  - Enriched `sched.Event` (`PrevWorker`, `Preempted`, `LockID`, `Detail`) and `sched.Report` (`DeadlockCycle`, `PCTDepth`, `Workers`, `OmittedEvents`, `LockOrderWarnings`) with deterministic per-run lock ordinals (`M1`, `RW1`, `WG1`, `O1`), pre-abort trace freezing, and automatic `"sched"` `homun.trace.v1` JSON export (`kind: "sched"` standalone or embedded inside `kind: "bundle"`).
+  - Added Tab 5 (**Concurrency**, `Ctrl+5`) to `homun ui` with a horizontally/vertically scrollable GPU worker-swimlane canvas (supporting 12+ workers × 256 events), lock badges, preemption arrows, wait-for deadlock cycle diagrams, Goodlock warnings inspector, `LoadBytes`, and `sched-trace*.png` offscreen rendering.
+  - Added opt-in Goodlock potential deadlock detector (`sched.Config.DetectLockOrder` / `FailOnLockOrder` / `sched:lock_order`) tracking `Mutex` and `RWMutex` read/write holds, `TryLock` outer holds, cross-goroutine owner cleanup, and gate-lock filtering.
+  - Added zero-reflection, line-preserving deterministic multi-ready `select` lowering under `-inject=sched` (`sched.SelectStart(n)` fair shrink-monotone rotation with zero new `Point()` steps, `sched.ValFor`/`Zero`, delayed LHS evaluation, terminating `default:` dispatch, and `break L`/`goto` handling).
+  - Added opt-in `-inject-granularity=atomic` (requires `-inject=sched`) using type-preserving `sched.Wrap*` callee wrappers around `sync/atomic` calls + spin-wait priority demotion (`sched.AtomicPoint()`).
 - **Multi-Node In-Process DST & Stdlib Overlay Injection (`sim`, `sched`, `inject/{net,math/rand,math/rand/v2}`, `homun test -inject=net,rand`)**:
   - Split `internal/goregistry` into independent `sched` and `node` maps/counters (`PushNode` LIFO swap, `NodeActive`, `DeleteNodeByGID`) with zero fast-path regression and leak-free `sched.abortAndDrain` cleanup.
   - Added goroutine-heritable `sim.NodeEnv{ID, Disk, Clock, Transport, Rand}`, `sim.WithNode`, `sim.CurrentNode`, `sim.Go`, `sim.BindFunc`, `sim.AfterFunc`, `sim.NewRand` / `sim.BindRand`, `(*sim.Transport).Node(id)` (`*sim.NodeTransport`) / `sim.BindTransport`, and explicit stdlib `net/http` helpers `sim.WrapHTTPHandler`, `sim.NewHTTPTransport`, `sim.NewHTTPClient` (parallel-safe under `homun.WithWorkers`).

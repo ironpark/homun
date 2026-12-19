@@ -18,27 +18,30 @@ type timeWindow struct {
 }
 
 type model struct {
-	doc                                      *Document
-	Split, EventOffset, OpOffset, DiskOffset *ggui.StateValue[float64]
+	doc                                                                 *Document
+	Split, EventOffset, OpOffset, DiskOffset, SchedOffset, SchedHOffset *ggui.StateValue[float64]
 
-	Dark              *ggui.StateValue[bool]
-	Tab               *ggui.StateValue[int]
-	DSTFilter         *ggui.StateValue[string]
-	SelectedEvent     *ggui.StateValue[int]
-	HighlightRange    *ggui.StateValue[timeWindow]
-	SelectedOp        *ggui.StateValue[int]
-	PrefixStep        *ggui.StateValue[int]
-	PrefixSlider      *ggui.StateValue[float64]
-	CorpusQuery       *ggui.StateValue[string]
-	SelectedCorpus    *ggui.StateValue[int]
-	SelectedDisk      *ggui.StateValue[int]
-	DiskFilter        *ggui.StateValue[string]
-	SelectedDiskEvent *ggui.StateValue[int]
+	Dark               *ggui.StateValue[bool]
+	Tab                *ggui.StateValue[int]
+	DSTFilter          *ggui.StateValue[string]
+	SelectedEvent      *ggui.StateValue[int]
+	HighlightRange     *ggui.StateValue[timeWindow]
+	SelectedOp         *ggui.StateValue[int]
+	PrefixStep         *ggui.StateValue[int]
+	PrefixSlider       *ggui.StateValue[float64]
+	CorpusQuery        *ggui.StateValue[string]
+	SelectedCorpus     *ggui.StateValue[int]
+	SelectedDisk       *ggui.StateValue[int]
+	DiskFilter         *ggui.StateValue[string]
+	SelectedDiskEvent  *ggui.StateValue[int]
+	SchedFilter        *ggui.StateValue[string]
+	SelectedSchedEvent *ggui.StateValue[int]
 
-	VisibleDSTIndices  ggui.Source[[]int]
-	VisibleCorpus      ggui.Source[[]CorpusEntry]
-	VisibleDiskIndices ggui.Source[[]int]
-	Theme              ggui.Source[*theme.Theme]
+	VisibleDSTIndices   ggui.Source[[]int]
+	VisibleCorpus       ggui.Source[[]CorpusEntry]
+	VisibleDiskIndices  ggui.Source[[]int]
+	VisibleSchedIndices ggui.Source[[]int]
+	Theme               ggui.Source[*theme.Theme]
 }
 
 func newModel(doc *Document) *model {
@@ -50,6 +53,8 @@ func newModel(doc *Document) *model {
 		initTab = 1
 	} else if doc.DST == nil && doc.Linearize == nil && len(doc.Disks) > 0 {
 		initTab = 3
+	} else if doc.DST == nil && doc.Linearize == nil && len(doc.Disks) == 0 && doc.Sched != nil {
+		initTab = 4
 	} else if doc.DST == nil && doc.Linearize == nil {
 		initTab = 2
 	}
@@ -72,26 +77,36 @@ func newModel(doc *Document) *model {
 	if len(doc.Corpus) > 0 {
 		initCorpus = doc.Corpus[0].ID
 	}
+	initSchedEvent := -1
+	initSchedOffset := 0.0
+	if doc.Sched != nil && len(doc.Sched.Events) > 0 {
+		initSchedEvent = len(doc.Sched.Events) - 1
+		initSchedOffset = max(0, float64(initSchedEvent-6)*schedRowH)
+	}
 
 	m := &model{
-		doc:               doc,
-		Split:             ggui.State(0.68),
-		EventOffset:       ggui.State(float64(initEvent) * dstRowH),
-		OpOffset:          ggui.State(0.0),
-		DiskOffset:        ggui.State(0.0),
-		Dark:              ggui.State(true),
-		Tab:               ggui.State(initTab),
-		DSTFilter:         ggui.State("All"),
-		SelectedEvent:     ggui.State(initEvent),
-		HighlightRange:    ggui.State(timeWindow{}),
-		SelectedOp:        ggui.State(initOp),
-		PrefixStep:        ggui.State(initPrefix),
-		PrefixSlider:      ggui.State(float64(initPrefix)),
-		CorpusQuery:       ggui.State(""),
-		SelectedCorpus:    ggui.State(initCorpus),
-		SelectedDisk:      ggui.State(0),
-		DiskFilter:        ggui.State("All"),
-		SelectedDiskEvent: ggui.State(0),
+		doc:                doc,
+		Split:              ggui.State(0.68),
+		EventOffset:        ggui.State(float64(initEvent) * dstRowH),
+		OpOffset:           ggui.State(0.0),
+		DiskOffset:         ggui.State(0.0),
+		SchedOffset:        ggui.State(initSchedOffset),
+		SchedHOffset:       ggui.State(0.0),
+		Dark:               ggui.State(true),
+		Tab:                ggui.State(initTab),
+		DSTFilter:          ggui.State("All"),
+		SelectedEvent:      ggui.State(initEvent),
+		HighlightRange:     ggui.State(timeWindow{}),
+		SelectedOp:         ggui.State(initOp),
+		PrefixStep:         ggui.State(initPrefix),
+		PrefixSlider:       ggui.State(float64(initPrefix)),
+		CorpusQuery:        ggui.State(""),
+		SelectedCorpus:     ggui.State(initCorpus),
+		SelectedDisk:       ggui.State(0),
+		DiskFilter:         ggui.State("All"),
+		SelectedDiskEvent:  ggui.State(0),
+		SchedFilter:        ggui.State("All"),
+		SelectedSchedEvent: ggui.State(initSchedEvent),
 	}
 
 	preset := theme.Preset{Base: theme.BaseZinc, Accent: theme.AccentIndigo}
@@ -143,6 +158,18 @@ func newModel(doc *Document) *model {
 		out := make([]int, 0, len(evs))
 		for i, ev := range evs {
 			if matchesDiskFilter(ev.Kind, filter) {
+				out = append(out, i)
+			}
+		}
+		return out
+	})
+	m.VisibleSchedIndices = ggui.Map(m.SchedFilter, func(filter string) []int {
+		if m.doc.Sched == nil {
+			return nil
+		}
+		out := make([]int, 0, len(m.doc.Sched.Events))
+		for i, ev := range m.doc.Sched.Events {
+			if matchesSchedFilter(ev, filter) {
 				out = append(out, i)
 			}
 		}
@@ -267,6 +294,72 @@ func matchesDSTFilter(kind, filter string) bool {
 
 func appTheme(m *model) ggui.Source[*theme.Theme] {
 	return m.Theme
+}
+
+func matchesSchedFilter(ev SchedEvent, filter string) bool {
+	kind := strings.ToLower(ev.Kind)
+	switch filter {
+	case "Preemptions":
+		return ev.Preempted || strings.HasPrefix(kind, "preempt")
+	case "Locks":
+		if ev.LockID != "" && (strings.HasPrefix(ev.LockID, "M") || strings.HasPrefix(ev.LockID, "RW")) {
+			return true
+		}
+		switch kind {
+		case "lock", "lock_pre", "unlock", "unlock_post",
+			"trylock", "trylock_pre",
+			"rlock", "rlock_pre", "runlock", "runlock_post",
+			"tryrlock", "rtrylock", "rtrylock_pre",
+			"rwlock", "rwlock_pre", "rwunlock", "rwunlock_post",
+			"rwtrylock", "rwtrylock_pre",
+			"block_lock", "block_rwlock", "block_rlock":
+			return true
+		}
+		return false
+	case "Blocked":
+		return strings.HasPrefix(kind, "block_") ||
+			strings.HasSuffix(kind, "_pre") ||
+			kind == "wait" ||
+			kind == "blocked"
+	case "Deadlock":
+		return kind == "deadlock" || strings.HasPrefix(kind, "deadlock")
+	default:
+		return true
+	}
+}
+
+func (m *model) moveSchedEvent(u ggui.UI, delta int) {
+	rows := u.Peek(m.VisibleSchedIndices)
+	if len(rows) == 0 {
+		u.Set(m.SelectedSchedEvent, -1)
+		return
+	}
+	pos := slices.Index(rows, u.Peek(m.SelectedSchedEvent))
+	if pos < 0 {
+		if delta > 0 {
+			pos = min(len(rows)-1, delta)
+		} else {
+			pos = 0
+		}
+	} else {
+		pos = max(0, min(len(rows)-1, pos+delta))
+	}
+	u.Set(m.SelectedSchedEvent, rows[pos])
+	u.Set(m.SchedOffset, max(0, float64(pos-5)*schedRowH))
+}
+
+func (m *model) moveSchedEventToEdge(u ggui.UI, first bool) {
+	rows := u.Peek(m.VisibleSchedIndices)
+	if len(rows) == 0 {
+		u.Set(m.SelectedSchedEvent, -1)
+		return
+	}
+	pos := 0
+	if !first {
+		pos = len(rows) - 1
+	}
+	u.Set(m.SelectedSchedEvent, rows[pos])
+	u.Set(m.SchedOffset, max(0, float64(pos-5)*schedRowH))
 }
 
 func (m *model) moveEvent(u ggui.UI, delta int) {

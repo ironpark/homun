@@ -2,6 +2,7 @@ package sched
 
 import (
 	"context"
+	randv2 "math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -316,6 +317,44 @@ func Sleep(d time.Duration) {
 	w.leaveNativeBlock("sleep_post", pc)
 }
 
+// SelectStart returns a deterministic starting case index in [0, n) for multi-ready
+// select lowering inside sched.Run, or a fair random index via math/rand/v2 outside
+// sched.Run. Consumes zero Choice-Tape draws and introduces zero scheduling steps.
+func SelectStart(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	s, w, active := lookupCurrent("SelectStart")
+	if !active {
+		return randv2.IntN(n)
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	slot := hashSpawnPath(w.path) % len(s.plan.Priorities)
+	s.mu.Lock()
+	start := (int(s.plan.Priorities[slot]) + w.selectCount) % n
+	if start < 0 {
+		start += n
+	}
+	w.selectCount++
+	s.mu.Unlock()
+	return start
+}
+
+// Zero returns the zero value of ch's element type T.
+// Used by AST select lowering to declare receive temporaries without spelling unnameable types.
+func Zero[T any](<-chan T) T {
+	var zero T
+	return zero
+}
+
+// ValFor returns a curried identity function typed to ch's element type T so untyped
+// constants, nil literals, and shift expressions type-check identically to `ch <- v`.
+func ValFor[T any](chan<- T) func(T) T {
+	return func(v T) T { return v }
+}
+
 func (w *worker) enterNativeBlock(pc uintptr) {
 	s := w.sched
 	s.mu.Lock()
@@ -323,6 +362,7 @@ func (w *worker) enterNativeBlock(pc uintptr) {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
+	w.atomicStreak = 0
 	w.lastPC = pc
 	w.state = stateBlockedNative
 	s.mu.Unlock()

@@ -22,7 +22,7 @@ var activeTab = ui.NewVariant("active-tab", func(t *theme.Theme) ui.ButtonStyle 
 
 func buildView(m *model) ggui.Widget {
 	header := []ggui.Widget{ui.Title("homun").Size(20)}
-	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace"} {
+	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace", "Concurrency"} {
 		variant := ggui.Map(m.Tab, func(tab int) *ui.ButtonVariant {
 			if tab == i {
 				return activeTab
@@ -41,13 +41,17 @@ func buildView(m *model) ggui.Widget {
 	}))
 	content := ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 0 }), func() ggui.Widget { return buildDSTTab(m) }).Else(func() ggui.Widget {
 		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget {
-			return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 2 }), func() ggui.Widget { return buildCorpusTab(m) }).Else(func() ggui.Widget { return buildDiskTab(m) })
+			return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 2 }), func() ggui.Widget { return buildCorpusTab(m) }).Else(func() ggui.Widget {
+				return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 3 }), func() ggui.Widget { return buildDiskTab(m) }).Else(func() ggui.Widget {
+					return buildSchedTab(m)
+				})
+			})
 		})
 	})
 	hint := func(key, action string) ggui.Widget {
 		return widget.Row(ui.Kbd(key), ui.Caption(action)).Gap(6).Align(widget.AlignCenter)
 	}
-	footer := widget.Row(ui.Caption(m.doc.Source), widget.Spacer(), hint("Ctrl 1..4", "Switch view"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
+	footer := widget.Row(ui.Caption(m.doc.Source), widget.Spacer(), hint("Ctrl 1..5", "Switch view"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
 	return widget.Column(widget.Padding(widget.Row(header...).Gap(8).Align(widget.AlignCenter), 8, 16), ui.Divider(), widget.Expanded(content), ui.Divider(), widget.Padding(footer, 8, 16)).Stretch()
 }
 
@@ -113,6 +117,8 @@ func RenderPNG(doc *Document, dir string) error {
 			{2, true, "corpus-explorer.png"},
 			{3, true, "disk-trace.png"},
 			{3, false, "disk-trace-light.png"},
+			{4, true, "sched-trace.png"},
+			{4, false, "sched-trace-light.png"},
 		}
 		for _, shot := range shots {
 			p.Set(m.Dark, shot.dark)

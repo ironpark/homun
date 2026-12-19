@@ -43,6 +43,7 @@ func collectSchedRewrites(
 	netAlias string,
 	schedAlias string,
 	goVarPrefix string,
+	selectVarPrefix string,
 	usedOS *bool,
 	usedTime *bool,
 	usedNet *bool,
@@ -69,8 +70,10 @@ func collectSchedRewrites(
 		extraFileAliases: extraFileAliases,
 	}
 
-	// 1. Identify excluded function spans (`init()`, `//go:nosplit`, `//go:noescape`).
+	// 1. Identify excluded function spans (`init()`, `//go:nosplit`, `//go:noescape`) and
+	//    multi-comm `select` statements eligible for deterministic lowering.
 	excludedFuncs := collectExcludedFuncNodes(file)
+	selectTargets, loweredSelectClauses := collectLowerableSelects(file, excludedFuncs)
 
 	// 2. Identify `select` CommClause channel operations that must stay raw Go syntax,
 	//    and comma-ok `v, ok := <-ch` / `v, ok = <-ch` / `var v, ok = <-ch` receives
@@ -115,13 +118,15 @@ func collectSchedRewrites(
 		return true
 	})
 
-	// 3. First pass: collect all non-GoStmt sched patches (`sync.*`, `runtime.Gosched`,
-	//    `context.AfterFunc`, `<-ch`, `ch <- v`, `select` / `for range ch` points) AND
-	//    collect `go` statements in post-order (innermost first) for overlap-free hoisting.
+	// 3. First pass: collect all non-GoStmt/non-lowered-SelectStmt sched patches (`sync.*`,
+	//    `runtime.Gosched`, `context.AfterFunc`, `<-ch`, `ch <- v`, optional `sync/atomic`
+	//    callee wrappers, unlowered `select` & `for range ch` points) AND collect `go` and
+	//    lowerable `select` statements in unified post-order (innermost first).
 	var (
-		firstErr error
-		goStmts  []*ast.GoStmt
+		firstErr       error
+		postOrderNodes []ast.Node
 	)
+	injectAtomic := opts.Granularity == "atomic"
 
 	var walk func(n ast.Node)
 	walk = func(n ast.Node) {
@@ -264,6 +269,74 @@ func collectSchedRewrites(
 				}
 			}
 
+		case *ast.CommClause:
+			// Inject a preemption point right after `:` inside every non-lowered `select` clause.
+			// Lowered multi-comm selects emit `<schedAlias>.Point();` inside their dispatch switch.
+			// Always include `;` so empty same-line clauses (`default:case <-ch:`) remain valid Go.
+			if !loweredSelectClauses[node] {
+				colonEnd := tf.Offset(node.Colon) + 1
+				if colonEnd > 0 && colonEnd <= len(src) {
+					patches = append(patches, bytePatch{
+						start: colonEnd,
+						end:   colonEnd,
+						order: patchOrderStmtPrefix,
+						repl:  " " + schedAlias + ".Point();",
+					})
+					usedSched = true
+				}
+			}
+
+		case *ast.RangeStmt:
+			// Inject a preemption point at the start of `for ... := range ch { ... }` loop bodies.
+			if node.X != nil && node.Body != nil {
+				if tv, ok := info.Types[node.X]; ok && isChanType(tv.Type) {
+					braceEnd := tf.Offset(node.Body.Lbrace) + 1
+					if braceEnd > 0 && braceEnd <= len(src) {
+						patches = append(patches, bytePatch{
+							start: braceEnd,
+							end:   braceEnd,
+							order: patchOrderStmtPrefix,
+							repl:  " " + schedAlias + ".Point();",
+						})
+						usedSched = true
+					}
+				}
+			}
+		}
+
+		// Recurse into children, collecting post-order expression wrappers and Go/Select nodes
+		// (innermost first) so nested wrappers sharing a start offset (e.g. `p.Load().Load() <- 1`)
+		// compose in strict inside-out order.
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == n {
+				return true
+			}
+			if child == nil || firstErr != nil {
+				return false
+			}
+			walk(child)
+			return false
+		})
+
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if injectAtomic {
+				if wrapFn, ok := atomicWrapName(node, info); ok {
+					selStart := tf.Offset(node.Pos())
+					selEnd := tf.Offset(node.End())
+					if selStart >= 0 && selEnd <= len(src) && selStart < selEnd {
+						lead := ""
+						if needsLeadingSpace(src, selStart) {
+							lead = " "
+						}
+						patches = append(patches,
+							bytePatch{start: selStart, end: selStart, order: patchOrderExprOpen, repl: lead + schedAlias + "." + wrapFn + "("},
+							bytePatch{start: selEnd, end: selEnd, order: patchOrderExprClose, repl: ")"},
+						)
+						usedSched = true
+					}
+				}
+			}
 		case *ast.SendStmt:
 			if !selectCommSkip[node] {
 				chStart := tf.Offset(node.Chan.Pos())
@@ -286,53 +359,12 @@ func collectSchedRewrites(
 					usedSched = true
 				}
 			}
-
-		case *ast.CommClause:
-			// Inject a preemption point right after `:` inside every `select` case/default clause.
-			// Always include `;` so empty same-line clauses (`default:case <-ch:`) remain valid Go.
-			colonEnd := tf.Offset(node.Colon) + 1
-			if colonEnd > 0 && colonEnd <= len(src) {
-				patches = append(patches, bytePatch{
-					start: colonEnd,
-					end:   colonEnd,
-					order: patchOrderStmtPrefix,
-					repl:  " " + schedAlias + ".Point();",
-				})
-				usedSched = true
+		case *ast.GoStmt:
+			postOrderNodes = append(postOrderNodes, node)
+		case *ast.SelectStmt:
+			if selectTargets[node] != nil {
+				postOrderNodes = append(postOrderNodes, node)
 			}
-
-		case *ast.RangeStmt:
-			// Inject a preemption point at the start of `for ... := range ch { ... }` loop bodies.
-			if node.X != nil && node.Body != nil {
-				if tv, ok := info.Types[node.X]; ok && isChanType(tv.Type) {
-					braceEnd := tf.Offset(node.Body.Lbrace) + 1
-					if braceEnd > 0 && braceEnd <= len(src) {
-						patches = append(patches, bytePatch{
-							start: braceEnd,
-							end:   braceEnd,
-							order: patchOrderStmtPrefix,
-							repl:  " " + schedAlias + ".Point();",
-						})
-						usedSched = true
-					}
-				}
-			}
-		}
-
-		// Recurse into children, collecting GoStmts in post-order (innermost first).
-		ast.Inspect(n, func(child ast.Node) bool {
-			if child == n {
-				return true
-			}
-			if child == nil || firstErr != nil {
-				return false
-			}
-			walk(child)
-			return false
-		})
-
-		if gs, ok := n.(*ast.GoStmt); ok {
-			goStmts = append(goStmts, gs)
 		}
 	}
 	walk(file)
@@ -341,16 +373,74 @@ func collectSchedRewrites(
 		return nil, false, false, nil, nil, firstErr
 	}
 
-	// 4. Process GoStmts in post-order (innermost first) so nested `go` statements compose
-	//    cleanly without overlapping byte patches.
-	for _, gs := range goStmts {
-		if err := rewriteGoStmt(fset, gs, tnCtx, cls, src, tf, origPath, schedAlias, goVarPrefix, &patches); err != nil {
-			return nil, false, false, nil, nil, err
+	// 4. Process GoStmts and lowered SelectStmts in unified post-order (innermost first) so
+	//    nested `go` and `select` statements compose cleanly without overlapping byte patches.
+	selectSeq := 0
+	for _, node := range postOrderNodes {
+		switch stmt := node.(type) {
+		case *ast.GoStmt:
+			if err := rewriteGoStmt(fset, stmt, tnCtx, cls, src, tf, origPath, schedAlias, goVarPrefix, &patches); err != nil {
+				return nil, false, false, nil, nil, err
+			}
+			usedSched = true
+		case *ast.SelectStmt:
+			selectSeq++
+			if err := rewriteSelectStmt(fset, file, info, selectTargets[stmt], selectSeq, src, tf, origPath, schedAlias, selectVarPrefix, &patches); err != nil {
+				return nil, false, false, nil, nil, err
+			}
+			usedSched = true
 		}
-		usedSched = true
 	}
 
 	return patches, usedSync, usedSched, rewrittenIdents, extraFileAliases, nil
+}
+
+// atomicWrapName reports whether sel resolves to a function, method value, or method
+// expression declared in stdlib "sync/atomic" and returns the matching sched.Wrap* helper.
+func atomicWrapName(sel *ast.SelectorExpr, info *types.Info) (string, bool) {
+	if sel == nil || info == nil {
+		return "", false
+	}
+	tv, ok := info.Types[sel]
+	if !ok || !tv.IsValue() || tv.Type == nil {
+		return "", false
+	}
+	sig, ok := tv.Type.Underlying().(*types.Signature)
+	if !ok || sig == nil || sig.Variadic() {
+		return "", false
+	}
+	var fnObj *types.Func
+	if selection := info.Selections[sel]; selection != nil {
+		if selection.Kind() != types.MethodVal && selection.Kind() != types.MethodExpr {
+			return "", false
+		}
+		fnObj, _ = selection.Obj().(*types.Func)
+	} else if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
+		if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil && pkgName.Imported().Path() == "sync/atomic" {
+			fnObj, _ = info.Uses[sel.Sel].(*types.Func)
+		}
+	}
+	if fnObj == nil || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "sync/atomic" {
+		return "", false
+	}
+	nParams := sig.Params().Len()
+	nResults := sig.Results().Len()
+	switch {
+	case nParams == 0 && nResults == 1:
+		return "Wrap0R", true
+	case nParams == 1 && nResults == 0:
+		return "Wrap1V", true
+	case nParams == 1 && nResults == 1:
+		return "Wrap1R", true
+	case nParams == 2 && nResults == 0:
+		return "Wrap2V", true
+	case nParams == 2 && nResults == 1:
+		return "Wrap2R", true
+	case nParams == 3 && nResults == 1:
+		return "Wrap3R", true
+	default:
+		return "", false
+	}
 }
 
 // collectNodeEnvRewrites collects lightweight, line-preserving AST byte patches that propagate

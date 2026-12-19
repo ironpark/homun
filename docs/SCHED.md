@@ -54,9 +54,11 @@ homun test -inject=os,time,sched -inject-deps -v -race ./...
 | `MaxSteps` | `10_000` | Maximum scheduling dispatches per run. Exceeding fails with `sched:max_steps` (possible livelock). |
 | `MaxVirtualTime` | `1h` | Virtual-time cap across timer wakes inside the bubble. Exceeding fails with `sched:max_virtual_time`. |
 | `WatchdogTimeout` | `10s` | Real-time progress-based stall watchdog outside the bubble (`< 0` disables). Tracks wall time since the last coordinator step increment to diagnose uninstrumented blocking (`sched:stuck`) without penalizing healthy long runs. |
-| `MaxTraceEvents` | `256` | Ring-buffer cap for symbolized `Report.Trace` events (`Step`, `Worker`, `Kind`, `Location`). |
+| `MaxTraceEvents` | `256` | Ring-buffer cap for symbolized `Report.Trace` events (`Step`, `Worker`, `PrevWorker`, `Kind`, `Preempted`, `LockID`, `Location`, `Detail`). |
+| `DetectLockOrder` | `false` | Opt-in Goodlock potential AB-BA lock-order detector across `Mutex`/`RWMutex` (tracks read/write modes and `TryLock` outer holds; suppresses read-read and shared-gate-lock pairs; populates `Report.LockOrderWarnings`). |
+| `FailOnLockOrder` | `false` | Implies `DetectLockOrder`; fails otherwise-clean runs with deterministic `FailureID("sched:lock_order:<sites>")` (yields behind `sched:deadlock`/panics). |
 
-`sched.Run` returns a `sched.Report` containing `Steps`, `Preemptions`, `Goroutines`, `Deadlock`, `Schedule`, and `Trace`.
+`sched.Run` returns a `sched.Report` containing `Steps`, `Preemptions`, `Goroutines`, `Deadlock`, `DeadlockCycle`, `PCTDepth`, `Workers`, `Schedule`, `Trace`, `OmittedEvents`, and `LockOrderWarnings`, and automatically attaches a `"sched"` `homun.trace.v1` JSON section viewable in `homun ui` Tab 5 (**Concurrency**, `Ctrl+5`).
 
 ---
 
@@ -78,7 +80,8 @@ homun test -inject=os,time,sched -inject-deps -v -race ./...
 
 - **In-package `*_test.go` vs external `package foo_test`**: Under `-inject=sched`, in-package `*_test.go` files of instrumented packages are also rewritten so tests sharing `sync` types or spawning goroutines inside `sched.Run` remain tracked. External `package foo_test` files stay uninstrumented (use `sched.Go` / `sched.Tracked` when spawning directly from external tests).
 - **`go` statement hoisting**: Parent evaluation order (receivers, call arguments, generic instantiations, shift operands) is preserved via `:=`-hoisted blocks while maintaining original line numbers.
-- **`select` and `for range ch`**: Native `select` with multiple simultaneously ready cases still uses Go runtime pseudo-random selection, and `for range ch` receives stay raw with a `sched.Point()` hook at loop-body entry.
+- **Deterministic multi-ready `select`**: Under `-inject=sched`, `select` statements with 2+ communication clauses are lowered into zero-reflection, line-preserving non-blocking polling in fair, shrink-monotone `sched.SelectStart(n)` rotation order (with zero new `Point()` steps and exact Go evaluation-order/LHS/termination semantics). `for range ch` receives remain raw with a `sched.Point()` hook at loop-body entry.
+- **Opt-in atomic granularity (`-inject-granularity=atomic`)**: Wraps `sync/atomic` function and method callees with type-preserving `sched.Wrap*` adapters calling `sched.AtomicPoint()` (auto-demoting priority after 16 consecutive atomic-only spins to avoid `for !flag.Load() {}` livelocks), without changing `sync/atomic` type identities.
 - **Native `-race` remains complementary**: Because cooperative token serialization can mask low-level unsynchronized memory races, run regular `go test -race ./...` alongside `homun test -inject=sched`.
 
 ---
@@ -89,7 +92,8 @@ Every failure class assigns a distinct `t.FailureID(...)` so Choice-Tape shrinki
 
 | `FailureID` | Cause | Typical Fix |
 | --- | --- | --- |
-| `sched:deadlock` | All tracked workers are durably blocked (lock wait-for cycle, channel deadlock, `WaitGroup`, forgotten `Unlock`) with no pending timer | Inspect symbolized worker dump & lock order; fix missing `Unlock`, channel close, or lock-order cycle |
+| `sched:deadlock` | All tracked workers are durably blocked (lock wait-for cycle, channel deadlock, `WaitGroup`, forgotten `Unlock`) with no pending timer | Inspect symbolized worker dump or `homun ui` `Ctrl+5` Concurrency tab; fix missing `Unlock`, channel close, or lock-order cycle |
+| `sched:lock_order` | Opt-in Goodlock (`FailOnLockOrder: true`) found an unguarded cross-worker lock-order inversion (A→B vs B→A) | Enforce a consistent lock hierarchy or protect both acquisitions with a shared outer gate lock |
 | `sched:leak` | Root `fn` returned and `ctx` was canceled, but tracked background workers remained blocked or exceeded teardown budgets | Cancel and join all background goroutines before `fn` returns (or respect `ctx.Done()`) |
 | `sched:untracked` | A goroutine inside the bubble hit a `sched` hook without being spawned via a tracked entrypoint | Spawn via `sched.Go`, `wg.Go`, `sched.AfterFunc`, `sched.Tracked(fn)`, or pass `-inject-deps` if spawned in a dependency |
 | `sched:shared_lock` | Two parallel `WithWorkers(n > 1)` bubbles contended on the same package-level lock or `Once` | Pin `homun.WithWorkers(1)` on tests touching package-level locks/globals, or isolate state per iteration |
