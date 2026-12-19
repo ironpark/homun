@@ -48,6 +48,7 @@ type config struct {
 	swarm             bool
 	coverageGuided    bool
 	expectReached     []string
+	strictCoverage    bool
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -388,5 +389,15 @@ func WithExpectReached(names ...string) Option {
 	copied := slices.Clone(names)
 	return func(c *config) {
 		c.expectReached = append(c.expectReached, copied...)
+	}
+}
+
+// WithStrictCoverage causes Check/Run to fail when vacuous Cover or Sometimes
+// observations are detected (such as dynamic t.Cover labels or branch-local
+// t.Cover/t.Sometimes calls that were never observed with cond=false on passing runs).
+// Ignored during single-tape Replay and Fuzz.
+func WithStrictCoverage() Option {
+	return func(c *config) {
+		c.strictCoverage = true
 	}
 }

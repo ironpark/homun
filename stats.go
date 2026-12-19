@@ -140,3 +140,15 @@ func formatAssertionsReport(header string, total int, alwaysCounts, sometimesCou
 	}
 	return strings.TrimRight(sb.String(), "\n"), failed
 }
+
+func formatVacuousWarningsReport(header string, warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s:\n", header)
+	for _, w := range warnings {
+		fmt.Fprintf(&sb, "  [WARN] %s\n", w)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}

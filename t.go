@@ -24,8 +24,11 @@ type drawnEntry struct {
 }
 
 type coverEntry struct {
-	minPct float64
-	hit    bool
+	minPct            float64
+	hit               bool
+	sawFalse          bool
+	hasCover          bool
+	sometimesSawFalse bool
 }
 
 // T is the isolated property test execution handle passed to Check, Fuzz, and Replay callbacks.
@@ -50,12 +53,14 @@ type T struct {
 	targets              map[string]float64
 	alwaysReached        map[string]int
 	sometimes            map[string]bool
+	sometimesSawFalse    map[string]bool
 	cleanups             []func()
 	cleanupsStarted      bool
 	failed               bool
 	skipped              bool
 	synctestDeadlocked   bool
 	failureID            string
+	scopeStack           []string
 	failLoc              string
 	failMsgs             []string
 	bubbleCleanupErrs    []any
@@ -91,6 +96,75 @@ func (t *T) Draw[V any](label string, g Gen[V]) V {
 	t.drawn = append(t.drawn, drawnEntry{label: label, val: v})
 	t.mu.Unlock()
 	return v
+}
+
+// Branch describes a named, optionally weighted branch for (*T).Choose.
+type Branch struct {
+	Name   string
+	Weight int
+	Fn     func(t *T)
+}
+
+// Case constructs a Branch with default weight 1 for (*T).Choose.
+func Case(name string, fn func(t *T)) Branch {
+	return Branch{Name: name, Weight: 1, Fn: fn}
+}
+
+// WeightedCase constructs a Branch with an explicit relative weight for (*T).Choose.
+func WeightedCase(name string, weight int, fn func(t *T)) Branch {
+	return Branch{Name: name, Weight: weight, Fn: fn}
+}
+
+// Choose selects one branch from branches, records its name in the iteration's draw
+// log under label, invokes the chosen branch's Fn, and returns the branch name.
+//
+// Branches are ordered by shrinking preference (branch 0 is smallest on the Choice-Tape).
+// Panics if branches is empty, any branch has a nil Fn, or any branch has a negative Weight.
+func (t *T) Choose(label string, branches ...Branch) string {
+	if len(branches) == 0 {
+		panic("homun: T.Choose requires at least one branch")
+	}
+	weights := make([]int, len(branches))
+	allEqual := true
+	firstWeight := 0
+	for i, b := range branches {
+		if b.Fn == nil {
+			panic(fmt.Sprintf("homun: T.Choose branch %d (%q) has nil Fn", i, b.Name))
+		}
+		if b.Weight < 0 {
+			panic(fmt.Sprintf("homun: T.Choose branch %d (%q) has negative weight %d", i, b.Name, b.Weight))
+		}
+		w := b.Weight
+		if w == 0 {
+			w = 1
+		}
+		weights[i] = w
+		if i == 0 {
+			firstWeight = w
+		} else if w != firstWeight {
+			allEqual = false
+		}
+	}
+
+	spanID := t.src.inner.BeginSpan(tape.SpanLabel, label)
+	var idx int
+	if allEqual {
+		idx = int(t.src.DrawUint64(uint64(len(branches) - 1)))
+	} else {
+		idx = t.src.DrawWeighted(weights)
+	}
+	t.src.inner.EndSpan(spanID)
+
+	name := branches[idx].Name
+	if name == "" {
+		name = fmt.Sprintf("case_%d", idx)
+	}
+	t.mu.Lock()
+	t.drawn = append(t.drawn, drawnEntry{label: label, val: name})
+	t.mu.Unlock()
+
+	branches[idx].Fn(t)
+	return name
 }
 
 // Repeat runs body between minLen and maxLen times inside homun's unified shrinkable
@@ -153,14 +227,56 @@ func (t *T) Cover(name string, minPct float64, cond bool) {
 		t.covers = make(map[string]coverEntry)
 	}
 	cur := t.covers[name]
+	cur.hasCover = true
 	if minPct > cur.minPct {
 		cur.minPct = minPct
 	}
 	if cond {
 		cur.hit = true
+	} else {
+		cur.sawFalse = true
 	}
 	t.covers[name] = cur
 	t.mu.Unlock()
+}
+
+// CoverOneOf asserts that each variant v in all is observed as got in at least minPct
+// percent (0..100) of passing Check/Run iterations.
+//
+// Calling CoverOneOf unconditionally avoids vacuous branch-local Cover labels because
+// every variant records both true and false observations on every iteration.
+// Panics if prefix is empty, all is empty, or minPct is not in [0, 100].
+func (t *T) CoverOneOf[V comparable](prefix string, minPct float64, got V, all ...V) {
+	if prefix == "" {
+		panic("homun: T.CoverOneOf prefix must not be empty")
+	}
+	if len(all) == 0 {
+		panic("homun: T.CoverOneOf requires at least one variant")
+	}
+	if math.IsNaN(minPct) || minPct < 0 || minPct > 100 {
+		panic(fmt.Sprintf("homun: T.CoverOneOf minPct (%v) must be in [0, 100]", minPct))
+	}
+	for _, v := range all {
+		t.Cover(fmt.Sprintf("%s:%v", prefix, v), minPct, got == v)
+	}
+}
+
+// CoverBool asserts that cond is true in at least minTruePct percent and false in at least
+// minFalsePct percent (0..100) of passing Check/Run iterations.
+//
+// Panics if name is empty or either percentage is not in [0, 100].
+func (t *T) CoverBool(name string, minTruePct, minFalsePct float64, cond bool) {
+	if name == "" {
+		panic("homun: T.CoverBool name must not be empty")
+	}
+	if math.IsNaN(minTruePct) || minTruePct < 0 || minTruePct > 100 {
+		panic(fmt.Sprintf("homun: T.CoverBool minTruePct (%v) must be in [0, 100]", minTruePct))
+	}
+	if math.IsNaN(minFalsePct) || minFalsePct < 0 || minFalsePct > 100 {
+		panic(fmt.Sprintf("homun: T.CoverBool minFalsePct (%v) must be in [0, 100]", minFalsePct))
+	}
+	t.Cover(name+":true", minTruePct, cond)
+	t.Cover(name+":false", minFalsePct, !cond)
 }
 
 // Target records a finite score for the default target ("") to maximize during Check/Run
@@ -210,6 +326,46 @@ func (t *T) setFailureIDIfNotFailed(id string) {
 		t.failureID = id
 	}
 	t.mu.Unlock()
+}
+
+// Scope runs fn with name pushed onto the iteration's failure-scope stack.
+// Any assertion failure or panic originating inside fn without an explicit
+// FailureID automatically receives a FailureID equal to the colon-joined scope
+// path (e.g., "outer:inner") so SameFailure shrinking isolates sub-invariants.
+//
+// Panics if name is empty or fn is nil.
+func (t *T) Scope(name string, fn func(t *T)) {
+	if name == "" {
+		panic("homun: T.Scope name must not be empty")
+	}
+	if fn == nil {
+		panic("homun: T.Scope requires a non-nil function")
+	}
+	t.mu.Lock()
+	t.scopeStack = append(t.scopeStack, name)
+	t.mu.Unlock()
+
+	defer func() {
+		t.mu.Lock()
+		scopeID := strings.Join(t.scopeStack, ":")
+		if len(t.scopeStack) > 0 {
+			t.scopeStack = t.scopeStack[:len(t.scopeStack)-1]
+		}
+		t.mu.Unlock()
+
+		if r := recover(); r != nil {
+			switch r.(type) {
+			case tape.DiscardSignal, tape.SkipNowSignal, tape.OverrunSignal, tape.FailNowSignal:
+				// Control-flow signals: FailNow already recorded via markFailed;
+				// Discard/Skip/Overrun are not failures.
+			default:
+				t.setFailureIDIfNotFailed(scopeID)
+			}
+			panic(r)
+		}
+	}()
+
+	fn(t)
 }
 
 func formatAssertionFailure(kind, name string, msgAndArgs ...any) string {
@@ -298,6 +454,12 @@ func (t *T) Sometimes(name string, cond bool) {
 		t.sometimes = make(map[string]bool)
 	}
 	t.sometimes[name] = t.sometimes[name] || cond
+	if !cond {
+		if t.sometimesSawFalse == nil {
+			t.sometimesSawFalse = make(map[string]bool)
+		}
+		t.sometimesSawFalse[name] = true
+	}
 	t.mu.Unlock()
 }
 
@@ -428,6 +590,9 @@ func (t *T) markFailed(msg string) {
 		t.failed = true
 		if t.failLoc == "" {
 			t.failLoc = loc
+		}
+		if t.failureID == "" && len(t.scopeStack) > 0 {
+			t.failureID = strings.Join(t.scopeStack, ":")
 		}
 	}
 	t.mu.Unlock()
@@ -733,9 +898,14 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 		labels = make(map[string]int, len(t.labels))
 		maps.Copy(labels, t.labels)
 	}
-	if len(t.covers) > 0 {
-		covers = make(map[string]coverEntry, len(t.covers))
+	if len(t.covers) > 0 || len(t.sometimesSawFalse) > 0 {
+		covers = make(map[string]coverEntry, len(t.covers)+len(t.sometimesSawFalse))
 		maps.Copy(covers, t.covers)
+		for k := range t.sometimesSawFalse {
+			cur := covers[k]
+			cur.sometimesSawFalse = true
+			covers[k] = cur
+		}
 	}
 	if len(t.targets) > 0 {
 		targets = make(map[string]float64, len(t.targets))

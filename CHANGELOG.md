@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Core PBT Safety & Ergonomics (`homun`)**:
+  - Added `(*T).CoverOneOf` and `(*T).CoverBool` to register all expected variants upfront and prevent silent-pass dynamic-label coverage traps.
+  - Added vacuous `Cover`/`Sometimes` observation diagnostics (`Result.VacuousWarnings`, `[WARN]` lines in `HOMUN_STATS=1`) and opt-in `homun.WithStrictCoverage()`.
+  - Added deterministic Choice-Tape-seeded `(*T).RandReader()` / `(*Source).RandReader()` (`math/rand/v2` ChaCha8, mutex-guarded, strict `HOMUN_REPLAY` compatible) for `crypto/*` key generation and nonces.
+  - Added `(*T).Scope(name, fn)` nested failure-ID scoping, `homun.WithFailureID(id, err)` / `homun.FailureIDOf(err)`, and named branch dispatch `(*T).Choose(label, homun.Case/WeightedCase...)`.
+- **Generator Combinators (`homun/gen`)**:
+  - Exposed `Source` primitives (`BoolP`, `Chance`, `WeightVal`, `WithEdges`, `IntRangeEdges`), rejection-free exclusion & distinctness (`NonZeroByte`, `Excluding`, `Different`, `DistinctIndexPair`, `DistinctPair`, `Sample`), byte mutation & fixed-size arrays (`BytesN`, `Bytes8`, `Bytes16`, `Bytes32`, `FlipBit`, `TamperBytes`), unit-aligned time/duration (`DurationStep`, `TimeStep`), and collection/tuple ergonomics (`RuneOf`, `StringFrom`, `Subset`, `Subsequence`, `OneOfSlice`, `Index`, `ElementOf`, `Pair`/`Tuple2`, `Map2`, `Cases`/`Case`/`WeightedCase`).
+- **Generic Chaos Controller (`homun/chaos`)**:
+  - Added `chaos.Controller[F comparable]` (`NewController`, `Arm`, `ArmFor`, `SetSchedule`, `Clear`, `Next`, `NextFor`, `Stats`) and `chaos.FaultAction[S, M, F]` for deterministic fault injection on custom domain interfaces.
+
+### Changed
+- Expanded `.agents/skills/homun/` documentation (`SKILL.md`, `references/{generators,diff-fuzz-synctest,dst-network,dst-history-chaos}.md`) covering `gen.Time`/`Duration` signatures, `t.TB()`, `t.Assume` vs bare `return`, `WithWorkers(1)` criteria, `SyncTest`/`Target` patterns, `TransportConfig{RetransmitInterval: 0}`, and all new core/gen/chaos APIs.
+
 ## [0.14.0] - 2026-12-19
 
 ### Added

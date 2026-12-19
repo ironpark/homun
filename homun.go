@@ -17,6 +17,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,16 +91,19 @@ const checkGoldenRatioFrac = 0.6180339887498949
 // warmup and unbiased post-warmup samples when guided exploration is active), and
 // passive target observations for a single executeCheck invocation.
 type checkStats struct {
-	labelHits          map[string]int
-	coverReqs          map[string]float64
-	coverHits          map[string]int
-	unbiasedCoverReqs  map[string]float64
-	unbiasedCoverHits  map[string]int
-	alwaysCounts       map[string]int
-	sometimesCounts    map[string]int
-	passiveTargetBest  map[string]float64
-	preTargetingPassed int
-	unbiasedPostWarmup int
+	labelHits              map[string]int
+	coverReqs              map[string]float64
+	coverHits              map[string]int
+	coverFalseHits         map[string]int
+	unbiasedCoverReqs      map[string]float64
+	unbiasedCoverHits      map[string]int
+	unbiasedCoverFalseHits map[string]int
+	alwaysCounts           map[string]int
+	sometimesCounts        map[string]int
+	sometimesFalseHits     map[string]int
+	passiveTargetBest      map[string]float64
+	preTargetingPassed     int
+	unbiasedPostWarmup     int
 }
 
 func cloneIntMap(m map[string]int) map[string]int {
@@ -123,7 +127,7 @@ func (s *checkStats) recordAlways(always map[string]int) {
 	}
 }
 
-func (s *checkStats) recordSometimes(sometimes map[string]bool) {
+func (s *checkStats) recordSometimes(sometimes map[string]bool, covers map[string]coverEntry) {
 	if len(sometimes) == 0 {
 		return
 	}
@@ -136,6 +140,12 @@ func (s *checkStats) recordSometimes(sometimes map[string]bool) {
 		}
 		if hit {
 			s.sometimesCounts[k]++
+		}
+		if !hit || covers[k].sometimesSawFalse {
+			if s.sometimesFalseHits == nil {
+				s.sometimesFalseHits = make(map[string]int)
+			}
+			s.sometimesFalseHits[k]++
 		}
 	}
 }
@@ -158,20 +168,27 @@ func (s *checkStats) recordCovers(covers map[string]coverEntry, unbiased bool) {
 	if len(covers) == 0 {
 		return
 	}
-	reqs, hits := &s.coverReqs, &s.coverHits
+	reqs, hits, falseHits := &s.coverReqs, &s.coverHits, &s.coverFalseHits
 	if unbiased {
-		reqs, hits = &s.unbiasedCoverReqs, &s.unbiasedCoverHits
-	}
-	if *reqs == nil {
-		*reqs = make(map[string]float64)
-		*hits = make(map[string]int)
+		reqs, hits, falseHits = &s.unbiasedCoverReqs, &s.unbiasedCoverHits, &s.unbiasedCoverFalseHits
 	}
 	for k, ce := range covers {
+		if !ce.hasCover {
+			continue
+		}
+		if *reqs == nil {
+			*reqs = make(map[string]float64)
+			*hits = make(map[string]int)
+			*falseHits = make(map[string]int)
+		}
 		if prev, ok := (*reqs)[k]; !ok || ce.minPct > prev {
 			(*reqs)[k] = ce.minPct
 		}
 		if ce.hit {
 			(*hits)[k]++
+		}
+		if ce.sawFalse {
+			(*falseHits)[k]++
 		}
 	}
 }
@@ -191,12 +208,12 @@ func (s *checkStats) hasCover() bool {
 	return len(s.coverReqs) > 0 || len(s.unbiasedCoverReqs) > 0
 }
 
-func (s *checkStats) effectiveCoverStats(passed int, te *targetEngine, ce *coverageEngine) (reqs map[string]float64, hits map[string]int, denom int, isUnbiased bool) {
+func (s *checkStats) effectiveCoverStats(passed int, te *targetEngine, ce *coverageEngine) (reqs map[string]float64, hits map[string]int, falseHits map[string]int, denom int, isUnbiased bool) {
 	guidedActive := (te != nil && te.targetedRuns > 0) || (ce != nil && ce.guidedRuns > 0)
 	if guidedActive {
 		if s.unbiasedPostWarmup > 0 {
 			if len(s.coverReqs) == 0 {
-				return s.unbiasedCoverReqs, s.unbiasedCoverHits, s.unbiasedPostWarmup, true
+				return s.unbiasedCoverReqs, s.unbiasedCoverHits, s.unbiasedCoverFalseHits, s.unbiasedPostWarmup, true
 			}
 			// Merge warmup ModeCheck Cover requirements so conditional Cover seen during
 			// warmup is never silently dropped if that branch is missed post-warmup.
@@ -207,13 +224,51 @@ func (s *checkStats) effectiveCoverStats(passed int, te *targetEngine, ce *cover
 					merged[k] = v
 				}
 			}
-			return merged, s.unbiasedCoverHits, s.unbiasedPostWarmup, true
+			return merged, s.unbiasedCoverHits, s.unbiasedCoverFalseHits, s.unbiasedPostWarmup, true
 		}
 		// Defense-in-depth: never silently drop Cover requirements if no post-warmup
 		// unbiased run occurred (e.g., early failure or late activation).
-		return s.coverReqs, s.coverHits, s.preTargetingPassed, false
+		return s.coverReqs, s.coverHits, s.coverFalseHits, s.preTargetingPassed, false
 	}
-	return s.coverReqs, s.coverHits, passed, false
+	return s.coverReqs, s.coverHits, s.coverFalseHits, passed, false
+}
+
+func (s *checkStats) detectVacuousObservations(passed int, te *targetEngine, ce *coverageEngine, expectReached []string) []string {
+	var warnings []string
+
+	cReqs, cHits, cFalse, cDenom, _ := s.effectiveCoverStats(passed, te, ce)
+	if cDenom >= 2 && len(cReqs) > 0 {
+		for name := range cReqs {
+			hits := cHits[name]
+			if hits > 0 && hits < cDenom && cFalse[name] == 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"cover %q was only observed with cond=true on %d/%d passing runs (0 false observations); avoid dynamic labels or branch-local t.Cover — use t.CoverOneOf or call t.Cover unconditionally",
+					name, hits, cDenom,
+				))
+			}
+		}
+	}
+
+	if passed >= 2 && len(s.sometimesCounts) > 0 {
+		expected := make(map[string]struct{}, len(expectReached))
+		for _, name := range expectReached {
+			expected[name] = struct{}{}
+		}
+		for name, hits := range s.sometimesCounts {
+			if _, ok := expected[name]; ok {
+				continue
+			}
+			if hits > 0 && hits < passed && s.sometimesFalseHits[name] == 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"sometimes %q was only observed with cond=true on %d/%d passing runs (0 false observations); call t.Sometimes unconditionally or register %q in WithExpectReached",
+					name, hits, passed, name,
+				))
+			}
+		}
+	}
+
+	slices.Sort(warnings)
+	return warnings
 }
 
 func (s *checkStats) snapshotTargetBest(te *targetEngine) map[string]float64 {
@@ -233,7 +288,7 @@ func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine
 		return ""
 	}
 	var parts []string
-	cReqs, cHits, cDenom, guidedActive := s.effectiveCoverStats(passed, te, ce)
+	cReqs, cHits, _, cDenom, guidedActive := s.effectiveCoverStats(passed, te, ce)
 	targetActive := te != nil && te.targetedRuns > 0
 	modeLabel := "guided"
 	preLabel := "pre-guided"
@@ -282,11 +337,14 @@ func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine
 	if cs := ce.formatSummary(); cs != "" {
 		parts = append(parts, cs)
 	}
+	if warnings := s.detectVacuousObservations(passed, te, ce, expectReached); len(warnings) > 0 {
+		parts = append(parts, formatVacuousWarningsReport("homun: vacuous coverage/sometimes diagnostics", warnings))
+	}
 	return strings.Join(parts, "\n")
 }
 
 func (s *checkStats) evaluateCoverThresholds(passed int, te *targetEngine, ce *coverageEngine) (coverReport string, failed bool) {
-	cReqs, cHits, cDenom, targetedActive := s.effectiveCoverStats(passed, te, ce)
+	cReqs, cHits, _, cDenom, targetedActive := s.effectiveCoverStats(passed, te, ce)
 	if len(cReqs) == 0 {
 		return "", false
 	}
@@ -373,7 +431,7 @@ func (r *checkRunner) goexitCheckHint() string {
 }
 
 func (r *checkRunner) baseExec() checkExecution {
-	_, cHits, cDenom, _ := r.stats.effectiveCoverStats(r.passed, r.te, r.ce)
+	_, cHits, _, cDenom, _ := r.stats.effectiveCoverStats(r.passed, r.te, r.ce)
 	return checkExecution{
 		seed:            r.cfg.seed,
 		checks:          r.passed,
@@ -452,7 +510,7 @@ func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitSt
 		r.stats.recordLabels(out.payload.labels)
 		r.stats.recordCovers(out.payload.covers, false)
 		r.stats.recordAlways(out.payload.always)
-		r.stats.recordSometimes(out.payload.sometimes)
+		r.stats.recordSometimes(out.payload.sometimes, out.payload.covers)
 		if len(out.payload.targets) > 0 {
 			if r.cfg.noTarget {
 				r.stats.recordPassiveTargets(out.payload.targets)
@@ -762,7 +820,7 @@ func (r *checkRunner) recordSequentialPass(plan seqAttemptPlan, out runOutcome) 
 		r.stats.recordCovers(out.payload.covers, plan.isUnbiasedPostWarmup)
 	}
 	r.stats.recordAlways(out.payload.always)
-	r.stats.recordSometimes(out.payload.sometimes)
+	r.stats.recordSometimes(out.payload.sometimes, out.payload.covers)
 	if r.ce != nil {
 		r.ce.observePass(out, plan.isCovMut, plan.covParentIdx)
 	}
@@ -859,41 +917,49 @@ func (r *checkRunner) finalize() checkExecution {
 	exec.passed = true
 	coverReport, coverFailed := r.stats.evaluateCoverThresholds(r.passed, r.te, r.ce)
 	assertReport, assertFailed := r.stats.evaluateAssertions(r.passed, r.cfg.expectReached)
-	if coverFailed || assertFailed {
+	warnings := r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
+	strictVacuousFailed := r.cfg.strictCoverage && len(warnings) > 0
+	if coverFailed || assertFailed || strictVacuousFailed {
 		exec.passed = false
 		exec.coverFailed = true
 		var parts []string
+		var sigParts []string
 		if coverFailed {
 			parts = append(parts, coverReport)
+			sigParts = append(sigParts, "coverage")
 		}
 		if assertFailed {
 			parts = append(parts, assertReport)
+			sigParts = append(sigParts, "assertions")
 		}
-		switch {
-		case coverFailed && assertFailed:
-			exec.coverSig = "coverage+assertions"
-		case coverFailed:
-			exec.coverSig = "coverage"
-		default:
-			exec.coverSig = "assertions"
+		if strictVacuousFailed {
+			parts = append(parts, formatVacuousWarningsReport("homun: strict coverage failed due to vacuous observations", warnings))
+			sigParts = append(sigParts, "vacuous_coverage")
 		}
+		exec.coverSig = strings.Join(sigParts, "+")
 		exec.coverReport = fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", strings.Join(parts, "\n"), r.cfg.seed)
 	}
 	return exec
 }
 
-// executeCheck is the shared find+shrink core used by both Check and Run.
-func executeCheck(outer testing.TB, propID, testName string, cfg config, prop func(*T)) checkExecution {
+func executeCheckFull(outer testing.TB, propID, testName string, cfg config, prop func(*T)) (checkExecution, []string) {
 	r := newCheckRunner(outer, propID, testName, cfg, prop)
 	if r.cfg.workers > 1 && r.cfg.checks > 1 && !r.cfg.coverageGuided {
 		if exec, done := r.runParallel(); done {
-			return exec
+			return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
 		}
 	}
 	if exec, done := r.runSequential(); done {
-		return exec
+		return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
 	}
-	return r.finalize()
+	exec := r.finalize()
+	return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
+}
+
+// executeCheck is the shared find+shrink core used by both Check and Run.
+func executeCheck(outer testing.TB, propID, testName string, cfg config, prop func(*T)) checkExecution {
+	exec, _ := executeCheckFull(outer, propID, testName, cfg, prop)
+	return exec
 }
 
 // FailureSummary holds the shrunk diagnostics for a single distinct failure signature
@@ -931,6 +997,7 @@ type Result struct {
 	SometimesCounts map[string]int     // Passing iterations in which each observed Sometimes condition held true.
 	TargetBest      map[string]float64 // Best score reached per target label across passing runs (nil if t.Target was never called).
 	StatsReport     string             // Formatted distribution/target table when WithStats() is enabled.
+	VacuousWarnings []string           // Diagnostics for Cover/Sometimes observations never seen with cond=false on partial passing runs.
 	Replay          string
 	AlsoFoundReplay string
 	Failures        []FailureSummary // All distinct shrunk failures collected (len == 1 in default mode; up to WithMaxFailures(n) when n > 1).
@@ -945,7 +1012,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 	if cfg.propID != "" {
 		propID = cfg.propID
 	}
-	execRes := executeCheck(nil, propID, propName, cfg, prop)
+	execRes, vacuousWarnings := executeCheckFull(nil, propID, propName, cfg, prop)
 	if execRes.passed {
 		return Result{
 			Passed:          true,
@@ -959,6 +1026,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			SometimesCounts: execRes.sometimesCounts,
 			TargetBest:      execRes.targetBest,
 			StatsReport:     execRes.statsReport,
+			VacuousWarnings: vacuousWarnings,
 		}
 	}
 	if execRes.coverFailed {
@@ -980,6 +1048,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			SometimesCounts: execRes.sometimesCounts,
 			TargetBest:      execRes.targetBest,
 			StatsReport:     execRes.statsReport,
+			VacuousWarnings: vacuousWarnings,
 		}
 	}
 	if execRes.goexited {
@@ -997,6 +1066,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			SometimesCounts: execRes.sometimesCounts,
 			TargetBest:      execRes.targetBest,
 			StatsReport:     execRes.statsReport,
+			VacuousWarnings: vacuousWarnings,
 		}
 	}
 	if execRes.gaveUp {
@@ -1013,6 +1083,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 			SometimesCounts: execRes.sometimesCounts,
 			TargetBest:      execRes.targetBest,
 			StatsReport:     execRes.statsReport,
+			VacuousWarnings: vacuousWarnings,
 		}
 	}
 	failures := execRes.failures
@@ -1059,6 +1130,7 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 		SometimesCounts: execRes.sometimesCounts,
 		TargetBest:      execRes.targetBest,
 		StatsReport:     execRes.statsReport,
+		VacuousWarnings: vacuousWarnings,
 		Replay:          first.Replay,
 		AlsoFoundReplay: first.AlsoFoundReplay,
 		Failures:        summaries,
