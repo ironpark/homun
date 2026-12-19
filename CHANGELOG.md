@@ -33,10 +33,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Registered deterministic `homun.SyncTest` bubble-exit teardown hooks (`internal/injectrt`) so unstopped `sim.Ticker` / `inject/time.Tick` instances exit `homun.SyncTest` cleanly while still preserving `synctest` deadlock detection during the test.
   - Extended `sim.Disk` volatile GC reachability to include open directory inodes, keeping files created inside unlinked pinned `*sim.Root` handles alive until `Root.Close()` and reclaiming the unreachable subtree cleanly upon close.
   - Aligned `inject/time` `(*Timer).Stop`/`Reset` and `(*Ticker).Stop`/`Reset` nil-receiver and `d <= 0` panic ordering with Go 1.27 stdlib, and wired `sched.Cond` cross-bubble ownership tracking under `globalLockMu` (`FailureSharedLock` across parallel `WithWorkers` bubbles and `FailureUntracked` on concurrent outside-bubble use).
-  - Blocked `net/http.{Dir,ServeFile}` under `-inject=os` and `(*net/http.Server).{ListenAndServe,ListenAndServeTLS}` method calls/expressions under `-inject=net` (while keeping `http.ServeFileFS`, `srv.Serve(ln)`, and `sim.NewHTTPClient(env).Get(...)` working).
+  - Blocked `net/http.{Dir,ServeFile,ServeTLS,ListenAndServeTLS}` and `(*net/http.Server).{ServeTLS,ListenAndServeTLS}` under `-inject=os`, and `(*net/http.Server).{ListenAndServe,ListenAndServeTLS}` method calls/expressions under `-inject=net` (while keeping `http.ServeFileFS`, `srv.Serve(ln)`, and `sim.NewHTTPClient(env).Get(...)` working).
 
 ### Changed
-- Expanded `.agents/skills/homun/` documentation (`SKILL.md`, `references/{generators,diff-fuzz-synctest,dst-network,dst-history-chaos}.md`) covering `gen.Time`/`Duration` signatures, `t.TB()`, `t.Assume` vs bare `return`, `WithWorkers(1)` criteria, `SyncTest`/`Target` patterns, `TransportConfig{RetransmitInterval: 0}`, and all new core/gen/chaos APIs.
+- Audited and expanded `.agents/skills/homun/` (`SKILL.md` and `references/*.md`) with full coverage of the new APIs and anti-misuse checklists (`gen.BoolP`/`NonZeroByte`/`Excluding`/`DistinctIndexPair`, `t.RandReader`, `t.CoverOneOf`/`WithStrictCoverage`, `t.Assume` vs bare `return`, `t.TB()`, `CheckWithFixture` vs `WithWorkers(1)`, `Exhaust`, `Config.Init`/`CloseSUTErr`/`ModelHasher`, `PipeHTTP`/`DeliverAll`/`Pump`/`ServeHTTP`, `TransportConfig{RetransmitInterval: 0}`, and `-inject` HTTP bypasses), and added concise runnable examples in `examples/basic/ergonomics_test.go` and `examples/stateful/ergonomics_test.go`.
 
 ## [0.14.0] - 2026-12-19
 

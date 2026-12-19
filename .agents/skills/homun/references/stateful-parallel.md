@@ -1,11 +1,21 @@
 # homun Stateful, Bundle & Concurrent Linearizability Patterns
 
-## 1. Call/Step Rules (`StaticRule`, `Rule`, `BundleRule`, `IndeterminateResult`)
+## 1. Call/Step Rules, Ergonomic Constructors & Functional Options
 
 Separate side-effecting SUT calls (`call`) from pure reference model transitions (`step`) so the exact same rules drive both sequential `stateful.Run` and concurrent `stateful.RunParallel`. Go 1.27 infers all type parameters on the common path.
 
+| Constructor | Signature Shape / Use Case | Options / Notes |
+| --- | --- | --- |
+| `StaticRule` / `Rule` | `call(sut, args) R`, `step(m, args, res) error` | `RuleOpts[M, A]`; `StaticRule` takes `Gen[A]`, `Rule` takes `func(M) Gen[A]` |
+| `StaticRuleErr` / `RuleErr` | `call(sut, args) (R, error)`, `step(m, args, res, err) error` | Functional `RuleOpt[M, A]`: `WithPre`, `WithFormat`, `WithCloneArgs`; automatically checks `IndeterminateResult` on `R` **and** unwraps `err` via `%w` (`errors.AsType`) |
+| `NoArgRule` / `NoArgRuleErr` | `call(sut) R` or `call(sut) (R, error)`, 0 arg choices | Functional `NoArgRuleOpt[M]`: `WithNoArgPre`, `WithNoArgFormat`; consumes **0** argument choices on Choice-Tape (replaces boilerplate `gen.Const(struct{}{})`) |
+| `VoidRule` | `call(sut, args)` (no return), `step(m, args) error` | Functional `RuleOpt[M, A]`: `WithPre`, `WithFormat`, `WithCloneArgs` |
+| `BundleRule` / `StaticBundleRule` | Draws live handle from `extract(m) Bundle[T]`; skips `genArgs` when empty | `BundleRule` takes `BundleRuleOpts`; `StaticBundleRule` takes static `Gen[A]` + `BundleRuleOpt[M, T, A]`: `WithBundlePre`, `WithBundleFormat`, `WithBundleCloneArgs` |
+| `MixedBundleRule` | Live handle from `extract(m)` with prob `liveProb`, else `fallbackGen` | Functional `BundleRuleOpt[M, T, A]`; runs even when bundle is empty (ideal for testing stale/unknown handles) |
+| `SeqRule` / `StaticSeqRule` | Single combined `exec(sut, m, args) error` callback | **Sequential-only**: panics in `RunParallel` / `ParallelProperty` during config validation — never pass to `RunParallel` |
+
 ```go
-// Optional: implement stateful.IndeterminateResult on R for ambiguous RPC timeouts.
+// Optional: implement stateful.IndeterminateResult on R (or an error type wrapped via %w) for timeouts.
 type chargeRes struct {
 	Status   int
 	Balance  int
@@ -13,61 +23,76 @@ type chargeRes struct {
 }
 func (r chargeRes) IsIndeterminate() bool { return r.TimedOut }
 
-// 1) StaticRule: args generator does not depend on model M
-loginRule := stateful.StaticRule("Login", 4, gen.IntRange(10, 50),
-	func(sut *Gateway, deposit int) SessionID { return sut.Login(deposit) },
-	func(m *gwModel, deposit int, id SessionID) error {
+// 1) StaticRuleErr: handles (R, error) cleanly with functional options + %w IndeterminateResult unwrapping
+loginRule := stateful.StaticRuleErr("Login", 4, gen.IntRange(10, 50),
+	func(sut *Gateway, deposit int) (SessionID, error) { return sut.Login(deposit) },
+	func(m *gwModel, deposit int, id SessionID, err error) error {
+		if err != nil {
+			return homun.WithFailureID("gw:login_err", err) // custom FailureID preserved on shrink
+		}
 		m.Sessions.Add(id)
 		m.Balances[id] = deposit
 		return nil
 	},
+	stateful.WithPre(func(m gwModel, _ int) bool { return m.Sessions.Len() < 20 }),
 )
 
-// 2) Rule with RuleOpts: model-dependent genArgs + Pre + double-clone CloneArgs
-batchRule := stateful.Rule("BatchPut", 3,
-	func(_ gwModel) homun.Gen[[]kvPair] { return gen.SliceOf(pairGen, 1, 3) },
-	func(sut *Gateway, pairs []kvPair) error { return sut.BatchPut(pairs) },
-	func(m *gwModel, pairs []kvPair, err error) error { /* verify & update m */ return nil },
-	stateful.RuleOpts[gwModel, []kvPair]{
-		Pre:       func(m gwModel, _ []kvPair) bool { return len(m.Balances) < 20 },
-		CloneArgs: slices.Clone[[]kvPair], // cloned at draw/rebind AND immediately pre-call
-	},
+// 2) NoArgRule: 0 argument choices on the Choice-Tape
+flushRule := stateful.NoArgRule("Flush", 2,
+	func(sut *Gateway) error { return sut.Flush() },
+	func(m *gwModel, err error) error { return err },
+	stateful.WithNoArgPre(func(m gwModel) bool { return m.Sessions.Len() > 0 }),
 )
 
-// 3) BundleRule: draws live handle from Bundle[T], skips genArgs when empty
-chargeRule := stateful.BundleRule("Charge", 5,
+// 3) StaticBundleRule / MixedBundleRule: live handles (and optional synthetic fallback handles)
+chargeRule := stateful.StaticBundleRule("Charge", 5,
 	func(m gwModel) stateful.Bundle[SessionID] { return m.Sessions },
-	func(_ SessionID, _ gwModel) homun.Gen[chargeArgs] { return chargeArgsGen }, // nil for handle-only rules
+	chargeArgsGen,
 	func(sut *Gateway, id SessionID, a chargeArgs) chargeRes { return sut.Charge(id, a) },
 	func(m *gwModel, id SessionID, a chargeArgs, got chargeRes) error {
 		// MUST be total under RunParallel: handle concurrent deletion/expiry gracefully!
 		if got.TimedOut {
-			// Indeterminate branch: apply effect if valid; linearizer also explores skipping.
 			if bal, ok := m.Balances[id]; ok && bal >= a.Amount {
 				m.Balances[id] = bal - a.Amount
 			}
 			return nil
 		}
-		// Check deterministic outcome against m...
 		return nil
 	},
+	// Omit WithBundleCloneArgs if chargeArgs implements stateful.Cloner[chargeArgs] (Clone() chargeArgs)!
 )
 ```
 
-- Use `gen.Const(struct{}{})` for 0-argument `StaticRule` / `Rule` (formats cleanly as `Fsync()` and `ok`).
-- `BundleRule` with `genArgs == nil` consumes exactly 1 choice (ordinal handle index).
-- `CloneArgs` panics are automatically attributed to `stateful:model_panic:*`, not SUT panics.
+- **`Cloner[T]` auto-detection**: If an argument type `A` implements `stateful.Cloner[A]` (`Clone() A`, identical signature to `homun.Cloner[A]`), every rule constructor automatically double-clones args (at draw/rebind and pre-call) when explicit `CloneArgs` / `WithCloneArgs` / `WithBundleCloneArgs` is omitted. `CloneArgs` panics are automatically attributed to `stateful:model_panic:*`, not SUT panics.
+- **`Config.Init` & `Config.CloseSUTErr`**:
+  - `Config.Init func(t *homun.T) (S, M)` is a unified initializer mutually exclusive with `NewSUT`/`NewModel`. Use it when initial config/keys/temp dirs must be drawn once and shared between SUT and model; `t.Context()` and `t.Cleanup()` are scoped per attempt (including inside `UseSyncTest: true`), and `RunParallel` deterministically replays init choices on every retry.
+  - `Config.CloseSUTErr func(S) error` (mutually exclusive with `CloseSUT`) runs teardown assertions (`stateful:close_sut` / `stateful:parallel:close_sut`, or a custom `homun.WithFailureID` tag) while always preserving any primary failure or panic `FailureSig.ID`.
+- **`homun.WithFailureID(id, err)` propagation**: Returning `homun.WithFailureID("domain:kind", err)` from any rule `step`, `CheckInvariant`, `CloseSUTErr`, or `FinalSnapshot` propagates that exact `FailureID` to Choice-Tape `SameFailure` shrinking instead of collapsing distinct bugs under a generic stateful ID.
+- **`BundleRule` choice cost**: `BundleRule` with `genArgs == nil` consumes exactly 1 choice (ordinal handle index); `NoArgRule` / `NoArgRuleErr` consume 0 argument choices.
 - **Sequential Liveness (`Config.Liveness []stateful.LivenessSpec[S, M]`)**: Specify `{Name, WithinSteps, ResetOnCancel, When, Hold}` (sequential `stateful.Run` / DST only; panics in `ParallelConfig`). When `WithinSteps > 0`, counts executed (non-skipped) steps after `When` triggers and fails with `stateful:liveness:<name>` only when `elapsed >= WithinSteps` without `Hold` (shorter runs emit `liveness:inconclusive:<name>` so shrinking cannot cheat by truncating steps). When `WithinSteps == 0`, requires `Config.Final != nil` and evaluates strictly after `Config.Final`.
 
-## 2. Concurrent Linearizability (`stateful.RunParallel`)
+## 2. Concurrent Linearizability (`stateful.RunParallel`) & `ModelHasher`
 
 ```go
+hashGWModel := func(m gwModel) uint64 {
+	h := stateful.NewModelHasher()
+	m.Sessions.Hash(h, func(h *stateful.ModelHasher, id SessionID) { h.WriteString(string(id)) })
+	stateful.HashMap(h, m.Balances,
+		func(h *stateful.ModelHasher, id SessionID) { h.WriteString(string(id)) },
+		func(h *stateful.ModelHasher, bal int) { h.WriteInt(bal) },
+	)
+	h.WriteInt(m.TotalCharged)
+	return h.Sum64()
+}
+
 stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 	Config: stateful.Config[*Gateway, gwModel]{
-		NewSUT:   newGateway,
-		CloseSUT: func(g *Gateway) { g.Close() }, // MUST stop & join all background goroutines
-		NewModel: newGWModel,
-		Actions:  []stateful.ActionSpec[*Gateway, gwModel]{loginRule, chargeRule, revokeRule},
+		Init: func(t *homun.T) (*Gateway, gwModel) {
+			cap := t.Draw("cap", gen.IntRange(4, 32))
+			return newGateway(t.TempDir(), cap), newGWModel(cap)
+		},
+		CloseSUTErr: func(g *Gateway) error { return g.CloseAndVerify() }, // MUST stop & join all goroutines
+		Actions:     []stateful.ActionSpec[*Gateway, gwModel]{loginRule, flushRule, chargeRule, revokeRule},
 		AfterStep: func(t *homun.T, _ *Gateway, m gwModel) {
 			// Prefix-only on attempt 0: steer prefix toward deep/contended states
 			t.Target(float64(m.Sessions.Len()*10 + m.TotalCharged))
@@ -83,17 +108,19 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 	HashModel:        hashGWModel,
 	UseSyncTest:      true,            // Go 1.27 testing/synctest virtual-time bubble
 	FinalSnapshot: func(g *Gateway) func(gwModel) error {
-		snap := g.Snapshot()          // invoked ONCE at quiescence before CloseSUT
+		snap := g.Snapshot()          // invoked ONCE at quiescence before CloseSUT/CloseSUTErr
 		return func(finalM gwModel) error {
 			// Pure closure: NEVER touch g inside here
 			if !maps.Equal(snap, finalM.Balances) {
-				return fmt.Errorf("snap=%v != model=%v", snap, finalM.Balances)
+				return homun.WithFailureID("gw:snap_mismatch", fmt.Errorf("snap=%v != model=%v", snap, finalM.Balances))
 			}
 			return nil
 		}
 	},
 })
 ```
+
+- **`stateful.ModelHasher` & `Bundle.Hash`**: Use `stateful.NewModelHasher()` (`WriteBool`, `WriteInt`, `WriteInt64`, `WriteUint64`, `WriteFloat64` [normalizes `-0.0`/`NaN`], `WriteString`, `WriteBytes`, `Sum64`), `stateful.HashSlice(h, xs, writeElem)`, `stateful.HashMap(h, m, writeKey, writeVal)` (sorted-key deterministic), and `b.Hash(h, writeItem)` (order-sensitive, matching `Bundle.Equal`) for collision-safe deterministic `HashModel` without `hash/maphash` seed randomization or boundary collisions.
 
 ### Critical Parallel Contracts
 - **Retry handle rebinding**: On retries (`attempt >= 1`), `RunParallel` re-draws prefix and worker sub-tapes via `NewExactReplaySource` so `Bundle[T]` ordinal indices re-bind to each retry's newly allocated SUT handles.
