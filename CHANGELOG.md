@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-19
+
 ### Added
 - **Stdlib Compatibility Expansion for `inject` & `sched` (`sim`, `sched`, `inject/{time,sync,os,path/filepath}`, `cmd/homun/internal/overlay`)**:
   - **`time.Ticker`, `time.Tick`, `time.AfterFunc`**: Added `sim.Ticker` (`NodeClock.NewTicker`) with unbuffered `C()` (`cap == len == 0`), phase-aligned grid timestamps, canceling `Stop`/`Reset` waiting for in-flight delivery exit, and preserved `synctest` deadlock detection for unread tickers; added `NodeClock.AfterFunc` (always invokes `fn` unlocked, including immediate `d <= 0` and `Reset(<= 0)`); wired `inject/time` (`Ticker`, `NewTicker`, `Tick`, `AfterFunc` with `sched.Tracked`) and nil-safe `sched.TimeAfterFunc` / `sim.TimeAfterFunc` selector rewrites when `-inject=time` is off.
