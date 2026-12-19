@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -319,10 +320,7 @@ type outboundAE struct {
 func (n *dstNode) buildAppendEntriesLocked(round int, sentAt time.Time) []outboundAE {
 	out := make([]outboundAE, 0, len(n.peers))
 	for _, peer := range n.peers {
-		nextIdx := n.nextIndex[peer]
-		if nextIdx < 1 {
-			nextIdx = 1
-		}
+		nextIdx := max(n.nextIndex[peer], 1)
 		if nextIdx > len(n.log) {
 			nextIdx = len(n.log)
 		}
@@ -732,9 +730,7 @@ func (c *dstCluster) checkSafety() error {
 
 	c.histMu.Lock()
 	committedCopy := make(map[int]dstLogEntry, len(c.committedLog))
-	for k, v := range c.committedLog {
-		committedCopy[k] = v
-	}
+	maps.Copy(committedCopy, c.committedLog)
 	dual := c.dualLeaseErr
 	conflict := c.commitConflictErr
 	logErr := c.logSafetyErr

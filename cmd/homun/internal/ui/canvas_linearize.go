@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,9 +92,9 @@ func (l *linCanvas) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 }
 
 func (l *linCanvas) hitAt(p ggui.Point) int {
-	for i := len(l.hits) - 1; i >= 0; i-- {
-		if l.hits[i].rect.Contains(p) {
-			return l.hits[i].opIdx
+	for _, v := range slices.Backward(l.hits) {
+		if v.rect.Contains(p) {
+			return v.opIdx
 		}
 	}
 	return -1
@@ -376,14 +377,14 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 		y := r.Origin.Y + r.Size.H - linSummaryH
 		clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, y), ggui.Sz(r.Size.W, linSummaryH)), withAlpha(t.Muted, 118))
 		desc := fmt.Sprintf("W%d   /   OP #%d    ·    %s — %s", active.Worker, active.Idx, active.Call, active.Return)
-		peers := ""
+		var peers strings.Builder
 		for _, op := range l.lin.Operations {
 			if op.Idx != focus && overlaps(active, op) {
-				peers += fmt.Sprintf("  #%d", op.Idx)
+				peers.WriteString(fmt.Sprintf("  #%d", op.Idx))
 			}
 		}
-		if peers != "" {
-			desc += "       OVERLAPS" + peers
+		if peers.String() != "" {
+			desc += "       OVERLAPS" + peers.String()
 		}
 		clipped.DrawText(fit(clipped, t, 12, desc, r.Size.W-32), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, y+22), colViolet)
 		clipped.DrawText(fit(clipped, t, 14, active.Label, r.Size.W-32), t.Mono.Font, 14, ggui.Pt(r.Origin.X+16, y+50), t.Fg)

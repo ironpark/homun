@@ -43,9 +43,9 @@ func parseStructSpec(
 
 	// Positive validation: ensure no struct field has Typ[Invalid] (e.g. test-only struct
 	// referencing an ungenerated symbol).
-	for i := range st.NumFields() {
-		if hasInvalidType(st.Field(i).Type(), map[types.Type]bool{}) {
-			return nil, fmt.Errorf("homun gen: %s: struct %s field %s has unresolved or invalid type", pos, tn.Name(), st.Field(i).Name())
+	for field := range st.Fields() {
+		if hasInvalidType(field.Type(), map[types.Type]bool{}) {
+			return nil, fmt.Errorf("homun gen: %s: struct %s field %s has unresolved or invalid type", pos, tn.Name(), field.Name())
 		}
 	}
 

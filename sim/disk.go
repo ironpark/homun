@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -105,15 +106,12 @@ func (in *diskInode) cloneShallow() *diskInode {
 	}
 	if len(in.sectors) > 0 {
 		cp.sectors = make(map[int64][]byte, len(in.sectors))
-		for k, v := range in.sectors {
-			cp.sectors[k] = v // CoW: callers must allocate fresh slice before mutating
-		}
+		// CoW: callers must allocate fresh slice before mutating
+		maps.Copy(cp.sectors, in.sectors)
 	}
 	if len(in.entries) > 0 {
 		cp.entries = make(map[string]uint64, len(in.entries))
-		for k, v := range in.entries {
-			cp.entries[k] = v
-		}
+		maps.Copy(cp.entries, in.entries)
 	}
 	return cp
 }
@@ -324,7 +322,7 @@ func (st diskState) lookup(cleaned string) (uint64, *diskInode, error) {
 	}
 	curID := rootInodeID
 	cur := st.inodes[curID]
-	for _, part := range strings.Split(cleaned, "/") {
+	for part := range strings.SplitSeq(cleaned, "/") {
 		if cur == nil || !cur.isDir {
 			return 0, nil, fs.ErrNotExist
 		}

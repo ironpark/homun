@@ -311,8 +311,7 @@ func Rename(oldpath, newpath string) error {
 		if dAny != nil {
 			err := dAny.(*sim.Disk).Rename(oldDiskPath, newDiskPath)
 			if err != nil {
-				var le *stdos.LinkError
-				if errors.As(err, &le) {
+				if le, ok := errors.AsType[*stdos.LinkError](err); ok {
 					return &stdos.LinkError{Op: le.Op, Old: oldpath, New: newpath, Err: le.Err}
 				}
 				return &stdos.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}

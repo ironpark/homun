@@ -115,7 +115,7 @@ func runReplay(args []string, stdout io.Writer) error {
 		wantPrefix := "REPLAY_RUN\t" + hex.EncodeToString(wantDigest[:]) + "\t"
 		evBytes, _ := os.ReadFile(evPath)
 		replayed := false
-		for _, line := range strings.Split(string(evBytes), "\n") {
+		for line := range strings.SplitSeq(string(evBytes), "\n") {
 			if strings.HasPrefix(line, wantPrefix) {
 				replayed = true
 				break

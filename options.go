@@ -19,34 +19,35 @@ const (
 )
 
 type config struct {
-	checks          int
-	seed            uint64
-	hasSeed         bool
-	maxShrinks      int
-	maxCandidates   int
-	shrinkTimeout   time.Duration
-	shrinkAny       bool
-	maxDiscards     int
-	maxDraws        int
-	propID          string
-	replayOverride  string
-	ignorePropHash  bool
-	noCache         bool
-	cacheDir        string
-	corpusDir       string
-	saveCorpus      bool
-	strictCorpus    bool
-	pruneMode       pruneMode
-	pruneReportPath string
-	pruneEventsPath string
-	stats           bool
-	noTarget        bool
-	workers         int
-	workersSet      bool
-	maxFailures     int
-	swarm           bool
-	coverageGuided  bool
-	expectReached   []string
+	checks            int
+	seed              uint64
+	hasSeed           bool
+	maxShrinks        int
+	maxCandidates     int
+	shrinkTimeout     time.Duration
+	shrinkAny         bool
+	maxDiscards       int
+	maxDraws          int
+	propID            string
+	replayOverride    string
+	ignorePropHash    bool
+	noCache           bool
+	cacheDir          string
+	corpusDir         string
+	saveCorpus        bool
+	strictCorpus      bool
+	pruneMode         pruneMode
+	pruneReportPath   string
+	pruneEventsPath   string
+	exploreEventsPath string
+	stats             bool
+	noTarget          bool
+	workers           int
+	workersSet        bool
+	maxFailures       int
+	swarm             bool
+	coverageGuided    bool
+	expectReached     []string
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -115,6 +116,7 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 		cfg.pruneReportPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_REPORT"))
 		cfg.pruneEventsPath = strings.TrimSpace(os.Getenv("HOMUN_CORPUS_PRUNE_EVENTS"))
 	}
+	cfg.exploreEventsPath = strings.TrimSpace(os.Getenv("HOMUN_EXPLORE_EVENTS"))
 	return cfg
 }
 
@@ -312,11 +314,7 @@ func WithNoTargeting() Option {
 func WithWorkers(n int) Option {
 	return func(c *config) {
 		c.workersSet = true
-		if n > 1 {
-			c.workers = n
-		} else {
-			c.workers = 1
-		}
+		c.workers = max(n, 1)
 	}
 }
 
@@ -328,11 +326,7 @@ func WithWorkers(n int) Option {
 // Can also be set via HOMUN_MAX_FAILURES=n.
 func WithMaxFailures(n int) Option {
 	return func(c *config) {
-		if n > 1 {
-			c.maxFailures = n
-		} else {
-			c.maxFailures = 1
-		}
+		c.maxFailures = max(n, 1)
 	}
 }
 

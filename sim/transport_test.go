@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -34,9 +35,7 @@ func TestTransport_BidirectionalChunkedReorderAndDup(t *testing.T) {
 
 		var srvWG sync.WaitGroup
 		srvErrCh := make(chan error, 1)
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			conn, err := ln.AcceptConn()
 			if err != nil {
 				srvErrCh <- fmt.Errorf("accept: %w", err)
@@ -60,14 +59,12 @@ func TestTransport_BidirectionalChunkedReorderAndDup(t *testing.T) {
 				srvErrCh <- fmt.Errorf("server CloseWrite: %w", err)
 				return
 			}
-		}()
+		})
 
 		clientResCh := make(chan string, 1)
 		clientErrCh := make(chan error, 1)
 		var cliWG sync.WaitGroup
-		cliWG.Add(1)
-		go func() {
-			defer cliWG.Done()
+		cliWG.Go(func() {
 			c, err := tr.Dial("client", "server", 8080)
 			if err != nil {
 				clientErrCh <- fmt.Errorf("dial: %w", err)
@@ -88,7 +85,7 @@ func TestTransport_BidirectionalChunkedReorderAndDup(t *testing.T) {
 				return
 			}
 			clientResCh <- string(resp)
-		}()
+		})
 
 		netw := tr.Network()
 		// Handshake: deliver SYN and SYNACK.
@@ -107,9 +104,9 @@ func TestTransport_BidirectionalChunkedReorderAndDup(t *testing.T) {
 			t.Fatalf("Duplicate failed")
 		}
 		all := netw.Pending()
-		for i := len(all) - 1; i >= 0; i-- {
-			if _, ok := netw.Deliver(all[i].ID); !ok {
-				t.Fatalf("Deliver(%d) failed", all[i].ID)
+		for _, a := range slices.Backward(all) {
+			if _, ok := netw.Deliver(a.ID); !ok {
+				t.Fatalf("Deliver(%d) failed", a.ID)
 			}
 		}
 
@@ -271,9 +268,7 @@ func TestTransport_RetransmitRecoversFromDropAndPartition(t *testing.T) {
 
 		gotCh := make(chan string, 1)
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c, err := ln.AcceptConn()
 			if err != nil {
 				return
@@ -281,11 +276,9 @@ func TestTransport_RetransmitRecoversFromDropAndPartition(t *testing.T) {
 			defer c.Close()
 			b, _ := io.ReadAll(c)
 			gotCh <- string(b)
-		}()
+		})
 
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c, err := tr.Dial("client", "server", 7000)
 			if err != nil {
 				t.Errorf("Dial: %v", err)
@@ -294,7 +287,7 @@ func TestTransport_RetransmitRecoversFromDropAndPartition(t *testing.T) {
 			defer c.Close()
 			_, _ = c.Write([]byte("drop-resilient-stream"))
 			_ = c.CloseWrite()
-		}()
+		})
 
 		// Drop the very first SYN!
 		netw.Settle()
@@ -361,11 +354,9 @@ func TestTransport_RealNetHTTPServerAndClientInsideSyncTest(t *testing.T) {
 			})
 			srv := &http.Server{Handler: mux}
 			var srvWG sync.WaitGroup
-			srvWG.Add(1)
-			go func() {
-				defer srvWG.Done()
+			srvWG.Go(func() {
 				_ = srv.Serve(ln)
-			}()
+			})
 
 			httpTr := &http.Transport{
 				DialContext:       tr.Dialer("client"),
@@ -449,9 +440,7 @@ func TestTransport_CloseWithoutCloseWriteRetransmitsDroppedFIN(t *testing.T) {
 
 		gotCh := make(chan string, 1)
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c, err := ln.AcceptConn()
 			if err != nil {
 				return
@@ -459,7 +448,7 @@ func TestTransport_CloseWithoutCloseWriteRetransmitsDroppedFIN(t *testing.T) {
 			defer c.Close()
 			b, _ := io.ReadAll(c)
 			gotCh <- string(b)
-		}()
+		})
 
 		cliConnCh := make(chan *sim.Conn, 1)
 		go func() {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -169,9 +170,7 @@ type ledgerModel struct {
 
 func cloneLedgerModel(m ledgerModel) ledgerModel {
 	cp := make(map[string]int, len(m.applied))
-	for k, v := range m.applied {
-		cp[k] = v
-	}
+	maps.Copy(cp, m.applied)
 	return ledgerModel{balance: m.balance, applied: cp}
 }
 
@@ -335,9 +334,7 @@ func (h *httpTransportHarness) startDebit(key string, amount int, isRetry bool) 
 	h.opIDs[key] = opID
 	h.reqMu.Unlock()
 
-	h.reqWG.Add(1)
-	go func() {
-		defer h.reqWG.Done()
+	h.reqWG.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://api:80/debit?amount=%d", amount), bytes.NewReader(nil))
@@ -359,7 +356,7 @@ func (h *httpTransportHarness) startDebit(key string, amount int, isRetry bool) 
 		}
 		bal, _ := strconv.Atoi(string(bytes.TrimSpace(raw)))
 		ch <- httpDebitResult{status: resp.StatusCode, balance: bal}
-	}()
+	})
 	h.tr.Network().Settle()
 	return fmt.Sprintf("started %s amt=%d", key, amount)
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,8 +39,8 @@ func cexLine[T any](p Prop[T], x T) string {
 }
 
 func parseCex(lines []string) (cex string, optimal, ok bool) {
-	for i := len(lines) - 1; i >= 0; i-- {
-		rest, found := strings.CutPrefix(strings.TrimRight(lines[i], "\n"), cexMarker)
+	for _, line := range slices.Backward(lines) {
+		rest, found := strings.CutPrefix(strings.TrimRight(line, "\n"), cexMarker)
 		if !found {
 			continue
 		}

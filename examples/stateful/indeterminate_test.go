@@ -74,15 +74,13 @@ func TestParallelObserveIndeterminate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := stateful.ParallelConfig[*rpcRegister, int]{
-				Config: stateful.Config[*rpcRegister, int]{
-					NewSUT:   func() *rpcRegister { return &rpcRegister{applyOnTimeout: tc.applyOnTimeout} },
-					NewModel: func() int { return 0 },
-					Actions: []stateful.ActionSpec[*rpcRegister, int]{
-						stateful.StaticSpec[*rpcRegister, int]("WriteAmbiguous", 2, gen.IntRange(1, 5).Map(func(v int) writeTimeoutAct {
-							return writeTimeoutAct{v: v}
-						})),
-						stateful.StaticSpec[*rpcRegister, int]("Read", 2, gen.Const(readRegAct{})),
-					},
+				NewSUT:   func() *rpcRegister { return &rpcRegister{applyOnTimeout: tc.applyOnTimeout} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*rpcRegister, int]{
+					stateful.StaticSpec[*rpcRegister, int]("WriteAmbiguous", 2, gen.IntRange(1, 5).Map(func(v int) writeTimeoutAct {
+						return writeTimeoutAct{v: v}
+					})),
+					stateful.StaticSpec[*rpcRegister, int]("Read", 2, gen.Const(readRegAct{})),
 				},
 				Workers:          2,
 				MaxPrefixSteps:   0,

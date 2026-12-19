@@ -219,8 +219,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (stdn
 
 	conn, err := nt.DialContext(dialCtx, network, address)
 	if err != nil && timedOut.Load() && errors.Is(err, context.Canceled) {
-		var opErr *stdnet.OpError
-		if errors.As(err, &opErr) {
+		if opErr, ok := errors.AsType[*stdnet.OpError](err); ok {
 			cp := *opErr
 			cp.Err = context.DeadlineExceeded
 			return nil, &cp

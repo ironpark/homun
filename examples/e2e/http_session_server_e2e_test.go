@@ -565,15 +565,13 @@ func buildSessionGatewayParallelConfig(virtualClock, buggyCharge bool) stateful.
 	}
 
 	return stateful.ParallelConfig[*SessionGateway, gatewayModel]{
-		Config: stateful.Config[*SessionGateway, gatewayModel]{
-			NewSUT:   func() *SessionGateway { return newSessionGateway(virtualClock, buggyCharge) },
-			CloseSUT: func(g *SessionGateway) { g.Close() },
-			NewModel: func() gatewayModel { return newGatewayModel(virtualClock) },
-			Actions:  actions,
-			// Drive prefix exploration toward multiple active funded sessions and charge volume.
-			AfterStep: func(t *homun.T, _ *SessionGateway, m gatewayModel) {
-				t.Target(float64(m.Sessions.Len()*10 + m.TotalCharged))
-			},
+		NewSUT:   func() *SessionGateway { return newSessionGateway(virtualClock, buggyCharge) },
+		CloseSUT: func(g *SessionGateway) { g.Close() },
+		NewModel: func() gatewayModel { return newGatewayModel(virtualClock) },
+		Actions:  actions,
+		// Drive prefix exploration toward multiple active funded sessions and charge volume.
+		AfterStep: func(t *homun.T, _ *SessionGateway, m gatewayModel) {
+			t.Target(float64(m.Sessions.Len()*10 + m.TotalCharged))
 		},
 		Workers:          3,
 		MaxPrefixSteps:   3,

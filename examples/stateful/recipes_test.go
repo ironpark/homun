@@ -130,59 +130,57 @@ type ledgerRes struct {
 
 func buildLedgerParallelConfig(protected bool) stateful.ParallelConfig[*ledgerStorage, ledgerModel] {
 	return stateful.ParallelConfig[*ledgerStorage, ledgerModel]{
-		Config: stateful.Config[*ledgerStorage, ledgerModel]{
-			NewSUT:   func() *ledgerStorage { return newLedgerStorage(protected) },
-			NewModel: newLedgerModel,
-			Actions: []stateful.ActionSpec[*ledgerStorage, ledgerModel]{
-				stateful.StaticRule("Create", 1, gen.IntRange(0, 5),
-					func(sut *ledgerStorage, initBal int) string {
-						return sut.Create(initBal)
-					},
-					func(m *ledgerModel, initBal int, id string) error {
-						m.Accounts.Add(id)
-						m.Balances[id] = initBal
+		NewSUT:   func() *ledgerStorage { return newLedgerStorage(protected) },
+		NewModel: newLedgerModel,
+		Actions: []stateful.ActionSpec[*ledgerStorage, ledgerModel]{
+			stateful.StaticRule("Create", 1, gen.IntRange(0, 5),
+				func(sut *ledgerStorage, initBal int) string {
+					return sut.Create(initBal)
+				},
+				func(m *ledgerModel, initBal int, id string) error {
+					m.Accounts.Add(id)
+					m.Balances[id] = initBal
+					return nil
+				},
+			),
+			stateful.BundleRule("Deposit", 4,
+				func(m ledgerModel) stateful.Bundle[string] { return m.Accounts },
+				func(id string, m ledgerModel) homun.Gen[int] { return gen.IntRange(1, 5) },
+				func(sut *ledgerStorage, id string, delta int) ledgerRes {
+					v, ok := sut.Deposit(id, delta)
+					return ledgerRes{Val: v, OK: ok}
+				},
+				func(m *ledgerModel, id string, delta int, res ledgerRes) error {
+					cur, ok := m.Balances[id]
+					if res.OK != ok {
+						return fmt.Errorf("Deposit(%s, %d) ok=%v want %v", id, delta, res.OK, ok)
+					}
+					if !ok {
 						return nil
-					},
-				),
-				stateful.BundleRule("Deposit", 4,
-					func(m ledgerModel) stateful.Bundle[string] { return m.Accounts },
-					func(id string, m ledgerModel) homun.Gen[int] { return gen.IntRange(1, 5) },
-					func(sut *ledgerStorage, id string, delta int) ledgerRes {
-						v, ok := sut.Deposit(id, delta)
-						return ledgerRes{Val: v, OK: ok}
-					},
-					func(m *ledgerModel, id string, delta int, res ledgerRes) error {
-						cur, ok := m.Balances[id]
-						if res.OK != ok {
-							return fmt.Errorf("Deposit(%s, %d) ok=%v want %v", id, delta, res.OK, ok)
-						}
-						if !ok {
-							return nil
-						}
-						want := cur + delta
-						if res.Val != want {
-							return fmt.Errorf("Deposit(%s, %d) = %d, want %d", id, delta, res.Val, want)
-						}
-						m.Balances[id] = want
-						return nil
-					},
-				),
-				stateful.BundleRule("Balance", 2,
-					func(m ledgerModel) stateful.Bundle[string] { return m.Accounts },
-					nil,
-					func(sut *ledgerStorage, id string, _ struct{}) ledgerRes {
-						v, ok := sut.Balance(id)
-						return ledgerRes{Val: v, OK: ok}
-					},
-					func(m *ledgerModel, id string, _ struct{}, res ledgerRes) error {
-						want, ok := m.Balances[id]
-						if res.OK != ok || (ok && res.Val != want) {
-							return fmt.Errorf("Balance(%s) = (%d,%v), want (%d,%v)", id, res.Val, res.OK, want, ok)
-						}
-						return nil
-					},
-				),
-			},
+					}
+					want := cur + delta
+					if res.Val != want {
+						return fmt.Errorf("Deposit(%s, %d) = %d, want %d", id, delta, res.Val, want)
+					}
+					m.Balances[id] = want
+					return nil
+				},
+			),
+			stateful.BundleRule("Balance", 2,
+				func(m ledgerModel) stateful.Bundle[string] { return m.Accounts },
+				nil,
+				func(sut *ledgerStorage, id string, _ struct{}) ledgerRes {
+					v, ok := sut.Balance(id)
+					return ledgerRes{Val: v, OK: ok}
+				},
+				func(m *ledgerModel, id string, _ struct{}, res ledgerRes) error {
+					want, ok := m.Balances[id]
+					if res.OK != ok || (ok && res.Val != want) {
+						return fmt.Errorf("Balance(%s) = (%d,%v), want (%d,%v)", id, res.Val, res.OK, want, ok)
+					}
+					return nil
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,
@@ -604,56 +602,54 @@ func TestRecipeCrashRecoveryFsyncedPasses(t *testing.T) {
 	})
 
 	cfg := stateful.ParallelConfig[*walKVStore, walModel]{
-		Config: stateful.Config[*walKVStore, walModel]{
-			NewSUT:   func() *walKVStore { return newWALKVStore(true) },
-			NewModel: newWALModel,
-			Actions: []stateful.ActionSpec[*walKVStore, walModel]{
-				stateful.StaticRule("WriteBuffered", 2, writeGen,
-					func(sut *walKVStore, a walWriteArgs) struct{} {
-						sut.WriteBuffered(a.Key, a.Val)
-						return struct{}{}
-					},
-					func(m *walModel, a walWriteArgs, _ struct{}) error {
-						m.mem[a.Key] = a.Val
-						return nil
-					},
-				),
-				stateful.StaticRule("WriteDurable", 2, writeGen,
-					func(sut *walKVStore, a walWriteArgs) struct{} {
-						sut.WriteDurable(a.Key, a.Val)
-						return struct{}{}
-					},
-					func(m *walModel, a walWriteArgs, _ struct{}) error {
-						m.mem[a.Key] = a.Val
-						m.durable = maps.Clone(m.mem)
-						return nil
-					},
-				),
-				stateful.StaticSpec[*walKVStore, walModel]("WriteInFlight", 2, inFlightGen),
-				stateful.StaticRule("Fsync", 2, gen.Const(struct{}{}),
-					func(sut *walKVStore, _ struct{}) struct{} {
-						sut.Fsync()
-						return struct{}{}
-					},
-					func(m *walModel, _ struct{}, _ struct{}) error {
-						m.durable = maps.Clone(m.mem)
-						return nil
-					},
-				),
-				stateful.StaticRule("Get", 2, keyGen,
-					func(sut *walKVStore, key string) walGetRes {
-						v, ok := sut.Get(key)
-						return walGetRes{Val: v, OK: ok}
-					},
-					func(m *walModel, key string, res walGetRes) error {
-						want, ok := m.mem[key]
-						if res.OK != ok || (ok && res.Val != want) {
-							return fmt.Errorf("Get(%q) = (%d,%v), want (%d,%v)", key, res.Val, res.OK, want, ok)
-						}
-						return nil
-					},
-				),
-			},
+		NewSUT:   func() *walKVStore { return newWALKVStore(true) },
+		NewModel: newWALModel,
+		Actions: []stateful.ActionSpec[*walKVStore, walModel]{
+			stateful.StaticRule("WriteBuffered", 2, writeGen,
+				func(sut *walKVStore, a walWriteArgs) struct{} {
+					sut.WriteBuffered(a.Key, a.Val)
+					return struct{}{}
+				},
+				func(m *walModel, a walWriteArgs, _ struct{}) error {
+					m.mem[a.Key] = a.Val
+					return nil
+				},
+			),
+			stateful.StaticRule("WriteDurable", 2, writeGen,
+				func(sut *walKVStore, a walWriteArgs) struct{} {
+					sut.WriteDurable(a.Key, a.Val)
+					return struct{}{}
+				},
+				func(m *walModel, a walWriteArgs, _ struct{}) error {
+					m.mem[a.Key] = a.Val
+					m.durable = maps.Clone(m.mem)
+					return nil
+				},
+			),
+			stateful.StaticSpec[*walKVStore, walModel]("WriteInFlight", 2, inFlightGen),
+			stateful.StaticRule("Fsync", 2, gen.Const(struct{}{}),
+				func(sut *walKVStore, _ struct{}) struct{} {
+					sut.Fsync()
+					return struct{}{}
+				},
+				func(m *walModel, _ struct{}, _ struct{}) error {
+					m.durable = maps.Clone(m.mem)
+					return nil
+				},
+			),
+			stateful.StaticRule("Get", 2, keyGen,
+				func(sut *walKVStore, key string) walGetRes {
+					v, ok := sut.Get(key)
+					return walGetRes{Val: v, OK: ok}
+				},
+				func(m *walModel, key string, res walGetRes) error {
+					want, ok := m.mem[key]
+					if res.OK != ok || (ok && res.Val != want) {
+						return fmt.Errorf("Get(%q) = (%d,%v), want (%d,%v)", key, res.Val, res.OK, want, ok)
+					}
+					return nil
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,
@@ -675,46 +671,44 @@ func TestRecipeCrashRecoveryCatchesUnfsyncedWrite(t *testing.T) {
 	})
 
 	cfg := stateful.ParallelConfig[*walKVStore, walModel]{
-		Config: stateful.Config[*walKVStore, walModel]{
-			// syncOnDurableWrite=false: WriteDurable buffers without fsyncing.
-			NewSUT:   func() *walKVStore { return newWALKVStore(false) },
-			NewModel: newWALModel,
-			Actions: []stateful.ActionSpec[*walKVStore, walModel]{
-				stateful.StaticRule("WriteDurable", 3, writeGen,
-					func(sut *walKVStore, a walWriteArgs) struct{} {
-						sut.WriteDurable(a.Key, a.Val)
-						return struct{}{}
-					},
-					func(m *walModel, a walWriteArgs, _ struct{}) error {
-						m.mem[a.Key] = a.Val
-						m.durable = maps.Clone(m.mem)
-						return nil
-					},
-				),
-				stateful.StaticRule("Fsync", 1, gen.Const(struct{}{}),
-					func(sut *walKVStore, _ struct{}) struct{} {
-						sut.Fsync()
-						return struct{}{}
-					},
-					func(m *walModel, _ struct{}, _ struct{}) error {
-						m.durable = maps.Clone(m.mem)
-						return nil
-					},
-				),
-				stateful.StaticRule("Get", 2, keyGen,
-					func(sut *walKVStore, key string) walGetRes {
-						v, ok := sut.Get(key)
-						return walGetRes{Val: v, OK: ok}
-					},
-					func(m *walModel, key string, res walGetRes) error {
-						want, ok := m.mem[key]
-						if res.OK != ok || (ok && res.Val != want) {
-							return fmt.Errorf("Get(%q) = (%d,%v), want (%d,%v)", key, res.Val, res.OK, want, ok)
-						}
-						return nil
-					},
-				),
-			},
+		// syncOnDurableWrite=false: WriteDurable buffers without fsyncing.
+		NewSUT:   func() *walKVStore { return newWALKVStore(false) },
+		NewModel: newWALModel,
+		Actions: []stateful.ActionSpec[*walKVStore, walModel]{
+			stateful.StaticRule("WriteDurable", 3, writeGen,
+				func(sut *walKVStore, a walWriteArgs) struct{} {
+					sut.WriteDurable(a.Key, a.Val)
+					return struct{}{}
+				},
+				func(m *walModel, a walWriteArgs, _ struct{}) error {
+					m.mem[a.Key] = a.Val
+					m.durable = maps.Clone(m.mem)
+					return nil
+				},
+			),
+			stateful.StaticRule("Fsync", 1, gen.Const(struct{}{}),
+				func(sut *walKVStore, _ struct{}) struct{} {
+					sut.Fsync()
+					return struct{}{}
+				},
+				func(m *walModel, _ struct{}, _ struct{}) error {
+					m.durable = maps.Clone(m.mem)
+					return nil
+				},
+			),
+			stateful.StaticRule("Get", 2, keyGen,
+				func(sut *walKVStore, key string) walGetRes {
+					v, ok := sut.Get(key)
+					return walGetRes{Val: v, OK: ok}
+				},
+				func(m *walModel, key string, res walGetRes) error {
+					want, ok := m.mem[key]
+					if res.OK != ok || (ok && res.Val != want) {
+						return fmt.Errorf("Get(%q) = (%d,%v), want (%d,%v)", key, res.Val, res.OK, want, ok)
+					}
+					return nil
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,

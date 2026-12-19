@@ -3,6 +3,7 @@ package goregistry
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -251,18 +252,18 @@ func TestNodePushPopConcurrencyPBT(t *testing.T) {
 					if got, ok := LookupNode(); ok || got != nil {
 						errs[idx] = fmt.Sprintf("worker %d: LookupNode() after DeleteNodeByGID = (%v, %v)", idx, got, ok)
 					}
-					for k := len(pops) - 1; k >= 0; k-- {
-						pops[k]()
-						pops[k]()
+					for _, pop := range slices.Backward(pops) {
+						pop()
+						pop()
 					}
 					if got, ok := LookupNode(); ok || got != nil {
 						errs[idx] = fmt.Sprintf("worker %d: LookupNode() resurrected after pop: (%v, %v)", idx, got, ok)
 					}
 					return
 				}
-				for k := len(pops) - 1; k >= 0; k-- {
-					pops[k]()
-					pops[k]() // idempotent
+				for k, pop := range slices.Backward(pops) {
+					pop()
+					pop() // idempotent
 					if errs[idx] != "" {
 						continue
 					}

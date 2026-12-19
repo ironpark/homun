@@ -199,10 +199,7 @@ func (n *repNode) recoverFromDisk() {
 	}
 	// Apply persisted log entries up to previously durable commit marker if present.
 	if cmRaw, err := n.disk.ReadFile("commit.dat"); err == nil && len(cmRaw) == 4 {
-		cm := int(binary.LittleEndian.Uint32(cmRaw))
-		if cm > len(n.log) {
-			cm = len(n.log)
-		}
+		cm := min(int(binary.LittleEndian.Uint32(cmRaw)), len(n.log))
 		n.commitIdx = cm
 		for i := 0; i < cm; i++ {
 			n.state[n.log[i].Key] = n.log[i].Val

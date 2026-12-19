@@ -310,8 +310,9 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
-homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk inspector
-homun test -inject=os,time,sched [-inject-deps] -v -race ./... # Run unmodified stdlib os/time/sync/go code against sim & sched via -overlay
+homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk / Concurrency inspector
+homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # Run unmodified stdlib code against sim & sched via -overlay
+homun explore -duration=15m -out=artifacts -summary=github ./...        # Compile-once continuous exploration with dedup, replay verify & CI report
 ```
 
 ---

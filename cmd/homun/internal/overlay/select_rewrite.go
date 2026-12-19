@@ -290,7 +290,7 @@ func rewriteSelectStmt(
 		// Deterministically nil out later same-direction duplicate channel temps in rotation
 		// order so blocking selects on aliased channels never fall back to random selection.
 		if nComms <= 16 && !isIdentShadowed(file, info, sel.Pos(), "nil") {
-			for i := 0; i < nComms; i++ {
+			for i := range nComms {
 				for j := i + 1; j < nComms; j++ {
 					if sameSelectDir(comms[i].kind, comms[j].kind) && canCompareAndNilChan(comms[i].chType, comms[j].chType) {
 						fmt.Fprintf(&hdr,

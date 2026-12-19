@@ -16,9 +16,9 @@ description: >-
   t.Unreachable / WithExpectReached, homun/chaos (HTTPController, SQLController), gen.OrNil / gen.ComplexRange /
   gen.SQLNull, running homun gen with github.com/ironpark/homun/spec (spec.Struct, spec.PtrStruct, spec.Stateful,
   spec.Bundle / BindMixed, spec.Elem / NullElem, spec.ComplexRange, named
-  variants, concrete generics, mutual recursion), inspecting HOMUN_TRACE_JSON /
-  HOMUN_HTML_TIMELINE in homun ui, or reproducing failures with HOMUN_REPLAY,
-  homun replay, and homun corpus.
+  variants, concrete generics, mutual recursion), running continuous exploration
+  with homun explore, inspecting HOMUN_TRACE_JSON / HOMUN_HTML_TIMELINE in
+  homun ui, or reproducing failures with HOMUN_REPLAY, homun replay, and homun corpus.
 license: MIT
 compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally github.com/ironpark/homun/cmd/homun CLI).
 ---
@@ -45,6 +45,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | HTTP & SQL backend chaos testing | `github.com/ironpark/homun/chaos` (`HTTPController`/`RoundTripper`, `SQLController`/`WrapConnector`) | [references/dst-sim.md](references/dst-sim.md) |
 | Zero-leak stdlib `os`/`time`/`net`/`rand`/`sched` injection | `homun test -inject=os,time,net,rand,sched` + `sim.WithNode` / `MountDisk` / `sched.Run` | [references/sched-inject.md](references/sched-inject.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen` + `github.com/ironpark/homun/spec` in `*_test.go` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
+| Continuous soak / CI bug-hunting | `homun explore -duration=10m -out=artifacts ./...` (dedup, replay verify, summary) | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Fuzzing, replay & GPU trace inspection | `homun.Fuzz`, `HOMUN_TRACE_JSON=1`, `homun ui [-corpus=...] [trace.json]` | [references/cli-codegen-debug.md](references/cli-codegen-debug.md) |
 | Migrate from `rapid` or triage failures | Rapid mapping table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
 

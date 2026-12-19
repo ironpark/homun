@@ -182,10 +182,7 @@ func mustRateToPPM(op string, rate float64) int64 {
 	if rate < 0.1 || rate > 10.0 {
 		panic(fmt.Sprintf("%s: clock rate %.6f out of supported range [0.1, 10.0]", op, rate))
 	}
-	ppm := int64(math.Round(rate * clockRateBasePPM))
-	if ppm < clockMinRatePPM {
-		ppm = clockMinRatePPM
-	}
+	ppm := max(int64(math.Round(rate*clockRateBasePPM)), clockMinRatePPM)
 	if ppm > clockMaxRatePPM {
 		ppm = clockMaxRatePPM
 	}

@@ -293,10 +293,7 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 }
 
 func (h *History[M]) verifyLocked(final func(M) error) ([]linearize.Op[M], linearize.Result[M], string, time.Duration) {
-	horizon := h.sampleNow()
-	if horizon < h.horizon {
-		horizon = h.horizon
-	}
+	horizon := max(h.sampleNow(), h.horizon)
 
 	fullOps := make([]linearize.Op[M], len(h.ops))
 	for i, ent := range h.ops {

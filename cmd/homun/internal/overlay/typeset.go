@@ -80,8 +80,8 @@ func computeInterfaceTypeSet(iface *types.Interface, memo map[types.Type]*normTy
 	memo[iface] = nil
 
 	acc := normTypeSet{all: true, comparable: iface.IsComparable()}
-	for i := range iface.NumEmbeddeds() {
-		embTS := computeTypeSetOf(iface.EmbeddedType(i), false, memo)
+	for etyp := range iface.EmbeddedTypes() {
+		embTS := computeTypeSetOf(etyp, false, memo)
 		acc = intersectTypeSets(acc, embTS)
 	}
 	if acc.comparable && !acc.all {

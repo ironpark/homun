@@ -51,8 +51,8 @@ func buildSchedTab(m *model) ggui.Widget {
 			ui.Button("Jump to Deadlock", func(u ggui.UI) {
 				u.Set(m.SchedFilter, "All")
 				target := len(tr.Events) - 1
-				for i := len(tr.Events) - 1; i >= 0; i-- {
-					if strings.EqualFold(tr.Events[i].Kind, "deadlock") {
+				for i, v := range slices.Backward(tr.Events) {
+					if strings.EqualFold(v.Kind, "deadlock") {
 						target = i
 						break
 					}

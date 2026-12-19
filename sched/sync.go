@@ -1143,10 +1143,8 @@ func (s *Scheduler) wakeAllLocked(waiters []*worker) {
 }
 
 func appendUniqueWorker(ws []*worker, w *worker) []*worker {
-	for _, existing := range ws {
-		if existing == w {
-			return ws
-		}
+	if slices.Contains(ws, w) {
+		return ws
 	}
 	return append(ws, w)
 }

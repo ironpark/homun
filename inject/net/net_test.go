@@ -223,9 +223,7 @@ func TestBoundDialerControlTimeoutDeadlineCancelAndUnsupported(t *testing.T) {
 
 		const nConns = 4
 		var srvWG sync.WaitGroup
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			for range nConns {
 				c, err := ln.Accept()
 				if err != nil {
@@ -237,7 +235,7 @@ func TestBoundDialerControlTimeoutDeadlineCancelAndUnsupported(t *testing.T) {
 					_, _ = conn.Write([]byte("ok"))
 				}(c)
 			}
-		}()
+		})
 
 		cliErrs := make(chan error, nConns)
 		sim.WithNode(clientEnv, func() {

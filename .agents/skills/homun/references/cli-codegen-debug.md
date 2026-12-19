@@ -122,3 +122,19 @@ homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU inter
 | `HOMUN_MAX_DRAWS=<n>` / `WithMaxDraws(n)` | Max choices per iteration (default `100000`) |
 | `HOMUN_MAX_FAILURES=<n>` / `WithMaxFailures(n)` | Collect & independently shrink up to `n` distinct failure signatures per run (default `1`) |
 | `HOMUN_SHRINK=any` / `WithShrinkAnyFailure()` | Allow shrinking across different failure signatures |
+
+## 4. Continuous Simulation & Exploration (`homun explore`)
+
+Compile-once, multi-round continuous exploration runner for CI nightlies and soak runs:
+
+```bash
+homun explore -duration=15m -mode=mixed -out=artifacts -summary=github ./...
+homun explore -rounds=20 -inject=sched -inject-granularity=atomic -fail-fast ./pkg/...
+homun explore -rounds=10 -save-corpus -fail-on=new ./...
+```
+
+- **Flags**:
+  - Budget & strategy: `-duration=<dur>`, `-rounds=<n>` (default `10` when `-duration=0`), `-checks=<n>`, `-workers=<n>`, `-max-failures=<n>` (default `5`), `-max-findings=<n>` (default `100`), `-mode=mixed|default|swarm|coverage`, `-seed=<u64>`, `-round-timeout=<dur>` (default `2m`; never clamped to `-duration`), `-fail-fast`, `-fail-on=any|new`.
+  - Filtering & build: `-run=<regex>`, `-skip=<regex>`, `-tags=<tags>`, `-race`, `-cover` (auto-enabled for `mixed`/`coverage` unless `-inject` is set; explicit `-cover=true` or `-coverpkg` with `-inject` is rejected because Go's cover tool bypasses `-overlay`), `-coverpkg=<patterns>`, `-inject=<targets>`, `-inject-pkg=<patterns>`, `-inject-deps`, `-inject-granularity=sync|atomic`, `-v`.
+  - Artifacts & CI: `-out=<dir>` (writes `report.json`, `report.md`, `findings/<slug>.replay`, `findings/<slug>.trace.json`), `-summary=github|<path>` (appends Markdown to `$GITHUB_STEP_SUMMARY` or writes file), `-save-corpus` (promotes only final verified primary non-flaky `v1:` tokens into `testdata/homun/`).
+- **Guarantees & exit codes**: Forces `HOMUN_NO_CACHE=1` and `HOMUN_SAVE_CORPUS=0` every round; deduplicates by `(package, prop_id, failure_sig)` keeping the shortlex-minimal verified token + trace; captures non-homun `t.Fatalf`, `DATA RACE`, panics, and genuine `-round-timeout` hangs; exits `0` (clean), `1` (findings matching `-fail-on`), `2` (usage/build/no-matching-tests error), or `130`/`143` (SIGINT/SIGTERM with flushed partial reports).

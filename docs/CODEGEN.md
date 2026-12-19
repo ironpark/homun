@@ -202,3 +202,24 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Execute isolated
 - `homun corpus prune -stale [-pkg=./...] [-dry-run]`: Runs `go test` with `HOMUN_CORPUS_PRUNE`, aggregates cross-subtest structured events after the test run completes, and deletes only entries confirmed stale by every executed property that touched them.
 - `homun ui [trace.json]` (`-corpus=testdata/homun`): Launches the GPU-accelerated interactive visual trace inspector (`ggui`, `CGO_ENABLED=0`) with five tabs (`Ctrl+1..5`) — **DST Sequence**, **Linearize Timeline**, **Corpus Explorer**, **Disk Trace**, and **Concurrency** (worker swimlanes, lock badges, preemption arrows, wait-for deadlock cycles, and Goodlock warnings). Export traces from any failing parallel, DST, or `sched.Run` test with `HOMUN_TRACE_JSON=1` (or `HOMUN_TRACE_JSON=/path/to/trace.json`).
 - `homun version`: Reports ldflags-injected release version, falling back to `debug.ReadBuildInfo().Main.Version` (for `go install ...@vX.Y.Z`) and finally `"dev"`.
+
+---
+
+## 5. `homun explore` — Continuous Simulation & Exploration
+
+```bash
+homun explore -duration=15m -mode=mixed -out=explore-artifacts -summary=github ./...
+homun explore -rounds=20 -inject=sched -inject-granularity=atomic -out=sched-artifacts ./pkg/...
+homun explore -rounds=10 -save-corpus -fail-on=new ./...
+```
+
+`homun explore` compiles each target package's test binary once (`go test -c`, optionally with `-cover`, `-race`, `-tags`, and `-inject=...` overlays) and executes multi-round, multi-strategy exploration across deterministic seeds derived from `(masterSeed, importPath, round)`:
+
+- **Modes (`-mode`)**: `mixed` (default — cycles `default` -> `swarm` -> `coverage`), `default` (respects test-level options + optional `-workers`), `swarm` (`HOMUN_SWARM=1`), and `coverage` (`HOMUN_COVERAGE_GUIDED=1`; auto-enables `-cover` and `-test.parallel=1` when `-inject` is unset).
+- **Injection & Coverage**: When `-inject` is set, `-cover` is automatically disabled (and explicit `-cover=true` / `-coverpkg` / `GOFLAGS=-cover` are rejected) because Go's cover tool compiles original un-overlaid paths and would silently bypass `-inject`. Coverage-guided rounds still explore using `t.Label`, `t.Classify`, `t.Cover`, `t.Sometimes`, and Choice-Tape `SchemaHash` novelty.
+- **Deduplication, Verification & Artifacts (`-out`, `-summary`, `-save-corpus`)**:
+  - Forces `HOMUN_NO_CACHE=1` and `HOMUN_SAVE_CORPUS=0` on every round so source trees stay read-only during exploration.
+  - Deduplicates failures across rounds by `(package, prop_id, failure_sig)` using PID-scoped runtime events plus `test2json` reconciliation (also capturing non-homun `t.Fatalf`, `DATA RACE`, panics, and genuine `-round-timeout` hangs while never clamping `-test.timeout` to `-duration`).
+  - Retains the strictly shortlex-minimal `v1:` replay token + matching `homun.trace.v1` JSON per unique finding, runs an automatic replay-verification pass against the compiled binary, and writes `report.json` (`homun.explore.v1`), `report.md`, `findings/<slug>.replay`, and `findings/<slug>.trace.json`.
+  - `-summary=github` appends the HTML/Markdown-escaped summary to `$GITHUB_STEP_SUMMARY`; `-save-corpus` promotes only verified, primary, non-flaky tokens into `testdata/homun/<subdir>/` inside `os.Root` confinement.
+- **Exit codes**: `0` (clean pass under `-fail-on=any|new`), `1` (findings discovered), `2` (usage/build/overlay/no-matching-tests error), `130`/`143` (interrupted by `SIGINT`/`SIGTERM` after flushing partial reports).

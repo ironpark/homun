@@ -48,7 +48,7 @@ func parseBuildTags(raw string) (tags []string, expr string, err error) {
 		return nil, "", errors.New("homun gen: -tags must not be empty whitespace")
 	}
 	seen := make(map[string]bool)
-	for _, commaSeg := range strings.Split(trimmed, ",") {
+	for commaSeg := range strings.SplitSeq(trimmed, ",") {
 		fields := strings.Fields(commaSeg)
 		if len(fields) == 0 {
 			return nil, "", fmt.Errorf("homun gen: invalid -tags %q (empty tag entry)", raw)

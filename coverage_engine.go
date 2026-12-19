@@ -533,7 +533,7 @@ func parseCovCounters(data []byte, visit func(k covBlockKey, val uint32)) bool {
 				return false
 			}
 			pos = next
-			for blk := uint32(0); blk < numCounters; blk++ {
+			for blk := range numCounters {
 				val, next, ok := readCovUint32(data, pos, dataLimit, flavor, ctrOrder)
 				if !ok {
 					return false

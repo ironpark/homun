@@ -369,7 +369,7 @@ func checkMountTraversalLocked(rawPath string) error {
 	}
 	activeMount = findMount(cur)
 
-	for _, seg := range strings.Split(rest, "/") {
+	for seg := range strings.SplitSeq(rest, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}

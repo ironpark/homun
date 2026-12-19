@@ -310,8 +310,9 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
-homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 타임라인 / 코퍼스 / 디스크 인스펙터 실행
-homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 무수정 stdlib os/time/sync/go 코드를 -overlay로 sim·sched에 연결 실행
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 / 코퍼스 / 디스크 / Concurrency 인스펙터 실행
+homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # 무수정 stdlib 코드를 -overlay로 sim·sched에 연결 실행
+homun explore -duration=15m -out=artifacts -summary=github ./...        # 1회 컴파일 연속 탐색(중복 제거·리플레이 검증·CI 리포트·코퍼스 승격)
 ```
 
 ---

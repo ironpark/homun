@@ -90,29 +90,27 @@ func TestStatefulPropertyActionLabels(t *testing.T) {
 func TestStatefulParallelPropertyActionLabels(t *testing.T) {
 	// 1. Mixed prefix/worker actions + blocked action.
 	parCfg := stateful.ParallelConfig[*atomic.Int64, int64]{
-		Config: stateful.Config[*atomic.Int64, int64]{
-			NewSUT:   func() *atomic.Int64 { return &atomic.Int64{} },
-			NewModel: func() int64 { return 0 },
-			Actions: []stateful.ActionSpec[*atomic.Int64, int64]{
-				stateful.StaticRule("Inc", 2, gen.Const(struct{}{}),
-					func(sut *atomic.Int64, _ struct{}) int64 { return sut.Add(1) },
-					func(m *int64, _ struct{}, res int64) error {
-						*m++
-						return nil
-					},
-				),
-				stateful.StaticRule("Read", 2, gen.Const(struct{}{}),
-					func(sut *atomic.Int64, _ struct{}) int64 { return sut.Load() },
-					func(m *int64, _ struct{}, res int64) error { return nil },
-				),
-				stateful.StaticRule("Blocked", 2, gen.Const(struct{}{}),
-					func(sut *atomic.Int64, _ struct{}) struct{} { return struct{}{} },
-					func(m *int64, _ struct{}, _ struct{}) error { return nil },
-					stateful.RuleOpts[int64, struct{}]{
-						Pre: func(int64, struct{}) bool { return false },
-					},
-				),
-			},
+		NewSUT:   func() *atomic.Int64 { return &atomic.Int64{} },
+		NewModel: func() int64 { return 0 },
+		Actions: []stateful.ActionSpec[*atomic.Int64, int64]{
+			stateful.StaticRule("Inc", 2, gen.Const(struct{}{}),
+				func(sut *atomic.Int64, _ struct{}) int64 { return sut.Add(1) },
+				func(m *int64, _ struct{}, res int64) error {
+					*m++
+					return nil
+				},
+			),
+			stateful.StaticRule("Read", 2, gen.Const(struct{}{}),
+				func(sut *atomic.Int64, _ struct{}) int64 { return sut.Load() },
+				func(m *int64, _ struct{}, res int64) error { return nil },
+			),
+			stateful.StaticRule("Blocked", 2, gen.Const(struct{}{}),
+				func(sut *atomic.Int64, _ struct{}) struct{} { return struct{}{} },
+				func(m *int64, _ struct{}, _ struct{}) error { return nil },
+				stateful.RuleOpts[int64, struct{}]{
+					Pre: func(int64, struct{}) bool { return false },
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   2,
@@ -139,18 +137,16 @@ func TestStatefulParallelPropertyActionLabels(t *testing.T) {
 
 	// 2. All-blocked parallel config: every iteration must record either empty_plan or all_pre_skipped.
 	blockedParCfg := stateful.ParallelConfig[*atomic.Int64, int64]{
-		Config: stateful.Config[*atomic.Int64, int64]{
-			NewSUT:   func() *atomic.Int64 { return &atomic.Int64{} },
-			NewModel: func() int64 { return 0 },
-			Actions: []stateful.ActionSpec[*atomic.Int64, int64]{
-				stateful.StaticRule("Never", 1, gen.Const(struct{}{}),
-					func(sut *atomic.Int64, _ struct{}) struct{} { return struct{}{} },
-					func(m *int64, _ struct{}, _ struct{}) error { return nil },
-					stateful.RuleOpts[int64, struct{}]{
-						Pre: func(int64, struct{}) bool { return false },
-					},
-				),
-			},
+		NewSUT:   func() *atomic.Int64 { return &atomic.Int64{} },
+		NewModel: func() int64 { return 0 },
+		Actions: []stateful.ActionSpec[*atomic.Int64, int64]{
+			stateful.StaticRule("Never", 1, gen.Const(struct{}{}),
+				func(sut *atomic.Int64, _ struct{}) struct{} { return struct{}{} },
+				func(m *int64, _ struct{}, _ struct{}) error { return nil },
+				stateful.RuleOpts[int64, struct{}]{
+					Pre: func(int64, struct{}) bool { return false },
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   1,

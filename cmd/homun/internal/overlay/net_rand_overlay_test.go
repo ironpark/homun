@@ -1091,11 +1091,11 @@ func TestMultiNodeAntithesisBuggy(t *testing.T) {
 }
 
 func extractLineToken(output, prefix string) string {
-	idx := strings.Index(output, prefix)
-	if idx < 0 {
+	_, after, ok := strings.Cut(output, prefix)
+	if !ok {
 		return ""
 	}
-	rest := output[idx+len(prefix):]
+	rest := after
 	if end := strings.IndexAny(rest, " \t\r\n"); end >= 0 {
 		return rest[:end]
 	}

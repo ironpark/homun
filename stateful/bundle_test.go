@@ -334,15 +334,13 @@ func TestStatefulBundleParallelRetriesRebindHandles(t *testing.T) {
 	)
 
 	cfg := stateful.ParallelConfig[*sessionStore, sessionModel]{
-		Config: stateful.Config[*sessionStore, sessionModel]{
-			NewSUT:   func() *sessionStore { return newSessionStore(false) },
-			NewModel: func() sessionModel { return sessionModel{Values: make(map[string]int)} },
-			Actions: []stateful.ActionSpec[*sessionStore, sessionModel]{
-				stateful.Spec("Create", 1, func(sessionModel) homun.Gen[createSessAct] {
-					return gen.IntRange(1, 5).Map(func(v int) createSessAct { return createSessAct{Val: v} })
-				}),
-				readSpec,
-			},
+		NewSUT:   func() *sessionStore { return newSessionStore(false) },
+		NewModel: func() sessionModel { return sessionModel{Values: make(map[string]int)} },
+		Actions: []stateful.ActionSpec[*sessionStore, sessionModel]{
+			stateful.Spec("Create", 1, func(sessionModel) homun.Gen[createSessAct] {
+				return gen.IntRange(1, 5).Map(func(v int) createSessAct { return createSessAct{Val: v} })
+			}),
+			readSpec,
 		},
 		Workers:          2,
 		MaxPrefixSteps:   3,
@@ -393,23 +391,21 @@ func (a bundleReadAction) Invoke(s *sessionStore) stateful.Observation[sessionMo
 func TestParallelRebindMismatchDoesNotApproveUnknown(t *testing.T) {
 	var modelRuns atomic.Int64
 	cfg := stateful.ParallelConfig[*struct{}, int]{
-		Config: stateful.Config[*struct{}, int]{
-			NewSUT: func() *struct{} { return &struct{}{} },
-			NewModel: func() int {
-				// Attempt 0 gets model=1 (draws 1 choice); retry gets model=2 (draws 2 choices -> EOF).
-				return int(modelRuns.Add(1))
-			},
-			Actions: []stateful.ActionSpec[*struct{}, int]{
-				stateful.Spec("Op", 1, func(m int) homun.Gen[rebindShapeAct] {
-					return homun.Custom(func(s *homun.Source) rebindShapeAct {
-						v := s.Draw(gen.IntRange(0, 5))
-						if m > 1 {
-							_ = s.Draw(gen.IntRange(0, 5))
-						}
-						return rebindShapeAct{v: v}
-					})
-				}),
-			},
+		NewSUT: func() *struct{} { return &struct{}{} },
+		NewModel: func() int {
+			// Attempt 0 gets model=1 (draws 1 choice); retry gets model=2 (draws 2 choices -> EOF).
+			return int(modelRuns.Add(1))
+		},
+		Actions: []stateful.ActionSpec[*struct{}, int]{
+			stateful.Spec("Op", 1, func(m int) homun.Gen[rebindShapeAct] {
+				return homun.Custom(func(s *homun.Source) rebindShapeAct {
+					v := s.Draw(gen.IntRange(0, 5))
+					if m > 1 {
+						_ = s.Draw(gen.IntRange(0, 5))
+					}
+					return rebindShapeAct{v: v}
+				})
+			}),
 		},
 		Workers:           2,
 		MaxPrefixSteps:    0,
@@ -450,14 +446,12 @@ func TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown(t *testing.T) {
 	// Case 1 (Astra M2 + Carbon SF-3): partial Pre=false skip on retry leaves >= 2 active workers.
 	var modelRun1 atomic.Int64
 	cfgPre := stateful.ParallelConfig[*struct{}, int]{
-		Config: stateful.Config[*struct{}, int]{
-			NewSUT:   func() *struct{} { return &struct{}{} },
-			NewModel: func() int { return int(modelRun1.Add(1)) },
-			Actions: []stateful.ActionSpec[*struct{}, int]{
-				stateful.Spec("Step", 1, func(m int) homun.Gen[condPreAct] {
-					return gen.IntRange(0, 1).Map(func(k int) condPreAct { return condPreAct{k: k} })
-				}),
-			},
+		NewSUT:   func() *struct{} { return &struct{}{} },
+		NewModel: func() int { return int(modelRun1.Add(1)) },
+		Actions: []stateful.ActionSpec[*struct{}, int]{
+			stateful.Spec("Step", 1, func(m int) homun.Gen[condPreAct] {
+				return gen.IntRange(0, 1).Map(func(k int) condPreAct { return condPreAct{k: k} })
+			}),
 		},
 		Workers:           4,
 		MaxPrefixSteps:    0,
@@ -477,19 +471,17 @@ func TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown(t *testing.T) {
 	// Case 2 (Astra M3): empty attempt-0 sub-tape vs retry adding an optional Repeat(0, 4, ...).
 	var modelRun2 atomic.Int64
 	cfgRep := stateful.ParallelConfig[*struct{}, int]{
-		Config: stateful.Config[*struct{}, int]{
-			NewSUT:   func() *struct{} { return &struct{}{} },
-			NewModel: func() int { return int(modelRun2.Add(1)) },
-			Actions: []stateful.ActionSpec[*struct{}, int]{
-				stateful.Spec("OptRep", 1, func(m int) homun.Gen[rebindShapeAct] {
-					return homun.Custom(func(s *homun.Source) rebindShapeAct {
-						if m > 1 {
-							_ = s.Draw(gen.SliceOf(gen.IntRange(0, 3), 0, 4))
-						}
-						return rebindShapeAct{v: m}
-					})
-				}),
-			},
+		NewSUT:   func() *struct{} { return &struct{}{} },
+		NewModel: func() int { return int(modelRun2.Add(1)) },
+		Actions: []stateful.ActionSpec[*struct{}, int]{
+			stateful.Spec("OptRep", 1, func(m int) homun.Gen[rebindShapeAct] {
+				return homun.Custom(func(s *homun.Source) rebindShapeAct {
+					if m > 1 {
+						_ = s.Draw(gen.SliceOf(gen.IntRange(0, 3), 0, 4))
+					}
+					return rebindShapeAct{v: m}
+				})
+			}),
 		},
 		Workers:           3,
 		MaxPrefixSteps:    0,

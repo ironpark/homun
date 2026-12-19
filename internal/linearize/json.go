@@ -92,11 +92,7 @@ func MarshalTraceJSONWithOptions[M any](title, replayToken, failure string, ops 
 			ca := op.CallAt
 			ra := op.ReturnAt
 			if op.Incomplete {
-				if opts.Horizon > ca {
-					ra = opts.Horizon
-				} else {
-					ra = ca
-				}
+				ra = max(opts.Horizon, ca)
 			}
 			jo.CallAt = &ca
 			jo.ReturnAt = &ra

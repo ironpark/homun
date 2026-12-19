@@ -170,48 +170,46 @@ func ExampleBundleRule() {
 	}
 
 	cfg := stateful.ParallelConfig[*exSessStore, model]{
-		Config: stateful.Config[*exSessStore, model]{
-			NewSUT:   newExSessStore,
-			NewModel: func() model { return model{vals: make(map[string]int)} },
-			Actions: []stateful.ActionSpec[*exSessStore, model]{
-				stateful.StaticRule("Create", 3, gen.IntRange(1, 10),
-					func(s *exSessStore, v int) string { return s.Create(v) },
-					func(m *model, v int, id string) error {
-						m.ids.Add(id)
-						m.vals[id] = v
-						return nil
-					},
-				),
-				stateful.BundleRule("Get", 3,
-					func(m model) stateful.Bundle[string] { return m.ids },
-					nil,
-					func(s *exSessStore, id string, _ struct{}) getRes {
-						v, ok := s.Get(id)
-						return getRes{val: v, ok: ok}
-					},
-					func(m *model, id string, _ struct{}, got getRes) error {
-						want, ok := m.vals[id]
-						if got.ok != ok || (ok && got.val != want) {
-							return fmt.Errorf("get(%s)=(%d,%v) want (%d,%v)", id, got.val, got.ok, want, ok)
-						}
-						return nil
-					},
-				),
-				stateful.BundleRule("Delete", 2,
-					func(m model) stateful.Bundle[string] { return m.ids },
-					nil,
-					func(s *exSessStore, id string, _ struct{}) bool { return s.Delete(id) },
-					func(m *model, id string, _ struct{}, deleted bool) error {
-						_, existed := m.vals[id]
-						if deleted != existed {
-							return fmt.Errorf("delete(%s)=%v want %v", id, deleted, existed)
-						}
-						delete(m.vals, id)
-						m.ids.Remove(id)
-						return nil
-					},
-				),
-			},
+		NewSUT:   newExSessStore,
+		NewModel: func() model { return model{vals: make(map[string]int)} },
+		Actions: []stateful.ActionSpec[*exSessStore, model]{
+			stateful.StaticRule("Create", 3, gen.IntRange(1, 10),
+				func(s *exSessStore, v int) string { return s.Create(v) },
+				func(m *model, v int, id string) error {
+					m.ids.Add(id)
+					m.vals[id] = v
+					return nil
+				},
+			),
+			stateful.BundleRule("Get", 3,
+				func(m model) stateful.Bundle[string] { return m.ids },
+				nil,
+				func(s *exSessStore, id string, _ struct{}) getRes {
+					v, ok := s.Get(id)
+					return getRes{val: v, ok: ok}
+				},
+				func(m *model, id string, _ struct{}, got getRes) error {
+					want, ok := m.vals[id]
+					if got.ok != ok || (ok && got.val != want) {
+						return fmt.Errorf("get(%s)=(%d,%v) want (%d,%v)", id, got.val, got.ok, want, ok)
+					}
+					return nil
+				},
+			),
+			stateful.BundleRule("Delete", 2,
+				func(m model) stateful.Bundle[string] { return m.ids },
+				nil,
+				func(s *exSessStore, id string, _ struct{}) bool { return s.Delete(id) },
+				func(m *model, id string, _ struct{}, deleted bool) error {
+					_, existed := m.vals[id]
+					if deleted != existed {
+						return fmt.Errorf("delete(%s)=%v want %v", id, deleted, existed)
+					}
+					delete(m.vals, id)
+					m.ids.Remove(id)
+					return nil
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   2,
@@ -248,13 +246,11 @@ func (a exTimeoutAct) Invoke(c *exCounter) stateful.Observation[int] {
 
 func ExampleObserveIndeterminate() {
 	cfg := stateful.ParallelConfig[*exCounter, int]{
-		Config: stateful.Config[*exCounter, int]{
-			NewSUT:   func() *exCounter { return &exCounter{} },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*exCounter, int]{
-				stateful.StaticSpec[*exCounter, int]("AddTimeout", 1, gen.Const(exTimeoutAct{delta: 1})),
-				stateful.StaticSpec[*exCounter, int]("Add", 1, gen.Const(exAddAct{delta: 1})),
-			},
+		NewSUT:   func() *exCounter { return &exCounter{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*exCounter, int]{
+			stateful.StaticSpec[*exCounter, int]("AddTimeout", 1, gen.Const(exTimeoutAct{delta: 1})),
+			stateful.StaticSpec[*exCounter, int]("Add", 1, gen.Const(exAddAct{delta: 1})),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,
@@ -288,32 +284,30 @@ func (r exAmbiguousRes) IsIndeterminate() bool { return r.timedOut }
 
 func ExampleIndeterminateResult() {
 	cfg := stateful.ParallelConfig[*exCounter, int]{
-		Config: stateful.Config[*exCounter, int]{
-			NewSUT:   func() *exCounter { return &exCounter{} },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*exCounter, int]{
-				stateful.StaticRule("AddWithTimeout", 1, gen.Const(1),
-					func(c *exCounter, delta int) exAmbiguousRes {
-						_ = c.Add(delta) // applied on server, but client saw timeout
-						return exAmbiguousRes{timedOut: true}
-					},
-					func(m *int, delta int, _ exAmbiguousRes) error {
-						*m += delta
-						return nil
-					},
-				),
-				stateful.StaticRule("Read", 1, gen.Const(struct{}{}),
-					func(c *exCounter, _ struct{}) exAmbiguousRes {
-						return exAmbiguousRes{val: c.Add(0)}
-					},
-					func(m *int, _ struct{}, got exAmbiguousRes) error {
-						if got.val != *m {
-							return fmt.Errorf("got %d, want %d", got.val, *m)
-						}
-						return nil
-					},
-				),
-			},
+		NewSUT:   func() *exCounter { return &exCounter{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*exCounter, int]{
+			stateful.StaticRule("AddWithTimeout", 1, gen.Const(1),
+				func(c *exCounter, delta int) exAmbiguousRes {
+					_ = c.Add(delta) // applied on server, but client saw timeout
+					return exAmbiguousRes{timedOut: true}
+				},
+				func(m *int, delta int, _ exAmbiguousRes) error {
+					*m += delta
+					return nil
+				},
+			),
+			stateful.StaticRule("Read", 1, gen.Const(struct{}{}),
+				func(c *exCounter, _ struct{}) exAmbiguousRes {
+					return exAmbiguousRes{val: c.Add(0)}
+				},
+				func(m *int, _ struct{}, got exAmbiguousRes) error {
+					if got.val != *m {
+						return fmt.Errorf("got %d, want %d", got.val, *m)
+					}
+					return nil
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,

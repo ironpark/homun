@@ -193,8 +193,7 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		printOverlaySummary(stderr, res, true)
 	}
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			code := exitErr.ExitCode()
 			return &exitCodeError{
 				code: code,
@@ -207,7 +206,7 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 }
 
 func goflagsHasOverlay(goflags string) bool {
-	for _, f := range strings.Fields(goflags) {
+	for f := range strings.FieldsSeq(goflags) {
 		name, _, _, isFlag := splitFlag(f)
 		if isFlag && name == "overlay" {
 			return true
@@ -243,6 +242,9 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		// Always enforce conflicting go-test flag checks even after `--`.
 		if name == "overlay" {
 			return opts, errors.New("homun test: cannot combine user -overlay flag with homun test -inject")
+		}
+		if name == "cover" || name == "coverpkg" || name == "coverprofile" {
+			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject", name)
 		}
 		if name == "C" {
 			return opts, errors.New("homun test: -C is not supported; run homun test from the target directory")
@@ -442,5 +444,6 @@ Flags:
   -keep-overlay                 Keep temporary overlay directory and print overlay.json path
   -dry-run                      Generate overlay and print instrumented files without running go test
 
-All other flags (e.g. -v, -race, -run, -count, -tags, -cover) are forwarded to go test.`)
+All other flags (e.g. -v, -race, -run, -count, -tags) are forwarded to go test
+(note: -cover/-coverpkg/-coverprofile are disallowed because Go's cover tool bypasses -overlay).`)
 }

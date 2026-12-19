@@ -51,6 +51,8 @@ func run(args []string) error {
 		return runUI(args[1:])
 	case "test":
 		return runTest(args[1:], os.Stdout, os.Stderr)
+	case "explore":
+		return runExplore(args[1:], os.Stdout, os.Stderr)
 	case "version", "-v", "--version":
 		fmt.Printf("homun %s\n", resolvedVersion())
 		return nil
@@ -58,7 +60,7 @@ func run(args []string) error {
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", \"test\", or \"version\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", \"test\", \"explore\", or \"version\")", args[0])
 	}
 }
 
@@ -108,7 +110,8 @@ Usage:
   homun corpus <list|prune> [flags]
   homun replay [flags] <token-or-file>
   homun ui [flags] [trace.json]
-  homun test -inject=os,time,sched [flags] [go test args...]
+  homun test -inject=os,time,sched,net,rand [flags] [go test args...]
+  homun explore [flags] [packages...]
   homun version
 
 gen Flags:
@@ -136,9 +139,37 @@ ui Flags:
   -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit
 
 test Flags:
-  -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time, sched, all
+  -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time, sched, net, rand, all
   -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps               Also instrument same-module non-stdlib transitive dependencies
+  -inject-granularity=<g>    Scheduling granularity for -inject=sched: sync (default) or atomic
   -keep-overlay              Keep temporary overlay directory and print overlay.json path
-  -dry-run                   Print instrumented files without executing go test`)
+  -dry-run                   Print instrumented files without executing go test
+
+explore Flags:
+  -duration=<dur>            Wall-clock exploration budget (e.g. 10m, 1h; default 0)
+  -rounds=<n>                Max rounds (default 10 when -duration=0; 0 = unlimited with -duration)
+  -checks=<n>                Per-property HOMUN_CHECKS override (0 = test default)
+  -workers=<n>               Per-property HOMUN_WORKERS override for non-coverage rounds
+  -max-failures=<n>          HOMUN_MAX_FAILURES per property per round (default 5)
+  -max-findings=<n>          Max unique deduplicated findings retained (default 100)
+  -mode=<mode>               Strategy schedule: mixed (default), default, swarm, coverage
+  -seed=<uint64>             Master seed (0 = random non-zero seed)
+  -run=<regex>               Filter tests via -test.run
+  -skip=<regex>              Skip tests via -test.skip
+  -round-timeout=<dur>       Per-package per-round timeout (default 2m; never clamped to -duration)
+  -fail-fast                 Stop after the first round that discovers a new finding
+  -fail-on=<any|new>         Exit-1 policy: any (default) or new (ignore known corpus failures)
+  -out=<dir>                 Write report.json, report.md, and findings/* artifacts
+  -summary=<github|path>     Append Markdown report to $GITHUB_STEP_SUMMARY or write to file
+  -save-corpus               Promote verified primary non-flaky tokens into testdata/homun/
+  -tags=<tags>               Build tags for compilation and overlay
+  -race                      Compile test binaries with -race
+  -cover                     Compile test binaries with -cover (auto for mixed/coverage unless -inject)
+  -coverpkg=<patterns>       Coverage package patterns (requires -cover; disallowed with -inject)
+  -inject=<targets>          Optional stdlib injection targets (os, time, sched, net, rand, all)
+  -inject-pkg=<patterns>     Packages to instrument when -inject is set
+  -inject-deps               Also instrument same-module dependencies when -inject is set
+  -inject-granularity=<g>    Scheduling granularity when -inject=sched: sync or atomic
+  -v                         Stream per-round progress to stderr`)
 }

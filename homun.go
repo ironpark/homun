@@ -201,9 +201,7 @@ func (s *checkStats) effectiveCoverStats(passed int, te *targetEngine, ce *cover
 			// Merge warmup ModeCheck Cover requirements so conditional Cover seen during
 			// warmup is never silently dropped if that branch is missed post-warmup.
 			merged := make(map[string]float64, len(s.coverReqs)+len(s.unbiasedCoverReqs))
-			for k, v := range s.coverReqs {
-				merged[k] = v
-			}
+			maps.Copy(merged, s.coverReqs)
 			for k, v := range s.unbiasedCoverReqs {
 				if prev, ok := merged[k]; !ok || v > prev {
 					merged[k] = v
@@ -226,9 +224,7 @@ func (s *checkStats) snapshotTargetBest(te *targetEngine) map[string]float64 {
 		return nil
 	}
 	out := make(map[string]float64, len(s.passiveTargetBest))
-	for k, v := range s.passiveTargetBest {
-		out[k] = v
-	}
+	maps.Copy(out, s.passiveTargetBest)
 	return out
 }
 
@@ -558,9 +554,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	var stopped atomic.Bool
 	var wg sync.WaitGroup
 	for range numWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for idx := range jobsCh {
 				if stopped.Load() {
 					resultsCh <- workerResult{idx: idx, skipped: true}
@@ -579,7 +573,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 					sent = true
 				}(idx)
 			}
-		}()
+		})
 	}
 
 	type completedEntry struct {
@@ -1185,7 +1179,24 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 			}
 			freshReplay := tape.EncodeReplay(propID, cOut.choices, cOut.spans)
 			htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, freshReplay, cOut.payload)
-			jsonNote := maybeWriteTraceJSON(t, propID, cfg, freshReplay, cOut.payload)
+			jsonNote, traceBase := maybeWriteExploreTraceJSON(t, propID, cfg, freshReplay, cOut.payload)
+			_, isDupPropID := duplicatePropIDs.Load(propID)
+			emitExploreEvent(cfg, exploreEvent{
+				Kind:            "corpus_failure",
+				PropID:          propID,
+				TestName:        t.Name(),
+				ExplicitPropID:  isExplicitPropID,
+				DuplicatePropID: isExplicitPropID && isDupPropID,
+				Known:           true,
+				FailureSig:      cOut.sig.String(),
+				ReplayToken:     freshReplay,
+				OrigChoices:     len(cOut.canonical),
+				MinChoices:      len(cOut.canonical),
+				Summary:         payloadFailureSummary(cOut.payload),
+				TraceJSONFile:   traceBase,
+				CorpusSubdir:    corpusSubdir,
+				CustomCorpusDir: cfg.corpusDir != "",
+			})
 			t.Fatalf("homun: regression corpus entry failed (%s)%s\ncorpus: %s\n%s%s%s\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s",
 				cOut.sig, note, entry.path, formatPayloadDetails(cOut.payload), htmlNote, jsonNote, freshReplay, formatGoTestRunPattern(t.Name()))
 			return
@@ -1211,6 +1222,17 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 	}
 	if len(strictStaleMsgs) > 0 {
+		emitExploreEvent(cfg, exploreEvent{
+			Kind:            "corpus_strict_failure",
+			PropID:          propID,
+			TestName:        t.Name(),
+			ExplicitPropID:  isExplicitPropID,
+			Known:           true,
+			FailureSig:      "corpus_strict",
+			Summary:         firstLineSummary(strictStaleMsgs[0]),
+			CorpusSubdir:    corpusSubdir,
+			CustomCorpusDir: cfg.corpusDir != "",
+		})
 		t.Fatalf("homun: HOMUN_CORPUS_STRICT=1 failed on %d stale/invalid corpus entry(ies) (re-capture or run `homun corpus prune -stale`):\n  %s",
 			len(strictStaleMsgs), strings.Join(strictStaleMsgs, "\n  "))
 		return
@@ -1286,7 +1308,20 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	}
 
 	execRes := executeCheck(t, propID, t.Name(), cfg, prop)
+	_, isDupPropID := duplicatePropIDs.Load(propID)
 	if execRes.passed {
+		emitExploreEvent(cfg, exploreEvent{
+			Kind:            "pass",
+			PropID:          propID,
+			TestName:        t.Name(),
+			ExplicitPropID:  isExplicitPropID,
+			DuplicatePropID: isExplicitPropID && isDupPropID,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			CorpusSubdir:    corpusSubdir,
+			CustomCorpusDir: cfg.corpusDir != "",
+		})
 		if cfg.stats && execRes.statsReport != "" {
 			t.Logf("%s", execRes.statsReport)
 		}
@@ -1296,10 +1331,42 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		t.Logf("%s", execRes.statsReport)
 	}
 	if execRes.coverFailed {
+		covSig := execRes.coverSig
+		if covSig == "" {
+			covSig = "coverage"
+		}
+		emitExploreEvent(cfg, exploreEvent{
+			Kind:            "coverage_failure",
+			PropID:          propID,
+			TestName:        t.Name(),
+			ExplicitPropID:  isExplicitPropID,
+			DuplicatePropID: isExplicitPropID && isDupPropID,
+			FailureSig:      covSig,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			Summary:         firstLineSummary(execRes.coverReport),
+			CorpusSubdir:    corpusSubdir,
+			CustomCorpusDir: cfg.corpusDir != "",
+		})
 		t.Fatalf("%s", execRes.coverReport)
 		return
 	}
 	if execRes.goexited {
+		emitExploreEvent(cfg, exploreEvent{
+			Kind:            "goexit",
+			PropID:          propID,
+			TestName:        t.Name(),
+			ExplicitPropID:  isExplicitPropID,
+			DuplicatePropID: isExplicitPropID && isDupPropID,
+			FailureSig:      "goexit",
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			Summary:         "property exited via runtime.Goexit",
+			CorpusSubdir:    corpusSubdir,
+			CustomCorpusDir: cfg.corpusDir != "",
+		})
 		if !t.Failed() && !t.Skipped() {
 			t.Errorf("homun: property exited via runtime.Goexit (likely called outer *testing.T.Fatal instead of *homun.T.Fatal; shrinking cannot resume after Goexit)")
 		}
@@ -1307,6 +1374,20 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		return
 	}
 	if execRes.gaveUp {
+		emitExploreEvent(cfg, exploreEvent{
+			Kind:            "gave_up",
+			PropID:          propID,
+			TestName:        t.Name(),
+			ExplicitPropID:  isExplicitPropID,
+			DuplicatePropID: isExplicitPropID && isDupPropID,
+			FailureSig:      "gave_up",
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			Summary:         fmt.Sprintf("gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
+			CorpusSubdir:    corpusSubdir,
+			CustomCorpusDir: cfg.corpusDir != "",
+		})
 		t.Fatalf("homun: gave up after %d discarded inputs (%d passed); loosen Assume/Filter constraints (HOMUN_NO_CACHE=1 HOMUN_SEED=%d)",
 			execRes.discards, execRes.checks, execRes.seed)
 		return
@@ -1319,23 +1400,81 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 	if failures[0].shrinkRes.Status != tape.ShrinkFlaky {
 		saveCachedReplay(cachePath, bestReplay, failures[0].shrinkRes.BestSig.String())
 	}
-	for _, f := range failures {
-		if f.shrinkRes.Status == tape.ShrinkFlaky {
-			continue
-		}
+	for i, f := range failures {
 		rep := tape.EncodeReplay(propID, f.shrinkRes.BestChoices, f.shrinkRes.BestSpans)
-		if savedPath, err := saveCorpusEntry(cfg, propID, rep); err != nil {
-			t.Logf("homun: failed to save regression corpus entry: %v", err)
-		} else if savedPath != "" {
-			t.Logf("homun: saved regression corpus entry to %s", savedPath)
+		if f.shrinkRes.Status != tape.ShrinkFlaky {
+			if savedPath, err := saveCorpusEntry(cfg, propID, rep); err != nil {
+				t.Logf("homun: failed to save regression corpus entry: %v", err)
+			} else if savedPath != "" {
+				t.Logf("homun: saved regression corpus entry to %s", savedPath)
+			}
 		}
-	}
-	if bestPayload, ok := failures[0].shrinkRes.BestPayload.(runPayload); ok {
-		if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, bestReplay, bestPayload); htmlNote != "" {
-			t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
+		var traceBase string
+		var summary string
+		if bestPayload, ok := f.shrinkRes.BestPayload.(runPayload); ok {
+			summary = payloadFailureSummary(bestPayload)
+			if i == 0 {
+				if htmlNote := maybeWriteHTMLTimeline(t, propID, cfg, rep, bestPayload); htmlNote != "" {
+					t.Logf("%s", strings.TrimPrefix(htmlNote, "\n"))
+				}
+				jsonNote, base := maybeWriteExploreTraceJSON(t, propID, cfg, rep, bestPayload)
+				traceBase = base
+				if jsonNote != "" {
+					t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
+				}
+			} else if cfg.exploreEventsPath != "" {
+				_, traceBase = maybeWriteExploreTraceJSON(t, propID, cfg, rep, bestPayload)
+			}
 		}
-		if jsonNote := maybeWriteTraceJSON(t, propID, cfg, bestReplay, bestPayload); jsonNote != "" {
-			t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
+		if cfg.exploreEventsPath != "" {
+			emitExploreEvent(cfg, exploreEvent{
+				Kind:            "failure",
+				PropID:          propID,
+				TestName:        t.Name(),
+				ExplicitPropID:  isExplicitPropID,
+				DuplicatePropID: isExplicitPropID && isDupPropID,
+				FailureSig:      f.shrinkRes.BestSig.String(),
+				ReplayToken:     rep,
+				OrigChoices:     len(f.origOut.canonical),
+				MinChoices:      len(f.shrinkRes.Best),
+				ShrinkStatus:    f.shrinkRes.Status.String(),
+				Flaky:           f.shrinkRes.Status == tape.ShrinkFlaky,
+				Seed:            execRes.seed,
+				Checks:          execRes.checks,
+				Discards:        execRes.discards,
+				Summary:         summary,
+				TraceJSONFile:   traceBase,
+				CorpusSubdir:    corpusSubdir,
+				CustomCorpusDir: cfg.corpusDir != "",
+			})
+			if af := f.shrinkRes.AlsoFound; af != nil {
+				afRep := tape.EncodeReplay(propID, af.Choices, af.Spans)
+				var afSummary, afTraceBase string
+				if afPayload, ok := af.Payload.(runPayload); ok {
+					afSummary = payloadFailureSummary(afPayload)
+					_, afTraceBase = maybeWriteExploreTraceJSON(t, propID, cfg, afRep, afPayload)
+				}
+				emitExploreEvent(cfg, exploreEvent{
+					Kind:            "failure",
+					PropID:          propID,
+					TestName:        t.Name(),
+					ExplicitPropID:  isExplicitPropID,
+					DuplicatePropID: isExplicitPropID && isDupPropID,
+					AlsoFound:       true,
+					FailureSig:      af.Sig.String(),
+					ReplayToken:     afRep,
+					OrigChoices:     len(af.Tape),
+					MinChoices:      len(af.Tape),
+					ShrinkStatus:    "also_found",
+					Seed:            execRes.seed,
+					Checks:          execRes.checks,
+					Discards:        execRes.discards,
+					Summary:         afSummary,
+					TraceJSONFile:   afTraceBase,
+					CorpusSubdir:    corpusSubdir,
+					CustomCorpusDir: cfg.corpusDir != "",
+				})
+			}
 		}
 	}
 	t.Fatalf("%s", formatMultiFailureReport(propID, t.Name(), execRes.seed, failures))

@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand/v2"
+	"slices"
 )
 
 // Source feeds primitive choices according to Mode while recording canonical Choices and Spans.
@@ -260,10 +261,7 @@ func (s *Source) SubSchemaHash(startChoice, startSpan int) uint64 {
 			if sp.Parent >= startSpan {
 				relParent = sp.Parent - startSpan
 			}
-			end := sp.End - startChoice
-			if end < 0 {
-				end = 0
-			}
+			end := max(sp.End-startChoice, 0)
 			subSpans = append(subSpans, Span{
 				Start:  sp.Start - startChoice,
 				End:    end,
@@ -789,8 +787,8 @@ func (s *Source) CancelSpan(id int) {
 		}
 	} else {
 		// Never truncate s.spans if id is not top of spanStack; unwind if nested.
-		for i := len(s.spanStack) - 1; i >= 0; i-- {
-			if s.spanStack[i] == id {
+		for _, v := range slices.Backward(s.spanStack) {
+			if v == id {
 				s.EndSpan(id)
 				return
 			}

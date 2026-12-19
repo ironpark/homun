@@ -310,10 +310,7 @@ func runWorkersAndCheck[S any, M any](
 		// AbortSUT concurrently inside the same grace window so a blocking AbortSUT cannot hang
 		// forever). If either workers or AbortSUT fail to finish within grace, skip CloseSUT so
 		// resource teardown never races with active worker Invoke calls.
-		grace := attemptTimeout
-		if grace > maxCloseGraceTimeout {
-			grace = maxCloseGraceTimeout
-		}
+		grace := min(attemptTimeout, maxCloseGraceTimeout)
 		var abortDone <-chan hookRunOutcome
 		if cfg.AbortSUT != nil {
 			abortDone = runHookAsync(func() { cfg.AbortSUT(sut) })

@@ -222,7 +222,7 @@ func TestMakeToken(t *testing.T) {
 		t.Fatalf("failed to run TestMakeToken: %v\n%s", err, string(tokOut))
 	}
 	var realTok string
-	for _, line := range strings.Split(string(tokOut), "\n") {
+	for line := range strings.SplitSeq(string(tokOut), "\n") {
 		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "TOKEN="); ok {
 			realTok = strings.TrimSpace(after)
 			break

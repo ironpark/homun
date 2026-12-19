@@ -1126,19 +1126,17 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		var closeCount, abortCount atomic.Int32
 		var raced atomic.Bool
 		cfg := stateful.ParallelConfig[*abortableSUT, int]{
-			Config: stateful.Config[*abortableSUT, int]{
-				NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: make(chan struct{})} },
-				CloseSUT: func(s *abortableSUT) {
-					closeCount.Add(1)
-					if s.inWorker.Load() != 0 {
-						raced.Store(true)
-					}
-					s.closed.Store(true)
-				},
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*abortableSUT, int]{
-					stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
-				},
+			NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: make(chan struct{})} },
+			CloseSUT: func(s *abortableSUT) {
+				closeCount.Add(1)
+				if s.inWorker.Load() != 0 {
+					raced.Store(true)
+				}
+				s.closed.Store(true)
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*abortableSUT, int]{
+				stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -1171,15 +1169,13 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		defer close(releaseAll)
 
 		cfg := stateful.ParallelConfig[*abortableSUT, int]{
-			Config: stateful.Config[*abortableSUT, int]{
-				NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: releaseAll, refuseEnd: true} },
-				CloseSUT: func(s *abortableSUT) {
-					closeCount.Add(1)
-				},
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[*abortableSUT, int]{
-					stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
-				},
+			NewSUT: func() *abortableSUT { return &abortableSUT{abortCh: releaseAll, refuseEnd: true} },
+			CloseSUT: func(s *abortableSUT) {
+				closeCount.Add(1)
+			},
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*abortableSUT, int]{
+				stateful.StaticSpec[*abortableSUT, int]("Block", 1, gen.Const(abortBlockAct{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -1313,18 +1309,16 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		// Regression (Astra M5): CloseSUT panic when AfterStep(init) calls Assume(false)
 		// must fail with stateful:parallel:close_panic instead of being silently discarded.
 		cfg := stateful.ParallelConfig[struct{}, int]{
-			Config: stateful.Config[struct{}, int]{
-				NewSUT:   func() struct{} { return struct{}{} },
-				CloseSUT: func(struct{}) { panic("close boom on discard") },
-				NewModel: func() int { return 0 },
-				AfterStep: func(ht *homun.T, _ struct{}, _ int) {
-					if ht.Draw("skip", gen.Bool()) {
-						ht.Assume(false)
-					}
-				},
-				Actions: []stateful.ActionSpec[struct{}, int]{
-					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
-				},
+			NewSUT:   func() struct{} { return struct{}{} },
+			CloseSUT: func(struct{}) { panic("close boom on discard") },
+			NewModel: func() int { return 0 },
+			AfterStep: func(ht *homun.T, _ struct{}, _ int) {
+				if ht.Draw("skip", gen.Bool()) {
+					ht.Assume(false)
+				}
+			},
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,
@@ -1343,13 +1337,11 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		// stateful:parallel:close_goexit rather than hanging until AttemptTimeout.
 		start := time.Now()
 		cfg := stateful.ParallelConfig[struct{}, int]{
-			Config: stateful.Config[struct{}, int]{
-				NewSUT:   func() struct{} { return struct{}{} },
-				CloseSUT: func(struct{}) { runtime.Goexit() },
-				NewModel: func() int { return 0 },
-				Actions: []stateful.ActionSpec[struct{}, int]{
-					stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
-				},
+			NewSUT:   func() struct{} { return struct{}{} },
+			CloseSUT: func(struct{}) { runtime.Goexit() },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[struct{}, int]{
+				stateful.StaticSpec("Noop", 1, gen.Const(parNoop{})),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,

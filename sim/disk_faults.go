@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"iter"
+	"slices"
 )
 
 // CrashPlan parameterizes a deterministic power-loss crash projection over the pending dirty journal.
@@ -150,12 +151,12 @@ func collectDirClosure(journal []journalRec, dirID uint64) []bool {
 		}
 	}
 	// Backward transitive closure over metadata dependencies.
-	for i := len(journal) - 1; i >= 0; i-- {
+	for i, rec := range slices.Backward(journal) {
 		if !selected[i] {
 			continue
 		}
 		for j := i - 1; j >= 0; j-- {
-			if !selected[j] && dirRecDependsOn(journal[j], journal[i]) {
+			if !selected[j] && dirRecDependsOn(journal[j], rec) {
 				selected[j] = true
 			}
 		}
@@ -174,7 +175,7 @@ func collectDirForwardClosure(journal []journalRec, dirID uint64) []bool {
 			dropped[i] = true
 		}
 	}
-	for j := 0; j < len(journal); j++ {
+	for j := range journal {
 		if dropped[j] || !isDirJournalKind(journal[j].kind) {
 			continue
 		}

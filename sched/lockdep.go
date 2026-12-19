@@ -53,8 +53,8 @@ func (w *worker) addHeldLock(lockPtr any, lockID string, write bool, pc uintptr)
 }
 
 func (w *worker) removeHeldLock(lockPtr any, write bool) {
-	for i := len(w.heldOrder) - 1; i >= 0; i-- {
-		h := w.heldOrder[i]
+	for i, h := range slices.Backward(w.heldOrder) {
+
 		if h.lockPtr == lockPtr && h.write == write {
 			w.heldOrder = slices.Delete(w.heldOrder, i, i+1)
 			return
@@ -85,7 +85,7 @@ func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID str
 			continue
 		}
 		var gates []string
-		for j := 0; j < i; j++ {
+		for j := range i {
 			gid := w.heldOrder[j].lockID
 			if gid == "" || gid == a.lockID || gid == bID {
 				continue

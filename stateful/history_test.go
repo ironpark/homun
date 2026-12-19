@@ -282,17 +282,15 @@ func TestHistoryCheckFailureIDsUnknownDiscardAndConfigFinal(t *testing.T) {
 		}
 	}()
 	_ = stateful.ParallelProperty(stateful.ParallelConfig[*int, struct{}]{
-		Config: stateful.Config[*int, struct{}]{
-			NewSUT:   func() *int { v := 1; return &v },
-			NewModel: func() struct{} { return struct{}{} },
-			Actions: []stateful.ActionSpec[*int, struct{}]{
-				stateful.StaticRule("NoOp", 1, gen.Const(struct{}{}),
-					func(_ *int, _ struct{}) struct{} { return struct{}{} },
-					func(_ *struct{}, _ struct{}, _ struct{}) error { return nil },
-				),
-			},
-			Final: func(_ *homun.T, _ *int, _ struct{}) {},
+		NewSUT:   func() *int { v := 1; return &v },
+		NewModel: func() struct{} { return struct{}{} },
+		Actions: []stateful.ActionSpec[*int, struct{}]{
+			stateful.StaticRule("NoOp", 1, gen.Const(struct{}{}),
+				func(_ *int, _ struct{}) struct{} { return struct{}{} },
+				func(_ *struct{}, _ struct{}, _ struct{}) error { return nil },
+			),
 		},
+		Final:      func(_ *homun.T, _ *int, _ struct{}) {},
 		CloneModel: func(m struct{}) struct{} { return m },
 	})
 }

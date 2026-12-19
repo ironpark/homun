@@ -1,0 +1,755 @@
+package explore
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func makeTestV1Token(propID string, vals []uint64) string {
+	ph := propHash(propID)
+	var payload []byte
+	var tmp [binary.MaxVarintLen64]byte
+	for _, v := range vals {
+		n := binary.PutUvarint(tmp[:], v)
+		payload = append(payload, tmp[:n]...)
+	}
+	return fmt.Sprintf("v1:%08x:%d:%016x:%s", ph, len(vals), uint64(0x0123456789abcdef), hex.EncodeToString(payload))
+}
+
+func TestValidateAndNormalizeOptions(t *testing.T) {
+	// Default mixed mode auto-enables cover when -inject is unset.
+	_, cover, norm, err := validateAndNormalizeOptions(Options{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cover || norm.Mode != ModeMixed || norm.Rounds != defaultRounds || norm.FailOn != FailOnAny {
+		t.Fatalf("unexpected normalized defaults: cover=%v opts=%+v", cover, norm)
+	}
+
+	// Explicit -cover=false with -mode=coverage is honored.
+	_, cover, _, err = validateAndNormalizeOptions(Options{Mode: ModeCoverage, Cover: false, CoverSet: true})
+	if err != nil || cover {
+		t.Fatalf("expected -cover=false to be honored, got cover=%v err=%v", cover, err)
+	}
+
+	// -inject auto-disables cover even in mixed mode.
+	inj, cover, _, err := validateAndNormalizeOptions(Options{Mode: ModeMixed, Inject: "sched"})
+	if err != nil {
+		t.Fatalf("unexpected error with -inject=sched: %v", err)
+	}
+	if !inj.enabled || !inj.injectSched || cover {
+		t.Fatalf("expected inject=sched with cover=false, got inj=%+v cover=%v", inj, cover)
+	}
+
+	// Explicit -cover=true with -inject is a hard error.
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched", Cover: true, CoverSet: true}); err == nil {
+		t.Fatalf("expected error for -cover=true with -inject")
+	}
+
+	// -coverpkg with -inject is a hard error.
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "os", CoverPkg: "./..."}); err == nil {
+		t.Fatalf("expected error for -coverpkg with -inject")
+	}
+
+	// GOFLAGS=-cover with -inject is a hard error.
+	t.Setenv("GOFLAGS", "-cover")
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched"}); err == nil {
+		t.Fatalf("expected error for GOFLAGS=-cover with -inject")
+	}
+	t.Setenv("GOFLAGS", "")
+
+	// Invalid granularity or granularity without sched fails.
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched", InjectGranularity: "default"}); err == nil {
+		t.Fatalf("expected error for -inject-granularity=default")
+	}
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "os", InjectGranularity: "atomic"}); err == nil {
+		t.Fatalf("expected error for -inject-granularity=atomic without sched")
+	}
+	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched", InjectGranularity: "atomic"}); err != nil {
+		t.Fatalf("expected -inject=sched -inject-granularity=atomic to succeed, got %v", err)
+	}
+}
+
+func TestFindingStore_DedupShortlexRankingAndSafeTraceStaging(t *testing.T) {
+	tmp := t.TempDir()
+	traceDir := filepath.Join(tmp, "traces")
+	stagingDir := filepath.Join(tmp, "staged")
+	if err := os.MkdirAll(traceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(traceDir, "big.trace.json"), []byte(`{"schema":"homun.trace.v1","id":"big"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(traceDir, "small.trace.json"), []byte(`{"schema":"homun.trace.v1","id":"small"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newFindingStore(2, 1000, stagingDir)
+	propID := "TestOrder"
+	tokBig := makeTestV1Token(propID, []uint64{10, 20, 30})
+	tokMid := makeTestV1Token(propID, []uint64{5, 9})
+	tokSmall := makeTestV1Token(propID, []uint64{5, 2})
+	tokWrongProp := makeTestV1Token("OtherProp", []uint64{0})
+
+	// 1. Flaky candidate arrives first.
+	if !store.AddRuntimeEvent("example.com/p", 1, ModeDefault, 11, runtimeEvent{
+		Kind: "failure", PropID: propID, TestName: propID, FailureSig: "id=bug",
+		ReplayToken: tokSmall, Flaky: true, Summary: "flaky",
+	}, traceDir) {
+		t.Fatalf("expected first event to be new")
+	}
+
+	// 2. Non-flaky larger token beats flaky smaller token.
+	if store.AddRuntimeEvent("example.com/p", 2, ModeSwarm, 22, runtimeEvent{
+		Kind: "failure", PropID: propID, TestName: propID, FailureSig: "id=bug",
+		ReplayToken: tokBig, Summary: "big", TraceJSONFile: "big.trace.json",
+	}, traceDir) {
+		t.Fatalf("expected duplicate key not to report isNew")
+	}
+
+	// 3. Strictly shorter token beats longer token.
+	store.AddRuntimeEvent("example.com/p", 3, ModeCoverage, 33, runtimeEvent{
+		Kind: "failure", PropID: propID, TestName: propID, FailureSig: "id=bug",
+		ReplayToken: tokMid, Summary: "mid", TraceJSONFile: "../escape.json", // unsafe basename must be ignored
+	}, traceDir)
+
+	// 4. Same length, smaller values wins shortlex AND promotes matching trace.
+	store.AddRuntimeEvent("example.com/p", 4, ModeDefault, 44, runtimeEvent{
+		Kind: "failure", PropID: propID, TestName: propID, FailureSig: "id=bug",
+		ReplayToken: tokSmall, Summary: "small", TraceJSONFile: "small.trace.json",
+	}, traceDir)
+
+	// 5. Mismatched PropHash token must be rejected (treated as invalid, cannot beat valid winner).
+	store.AddRuntimeEvent("example.com/p", 5, ModeDefault, 55, runtimeEvent{
+		Kind: "failure", PropID: propID, TestName: propID, FailureSig: "id=bug",
+		ReplayToken: tokWrongProp, Summary: "wrongprop",
+	}, traceDir)
+
+	// 6. Cap enforcement (maxFindings=2).
+	store.AddSynthesized("example.com/p", 1, ModeDefault, 1, "test_failure", "TestB", "sigB", "b")
+	store.AddSynthesized("example.com/p", 1, ModeDefault, 1, "test_failure", "TestC", "sigC", "c")
+	if !store.Truncated() {
+		t.Fatalf("expected store.Truncated() == true after 3rd unique key with maxFindings=2")
+	}
+
+	findings := store.SortedFindings()
+	if len(findings) != 2 {
+		t.Fatalf("expected 2 capped findings, got %d", len(findings))
+	}
+	var orderFinding *Finding
+	for _, f := range findings {
+		if f.PropID == propID {
+			orderFinding = f
+		}
+	}
+	if orderFinding == nil {
+		t.Fatalf("missing finding for %s", propID)
+	}
+	if orderFinding.ReplayToken != tokSmall || orderFinding.Occurrences != 5 || orderFinding.Flaky {
+		t.Fatalf("unexpected winner: tok=%q occ=%d flaky=%v", orderFinding.ReplayToken, orderFinding.Occurrences, orderFinding.Flaky)
+	}
+	if orderFinding.StagedTracePath == "" {
+		t.Fatalf("expected staged trace path for small.trace.json")
+	}
+	stagedBytes, err := os.ReadFile(orderFinding.StagedTracePath)
+	if err != nil || !strings.Contains(string(stagedBytes), `"small"`) {
+		t.Fatalf("expected staged trace to contain small payload, got %q (err=%v)", string(stagedBytes), err)
+	}
+}
+
+func TestParseTest2JSONStream_LeafRacePanicAndTimeout(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"Action":"run","Package":"example.com/p","Test":"TestParent"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestParent/ChildFail"}`,
+		`{"Action":"output","Package":"example.com/p","Test":"TestParent/ChildFail","Output":"    foo_test.go:42: expected 1 got 2\n"}`,
+		`{"Action":"fail","Package":"example.com/p","Test":"TestParent/ChildFail","Elapsed":0.01}`,
+		`{"Action":"fail","Package":"example.com/p","Test":"TestParent","Elapsed":0.01}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestRace"}`,
+		`{"Action":"output","Package":"example.com/p","Test":"TestRace","Output":"WARNING: DATA RACE\n"}`,
+		`{"Action":"output","Package":"example.com/p","Test":"TestRace","Output":"      /work/pkg/store.go:88 +0x40\n"}`,
+		`{"Action":"fail","Package":"example.com/p","Test":"TestRace","Elapsed":0.02}`,
+		`{"Action":"output","Package":"example.com/p","Output":"panic: test timed out after 1s\n"}`,
+		`{"Action":"output","Package":"example.com/p","Output":"running tests:\n"}`,
+		`{"Action":"output","Package":"example.com/p","Output":"\tTestHang (1s)\n"}`,
+	}, "\n") + "\n"
+
+	sum := parseTest2JSONStream(strings.NewReader(stream))
+	if sum.totalTestsStarted() != 3 {
+		t.Fatalf("expected 3 started tests, got %d", sum.totalTestsStarted())
+	}
+	leaves := sum.failedLeafTests()
+	if len(leaves) != 2 {
+		t.Fatalf("expected 2 leaf failures (excluding TestParent), got %d", len(leaves))
+	}
+	if leaves[0].Name != "TestParent/ChildFail" || leaves[0].FirstFailLoc != "foo_test.go:42" {
+		t.Fatalf("unexpected leaf[0]: %+v", leaves[0])
+	}
+	if leaves[1].Name != "TestRace" || !leaves[1].HasRace || len(leaves[1].RaceFrames) != 1 || leaves[1].RaceFrames[0] != "store.go:88" {
+		t.Fatalf("unexpected leaf[1]: %+v", leaves[1])
+	}
+	if !sum.HasTimeout || len(sum.RunningTests) != 1 || sum.RunningTests[0] != "TestHang" {
+		t.Fatalf("unexpected timeout state: hasTimeout=%v running=%v", sum.HasTimeout, sum.RunningTests)
+	}
+}
+
+func TestFormatReproduceCmdAndMarkdownEscaping(t *testing.T) {
+	f := &Finding{
+		ID:          "test_bug_deadbeef",
+		Kind:        "failure",
+		Package:     "example.com/app",
+		PropID:      "Test<XSS>|Prop",
+		TestName:    "TestSub/Case(1)",
+		FailureSig:  "id=bug|1",
+		Summary:     "<script>alert(1)</script>\nnext",
+		ValidToken:  true,
+		ReplayToken: makeTestV1Token("Test<XSS>|Prop", []uint64{1, 2}),
+		Occurrences: 3,
+		BestRound:   2,
+		BestMode:    "swarm",
+		BestSeed:    12345,
+		BestSeedHex: formatSeedHex(12345),
+	}
+	opts := Options{
+		Inject:            "sched,time",
+		InjectDeps:        true,
+		InjectGranularity: "atomic",
+		Tags:              "integration",
+		Race:              true,
+	}
+	cmd := FormatReproduceCmd(f, opts, []string{"example.com/app", "example.com/lib"}, "50000")
+	for _, want := range []string{
+		"HOMUN_MAX_DRAWS=50000",
+		"HOMUN_REPLAY=",
+		"homun test -inject=sched,time",
+		"-inject-pkg=example.com/app,example.com/lib",
+		"-inject-deps",
+		"-inject-granularity=atomic",
+		"-- -count=1 -tags=integration -race",
+		`-run='^TestSub$/^Case\(1\)$'`,
+		"example.com/app",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("reproduce cmd missing %q:\n%s", want, cmd)
+		}
+	}
+
+	f.ReproduceCmd = cmd
+	rep := &Report{
+		Schema:           "homun.explore.v1",
+		MasterSeed:       99,
+		MasterSeedHex:    formatSeedHex(99),
+		Mode:             "mixed",
+		StopReason:       "rounds_completed",
+		RoundsCompleted:  3,
+		TotalRuns:        3,
+		UniqueFindings:   1,
+		NewFindings:      1,
+		TotalOccurrences: 3,
+		Findings:         []*Finding{f},
+	}
+	md := RenderMarkdown(rep, false)
+	if strings.Contains(md, "<script>") {
+		t.Fatalf("expected raw <script> to be escaped in Markdown:\n%s", md)
+	}
+	if !strings.Contains(md, "&lt;script&gt;") {
+		t.Fatalf("expected escaped &lt;script&gt; in Markdown:\n%s", md)
+	}
+}
+
+func TestPromoteCorpus_ConfinedAndSymlinkSafe(t *testing.T) {
+	modRoot := t.TempDir()
+	pkgDir := filepath.Join(modRoot, "pkg")
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tok := makeTestV1Token("TestOk", []uint64{1, 2})
+	fOk := &Finding{
+		Kind:         "failure",
+		Package:      "example.com/pkg",
+		PropID:       "TestOk",
+		ValidToken:   true,
+		Verified:     true,
+		ReplayToken:  tok,
+		CorpusSubdir: "TestOk_12345678",
+	}
+	fCustom := &Finding{
+		Kind:            "failure",
+		Package:         "example.com/pkg",
+		PropID:          "TestCustom",
+		ValidToken:      true,
+		Verified:        true,
+		ReplayToken:     tok,
+		CorpusSubdir:    "TestCustom_12345678",
+		CustomCorpusDir: true,
+	}
+	fOutside := &Finding{
+		Kind:         "failure",
+		Package:      "example.com/other",
+		PropID:       "TestOut",
+		ValidToken:   true,
+		Verified:     true,
+		ReplayToken:  tok,
+		CorpusSubdir: "TestOut_12345678",
+	}
+
+	warns := promoteCorpus(modRoot, map[string]string{
+		"example.com/pkg":   pkgDir,
+		"example.com/other": outsideDir,
+	}, []*Finding{fOk, fCustom, fOutside})
+	if fOk.CorpusSavedFile == "" {
+		t.Fatalf("expected fOk to be promoted; warns=%v", warns)
+	}
+	sum := sha256.Sum256([]byte(tok))
+	wantRel := "testdata/homun/TestOk_12345678/" + hex.EncodeToString(sum[:8]) + ".replay"
+	if fOk.CorpusSavedFile != wantRel {
+		t.Fatalf("expected %q, got %q", wantRel, fOk.CorpusSavedFile)
+	}
+	if fCustom.CorpusSavedFile != "" || fOutside.CorpusSavedFile != "" {
+		t.Fatalf("expected custom/outside findings not to be promoted")
+	}
+
+	// Symlinked testdata/homun must be rejected cleanly.
+	symPkg := filepath.Join(modRoot, "sympkg")
+	if err := os.MkdirAll(filepath.Join(symPkg, "testdata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideDir, filepath.Join(symPkg, "testdata", "homun")); err != nil {
+			t.Fatal(err)
+		}
+		fSym := &Finding{
+			Kind:         "failure",
+			Package:      "example.com/sympkg",
+			PropID:       "TestSym",
+			ValidToken:   true,
+			Verified:     true,
+			ReplayToken:  tok,
+			CorpusSubdir: "TestSym_12345678",
+		}
+		symWarns := promoteCorpus(modRoot, map[string]string{"example.com/sympkg": symPkg}, []*Finding{fSym})
+		if fSym.CorpusSavedFile != "" || len(symWarns) == 0 {
+			t.Fatalf("expected symlinked testdata/homun to be rejected, got saved=%q warns=%v", fSym.CorpusSavedFile, symWarns)
+		}
+	}
+}
+
+func repoRootDir(t *testing.T) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	// cmd/homun/internal/explore/explore_test.go -> repo root (4 levels up)
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "..", ".."))
+}
+
+func writeTempGoModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := repoRootDir(t)
+	dir := t.TempDir()
+	goMod := fmt.Sprintf("module example.com/exploree2e\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %s\n", root)
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestExploreE2E_MultiRoundDedupVerifySummaryAndSaveCorpus(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"bug_test.go": `package exploree2e
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestPassProp(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 20))
+		if x < 0 {
+			ht.Fatalf("impossible")
+		}
+	}, homun.WithChecks(10))
+}
+
+func TestMultiBug(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 100))
+		ht.AttachTraceJSON(func(title, replay, summary string) ([]byte, error) {
+			return json.Marshal(map[string]any{
+				"schema":  "homun.trace.v1",
+				"kind":    "sched",
+				"title":   title,
+				"replay":  replay,
+				"summary": summary,
+			})
+		})
+		if x%2 == 0 && x >= 10 {
+			ht.FailureID("even_bug")
+			ht.Fatalf("even bug %d", x)
+		}
+		if x%2 == 1 && x >= 11 {
+			ht.FailureID("odd_bug")
+			ht.Fatalf("odd bug %d", x)
+		}
+	}, homun.WithChecks(60), homun.WithSaveCorpus(true))
+}
+
+// Verifies PID-scoped filtering: a passing parent test that spawns an expected-failure
+// child process inheriting os.Environ() must NOT pollute the parent run's findings!
+func TestExpectedFailureChild(t *testing.T) {
+	if os.Getenv("RUN_CHILD_FAIL") == "1" {
+		homun.Check(t, func(ht *homun.T) {
+			ht.FailureID("child_only_bug")
+			ht.Fatalf("expected child failure")
+		}, homun.WithChecks(5))
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExpectedFailureChild$")
+	cmd.Env = append(os.Environ(), "RUN_CHILD_FAIL=1")
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("expected child test to fail")
+	}
+}
+`,
+	})
+
+	outDir := filepath.Join(t.TempDir(), "explore-out")
+	ghSummary := filepath.Join(t.TempDir(), "gh-summary.md")
+	t.Setenv("GITHUB_STEP_SUMMARY", ghSummary)
+
+	var stdout, stderr bytes.Buffer
+	rep, err := Run(context.Background(), Options{
+		Dir:         modDir,
+		Packages:    []string{"./..."},
+		Rounds:      3,
+		Mode:        ModeMixed,
+		Seed:        777,
+		MaxFailures: 2,
+		OutDir:      outDir,
+		Summary:     "github",
+		Stdout:      &stdout,
+		Stderr:      &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit code 1, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	// Verify HOMUN_SAVE_CORPUS=0 prevented WithSaveCorpus(true) from creating testdata/homun!
+	if _, statErr := os.Stat(filepath.Join(modDir, "testdata", "homun")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected testdata/homun not to exist without -save-corpus")
+	}
+
+	if rep.RoundsCompleted != 3 || rep.TotalRuns != 3 || !rep.CoverEnabled {
+		t.Fatalf("unexpected report counters: rounds=%d runs=%d cover=%v", rep.RoundsCompleted, rep.TotalRuns, rep.CoverEnabled)
+	}
+	if rep.UniqueFindings != 2 || rep.NewFindings != 2 || rep.KnownFindings != 0 {
+		t.Fatalf("expected exactly 2 unique new findings (no child_only_bug!), got %+v", rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if strings.Contains(f.FailureSig, "child_only_bug") {
+			t.Fatalf("child subprocess event leaked into parent findings: %+v", f)
+		}
+		if !f.Verified {
+			t.Fatalf("expected finding %s to be replay-verified", f.FailureSig)
+		}
+		if f.Occurrences != 3 {
+			t.Fatalf("expected finding %s to be hit in all 3 rounds, got %d", f.FailureSig, f.Occurrences)
+		}
+		if f.ReplayFile == "" || f.TraceJSONFile == "" {
+			t.Fatalf("expected replay and trace files for %s: %+v", f.FailureSig, f)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, f.ReplayFile)); err != nil {
+			t.Fatalf("missing replay artifact %s: %v", f.ReplayFile, err)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, f.TraceJSONFile)); err != nil {
+			t.Fatalf("missing trace artifact %s: %v", f.TraceJSONFile, err)
+		}
+	}
+
+	// Verify report.json, report.md, and $GITHUB_STEP_SUMMARY.
+	rawRep, err := os.ReadFile(filepath.Join(outDir, "report.json"))
+	if err != nil {
+		t.Fatalf("missing report.json: %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(rawRep, &decoded); err != nil {
+		t.Fatalf("invalid report.json: %v", err)
+	}
+	if decoded.Schema != "homun.explore.v1" || decoded.UniqueFindings != 2 {
+		t.Fatalf("unexpected decoded report.json: %+v", decoded)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "report.md")); err != nil {
+		t.Fatalf("missing report.md: %v", err)
+	}
+	ghRaw, err := os.ReadFile(ghSummary)
+	if err != nil || !strings.Contains(string(ghRaw), "homun explore Report") {
+		t.Fatalf("expected GITHUB_STEP_SUMMARY to be written, err=%v", err)
+	}
+
+	// Now run with -save-corpus and verify promotion + subsequent -fail-on=new (known corpus)!
+	stdout.Reset()
+	stderr.Reset()
+	repSave, err := Run(context.Background(), Options{
+		Dir:        modDir,
+		Packages:   []string{"./..."},
+		Rounds:     1,
+		Mode:       ModeDefault,
+		Seed:       777,
+		RunPattern: "^TestMultiBug$",
+		SaveCorpus: true,
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+	})
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1 on save-corpus run, got %v", err)
+	}
+	promoted := 0
+	for _, f := range repSave.Findings {
+		if f.CorpusSavedFile != "" {
+			promoted++
+		}
+	}
+	if promoted == 0 {
+		t.Fatalf("expected at least 1 finding promoted to testdata/homun, warns=%v", repSave.Warnings)
+	}
+
+	// Subsequent run hits Phase 0a known corpus entry: -fail-on=new exits 0, -fail-on=any exits 1!
+	stdout.Reset()
+	stderr.Reset()
+	repNew, err := Run(context.Background(), Options{
+		Dir:        modDir,
+		Packages:   []string{"./..."},
+		Rounds:     1,
+		Mode:       ModeDefault,
+		Seed:       777,
+		RunPattern: "^TestMultiBug$",
+		FailOn:     FailOnNew,
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("expected exit 0 with -fail-on=new when only known corpus entry fails, got %v (rep=%+v)", err, repNew)
+	}
+	if repNew.KnownFindings == 0 || repNew.NewFindings != 0 {
+		t.Fatalf("expected known findings only, got new=%d known=%d", repNew.NewFindings, repNew.KnownFindings)
+	}
+}
+
+func TestExploreE2E_InjectSched(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"counter.go": `package exploree2e
+
+import "sync"
+
+type Counter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *Counter) IncRacy() {
+	c.mu.Lock()
+	v := c.n
+	c.mu.Unlock()
+	c.mu.Lock()
+	c.n = v + 1
+	c.mu.Unlock()
+}
+
+func (c *Counter) Value() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+`,
+		"counter_test.go": `package exploree2e
+
+import (
+	"context"
+	"sync"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestCounterRacy(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var c Counter
+		sched.Run(ht, sched.Config{}, func(_ context.Context) {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); c.IncRacy() }()
+			go func() { defer wg.Done(); c.IncRacy() }()
+			wg.Wait()
+		})
+		if c.Value() != 2 {
+			ht.FailureID("lost_update")
+			ht.Fatalf("lost update: got %d want 2", c.Value())
+		}
+	}, homun.WithChecks(20))
+}
+`,
+	})
+
+	outDir := filepath.Join(t.TempDir(), "inject-out")
+	var stdout, stderr bytes.Buffer
+	rep, err := Run(context.Background(), Options{
+		Dir:      modDir,
+		Packages: []string{"./..."},
+		Rounds:   2,
+		Mode:     ModeMixed,
+		Seed:     1234,
+		Inject:   "sched",
+		FailFast: true,
+		OutDir:   outDir,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1 finding lost_update under -inject=sched, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if rep.CoverEnabled {
+		t.Fatalf("expected cover to be auto-disabled under -inject=sched")
+	}
+	if rep.StopReason != "fail_fast" || rep.UniqueFindings != 1 {
+		t.Fatalf("expected fail_fast with 1 finding, got stop=%s findings=%d", rep.StopReason, rep.UniqueFindings)
+	}
+	f := rep.Findings[0]
+	if !f.Verified {
+		t.Fatalf("expected -inject=sched finding to verify cleanly on replay")
+	}
+	if !strings.Contains(f.ReproduceCmd, "homun test -inject=sched -inject-pkg=example.com/exploree2e") {
+		t.Fatalf("expected reproduce cmd to include homun test -inject=sched -inject-pkg, got:\n%s", f.ReproduceCmd)
+	}
+}
+
+func TestExploreE2E_NonHomunFailuresTimeoutDurationAndNoMatch(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"misc_test.go": `package exploree2e
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPlainFail(t *testing.T) {
+	t.Fatalf("plain assertion failed")
+}
+
+func TestSlowPass(t *testing.T) {
+	time.Sleep(150 * time.Millisecond)
+}
+
+func TestTrueTimeout(t *testing.T) {
+	time.Sleep(5 * time.Second)
+}
+`,
+	})
+
+	var stdout, stderr bytes.Buffer
+
+	// 1. Plain non-homun test failure.
+	rep1, err1 := Run(context.Background(), Options{
+		Dir:        modDir,
+		Packages:   []string{"./..."},
+		Rounds:     1,
+		Mode:       ModeDefault,
+		RunPattern: "^TestPlainFail$",
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(err1, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1 for plain failure, got %v", err1)
+	}
+	if rep1.UniqueFindings != 1 || rep1.Findings[0].Kind != "test_failure" || !strings.HasPrefix(rep1.Findings[0].FailureSig, "test_failure(@misc_test.go:") {
+		t.Fatalf("unexpected plain failure finding: %+v", rep1.Findings)
+	}
+
+	// 2. Genuine round timeout -> kind="timeout".
+	stdout.Reset()
+	stderr.Reset()
+	rep2, err2 := Run(context.Background(), Options{
+		Dir:          modDir,
+		Packages:     []string{"./..."},
+		Rounds:       1,
+		Mode:         ModeDefault,
+		RunPattern:   "^TestTrueTimeout$",
+		RoundTimeout: 700 * time.Millisecond,
+		Stdout:       &stdout,
+		Stderr:       &stderr,
+	})
+	if !errors.As(err2, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1 for genuine timeout, got %v", err2)
+	}
+	if rep2.UniqueFindings != 1 || rep2.Findings[0].Kind != "timeout" {
+		t.Fatalf("expected 1 timeout finding, got %+v", rep2.Findings)
+	}
+
+	// 3. -duration cutoff mid-round must NOT manufacture a false timeout finding!
+	stdout.Reset()
+	stderr.Reset()
+	rep3, err3 := Run(context.Background(), Options{
+		Dir:          modDir,
+		Packages:     []string{"./..."},
+		Duration:     250 * time.Millisecond,
+		RoundTimeout: 30 * time.Second,
+		Mode:         ModeDefault,
+		RunPattern:   "^TestSlowPass$",
+		Stdout:       &stdout,
+		Stderr:       &stderr,
+	})
+	if err3 != nil {
+		t.Fatalf("expected exit 0 on duration expiry with 0 failures, got err=%v rep=%+v", err3, rep3)
+	}
+	if rep3.StopReason != "duration_elapsed" || rep3.UniqueFindings != 0 {
+		t.Fatalf("expected duration_elapsed with 0 findings, got stop=%s findings=%+v", rep3.StopReason, rep3.Findings)
+	}
+
+	// 4. Zero matching tests -> exit 2!
+	stdout.Reset()
+	stderr.Reset()
+	_, err4 := Run(context.Background(), Options{
+		Dir:        modDir,
+		Packages:   []string{"./..."},
+		Rounds:     1,
+		Mode:       ModeDefault,
+		RunPattern: "^DoesNotMatchAnything$",
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+	})
+	if !errors.As(err4, &ee) || ee.Code != 2 {
+		t.Fatalf("expected exit 2 when no tests match, got %v", err4)
+	}
+}

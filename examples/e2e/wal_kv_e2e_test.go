@@ -346,95 +346,93 @@ func buildWALKVParallelConfig(buggyCheckpoint bool) stateful.ParallelConfig[*wal
 	}
 
 	return stateful.ParallelConfig[*walKVEngine, walKVModel]{
-		Config: stateful.Config[*walKVEngine, walKVModel]{
-			MaxSteps: 25,
-			NewSUT:   func() *walKVEngine { return newWALKVEngine(buggyCheckpoint) },
-			NewModel: newWALKVModel,
-			Actions: []stateful.ActionSpec[*walKVEngine, walKVModel]{
-				stateful.StaticRule("Put", 5, putArgsGen,
-					func(sut *walKVEngine, a putArgs) error { return sut.Put(a.Key, a.Val, a.Fault) },
-					func(m *walKVModel, a putArgs, err error) error {
-						if a.Fault != faultNone {
-							if err == nil {
-								return fmt.Errorf("expected error for fault=%d", a.Fault)
-							}
-							return nil
-						}
-						if err != nil {
-							return fmt.Errorf("unexpected put error: %v", err)
-						}
-						m.mem[a.Key] = a.Val
-						m.unflushedFrames++
-						return nil
-					},
-				),
-				stateful.StaticRule("BatchPut", 3, batchArgsGen,
-					func(sut *walKVEngine, a batchArgs) error { return sut.BatchPut(a.Pairs, a.Fault) },
-					func(m *walKVModel, a batchArgs, err error) error {
-						if a.Fault != faultNone {
-							if err == nil {
-								return fmt.Errorf("expected error for batch fault=%d", a.Fault)
-							}
-							return nil
-						}
-						if err != nil {
-							return fmt.Errorf("unexpected batch error: %v", err)
-						}
-						for _, p := range a.Pairs {
-							m.mem[p.Key] = p.Val
-						}
-						m.unflushedFrames += len(a.Pairs)
-						return nil
-					},
-					stateful.RuleOpts[walKVModel, batchArgs]{
-						CloneArgs: func(a batchArgs) batchArgs {
-							return batchArgs{Pairs: slices.Clone(a.Pairs), Fault: a.Fault}
-						},
-					},
-				),
-				stateful.StaticRule("Delete", 2, keyGen,
-					func(sut *walKVEngine, k string) struct{} { sut.Delete(k); return struct{}{} },
-					func(m *walKVModel, k string, _ struct{}) error {
-						delete(m.mem, k)
-						m.unflushedFrames++
-						return nil
-					},
-				),
-				stateful.StaticRule("Get", 3, keyGen,
-					func(sut *walKVEngine, k string) getRes {
-						v, ok := sut.Get(k)
-						return getRes{Val: v, OK: ok}
-					},
-					func(m *walKVModel, k string, got getRes) error {
-						want, ok := m.mem[k]
-						if got.OK != ok || (ok && got.Val != want) {
-							return fmt.Errorf("Get(%q)=(%q,%v) want (%q,%v)", k, got.Val, got.OK, want, ok)
+		MaxSteps: 25,
+		NewSUT:   func() *walKVEngine { return newWALKVEngine(buggyCheckpoint) },
+		NewModel: newWALKVModel,
+		Actions: []stateful.ActionSpec[*walKVEngine, walKVModel]{
+			stateful.StaticRule("Put", 5, putArgsGen,
+				func(sut *walKVEngine, a putArgs) error { return sut.Put(a.Key, a.Val, a.Fault) },
+				func(m *walKVModel, a putArgs, err error) error {
+					if a.Fault != faultNone {
+						if err == nil {
+							return fmt.Errorf("expected error for fault=%d", a.Fault)
 						}
 						return nil
-					},
-				),
-				stateful.StaticRule("Fsync", 3, gen.Const(struct{}{}),
-					func(sut *walKVEngine, _ struct{}) struct{} { sut.Fsync(); return struct{}{} },
-					func(m *walKVModel, _ struct{}, _ struct{}) error {
-						m.durable = maps.Clone(m.mem)
-						m.unflushedFrames = 0
+					}
+					if err != nil {
+						return fmt.Errorf("unexpected put error: %v", err)
+					}
+					m.mem[a.Key] = a.Val
+					m.unflushedFrames++
+					return nil
+				},
+			),
+			stateful.StaticRule("BatchPut", 3, batchArgsGen,
+				func(sut *walKVEngine, a batchArgs) error { return sut.BatchPut(a.Pairs, a.Fault) },
+				func(m *walKVModel, a batchArgs, err error) error {
+					if a.Fault != faultNone {
+						if err == nil {
+							return fmt.Errorf("expected error for batch fault=%d", a.Fault)
+						}
 						return nil
+					}
+					if err != nil {
+						return fmt.Errorf("unexpected batch error: %v", err)
+					}
+					for _, p := range a.Pairs {
+						m.mem[p.Key] = p.Val
+					}
+					m.unflushedFrames += len(a.Pairs)
+					return nil
+				},
+				stateful.RuleOpts[walKVModel, batchArgs]{
+					CloneArgs: func(a batchArgs) batchArgs {
+						return batchArgs{Pairs: slices.Clone(a.Pairs), Fault: a.Fault}
 					},
-				),
-				stateful.StaticRule("Checkpoint", 2, gen.Const(struct{}{}),
-					func(sut *walKVEngine, _ struct{}) struct{} { sut.Checkpoint(); return struct{}{} },
-					func(m *walKVModel, _ struct{}, _ struct{}) error {
-						m.durable = maps.Clone(m.mem)
-						m.unflushedFrames = 0
-						return nil
-					},
-				),
-			},
-			// Guide exploration toward deep uncommitted WAL backlogs and multi-key states.
-			AfterStep: func(t *homun.T, _ *walKVEngine, m walKVModel) {
-				t.TargetNamed("wal_backlog", float64(m.unflushedFrames))
-				t.TargetNamed("live_keys", float64(len(m.mem)))
-			},
+				},
+			),
+			stateful.StaticRule("Delete", 2, keyGen,
+				func(sut *walKVEngine, k string) struct{} { sut.Delete(k); return struct{}{} },
+				func(m *walKVModel, k string, _ struct{}) error {
+					delete(m.mem, k)
+					m.unflushedFrames++
+					return nil
+				},
+			),
+			stateful.StaticRule("Get", 3, keyGen,
+				func(sut *walKVEngine, k string) getRes {
+					v, ok := sut.Get(k)
+					return getRes{Val: v, OK: ok}
+				},
+				func(m *walKVModel, k string, got getRes) error {
+					want, ok := m.mem[k]
+					if got.OK != ok || (ok && got.Val != want) {
+						return fmt.Errorf("Get(%q)=(%q,%v) want (%q,%v)", k, got.Val, got.OK, want, ok)
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("Fsync", 3, gen.Const(struct{}{}),
+				func(sut *walKVEngine, _ struct{}) struct{} { sut.Fsync(); return struct{}{} },
+				func(m *walKVModel, _ struct{}, _ struct{}) error {
+					m.durable = maps.Clone(m.mem)
+					m.unflushedFrames = 0
+					return nil
+				},
+			),
+			stateful.StaticRule("Checkpoint", 2, gen.Const(struct{}{}),
+				func(sut *walKVEngine, _ struct{}) struct{} { sut.Checkpoint(); return struct{}{} },
+				func(m *walKVModel, _ struct{}, _ struct{}) error {
+					m.durable = maps.Clone(m.mem)
+					m.unflushedFrames = 0
+					return nil
+				},
+			),
+		},
+		// Guide exploration toward deep uncommitted WAL backlogs and multi-key states.
+		AfterStep: func(t *homun.T, _ *walKVEngine, m walKVModel) {
+			t.TargetNamed("wal_backlog", float64(m.unflushedFrames))
+			t.TargetNamed("live_keys", float64(len(m.mem)))
 		},
 		Workers:          3,
 		MaxPrefixSteps:   3,

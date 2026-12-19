@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -314,9 +315,7 @@ func (c *HTTPController) Stats() HTTPStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	byKind := make(map[HTTPFaultKind]int, len(c.byKind))
-	for k, v := range c.byKind {
-		byKind[k] = v
-	}
+	maps.Copy(byKind, c.byKind)
 	return HTTPStats{
 		Total:     c.total,
 		Injected:  c.injected,

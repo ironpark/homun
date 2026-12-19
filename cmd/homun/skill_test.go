@@ -93,7 +93,7 @@ func TestSkillIntegrity(t *testing.T) {
 				strings.HasPrefix(link, "#") || strings.HasPrefix(link, "mailto:") {
 				continue
 			}
-			target := strings.SplitN(link, "#", 2)[0]
+			target, _, _ := strings.Cut(link, "#")
 			if target == "" {
 				continue
 			}
@@ -124,6 +124,7 @@ func TestSkillIntegrity(t *testing.T) {
 		"HOMUN_REPLAY_EVENTS":       true,
 		"HOMUN_CORPUS_PRUNE_REPORT": true,
 		"HOMUN_CORPUS_PRUNE_EVENTS": true,
+		"HOMUN_EXPLORE_EVENTS":      true,
 	}
 	envRe := regexp.MustCompile(`os\.Getenv\("(HOMUN_[A-Z0-9_]+)"\)`)
 	seenEnvs := make(map[string]bool)
@@ -148,7 +149,7 @@ func TestSkillIntegrity(t *testing.T) {
 		t.Fatalf("read ui.go: %v", err)
 	}
 
-	flagDeclRe := regexp.MustCompile(`fs\.(?:String|Bool|Int|Var)\([^"]*"([a-z0-9-]+)"`)
+	flagDeclRe := regexp.MustCompile(`fs\.(?:String|Bool|Int|Uint64|Duration|Var)\([^"]*"([a-z0-9-]+)"`)
 	genFlags := make(map[string]bool)
 	for _, m := range flagDeclRe.FindAllStringSubmatch(string(mainGo), -1) {
 		genFlags[m[1]] = true
@@ -201,6 +202,17 @@ func TestSkillIntegrity(t *testing.T) {
 		fnName := m[1]
 		if !strings.Contains(allSkillText, fnName) {
 			t.Errorf("exported spec helper %s from spec/spec.go is missing from .agents/skills/homun/", fnName)
+		}
+	}
+	// 8. Verify homun explore flags from explore.go stay documented in the skill.
+	exploreGo, err := os.ReadFile("explore.go")
+	if err != nil {
+		t.Fatalf("read explore.go: %v", err)
+	}
+	for _, m := range flagDeclRe.FindAllStringSubmatch(string(exploreGo), -1) {
+		f := m[1]
+		if !strings.Contains(allSkillText, "-"+f) {
+			t.Errorf("homun explore flag -%s from explore.go is missing from .agents/skills/homun/", f)
 		}
 	}
 }

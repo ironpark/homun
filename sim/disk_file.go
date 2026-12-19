@@ -111,10 +111,7 @@ func (d *Disk) readAt(fl *File, p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	avail := in.size - off
-	want := int64(len(p))
-	if want > avail {
-		want = avail
-	}
+	want := min(int64(len(p)), avail)
 	copied := 0
 	secSize := int64(d.sectorSize)
 	for int64(copied) < want {

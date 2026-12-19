@@ -728,23 +728,21 @@ func TestRuleCloneArgsPanicAttributedToModelPanic(t *testing.T) {
 	// Parallel: pre-call CloneArgs panic in worker must report stateful:parallel:model_panic.
 	var parCalls atomic.Int32
 	parCfg := stateful.ParallelConfig[*int, int]{
-		Config: stateful.Config[*int, int]{
-			NewSUT:   func() *int { v := 0; return &v },
-			NewModel: func() int { return 0 },
-			Actions: []stateful.ActionSpec[*int, int]{
-				stateful.StaticRule("BadClonePar", 1, gen.Const(1),
-					func(sut *int, a int) struct{} { return struct{}{} },
-					func(m *int, a int, _ struct{}) error { return nil },
-					stateful.RuleOpts[int, int]{
-						CloneArgs: func(a int) int {
-							if parCalls.Add(1) > 10 {
-								panic("worker clone boom")
-							}
-							return a
-						},
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.StaticRule("BadClonePar", 1, gen.Const(1),
+				func(sut *int, a int) struct{} { return struct{}{} },
+				func(m *int, a int, _ struct{}) error { return nil },
+				stateful.RuleOpts[int, int]{
+					CloneArgs: func(a int) int {
+						if parCalls.Add(1) > 10 {
+							panic("worker clone boom")
+						}
+						return a
 					},
-				),
-			},
+				},
+			),
 		},
 		Workers:          2,
 		MaxPrefixSteps:   0,
@@ -809,48 +807,46 @@ func TestRuleIndeterminateResultAndTypedNilSafety(t *testing.T) {
 	}
 	for _, applyOnTimeout := range []bool{true, false} {
 		cfg := stateful.ParallelConfig[*acctSUT, acctModel]{
-			Config: stateful.Config[*acctSUT, acctModel]{
-				NewSUT: func() *acctSUT {
-					return &acctSUT{balances: map[string]int{"a0": 0}, applyOnTimeout: applyOnTimeout}
-				},
-				NewModel: func() acctModel {
-					var b stateful.Bundle[string]
-					b.Add("a0")
-					return acctModel{ids: b, balances: map[string]int{"a0": 0}}
-				},
-				Actions: []stateful.ActionSpec[*acctSUT, acctModel]{
-					stateful.BundleRule("AddTimeout", 3,
-						func(m acctModel) stateful.Bundle[string] { return m.ids },
-						func(string, acctModel) homun.Gen[int] { return gen.IntRange(1, 3) },
-						func(s *acctSUT, id string, delta int) indeterminateRPCRes {
-							s.mu.Lock()
-							defer s.mu.Unlock()
-							if s.applyOnTimeout {
-								s.balances[id] += delta
-							}
-							return indeterminateRPCRes{timedOut: true}
-						},
-						func(m *acctModel, id string, delta int, res indeterminateRPCRes) error {
-							m.balances[id] += delta
-							return nil
-						},
-					),
-					stateful.BundleRule("Get", 2,
-						func(m acctModel) stateful.Bundle[string] { return m.ids },
-						nil,
-						func(s *acctSUT, id string, _ struct{}) indeterminateRPCRes {
-							s.mu.Lock()
-							defer s.mu.Unlock()
-							return indeterminateRPCRes{val: s.balances[id]}
-						},
-						func(m *acctModel, id string, _ struct{}, res indeterminateRPCRes) error {
-							if m.balances[id] != res.val {
-								return fmt.Errorf("balance %d != model %d", res.val, m.balances[id])
-							}
-							return nil
-						},
-					),
-				},
+			NewSUT: func() *acctSUT {
+				return &acctSUT{balances: map[string]int{"a0": 0}, applyOnTimeout: applyOnTimeout}
+			},
+			NewModel: func() acctModel {
+				var b stateful.Bundle[string]
+				b.Add("a0")
+				return acctModel{ids: b, balances: map[string]int{"a0": 0}}
+			},
+			Actions: []stateful.ActionSpec[*acctSUT, acctModel]{
+				stateful.BundleRule("AddTimeout", 3,
+					func(m acctModel) stateful.Bundle[string] { return m.ids },
+					func(string, acctModel) homun.Gen[int] { return gen.IntRange(1, 3) },
+					func(s *acctSUT, id string, delta int) indeterminateRPCRes {
+						s.mu.Lock()
+						defer s.mu.Unlock()
+						if s.applyOnTimeout {
+							s.balances[id] += delta
+						}
+						return indeterminateRPCRes{timedOut: true}
+					},
+					func(m *acctModel, id string, delta int, res indeterminateRPCRes) error {
+						m.balances[id] += delta
+						return nil
+					},
+				),
+				stateful.BundleRule("Get", 2,
+					func(m acctModel) stateful.Bundle[string] { return m.ids },
+					nil,
+					func(s *acctSUT, id string, _ struct{}) indeterminateRPCRes {
+						s.mu.Lock()
+						defer s.mu.Unlock()
+						return indeterminateRPCRes{val: s.balances[id]}
+					},
+					func(m *acctModel, id string, _ struct{}, res indeterminateRPCRes) error {
+						if m.balances[id] != res.val {
+							return fmt.Errorf("balance %d != model %d", res.val, m.balances[id])
+						}
+						return nil
+					},
+				),
 			},
 			Workers:          2,
 			MaxPrefixSteps:   0,

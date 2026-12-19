@@ -403,7 +403,7 @@ func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) er
 	seenStale := make(map[string]bool)
 	var staleList []staleEvent
 
-	for _, line := range strings.Split(string(evBytes), "\n") {
+	for line := range strings.SplitSeq(string(evBytes), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

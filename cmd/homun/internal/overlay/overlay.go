@@ -654,8 +654,8 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 		}
 		// Inspect generic type arguments too (e.g. Box[*os.File]).
 		if targs := u.TypeArgs(); targs != nil {
-			for i := range targs.Len() {
-				if p, n, ok := findRewrittenStdType(targs.At(i), opts, seen); ok {
+			for t := range targs.Types() {
+				if p, n, ok := findRewrittenStdType(t, opts, seen); ok {
 					return p, n, true
 				}
 			}
@@ -667,19 +667,19 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 			}
 		}
 	case *types.Interface:
-		for i := range u.NumMethods() {
-			if p, n, ok := findRewrittenStdType(u.Method(i).Type(), opts, seen); ok {
+		for method := range u.Methods() {
+			if p, n, ok := findRewrittenStdType(method.Type(), opts, seen); ok {
 				return p, n, true
 			}
 		}
-		for i := range u.NumEmbeddeds() {
-			if p, n, ok := findRewrittenStdType(u.EmbeddedType(i), opts, seen); ok {
+		for etyp := range u.EmbeddedTypes() {
+			if p, n, ok := findRewrittenStdType(etyp, opts, seen); ok {
 				return p, n, true
 			}
 		}
 	case *types.Union:
-		for i := range u.Len() {
-			if p, n, ok := findRewrittenStdType(u.Term(i).Type(), opts, seen); ok {
+		for term := range u.Terms() {
+			if p, n, ok := findRewrittenStdType(term.Type(), opts, seen); ok {
 				return p, n, true
 			}
 		}
@@ -699,19 +699,19 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 		}
 		return findRewrittenStdType(u.Elem(), opts, seen)
 	case *types.Struct:
-		for i := range u.NumFields() {
-			if p, n, ok := findRewrittenStdType(u.Field(i).Type(), opts, seen); ok {
+		for field := range u.Fields() {
+			if p, n, ok := findRewrittenStdType(field.Type(), opts, seen); ok {
 				return p, n, true
 			}
 		}
 	case *types.Signature:
-		for i := range u.Params().Len() {
-			if p, n, ok := findRewrittenStdType(u.Params().At(i).Type(), opts, seen); ok {
+		for v := range u.Params().Variables() {
+			if p, n, ok := findRewrittenStdType(v.Type(), opts, seen); ok {
 				return p, n, true
 			}
 		}
-		for i := range u.Results().Len() {
-			if p, n, ok := findRewrittenStdType(u.Results().At(i).Type(), opts, seen); ok {
+		for v := range u.Results().Variables() {
+			if p, n, ok := findRewrittenStdType(v.Type(), opts, seen); ok {
 				return p, n, true
 			}
 		}

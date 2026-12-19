@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -211,9 +212,7 @@ func (c *SQLController) Stats() SQLStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	byKind := make(map[SQLFaultKind]int, len(c.byKind))
-	for k, v := range c.byKind {
-		byKind[k] = v
-	}
+	maps.Copy(byKind, c.byKind)
 	return SQLStats{
 		Total:     c.total,
 		Injected:  c.injected,
