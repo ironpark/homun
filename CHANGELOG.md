@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-19
+
+### Fixed
+- With `homun.WithWorkers`, a speculative `runtime.Goexit` now cancels only later attempts. Earlier attempts that a worker has already dequeued still run and commit in index order, so the first failure is reported consistently.
+
 ## [0.13.0] - 2026-12-19
 
 ### Added

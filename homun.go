@@ -533,6 +533,26 @@ func (r *checkRunner) finishParallel(st *parallelCommitState, goexitedCommitted,
 	return checkExecution{}, false
 }
 
+// A worker may dequeue an attempt and be descheduled before it checks
+// cancellation. A speculative Goexit must leave every lower index runnable.
+// Multiple Goexits can lower the cutoff, but none may raise it again.
+type parallelCutoff struct {
+	firstSkipped atomic.Int64
+}
+
+func (c *parallelCutoff) skip(idx int) bool {
+	return int64(idx) >= c.firstSkipped.Load()
+}
+
+func (c *parallelCutoff) stopAt(idx int) {
+	for {
+		old := c.firstSkipped.Load()
+		if int64(idx) >= old || c.firstSkipped.CompareAndSwap(old, int64(idx)) {
+			return
+		}
+	}
+}
+
 // runParallel executes the deterministic parallel ModeCheck phase.
 // Each logical attempt index gets an independent deterministic PRNG and size, and
 // results commit strictly in index order 0, 1, 2, ... so findings, LabelCounts,
@@ -551,12 +571,13 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	jobsCh := make(chan int, maxInFlight)
 	resultsCh := make(chan workerResult, maxInFlight)
 
-	var stopped atomic.Bool
+	var cutoff parallelCutoff
+	cutoff.firstSkipped.Store(math.MaxInt64)
 	var wg sync.WaitGroup
 	for range numWorkers {
 		wg.Go(func() {
 			for idx := range jobsCh {
-				if stopped.Load() {
+				if cutoff.skip(idx) {
 					resultsCh <- workerResult{idx: idx, skipped: true}
 					continue
 				}
@@ -564,7 +585,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 					sent := false
 					defer func() {
 						if !sent {
-							stopped.Store(true)
+							cutoff.stopAt(attemptIdx)
 							resultsCh <- workerResult{idx: attemptIdx, goexited: true}
 						}
 					}()
@@ -610,11 +631,6 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 			activeWorkers--
 			anyGoexit = true
 			st.stopDispatch = true
-			stopped.Store(true)
-			if !jobsClosed {
-				close(jobsCh)
-				jobsClosed = true
-			}
 		}
 		if !st.doneCommit {
 			completed.Put(wr.idx, completedEntry{out: wr.out, goexited: wr.goexited})
@@ -627,18 +643,17 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 					goexitedCommitted = true
 					st.doneCommit = true
 					st.stopDispatch = true
-					stopped.Store(true)
+					cutoff.stopAt(0)
 					break
 				}
 				r.commitParallelOutcome(entry.out, &st)
 				if st.doneCommit {
-					stopped.Store(true)
+					cutoff.stopAt(0)
 					break
 				}
 			}
 		}
 		if st.stopDispatch {
-			stopped.Store(true)
 			if !jobsClosed {
 				close(jobsCh)
 				jobsClosed = true
@@ -647,7 +662,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 			dispatchMore()
 		}
 	}
-	stopped.Store(true)
+	cutoff.stopAt(0)
 	if !jobsClosed {
 		close(jobsCh)
 		jobsClosed = true
