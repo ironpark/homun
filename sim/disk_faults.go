@@ -6,6 +6,7 @@ import (
 	"iter"
 	"slices"
 
+	"github.com/ironpark/homun/internal/collections"
 	"github.com/ironpark/homun/internal/tracesite"
 )
 
@@ -402,48 +403,51 @@ func isInSubtree(st *diskState, rootID, candidateID uint64) bool {
 	if rootID == candidateID {
 		return true
 	}
-	visited := map[uint64]bool{rootID: true}
-	queue := []uint64{rootID}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		in := st.inodes[cur]
-		if in == nil || !in.isDir {
-			continue
+	found := false
+	walkReachableInodes(st, rootID, func(id uint64) bool {
+		if id == candidateID {
+			found = true
+			return false
 		}
-		for _, childID := range in.entries {
-			if childID == candidateID {
-				return true
-			}
-			if !visited[childID] {
-				visited[childID] = true
-				queue = append(queue, childID)
-			}
-		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func gcUnreachableInodes(st *diskState) {
-	reachable := map[uint64]bool{rootInodeID: true}
-	queue := []uint64{rootInodeID}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
+	reachable := make(map[uint64]struct{}, len(st.inodes))
+	walkReachableInodes(st, rootInodeID, func(id uint64) bool {
+		reachable[id] = struct{}{}
+		return true
+	})
+	for id := range st.inodes {
+		if _, ok := reachable[id]; !ok {
+			delete(st.inodes, id)
+		}
+	}
+}
+
+func walkReachableInodes(st *diskState, startID uint64, visit func(id uint64) bool) {
+	visited := collections.NewSet[uint64](8)
+	visited.Add(startID)
+	var queue collections.Queue[uint64]
+	queue.Push(startID)
+	for {
+		cur, ok := queue.Pop()
+		if !ok {
+			return
+		}
+		if !visit(cur) {
+			return
+		}
 		in := st.inodes[cur]
 		if in == nil || !in.isDir {
 			continue
 		}
 		for _, childID := range in.entries {
-			if !reachable[childID] {
-				reachable[childID] = true
-				queue = append(queue, childID)
+			if visited.Add(childID) {
+				queue.Push(childID)
 			}
-		}
-	}
-	for id := range st.inodes {
-		if !reachable[id] {
-			delete(st.inodes, id)
 		}
 	}
 }

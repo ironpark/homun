@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/ironpark/homun/internal/collections"
 )
 
 // Listener implements net.Listener on a simulated Transport node and port.
@@ -18,7 +20,7 @@ type Listener struct {
 	mu         sync.Mutex
 	closed     bool
 	closeErr   error
-	queue      []*Conn
+	queue      collections.Queue[*Conn]
 	acceptWake chan struct{}
 }
 
@@ -38,11 +40,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 func (l *Listener) AcceptConn() (*Conn, error) {
 	for {
 		l.mu.Lock()
-		if len(l.queue) > 0 {
-			c := l.queue[0]
-			copy(l.queue, l.queue[1:])
-			l.queue[len(l.queue)-1] = nil
-			l.queue = l.queue[:len(l.queue)-1]
+		if c, ok := l.queue.Pop(); ok {
 			l.mu.Unlock()
 			return c, nil
 		}
@@ -77,8 +75,7 @@ func (l *Listener) forceClose(err error, sendRST bool) {
 	}
 	l.closed = true
 	l.closeErr = err
-	unaccepted := l.queue
-	l.queue = nil
+	unaccepted := l.queue.Drain()
 	close(l.acceptWake)
 	l.mu.Unlock()
 
@@ -96,7 +93,7 @@ func (l *Listener) enqueue(c *Conn) bool {
 	if l.closed {
 		return false
 	}
-	l.queue = append(l.queue, c)
+	l.queue.Push(c)
 	close(l.acceptWake)
 	l.acceptWake = make(chan struct{})
 	return true

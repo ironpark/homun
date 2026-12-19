@@ -417,29 +417,7 @@ func (d *Disk) gcVolatileIfUnlinkedLocked(id uint64) {
 }
 
 func isReachableInState(st diskState, target uint64) bool {
-	if target == rootInodeID {
-		return true
-	}
-	queue := []uint64{rootInodeID}
-	seen := map[uint64]bool{rootInodeID: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		in := st.inodes[cur]
-		if in == nil || !in.isDir {
-			continue
-		}
-		for _, childID := range in.entries {
-			if childID == target {
-				return true
-			}
-			if !seen[childID] {
-				seen[childID] = true
-				queue = append(queue, childID)
-			}
-		}
-	}
-	return false
+	return isInSubtree(&st, rootInodeID, target)
 }
 
 // supportedOpenFlags is the exact mask of os.O_* flags accepted by Disk.OpenFile.

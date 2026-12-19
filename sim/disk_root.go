@@ -732,7 +732,7 @@ func (r *Root) Rename(oldname, newname string) error {
 	if srcParentID == dstParentID && srcBase == dstBase {
 		return nil
 	}
-	if srcIn.isDir && isSubtreeDescendant(d.volatile, srcID, dstParentID) {
+	if srcIn.isDir && isInSubtree(&d.volatile, srcID, dstParentID) {
 		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: fs.ErrInvalid}
 	}
 	var victimID uint64
@@ -868,30 +868,4 @@ func (s simRootFS) ReadDir(name string) ([]fs.DirEntry, error) {
 // ReadDir reads the named directory inside r, returning entries sorted lexically.
 func (r *Root) ReadDir(name string) ([]fs.DirEntry, error) {
 	return simRootFS{r: r}.ReadDir(name)
-}
-
-func isSubtreeDescendant(st diskState, ancestorID, targetID uint64) bool {
-	if ancestorID == targetID {
-		return true
-	}
-	queue := []uint64{ancestorID}
-	seen := map[uint64]bool{ancestorID: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		in := st.inodes[cur]
-		if in == nil || !in.isDir {
-			continue
-		}
-		for _, childID := range in.entries {
-			if childID == targetID {
-				return true
-			}
-			if !seen[childID] {
-				seen[childID] = true
-				queue = append(queue, childID)
-			}
-		}
-	}
-	return false
 }

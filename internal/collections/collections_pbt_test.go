@@ -150,3 +150,184 @@ func TestSet_StatefulPBT_MatchesMapModel(t *testing.T) {
 		},
 	}, homun.WithChecks(80), homun.WithSeed(103), homun.WithNoCache())
 }
+
+func TestQueue_StatefulPBT_MatchesSliceOracle(t *testing.T) {
+	valGen := gen.IntRange(-1000, 1000)
+	stateful.Run(t, stateful.Config[*collections.Queue[int], []int]{
+		MaxSteps: 60,
+		NewSUT:   func() *collections.Queue[int] { return &collections.Queue[int]{} },
+		NewModel: func() []int { return nil },
+		Actions: []stateful.ActionSpec[*collections.Queue[int], []int]{
+			stateful.StaticRule("Push", 5, valGen,
+				func(q *collections.Queue[int], v int) struct{} { q.Push(v); return struct{}{} },
+				func(m *[]int, v int, _ struct{}) error {
+					*m = append(*m, v)
+					return nil
+				},
+			),
+			stateful.StaticRule("Pop", 4, gen.Const(struct{}{}),
+				func(q *collections.Queue[int], _ struct{}) popRes {
+					v, ok := q.Pop()
+					return popRes{val: v, ok: ok}
+				},
+				func(m *[]int, _ struct{}, got popRes) error {
+					if len(*m) == 0 {
+						if got.ok {
+							return fmt.Errorf("Pop on empty returned (%d, true)", got.val)
+						}
+						return nil
+					}
+					want := (*m)[0]
+					*m = (*m)[1:]
+					if !got.ok || got.val != want {
+						return fmt.Errorf("Pop = (%d, %v), want (%d, true)", got.val, got.ok, want)
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("Peek", 2, gen.Const(struct{}{}),
+				func(q *collections.Queue[int], _ struct{}) popRes {
+					v, ok := q.Peek()
+					return popRes{val: v, ok: ok}
+				},
+				func(m *[]int, _ struct{}, got popRes) error {
+					if len(*m) == 0 {
+						if got.ok {
+							return fmt.Errorf("Peek on empty returned (%d, true)", got.val)
+						}
+						return nil
+					}
+					if !got.ok || got.val != (*m)[0] {
+						return fmt.Errorf("Peek = (%d, %v), want (%d, true)", got.val, got.ok, (*m)[0])
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("Drain", 1, gen.Const(struct{}{}),
+				func(q *collections.Queue[int], _ struct{}) []int { return q.Drain() },
+				func(m *[]int, _ struct{}, got []int) error {
+					if !slices.Equal(got, *m) {
+						return fmt.Errorf("Drain = %v, want %v", got, *m)
+					}
+					*m = nil
+					return nil
+				},
+			),
+			stateful.StaticRule("Reset", 1, gen.Const(struct{}{}),
+				func(q *collections.Queue[int], _ struct{}) struct{} { q.Reset(); return struct{}{} },
+				func(m *[]int, _ struct{}, _ struct{}) error {
+					*m = nil
+					return nil
+				},
+			),
+		},
+		CheckInvariant: func(q *collections.Queue[int], m []int) error {
+			if q.Len() != len(m) {
+				return fmt.Errorf("Len() = %d, want %d", q.Len(), len(m))
+			}
+			return nil
+		},
+	}, homun.WithChecks(100), homun.WithSeed(104), homun.WithNoCache())
+}
+
+type popRes struct {
+	val int
+	ok  bool
+}
+
+func TestHeap_StatefulPBT_MatchesSortedSliceOracle(t *testing.T) {
+	valGen := gen.IntRange(-500, 500)
+	stateful.Run(t, stateful.Config[*collections.Heap[int], []int]{
+		MaxSteps: 60,
+		NewSUT:   func() *collections.Heap[int] { return collections.NewHeap(func(a, b int) bool { return a < b }) },
+		NewModel: func() []int { return nil },
+		Actions: []stateful.ActionSpec[*collections.Heap[int], []int]{
+			stateful.StaticRule("Push", 5, valGen,
+				func(h *collections.Heap[int], v int) struct{} { h.Push(v); return struct{}{} },
+				func(m *[]int, v int, _ struct{}) error {
+					*m = append(*m, v)
+					slices.Sort(*m)
+					return nil
+				},
+			),
+			stateful.StaticRule("Pop", 4, gen.Const(struct{}{}),
+				func(h *collections.Heap[int], _ struct{}) popRes {
+					v, ok := h.Pop()
+					return popRes{val: v, ok: ok}
+				},
+				func(m *[]int, _ struct{}, got popRes) error {
+					if len(*m) == 0 {
+						if got.ok {
+							return fmt.Errorf("Pop on empty returned (%d, true)", got.val)
+						}
+						return nil
+					}
+					want := (*m)[0]
+					*m = (*m)[1:]
+					if !got.ok || got.val != want {
+						return fmt.Errorf("Pop = (%d, %v), want (%d, true)", got.val, got.ok, want)
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("Peek", 2, gen.Const(struct{}{}),
+				func(h *collections.Heap[int], _ struct{}) popRes {
+					v, ok := h.Peek()
+					return popRes{val: v, ok: ok}
+				},
+				func(m *[]int, _ struct{}, got popRes) error {
+					if len(*m) == 0 {
+						if got.ok {
+							return fmt.Errorf("Peek on empty returned (%d, true)", got.val)
+						}
+						return nil
+					}
+					if !got.ok || got.val != (*m)[0] {
+						return fmt.Errorf("Peek = (%d, %v), want (%d, true)", got.val, got.ok, (*m)[0])
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("ReplaceTop", 3, valGen,
+				func(h *collections.Heap[int], v int) popRes {
+					prev, ok := h.ReplaceTop(v)
+					return popRes{val: prev, ok: ok}
+				},
+				func(m *[]int, v int, got popRes) error {
+					if len(*m) == 0 {
+						if got.ok {
+							return fmt.Errorf("ReplaceTop on empty returned (%d, true)", got.val)
+						}
+						return nil
+					}
+					want := (*m)[0]
+					(*m)[0] = v
+					slices.Sort(*m)
+					if !got.ok || got.val != want {
+						return fmt.Errorf("ReplaceTop(%d) = (%d, %v), want (%d, true)", v, got.val, got.ok, want)
+					}
+					return nil
+				},
+			),
+			stateful.StaticRule("Reset", 1, gen.Const(struct{}{}),
+				func(h *collections.Heap[int], _ struct{}) struct{} { h.Reset(); return struct{}{} },
+				func(m *[]int, _ struct{}, _ struct{}) error {
+					*m = nil
+					return nil
+				},
+			),
+		},
+		CheckInvariant: func(h *collections.Heap[int], m []int) error {
+			if h.Len() != len(m) {
+				return fmt.Errorf("Len() = %d, want %d", h.Len(), len(m))
+			}
+			if len(m) > 0 {
+				top, ok := h.Peek()
+				if !ok || top != m[0] {
+					return fmt.Errorf("Peek() = (%d, %v), want (%d, true)", top, ok, m[0])
+				}
+			}
+			return nil
+		},
+	}, homun.WithChecks(100), homun.WithSeed(105), homun.WithNoCache())
+}

@@ -2,9 +2,10 @@ package ui
 
 import (
 	"cmp"
-	"container/heap"
 	"slices"
 	"time"
+
+	"github.com/ironpark/homun/cmd/homun/internal/collections"
 )
 
 // Pack the complete history once. Neither playback nor resizing the inspector
@@ -29,21 +30,6 @@ type trackEnd struct {
 	row   int
 }
 
-type trackHeap []trackEnd
-
-func (h trackHeap) Len() int { return len(h) }
-func (h trackHeap) Less(i, j int) bool {
-	return h[i].right < h[j].right || h[i].right == h[j].right && h[i].row < h[j].row
-}
-func (h trackHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *trackHeap) Push(x any)   { *h = append(*h, x.(trackEnd)) }
-func (h *trackHeap) Pop() any {
-	n := len(*h) - 1
-	x := (*h)[n]
-	*h = (*h)[:n]
-	return x
-}
-
 func layoutLinear(lin *LinearizeTrace) *linearLayout {
 	workers := max(lin.Workers, 1)
 	l := &linearLayout{first: make([]int, workers+1), track: make(map[int]int, len(lin.Operations))}
@@ -61,26 +47,27 @@ func layoutLinear(lin *LinearizeTrace) *linearLayout {
 		a, b := lin.Operations[i], lin.Operations[j]
 		return cmp.Or(cmp.Compare(a.Worker, b.Worker), cmp.Compare(a.Call, b.Call), cmp.Compare(a.Idx, b.Idx))
 	})
-	var busy trackHeap
+	busy := collections.NewHeap(func(a, b trackEnd) bool {
+		return a.right < b.right || a.right == b.right && a.row < b.row
+	})
 	for w := range workers {
-		busy = busy[:0]
+		busy.Reset()
 		for len(order) > 0 && lin.Operations[order[0]].Worker == w {
 			op := lin.Operations[order[0]]
 			order = order[1:]
 			left := l.fraction(op.Call) * linMinPlotW
 			right := max(left+linMinBarW, l.fraction(op.Return)*linMinPlotW)
 			// The earliest finishing track is free, or every track is busy.
-			row := len(busy)
-			if len(busy) > 0 && busy[0].right+linGap <= left {
-				row = busy[0].row
-				busy[0].right = right
-				heap.Fix(&busy, 0)
+			row := busy.Len()
+			if top, ok := busy.Peek(); ok && top.right+linGap <= left {
+				row = top.row
+				busy.ReplaceTop(trackEnd{right: right, row: row})
 			} else {
-				heap.Push(&busy, trackEnd{right, row})
+				busy.Push(trackEnd{right: right, row: row})
 			}
 			l.track[op.Idx] = row
 		}
-		l.first[w+1] = l.first[w] + max(1, len(busy))
+		l.first[w+1] = l.first[w] + max(1, busy.Len())
 	}
 	return l
 }

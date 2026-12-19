@@ -737,3 +737,80 @@ func TestTransport_MaxRetransmitsExhaustionDupSYNAfterCloseAndPanicSafety(t *tes
 		}
 	})
 }
+
+func TestTransport_ListenerQueueWrapGrowFIFOAndCloseDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{
+			Nodes: []sim.NodeID{"client", "server"},
+		})
+		defer tr.Close()
+		netw := tr.Network()
+
+		ln, err := tr.Listen("server", 7500)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+
+		// Queue 18 connections (exceeds minQueueCap=8 and forces wrap + growth).
+		const total = 18
+		clients := make([]*sim.Conn, total)
+		var wg sync.WaitGroup
+		for i := range total {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c, err := tr.Dial("client", "server", 7500)
+				if err != nil {
+					t.Errorf("Dial %d: %v", idx, err)
+					return
+				}
+				clients[idx] = c
+				_, _ = fmt.Fprintf(c, "id-%02d", idx)
+			}()
+			netw.Settle()
+			for _, p := range netw.Pending() {
+				if p.Payload.Kind == sim.SegSYN {
+					netw.Deliver(p.ID)
+				}
+			}
+			for range 4 {
+				netw.DeliverDue(8)
+			}
+		}
+		wg.Wait()
+
+		// Accept first 12 and verify exact FIFO ordering (0..11).
+		for i := range 12 {
+			srv, err := ln.AcceptConn()
+			if err != nil {
+				t.Fatalf("AcceptConn %d: %v", i, err)
+			}
+			buf := make([]byte, 5)
+			if _, err := io.ReadFull(srv, buf); err != nil {
+				t.Fatalf("ReadFull %d: %v", i, err)
+			}
+			want := fmt.Sprintf("id-%02d", i)
+			if string(buf) != want {
+				t.Fatalf("accepted %d payload = %q, want %q", i, buf, want)
+			}
+			_ = srv.Close()
+			_ = clients[i].Close()
+		}
+
+		// Close listener with 6 unaccepted connections still queued: all must be drained & aborted.
+		if err := ln.Close(); err != nil {
+			t.Fatalf("Listener.Close: %v", err)
+		}
+		for range 4 {
+			netw.DeliverDue(16)
+		}
+		for i := 12; i < total; i++ {
+			buf := make([]byte, 1)
+			if _, err := clients[i].Read(buf); err == nil {
+				t.Fatalf("unaccepted client %d should fail after Listener.Close drain", i)
+			}
+			_ = clients[i].Close()
+		}
+	})
+}

@@ -114,3 +114,155 @@ func TestSetOperations(t *testing.T) {
 		t.Fatal("Delete mismatch")
 	}
 }
+
+func TestQueueWrapGrowReleaseAndDrain(t *testing.T) {
+	var q Queue[*int]
+	if q.Len() != 0 {
+		t.Fatalf("zero Len() = %d, want 0", q.Len())
+	}
+	if _, ok := q.Pop(); ok {
+		t.Fatal("expected empty Pop")
+	}
+	if _, ok := q.Peek(); ok {
+		t.Fatal("expected empty Peek")
+	}
+	if got := q.Drain(); got != nil {
+		t.Fatalf("empty Drain() = %v, want nil", got)
+	}
+
+	vals := make([]int, 20)
+	for i := range vals {
+		vals[i] = i + 1
+	}
+
+	// Fill initial 8-slot buffer, pop 5 to advance head, then push 12 more to force wrap + grow.
+	for i := range 8 {
+		q.Push(&vals[i])
+	}
+	for i := range 5 {
+		got, ok := q.Pop()
+		if !ok || *got != vals[i] {
+			t.Fatalf("Pop %d = (%v, %v), want %d", i, got, ok, vals[i])
+		}
+		if q.buf[i] != nil {
+			t.Fatalf("slot %d retained reference after Pop", i)
+		}
+	}
+	for i := 8; i < 20; i++ {
+		q.Push(&vals[i])
+	}
+	if q.Len() != 15 {
+		t.Fatalf("Len() = %d, want 15", q.Len())
+	}
+	if p, ok := q.Peek(); !ok || *p != vals[5] {
+		t.Fatalf("Peek() = (%v, %v), want %d", p, ok, vals[5])
+	}
+
+	drained := q.Drain()
+	if len(drained) != 15 || q.Len() != 0 {
+		t.Fatalf("Drain len=%d remaining=%d, want 15/0", len(drained), q.Len())
+	}
+	for i, p := range drained {
+		if *p != vals[5+i] {
+			t.Fatalf("drained[%d] = %d, want %d", i, *p, vals[5+i])
+		}
+	}
+	for i, p := range q.buf {
+		if p != nil {
+			t.Fatalf("slot %d retained reference after Drain", i)
+		}
+	}
+
+	q.Push(&vals[0])
+	q.Push(&vals[1])
+	q.Reset()
+	if q.Len() != 0 || q.buf[0] != nil || q.buf[1] != nil {
+		t.Fatalf("Reset did not clear queue state/refs")
+	}
+}
+
+func TestHeapOrderReplaceTopFixResetAndRelease(t *testing.T) {
+	h := NewHeap(func(a, b *int) bool { return *a < *b })
+	if h.Len() != 0 {
+		t.Fatalf("zero Len() = %d, want 0", h.Len())
+	}
+	if _, ok := h.Peek(); ok {
+		t.Fatal("expected empty Peek")
+	}
+	if _, ok := h.Pop(); ok {
+		t.Fatal("expected empty Pop")
+	}
+	x := 1
+	if _, ok := h.ReplaceTop(&x); ok {
+		t.Fatal("expected empty ReplaceTop")
+	}
+
+	vals := []int{7, 3, 9, 1, 5, 3, 8, 2}
+	for i := range vals {
+		h.Push(&vals[i])
+	}
+	top, ok := h.Peek()
+	if !ok || *top != 1 {
+		t.Fatalf("Peek() = (%v, %v), want 1", top, ok)
+	}
+	repl := 6
+	prev, ok := h.ReplaceTop(&repl)
+	if !ok || *prev != 1 {
+		t.Fatalf("ReplaceTop() = (%v, %v), want 1", prev, ok)
+	}
+
+	var got []int
+	for h.Len() > 0 {
+		p, ok := h.Pop()
+		if !ok {
+			t.Fatal("unexpected empty Pop")
+		}
+		got = append(got, *p)
+	}
+	want := []int{2, 3, 3, 5, 6, 7, 8, 9}
+	if !slices.Equal(got, want) {
+		t.Fatalf("popped = %v, want %v", got, want)
+	}
+	for i, p := range h.items[:cap(h.items)] {
+		if p != nil {
+			t.Fatalf("backing slot %d retained pointer after Pop", i)
+		}
+	}
+
+	m := []int{10, 20, 30}
+	for i := range m {
+		h.Push(&m[i])
+	}
+	*h.items[1] = 1
+	h.Fix(1)
+	if p, _ := h.Peek(); *p != 1 {
+		t.Fatalf("Peek after Fix(up) = %d, want 1", *p)
+	}
+	*h.items[0] = 99
+	h.Fix(0)
+	if p, _ := h.Peek(); *p != 10 {
+		t.Fatalf("Peek after Fix(down) = %d, want 10", *p)
+	}
+
+	h.Reset()
+	if h.Len() != 0 {
+		t.Fatalf("Len after Reset = %d, want 0", h.Len())
+	}
+	for i, p := range h.items[:cap(h.items)] {
+		if p != nil {
+			t.Fatalf("backing slot %d retained pointer after Reset", i)
+		}
+	}
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("nil less", func() { _ = NewHeap[int](nil) })
+	assertPanics("Fix out of range", func() { h.Fix(0) })
+}

@@ -206,9 +206,15 @@ func TestDiskRoot_PathValidationAndEdgeCases(t *testing.T) {
 		t.Fatalf("zero Root.Close err=%v, want nil", err)
 	}
 
-	// Renaming a directory into its own descendant must fail.
+	// Renaming a directory into its own descendant (direct or deep) must fail.
 	if err := root.Rename("sub", "sub/nested"); err == nil {
 		t.Fatal("Rename dir into own descendant succeeded, want error")
+	}
+	if err := root.MkdirAll("tree/a/b/c", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename("tree/a", "tree/a/b/c/loop"); err == nil {
+		t.Fatal("Rename dir into deep descendant succeeded, want error")
 	}
 
 	// Root.FS implements fs.ReadLinkFS (Lstat works, ReadLink returns ErrUnsupported).
