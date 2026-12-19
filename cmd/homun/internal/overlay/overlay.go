@@ -45,20 +45,6 @@ type Result struct {
 	Warnings     []string          // Non-fatal diagnostics (e.g. skipped cgo packages).
 }
 
-const (
-	patchOrderExprClose  = -20 // Zero-width close wrapper before a following token/span (e.g. `)` before `<-` in `<-c<-1`)
-	patchOrderStmtPrefix = -10 // Statement prefix at boundary (e.g. `Point();` after `:` or `{`)
-	patchOrderExprOpen   = -5  // Expression open wrapper at expr start (e.g. `SendTo(`)
-	patchOrderDefault    = 0   // Standard span replacement (`start < end`) or import injection
-)
-
-type bytePatch struct {
-	start int
-	end   int
-	order int
-	repl  string
-}
-
 // Build loads opts.Packages with full type information, rewrites matching stdlib os/time/sched
 // references into opts.OutDir while preserving exact line numbers, writes opts.OutDir/overlay.json,
 // and re-typechecks the overlaid package graph (including tests).
@@ -1051,16 +1037,7 @@ func rewriteFile(
 	}
 
 	// Apply patches in descending offset order (non-overlapping, deterministic tie-breaking).
-	slices.SortStableFunc(patches, compareBytePatchesDesc)
-
-	out := slices.Clone(src)
-	for _, p := range patches {
-		updated := make([]byte, 0, len(out)-(p.end-p.start)+len(p.repl))
-		updated = append(updated, out[:p.start]...)
-		updated = append(updated, p.repl...)
-		updated = append(updated, out[p.end:]...)
-		out = updated
-	}
+	out := applyBytePatches(src, patches)
 
 	// Hard invariant: exact newline count preservation.
 	if origNL, outNL := bytes.Count(src, []byte("\n")), bytes.Count(out, []byte("\n")); origNL != outNL {
