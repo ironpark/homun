@@ -310,9 +310,16 @@ func TestStatefulModelPanicControlSignalAndSUTPanic(t *testing.T) {
 		}
 		res := homun.Run(t.Name(), stateful.Property(cfg),
 			homun.WithChecks(20), homun.WithMaxDiscards(50), homun.WithSeed(1))
-		// Should either pass (0-step runs) or give up from discards — NEVER model_panic!
+		// Must exercise discards (Filter always discards on non-empty step) and NEVER misclassify as model_panic!
 		if strings.Contains(res.FailureSig, "model_panic") {
 			t.Fatalf("Filter discard was misclassified as model_panic:\n%s", res.FailureReport)
+		}
+		if res.Discards == 0 {
+			t.Fatalf("expected Filter to trigger discards, got discards=0 (passed=%v checks=%d)", res.Passed, res.Checks)
+		}
+		if !res.Passed && !strings.Contains(res.FailureReport, "discard") {
+			t.Fatalf("expected non-passing Filter test to fail only from discard exhaustion, got sig=%q\n%s",
+				res.FailureSig, res.FailureReport)
 		}
 	})
 }

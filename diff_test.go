@@ -475,3 +475,66 @@ func TestDiffPropertyTextMarshalerUncomparableNoPanic(t *testing.T) {
 		t.Fatalf("valfmt.Diff panicked and leaked into report:\n%s", res.FailureReport)
 	}
 }
+
+type typedNilPanicErr struct {
+	msg string
+}
+
+func (e *typedNilPanicErr) Error() string {
+	// Intentionally dereference e so calling Error() on (*typedNilPanicErr)(nil) panics.
+	return e.msg
+}
+
+func TestDiffFormatErrorTypedNilPanicAndLongTruncation(t *testing.T) {
+	t.Run("typed_nil_error_panicking_Error_recovered", func(t *testing.T) {
+		var typedNil *typedNilPanicErr
+		res := homun.Run("diff_typed_nil_err", homun.DiffProperty(homun.DiffSpec[int, int]{
+			Gen: gen.IntRange(0, 5),
+			Reference: func(x int) (int, error) {
+				return 0, typedNil
+			},
+			Candidate: func(x int) (int, error) {
+				return x, nil
+			},
+			Equal: func(a, b int) bool { return a == b },
+		}), homun.WithChecks(5), homun.WithSeed(1))
+
+		if res.Passed {
+			t.Fatal("expected diff:ref_err_only failure")
+		}
+		if res.FailureSig != "id=diff:ref_err_only" {
+			t.Fatalf("expected FailureSig id=diff:ref_err_only (panic must be recovered), got %q\n%s", res.FailureSig, res.FailureReport)
+		}
+		if !strings.Contains(res.FailureReport, "reference error:") {
+			t.Fatalf("expected reference error line in report, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("over_4096_byte_error_truncated_via_valfmt", func(t *testing.T) {
+		hugeMsg := strings.Repeat("E", 5000)
+		hugeErr := errors.New(hugeMsg)
+		res := homun.Run("diff_huge_err", homun.DiffProperty(homun.DiffSpec[int, int]{
+			Gen: gen.IntRange(0, 5),
+			Reference: func(x int) (int, error) {
+				return 0, hugeErr
+			},
+			Candidate: func(x int) (int, error) {
+				return x, nil
+			},
+			Equal: func(a, b int) bool { return a == b },
+		}), homun.WithChecks(5), homun.WithSeed(1))
+
+		if res.Passed {
+			t.Fatal("expected diff:ref_err_only failure")
+		}
+		if res.FailureSig != "id=diff:ref_err_only" {
+			t.Fatalf("expected FailureSig id=diff:ref_err_only, got %q", res.FailureSig)
+		}
+		if strings.Contains(res.FailureReport, hugeMsg) {
+			t.Fatalf("expected >4096 byte error string to be truncated, but full 5000-byte string appeared in report (len=%d)", len(res.FailureReport))
+		}
+		if !strings.Contains(res.FailureReport, "reference error:") {
+			t.Fatalf("expected reference error line in report, got:\n%s", res.FailureReport)
+		}
+	})
+}

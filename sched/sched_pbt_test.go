@@ -3,6 +3,7 @@ package sched_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -108,6 +109,7 @@ func TestSched_GoodlockSharedRLockDoesNotActAsMutualExclusionGate(t *testing.T) 
 		}, func(_ context.Context) {
 			var gate sched.RWMutex
 			var a, b sched.Mutex
+			turn := make(chan struct{})
 			var wg sched.WaitGroup
 
 			// Two workers both holding gate.RLock() concurrently are NOT serialized,
@@ -121,9 +123,11 @@ func TestSched_GoodlockSharedRLockDoesNotActAsMutualExclusionGate(t *testing.T) 
 				b.Unlock()
 				a.Unlock()
 				gate.RUnlock()
+				close(turn)
 			})
 			sched.Go(func() {
 				defer wg.Done()
+				sched.Recv(turn)
 				gate.RLock()
 				b.Lock()
 				a.Lock()
@@ -133,8 +137,114 @@ func TestSched_GoodlockSharedRLockDoesNotActAsMutualExclusionGate(t *testing.T) 
 			})
 			wg.Wait()
 		})
-		if !rep.Deadlock && len(rep.LockOrderWarnings) == 0 {
-			ht.Fatalf("expected Goodlock warning (or real deadlock) when only shared gate.RLock() is held")
+		if len(rep.LockOrderWarnings) != 1 {
+			ht.Fatalf("expected exactly 1 Goodlock warning when only shared gate.RLock() is held, got %+v", rep.LockOrderWarnings)
+		}
+		w := rep.LockOrderWarnings[0]
+		if w.LockA != "M1" || w.LockB != "M2" {
+			ht.Fatalf("expected LockA=M1 LockB=M2, got %+v", w)
 		}
 	}, homun.WithChecks(10), homun.WithSeed(7), homun.WithWorkers(1), homun.WithNoCache())
+}
+
+func TestSched_SelectStartEdgeCasesActiveAndChannelHelpers(t *testing.T) {
+	// 1. sched.Active() outside vs inside sched.Run (root & child) vs after.
+	if sched.Active() {
+		t.Fatalf("sched.Active() = true outside sched.Run, want false")
+	}
+	if got := sched.SelectStart(-1); got != 0 {
+		t.Fatalf("SelectStart(-1) outside sched.Run = %d, want 0", got)
+	}
+
+	// 2. Multi-worker per-worker selectCount determinism & SelectStart(-1) inside sched.Run.
+	runTwoWorkers := func() (w1Seq, w2Seq []int) {
+		homun.Check(t, func(ht *homun.T) {
+			sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 400}, func(_ context.Context) {
+				if !sched.Active() {
+					ht.Fatalf("sched.Active() = false on root inside sched.Run")
+				}
+				if got := sched.SelectStart(-1); got != 0 {
+					ht.Fatalf("SelectStart(-1) inside sched.Run = %d, want 0", got)
+				}
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					if !sched.Active() {
+						ht.Fatalf("sched.Active() = false on child inside sched.Run")
+					}
+					for range 5 {
+						w1Seq = append(w1Seq, sched.SelectStart(5))
+						sched.Point()
+					}
+				})
+				wg.Go(func() {
+					for range 5 {
+						w2Seq = append(w2Seq, sched.SelectStart(5))
+						sched.Point()
+					}
+				})
+				wg.Wait()
+			})
+		}, homun.WithPropID("select_start_multi"), homun.WithChecks(1), homun.WithSeed(31), homun.WithWorkers(1), homun.WithNoCache())
+		return w1Seq, w2Seq
+	}
+	a1, a2 := runTwoWorkers()
+	b1, b2 := runTwoWorkers()
+	if !slices.Equal(a1, b1) || !slices.Equal(a2, b2) {
+		t.Fatalf("per-worker SelectStart not deterministic across identical seeds: (%v,%v) vs (%v,%v)", a1, a2, b1, b2)
+	}
+	for idx, seq := range [][]int{a1, a2} {
+		for k := 1; k < len(seq); k++ {
+			want := (seq[0] + k) % 5
+			if seq[k] != want {
+				t.Fatalf("worker %d selectCount not independent round-robin: %v", idx, seq)
+			}
+		}
+	}
+	if sched.Active() {
+		t.Fatalf("sched.Active() = true after sched.Run exited, want false")
+	}
+
+	// 3. Untracked SelectStart inside sched.Run -> FailureUntracked.
+	t.Run("untracked_select_start", func(t *testing.T) {
+		report, _ := runExpectFail(t, func(ht *homun.T) {
+			sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = sched.SelectStart(3)
+				}()
+				<-done
+			})
+		}, homun.WithChecks(1), homun.WithMaxShrinks(0), homun.WithSeed(1))
+		if !strings.Contains(report, sched.FailureUntracked) {
+			t.Fatalf("expected %s for untracked SelectStart, got:\n%s", sched.FailureUntracked, report)
+		}
+	})
+
+	// 4. AsRecv and AsSend (including distinct defined channel types).
+	type myBiChan chan int
+	type myRecvChan <-chan int
+	type mySendChan chan<- int
+
+	bi := make(myBiChan, 2)
+	var raw chan int = bi
+	var rCh myRecvChan = raw
+	var sCh mySendChan = raw
+
+	sendPlain := sched.AsSend(bi)
+	recvPlain := sched.AsRecv(bi)
+	sendFromDef := sched.AsSend(sCh)
+	recvFromDef := sched.AsRecv(rCh)
+
+	sendPlain <- 10
+	sendFromDef <- 20
+	if got1, got2 := <-recvPlain, <-recvFromDef; got1 != 10 || got2 != 20 {
+		t.Fatalf("AsSend/AsRecv values = (%d, %d), want (10, 20)", got1, got2)
+	}
+	if sched.AsRecv(bi) != sched.AsRecv(rCh) {
+		t.Fatalf("expected AsRecv(bi) == AsRecv(rCh) for aliased defined channel types")
+	}
+	if sched.AsSend(bi) != sched.AsSend(sCh) {
+		t.Fatalf("expected AsSend(bi) == AsSend(sCh) for aliased defined channel types")
+	}
 }

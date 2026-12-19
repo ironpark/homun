@@ -13,7 +13,7 @@ import (
 
 const maxInlineReplayChars = 2048
 
-var reANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+var reANSI = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b`)
 
 func stripANSI(s string) string {
 	return reANSI.ReplaceAllString(s, "")
@@ -420,6 +420,8 @@ func escapeMDText(s string) string {
 		"!", "&#33;",
 		"[", "&#91;",
 		"]", "&#93;",
+		`\`, `\\`,
+		"`", "'",
 		"\r", " ",
 		"\n", " ",
 	)
@@ -435,6 +437,7 @@ func escapeMDCell(s string) string {
 		"!", "&#33;",
 		"[", "&#91;",
 		"]", "&#93;",
+		`\`, `\\`,
 		"|", `\|`,
 		"`", "'",
 		"\r", " ",

@@ -2,6 +2,7 @@ package time_test
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	stdtime "time"
@@ -29,16 +30,32 @@ var testRates = []rateChoice{
 }
 
 type clockSUT struct {
-	clk    *sim.Clock
-	nc     *sim.NodeClock
-	unbind func()
-	timers []*injecttime.Timer
+	clk        *sim.Clock
+	nc         *sim.NodeClock
+	unbind     func()
+	timers     []*injecttime.Timer
+	tickers    []*injecttime.Ticker
+	afterFuncs []*injecttime.Timer
+	afFired    []*atomic.Bool
 }
 
 type timerModel struct {
 	active       bool
 	fired        bool
 	unread       bool
+	deadlineMono stdtime.Duration
+}
+
+type tickerModel struct {
+	active   bool
+	period   stdtime.Duration
+	nextMono stdtime.Duration
+	pending  bool
+}
+
+type afModel struct {
+	active       bool
+	fired        bool
 	deadlineMono stdtime.Duration
 }
 
@@ -51,6 +68,8 @@ type clockModel struct {
 	wallOffset stdtime.Duration
 	hasJumped  bool
 	timers     []timerModel
+	tickers    []tickerModel
+	afterFuncs []afModel
 }
 
 func newClockModel() clockModel {
@@ -69,6 +88,17 @@ func (m *clockModel) advanceLocal(delta stdtime.Duration) {
 			m.timers[i].active = false
 			m.timers[i].fired = true
 			m.timers[i].unread = true
+		}
+	}
+	for i := range m.afterFuncs {
+		if m.afterFuncs[i].active && m.afterFuncs[i].deadlineMono <= m.localMono {
+			m.afterFuncs[i].active = false
+			m.afterFuncs[i].fired = true
+		}
+	}
+	for i := range m.tickers {
+		if m.tickers[i].active && !m.tickers[i].pending && m.tickers[i].nextMono <= m.localMono {
+			m.tickers[i].pending = true
 		}
 	}
 }
@@ -468,6 +498,184 @@ func TestInjectTimeClockDriftAndTimerStatefulPBT(t *testing.T) {
 		},
 	)
 
+	jumpMonoRule := stateful.StaticRule("JumpMono", 2, localDurGen,
+		func(sut *clockSUT, delta stdtime.Duration) jumpRes {
+			beforeNow := injecttime.Now()
+			beforeMono := sut.nc.Mono()
+			sut.clk.JumpMono("n0", delta)
+			synctest.Wait()
+			afterNow := injecttime.Now()
+			afterMono := sut.nc.Mono()
+			return jumpRes{
+				beforeNow:  beforeNow,
+				afterNow:   afterNow,
+				beforeMono: beforeMono,
+				afterMono:  afterMono,
+			}
+		},
+		func(m *clockModel, delta stdtime.Duration, res jumpRes) error {
+			if res.afterMono-res.beforeMono != delta || res.afterMono != m.localMono+delta {
+				return fmt.Errorf("JumpMono(%v): Mono before=%v after=%v want=%v", delta, res.beforeMono, res.afterMono, m.localMono+delta)
+			}
+			if got := res.afterNow.Sub(res.beforeNow); got != delta {
+				return fmt.Errorf("JumpMono(%v): Now delta=%v, want %v", delta, got, delta)
+			}
+			m.advanceLocal(delta)
+			m.lastNow = res.afterNow
+			return nil
+		},
+	)
+
+	newTickerRule := stateful.Rule("NewTicker", 2,
+		func(_ clockModel) homun.Gen[stdtime.Duration] { return localDurGen },
+		func(sut *clockSUT, d stdtime.Duration) int {
+			tk := injecttime.NewTicker(d)
+			sut.tickers = append(sut.tickers, tk)
+			return len(sut.tickers) - 1
+		},
+		func(m *clockModel, d stdtime.Duration, idx int) error {
+			if idx != len(m.tickers) {
+				return fmt.Errorf("NewTicker index mismatch: got %d, want %d", idx, len(m.tickers))
+			}
+			m.tickers = append(m.tickers, tickerModel{
+				active:   true,
+				period:   d,
+				nextMono: m.localMono + d,
+			})
+			return nil
+		},
+		stateful.RuleOpts[clockModel, stdtime.Duration]{
+			Pre: func(m clockModel, _ stdtime.Duration) bool {
+				return len(m.tickers) < 3
+			},
+		},
+	)
+
+	type tickerRecvRes struct {
+		received bool
+		burst    bool
+	}
+	tickerRecvRule := stateful.Rule("TickerRecv", 2,
+		func(m clockModel) homun.Gen[int] {
+			return gen.IntRange(0, max(len(m.tickers)-1, 0))
+		},
+		func(sut *clockSUT, idx int) tickerRecvRes {
+			tk := sut.tickers[idx]
+			var res tickerRecvRes
+			select {
+			case <-tk.C:
+				res.received = true
+				synctest.Wait()
+				select {
+				case <-tk.C:
+					res.burst = true
+				default:
+				}
+			default:
+			}
+			return res
+		},
+		func(m *clockModel, idx int, res tickerRecvRes) error {
+			tk := &m.tickers[idx]
+			if res.burst {
+				return fmt.Errorf("Ticker[%d] delivered burst tick", idx)
+			}
+			if res.received != tk.pending {
+				return fmt.Errorf("Ticker[%d] recv=%v, want pending=%v (mono=%v next=%v)", idx, res.received, tk.pending, m.localMono, tk.nextMono)
+			}
+			if res.received {
+				steps := (m.localMono - tk.nextMono) / tk.period
+				tk.nextMono += (steps + 1) * tk.period
+				tk.pending = false
+			}
+			return nil
+		},
+		stateful.RuleOpts[clockModel, int]{
+			Pre: func(m clockModel, idx int) bool {
+				return idx >= 0 && idx < len(m.tickers)
+			},
+		},
+	)
+
+	tickerStopRule := stateful.Rule("TickerStop", 1,
+		func(m clockModel) homun.Gen[int] {
+			return gen.IntRange(0, max(len(m.tickers)-1, 0))
+		},
+		func(sut *clockSUT, idx int) bool {
+			tk := sut.tickers[idx]
+			tk.Stop()
+			select {
+			case <-tk.C:
+				return true
+			default:
+				return false
+			}
+		},
+		func(m *clockModel, idx int, hasTick bool) error {
+			if hasTick {
+				return fmt.Errorf("Ticker[%d] delivered tick after Stop()", idx)
+			}
+			m.tickers[idx].active = false
+			m.tickers[idx].pending = false
+			return nil
+		},
+		stateful.RuleOpts[clockModel, int]{
+			Pre: func(m clockModel, idx int) bool {
+				return idx >= 0 && idx < len(m.tickers)
+			},
+		},
+	)
+
+	afterFuncRule := stateful.Rule("AfterFunc", 2,
+		func(_ clockModel) homun.Gen[stdtime.Duration] { return localDurGen },
+		func(sut *clockSUT, d stdtime.Duration) int {
+			flag := &atomic.Bool{}
+			tm := injecttime.AfterFunc(d, func() {
+				flag.Store(true)
+			})
+			sut.afterFuncs = append(sut.afterFuncs, tm)
+			sut.afFired = append(sut.afFired, flag)
+			return len(sut.afterFuncs) - 1
+		},
+		func(m *clockModel, d stdtime.Duration, idx int) error {
+			if idx != len(m.afterFuncs) {
+				return fmt.Errorf("AfterFunc index mismatch: got %d, want %d", idx, len(m.afterFuncs))
+			}
+			m.afterFuncs = append(m.afterFuncs, afModel{
+				active:       true,
+				deadlineMono: m.localMono + d,
+			})
+			return nil
+		},
+		stateful.RuleOpts[clockModel, stdtime.Duration]{
+			Pre: func(m clockModel, _ stdtime.Duration) bool {
+				return len(m.afterFuncs) < 4
+			},
+		},
+	)
+
+	afterFuncStopRule := stateful.Rule("AfterFuncStop", 1,
+		func(m clockModel) homun.Gen[int] {
+			return gen.IntRange(0, max(len(m.afterFuncs)-1, 0))
+		},
+		func(sut *clockSUT, idx int) bool {
+			return sut.afterFuncs[idx].Stop()
+		},
+		func(m *clockModel, idx int, got bool) error {
+			af := &m.afterFuncs[idx]
+			if got != af.active {
+				return fmt.Errorf("AfterFunc[%d].Stop() = %v, want %v (state=%+v)", idx, got, af.active, *af)
+			}
+			af.active = false
+			return nil
+		},
+		stateful.RuleOpts[clockModel, int]{
+			Pre: func(m clockModel, idx int) bool {
+				return idx >= 0 && idx < len(m.afterFuncs)
+			},
+		},
+	)
+
 	stateful.Run(t, stateful.Config[*clockSUT, clockModel]{
 		MaxSteps:    24,
 		UseSyncTest: true,
@@ -488,6 +696,12 @@ func TestInjectTimeClockDriftAndTimerStatefulPBT(t *testing.T) {
 			for _, tm := range sut.timers {
 				tm.Stop()
 			}
+			for _, tk := range sut.tickers {
+				tk.Stop()
+			}
+			for _, af := range sut.afterFuncs {
+				af.Stop()
+			}
 			sut.clk.Close()
 			sut.unbind()
 			if sim.BoundClock() != nil {
@@ -505,6 +719,12 @@ func TestInjectTimeClockDriftAndTimerStatefulPBT(t *testing.T) {
 			stopTimerRule,
 			recvTimerRule,
 			jumpWallRule,
+			jumpMonoRule,
+			newTickerRule,
+			tickerRecvRule,
+			tickerStopRule,
+			afterFuncRule,
+			afterFuncStopRule,
 		},
 		CheckInvariant: func(sut *clockSUT, m clockModel) error {
 			now := injecttime.Now()
@@ -541,6 +761,20 @@ func TestInjectTimeClockDriftAndTimerStatefulPBT(t *testing.T) {
 					select {
 					case w := <-sut.timers[i].C:
 						return fmt.Errorf("Timer[%d] produced spurious tick %v (state=%+v)", i, w, tm)
+					default:
+					}
+				}
+			}
+			for i, af := range m.afterFuncs {
+				if got := sut.afFired[i].Load(); got != af.fired {
+					return fmt.Errorf("AfterFunc[%d] fired=%v, want %v (mono=%v deadline=%v)", i, got, af.fired, m.localMono, af.deadlineMono)
+				}
+			}
+			for i, tk := range m.tickers {
+				if !tk.pending {
+					select {
+					case w := <-sut.tickers[i].C:
+						return fmt.Errorf("Ticker[%d] produced spurious tick %v (state=%+v mono=%v)", i, w, tk, m.localMono)
 					default:
 					}
 				}

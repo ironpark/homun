@@ -1341,3 +1341,202 @@ func assertOverlayPreservesLinesAndNoSimImport(t *testing.T, res *overlay.Result
 		}
 	}
 }
+
+func TestOverlayInjectNetBypassesMethodValuesAndDotImports(t *testing.T) {
+	cases := []struct {
+		name       string
+		src        string
+		wantErrSub string
+	}{
+		{
+			name: "http_Server_ListenAndServe_method_value",
+			src: `package p
+import "net/http"
+func F(srv *http.Server) any { fn := srv.ListenAndServe; return fn }
+`,
+			wantErrSub: "ListenAndServe",
+		},
+		{
+			name: "http_Server_ListenAndServeTLS_method_value",
+			src: `package p
+import "net/http"
+func F(srv *http.Server) any { fn := srv.ListenAndServeTLS; return fn }
+`,
+			wantErrSub: "ListenAndServeTLS",
+		},
+		{
+			name: "http_Get",
+			src: `package p
+import "net/http"
+func F(u string) (*http.Response, error) { return http.Get(u) }
+`,
+			wantErrSub: "net/http.Get",
+		},
+		{
+			name: "http_Head",
+			src: `package p
+import "net/http"
+func F(u string) (*http.Response, error) { return http.Head(u) }
+`,
+			wantErrSub: "net/http.Head",
+		},
+		{
+			name: "http_Post",
+			src: `package p
+import "net/http"
+func F(u string) (*http.Response, error) { return http.Post(u, "text/plain", nil) }
+`,
+			wantErrSub: "net/http.Post",
+		},
+		{
+			name: "http_PostForm",
+			src: `package p
+import (
+	"net/http"
+	"net/url"
+)
+func F(u string) (*http.Response, error) { return http.PostForm(u, url.Values{}) }
+`,
+			wantErrSub: "net/http.PostForm",
+		},
+		{
+			name: "http_ListenAndServeTLS",
+			src: `package p
+import "net/http"
+func F() error { return http.ListenAndServeTLS(":443", "c", "k", nil) }
+`,
+			wantErrSub: "net/http.ListenAndServeTLS",
+		},
+		{
+			name: "tls_Dial",
+			src: `package p
+import "crypto/tls"
+func F() (*tls.Conn, error) { return tls.Dial("tcp", "127.0.0.1:443", nil) }
+`,
+			wantErrSub: "crypto/tls.Dial",
+		},
+		{
+			name: "tls_DialWithDialer",
+			src: `package p
+import (
+	"crypto/tls"
+	"net"
+)
+func F() (*tls.Conn, error) { return tls.DialWithDialer(&net.Dialer{}, "tcp", "127.0.0.1:443", nil) }
+`,
+			wantErrSub: "crypto/tls.DialWithDialer",
+		},
+		{
+			name: "tls_Dialer",
+			src: `package p
+import "crypto/tls"
+func F() *tls.Dialer { return &tls.Dialer{} }
+`,
+			wantErrSub: "crypto/tls.Dialer",
+		},
+		{
+			name: "tls_Listen",
+			src: `package p
+import (
+	"crypto/tls"
+	"net"
+)
+func F() (net.Listener, error) { return tls.Listen("tcp", ":443", nil) }
+`,
+			wantErrSub: "crypto/tls.Listen",
+		},
+		{
+			name: "smtp_Dial",
+			src: `package p
+import "net/smtp"
+func F() (*smtp.Client, error) { return smtp.Dial("127.0.0.1:25") }
+`,
+			wantErrSub: "net/smtp.Dial",
+		},
+		{
+			name: "smtp_SendMail",
+			src: `package p
+import "net/smtp"
+func F() error { return smtp.SendMail("127.0.0.1:25", nil, "a", []string{"b"}, nil) }
+`,
+			wantErrSub: "net/smtp.SendMail",
+		},
+		{
+			name: "rpc_Dial",
+			src: `package p
+import "net/rpc"
+func F() (*rpc.Client, error) { return rpc.Dial("tcp", "127.0.0.1:1234") }
+`,
+			wantErrSub: "net/rpc.Dial",
+		},
+		{
+			name: "rpc_DialHTTP",
+			src: `package p
+import "net/rpc"
+func F() (*rpc.Client, error) { return rpc.DialHTTP("tcp", "127.0.0.1:1234") }
+`,
+			wantErrSub: "net/rpc.DialHTTP",
+		},
+		{
+			name: "rpc_DialHTTPPath",
+			src: `package p
+import "net/rpc"
+func F() (*rpc.Client, error) { return rpc.DialHTTPPath("tcp", "127.0.0.1:1234", "/rpc") }
+`,
+			wantErrSub: "net/rpc.DialHTTPPath",
+		},
+		{
+			name: "dot_import_net_http",
+			src: `package p
+import . "net/http"
+func F() (*Response, error) { return Get("http://example.com") }
+`,
+			wantErrSub: "net/http",
+		},
+		{
+			name: "dot_import_crypto_tls",
+			src: `package p
+import . "crypto/tls"
+func F() (*Conn, error) { return Dial("tcp", "127.0.0.1:443", nil) }
+`,
+			wantErrSub: "crypto/tls",
+		},
+		{
+			name: "dot_import_net_smtp",
+			src: `package p
+import . "net/smtp"
+func F() (*Client, error) { return Dial("127.0.0.1:25") }
+`,
+			wantErrSub: "net/smtp",
+		},
+		{
+			name: "dot_import_net_rpc",
+			src: `package p
+import . "net/rpc"
+func F() (*Client, error) { return Dial("tcp", "127.0.0.1:1234") }
+`,
+			wantErrSub: "net/rpc",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			writeGoMod(t, modDir, "example.com/netbypass")
+			mustWrite(t, filepath.Join(modDir, "p.go"), tc.src)
+
+			_, err := overlay.Build(overlay.Options{
+				Dir:       modDir,
+				Packages:  []string{"."},
+				InjectNet: true,
+				OutDir:    filepath.Join(t.TempDir(), "out"),
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErrSub)
+			}
+		})
+	}
+}

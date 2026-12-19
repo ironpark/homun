@@ -407,3 +407,167 @@ func TestHistoryAttachTraceSurvivesCleanupResetAndMidRunPassingCheck(t *testing.
 		t.Fatalf("midrun_check clobbered subsequent op Put(2):\n%s", rawMid)
 	}
 }
+
+func TestHistoryCheckFinalErrWithFailureIDPropagation(t *testing.T) {
+	// Direct homun.WithFailureID returned from final check must propagate to FailureSig.
+	resDirect := homun.Run("hist_final_custom_id", func(ht *homun.T) {
+		h := newRegHistory(nil, 0)
+		h.Record(0, stateful.Observe("Put(1)", func(m *regModel) error { m.val = 1; return nil }))
+		h.Check(ht, func(m regModel) error {
+			return homun.WithFailureID("custom:hist_final", fmt.Errorf("bad final val=%d", m.val))
+		})
+	}, homun.WithChecks(1), homun.WithSeed(1))
+	if resDirect.Passed || resDirect.FailureSig != "id=custom:hist_final" {
+		t.Fatalf("expected id=custom:hist_final, got passed=%v sig=%q\n%s",
+			resDirect.Passed, resDirect.FailureSig, resDirect.FailureReport)
+	}
+
+	// %w-wrapped homun.WithFailureID returned from final check must also propagate.
+	resWrapped := homun.Run("hist_final_wrapped_id", func(ht *homun.T) {
+		h := newRegHistory(nil, 0)
+		h.Record(0, stateful.Observe("Put(2)", func(m *regModel) error { m.val = 2; return nil }))
+		h.Check(ht, func(m regModel) error {
+			inner := homun.WithFailureID("custom:hist_wrapped_final", errors.New("diverged"))
+			return fmt.Errorf("final snapshot check failed: %w", inner)
+		})
+	}, homun.WithChecks(1), homun.WithSeed(1))
+	if resWrapped.Passed || resWrapped.FailureSig != "id=custom:hist_wrapped_final" {
+		t.Fatalf("expected id=custom:hist_wrapped_final, got passed=%v sig=%q\n%s",
+			resWrapped.Passed, resWrapped.FailureSig, resWrapped.FailureReport)
+	}
+}
+
+func TestHistoryDriverGuardValidationPanicsLenAndFormatTimeline(t *testing.T) {
+	// 1. enterDriver re-entrant panic guard (inside Now, CloneModel, and final callback)
+	//    must panic cleanly and still release inDriver via defer so History remains usable.
+	var hReent *stateful.History[regModel]
+	triggerReent := false
+	hReent = stateful.NewHistory(stateful.HistoryConfig[regModel]{
+		InitModel:  regModel{},
+		CloneModel: func(m regModel) regModel { return m },
+		Now: func() time.Duration {
+			if triggerReent {
+				_ = hReent.Len() // re-entrant call while Call/Record holds inDriver!
+			}
+			return time.Millisecond
+		},
+	})
+	triggerReent = true
+	assertPanicsWith(t, "concurrent or re-entrant call detected", func() {
+		hReent.Record(0, stateful.Observe("Put(1)", func(m *regModel) error { m.val = 1; return nil }))
+	})
+	triggerReent = false
+	// inDriver must be released after panic so subsequent calls succeed cleanly.
+	if got := hReent.Len(); got != 0 {
+		t.Fatalf("expected Len()==0 after aborted re-entrant Record, got %d", got)
+	}
+	hReent.Record(0, stateful.Observe("Put(1)", func(m *regModel) error { m.val = 1; return nil }))
+	// Inside Verify's final callback, enterDriver also panics (caught by linearize.Check as ModelPanic).
+	vReent := hReent.Verify(func(regModel) error {
+		_ = hReent.FormatTimeline()
+		return nil
+	})
+	if vReent.Verdict != stateful.VerdictUnknown || !strings.Contains(fmt.Sprint(vReent.ModelPanic), "concurrent or re-entrant call detected") {
+		t.Fatalf("expected re-entrant call in Verify final to trigger enterDriver panic, got %+v", vReent)
+	}
+	if res := hReent.Verify(nil); res.Verdict != stateful.VerdictLinearizable {
+		t.Fatalf("expected History usable after re-entrant Verify panic, got %s", res.Verdict)
+	}
+
+	// 2. Validation panics across NewHistory, Call, Return, Record.
+	assertPanicsWith(t, "CloneModel must not be nil", func() {
+		stateful.NewHistory(stateful.HistoryConfig[regModel]{})
+	})
+	assertPanicsWith(t, "MaxNodes must not be negative", func() {
+		stateful.NewHistory(stateful.HistoryConfig[regModel]{
+			CloneModel: func(m regModel) regModel { return m },
+			MaxNodes:   -1,
+		})
+	})
+
+	h := newRegHistory(nil, 0)
+	assertPanicsWith(t, "client must not be negative", func() {
+		h.Call(-1, "neg", nil)
+	})
+	assertPanicsWith(t, "client must not be negative", func() {
+		h.Record(-1, stateful.Observe[regModel]("neg", nil))
+	})
+	assertPanicsWith(t, "obs must not be nil", func() {
+		h.Record(0, nil)
+	})
+	assertPanicsWith(t, "obs must not be nil", func() {
+		h.Return(0, nil)
+	})
+	assertPanicsWith(t, "invalid or stale OpID", func() {
+		h.Return(-1, stateful.Observe[regModel]("ok", nil))
+	})
+	assertPanicsWith(t, "invalid or stale OpID", func() {
+		h.Return(99, stateful.Observe[regModel]("ok", nil))
+	})
+
+	// 3. Len(), double Return panic, FormatTimeline() before/after Verify and after mutation,
+	//    and HistoryVerdict.String().
+	if h.Len() != 0 {
+		t.Fatalf("expected initial Len()==0, got %d", h.Len())
+	}
+	id := h.Call(0, "Put(1)", func(m *regModel) error { m.val = 1; return nil })
+	if h.Len() != 1 {
+		t.Fatalf("expected Len()==1 after Call, got %d", h.Len())
+	}
+	h.Return(id, stateful.Observe("ok", func(m *regModel) error { m.val = 1; return nil }))
+	assertPanicsWith(t, "already returned", func() {
+		h.Return(id, stateful.Observe[regModel]("dup", nil))
+	})
+
+	h.Record(1, stateful.Observe("Get()->0", func(m *regModel) error {
+		if m.val != 0 {
+			return errors.New("stale read")
+		}
+		return nil
+	}))
+	if h.Len() != 2 {
+		t.Fatalf("expected Len()==2 after Record, got %d", h.Len())
+	}
+
+	// Before Verify: FormatTimeline renders unchecked timeline (no BLOCKED annotation).
+	tlBefore := h.FormatTimeline()
+	if !strings.Contains(tlBefore, "Put(1)") || !strings.Contains(tlBefore, "Get()->0") {
+		t.Fatalf("expected ops in unchecked FormatTimeline, got:\n%s", tlBefore)
+	}
+	if strings.Contains(tlBefore, "BLOCKED") {
+		t.Fatalf("expected no BLOCKED marker before Verify, got:\n%s", tlBefore)
+	}
+
+	// After Verify: FormatTimeline renders annotated timeline with BLOCKED marker.
+	vRes := h.Verify(nil)
+	if vRes.Verdict != stateful.VerdictNonLinearizable {
+		t.Fatalf("expected NonLinearizable, got %s", vRes.Verdict)
+	}
+	tlAfter := h.FormatTimeline()
+	if !strings.Contains(tlAfter, "BLOCKED") {
+		t.Fatalf("expected BLOCKED marker in FormatTimeline after Verify, got:\n%s", tlAfter)
+	}
+
+	// Mutating History invalidates cached verdict in FormatTimeline.
+	h.Record(0, stateful.Observe("Put(2)", func(m *regModel) error { m.val = 2; return nil }))
+	if h.Len() != 3 {
+		t.Fatalf("expected Len()==3, got %d", h.Len())
+	}
+	tlInvalidated := h.FormatTimeline()
+	if strings.Contains(tlInvalidated, "BLOCKED") || !strings.Contains(tlInvalidated, "Put(2)") {
+		t.Fatalf("expected cache invalidation in FormatTimeline after new Record, got:\n%s", tlInvalidated)
+	}
+
+	h.Reset()
+	if h.Len() != 0 {
+		t.Fatalf("expected Len()==0 after Reset, got %d", h.Len())
+	}
+
+	// HistoryVerdict.String() coverage including unknown value.
+	if stateful.VerdictLinearizable.String() != "linearizable" ||
+		stateful.VerdictNonLinearizable.String() != "non-linearizable" ||
+		stateful.VerdictUnknown.String() != "unknown" ||
+		stateful.HistoryVerdict(99).String() != "verdict(99)" {
+		t.Fatalf("unexpected HistoryVerdict.String() values")
+	}
+}

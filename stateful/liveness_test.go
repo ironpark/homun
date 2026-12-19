@@ -7,6 +7,8 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 	"github.com/ironpark/homun/stateful"
 )
 
@@ -122,9 +124,20 @@ func TestLiveness_WithinStepsDetectionAndAntiTruncationShrinking(t *testing.T) {
 	if !strings.Contains(res.FailureReport, "at step 4") || !strings.Contains(res.FailureReport, "armed at step 1") {
 		t.Fatalf("expected failure at step 4 (armed at step 1), got:\n%s", res.FailureReport)
 	}
-	// Verify strict Replay reproduces the exact failure.
+	// Verify strict Replay reproduces the exact failure on the buggy cfg.
+	evBug, err := testhook.EvalStrictReplay("liveness_within_steps", stateful.Property(cfg), res.Replay)
+	if err != nil {
+		t.Fatalf("EvalStrictReplay(buggy) failed: %v", err)
+	}
+	if evBug.Outcome != tape.OutcomeFail || evBug.SchemaStatus != tape.OutcomePass {
+		t.Fatalf("expected strict replay on buggy cfg to fail with SchemaPass, got outcome=%s schema=%s sig=%s",
+			evBug.Outcome, evBug.SchemaStatus, evBug.Sig)
+	}
+	if evBug.Sig.String() != "id=stateful:liveness:must_resolve" {
+		t.Fatalf("expected strict replay sig id=stateful:liveness:must_resolve, got %q", evBug.Sig.String())
+	}
+	// Swap Hold to always true to verify Replay runs cleanly without panics when fixed.
 	homun.Replay(t, res.Replay, func(ht *homun.T) {
-		// Swap Hold to always true to verify Replay runs cleanly without panics when fixed.
 		fixedCfg := cfg
 		fixedCfg.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{
 			{
@@ -405,11 +418,13 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 	alwaysTrue := func(_ *livenessSUT, _ livenessModel) bool { return true }
 
 	cases := []struct {
-		name string
-		cfg  func() stateful.Config[*livenessSUT, livenessModel]
+		name      string
+		wantPanic string
+		cfg       func() stateful.Config[*livenessSUT, livenessModel]
 	}{
 		{
-			name: "empty_name",
+			name:      "empty_name",
+			wantPanic: "Name must not be empty",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{{Name: "", WithinSteps: 1, Hold: alwaysTrue}}
@@ -417,7 +432,8 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			},
 		},
 		{
-			name: "duplicate_name",
+			name:      "duplicate_name",
+			wantPanic: "duplicate Config.Liveness name",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{
@@ -428,7 +444,8 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			},
 		},
 		{
-			name: "nil_hold",
+			name:      "nil_hold",
+			wantPanic: "nil Hold",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{{Name: "nh", WithinSteps: 1, Hold: nil}}
@@ -436,7 +453,8 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			},
 		},
 		{
-			name: "negative_within_steps",
+			name:      "negative_within_steps",
+			wantPanic: "negative WithinSteps",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{{Name: "neg", WithinSteps: -1, Hold: alwaysTrue}}
@@ -444,7 +462,8 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			},
 		},
 		{
-			name: "within_steps_exceeds_max",
+			name:      "within_steps_exceeds_max",
+			wantPanic: "exceeds MaxSteps",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{{Name: "over", WithinSteps: 11, Hold: alwaysTrue}}
@@ -452,7 +471,8 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			},
 		},
 		{
-			name: "within_zero_without_final",
+			name:      "within_zero_without_final",
+			wantPanic: "requires Config.Final",
 			cfg: func() stateful.Config[*livenessSUT, livenessModel] {
 				c := validBase()
 				c.Liveness = []stateful.LivenessSpec[*livenessSUT, livenessModel]{{Name: "nofinal", WithinSteps: 0, Hold: alwaysTrue}}
@@ -464,8 +484,12 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			defer func() {
-				if recover() == nil {
+				r := recover()
+				if r == nil {
 					t.Fatalf("expected validateConfig to panic for %s", tc.name)
+				}
+				if !strings.Contains(fmt.Sprint(r), tc.wantPanic) {
+					t.Fatalf("expected panic containing %q for %s, got %q", tc.wantPanic, tc.name, fmt.Sprint(r))
 				}
 			}()
 			_ = stateful.Property(tc.cfg())
@@ -488,5 +512,340 @@ func TestLiveness_ValidationPanics(t *testing.T) {
 			Config:     c,
 			CloneModel: func(m livenessModel) livenessModel { return m },
 		})
+	})
+}
+
+func TestStatefulAlwaysSometimesWithWorkersAndParallelPrefix(t *testing.T) {
+	// 1. AfterStep calling t.Always fails and shrinks cleanly without model_panic.
+	resAfterAlways := homun.Run("afterstep_always_fail", stateful.Property(stateful.Config[*int, int]{
+		MaxSteps: 10,
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.StaticRule("Add", 1, gen.IntRange(1, 3),
+				func(s *int, d int) int { *s += d; return *s },
+				func(m *int, d int, got int) error {
+					*m += d
+					if got != *m {
+						return fmt.Errorf("got %d want %d", got, *m)
+					}
+					return nil
+				},
+			),
+		},
+		AfterStep: func(ht *homun.T, s *int, m int) {
+			ht.Always("sum_under_4", *s < 4 && m < 4)
+		},
+	}), homun.WithChecks(40), homun.WithSeed(11))
+	if resAfterAlways.Passed {
+		t.Fatalf("expected AfterStep t.Always violation to fail")
+	}
+	if strings.Contains(resAfterAlways.FailureSig, "model_panic") {
+		t.Fatalf("AfterStep t.Always must NOT be classified as model_panic: %q", resAfterAlways.FailureSig)
+	}
+	if resAfterAlways.FailureSig != "id=always:sum_under_4" {
+		t.Fatalf("expected id=always:sum_under_4, got %q\n%s", resAfterAlways.FailureSig, resAfterAlways.FailureReport)
+	}
+	if resAfterAlways.MinChoices > resAfterAlways.OrigChoices {
+		t.Fatalf("expected shrunk choices <= orig (%d > %d)", resAfterAlways.MinChoices, resAfterAlways.OrigChoices)
+	}
+
+	// 2. Final calling t.Always fails and shrinks cleanly without model_panic.
+	resFinalAlways := homun.Run("final_always_fail", stateful.Property(stateful.Config[*int, int]{
+		MaxSteps: 8,
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.StaticRule("Inc", 1, gen.Const(1),
+				func(s *int, d int) int { *s += d; return *s },
+				func(m *int, d int, _ int) error { *m += d; return nil },
+			),
+		},
+		Final: func(ht *homun.T, s *int, m int) {
+			ht.Always("final_lt_3", *s < 3 && m < 3)
+		},
+	}), homun.WithChecks(40), homun.WithSeed(12))
+	if resFinalAlways.Passed {
+		t.Fatalf("expected Final t.Always violation to fail")
+	}
+	if strings.Contains(resFinalAlways.FailureSig, "model_panic") {
+		t.Fatalf("Final t.Always must NOT be classified as model_panic: %q", resFinalAlways.FailureSig)
+	}
+	if resFinalAlways.FailureSig != "id=always:final_lt_3" {
+		t.Fatalf("expected id=always:final_lt_3, got %q\n%s", resFinalAlways.FailureSig, resFinalAlways.FailureReport)
+	}
+
+	// 3. AfterStep + Final calling t.Sometimes with WithExpectReached under WithWorkers(4).
+	stateful.Run(t, stateful.Config[*int, int]{
+		MaxSteps: 8,
+		NewSUT:   func() *int { v := 0; return &v },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.StaticRule("Add", 1, gen.IntRange(1, 3),
+				func(s *int, d int) int { *s += d; return *s },
+				func(m *int, d int, _ int) error { *m += d; return nil },
+			),
+		},
+		AfterStep: func(ht *homun.T, s *int, _ int) {
+			ht.Sometimes("reached_ge_5_step", *s >= 5)
+		},
+		Final: func(ht *homun.T, s *int, _ int) {
+			ht.Sometimes("reached_ge_5_final", *s >= 5)
+		},
+	}, homun.WithPropID("always_sometimes_seq_workers"), homun.WithChecks(40), homun.WithSeed(13), homun.WithWorkers(4),
+		homun.WithExpectReached("reached_ge_5_step", "reached_ge_5_final"),
+		homun.WithNoCache())
+
+	// 4. RunParallel Attempt 0 prefix AfterStep calling t.Sometimes + WithExpectReached,
+	//    and calling t.Always failing without model_panic.
+	stateful.RunParallel(t, stateful.ParallelConfig[*boundedCounterSUT, int]{
+		Config: stateful.Config[*boundedCounterSUT, int]{
+			NewSUT:   func() *boundedCounterSUT { return &boundedCounterSUT{capacity: 100} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*boundedCounterSUT, int]{
+				stateful.StaticRule("Add", 1, gen.IntRange(1, 3),
+					func(s *boundedCounterSUT, d int) int { return s.add(d) },
+					func(m *int, d int, got int) error {
+						*m += d
+						if got != *m {
+							return fmt.Errorf("got %d want %d", got, *m)
+						}
+						return nil
+					},
+				),
+			},
+			AfterStep: func(ht *homun.T, _ *boundedCounterSUT, m int) {
+				ht.Sometimes("parallel_prefix_ge_2", m >= 2)
+			},
+		},
+		Workers:          2,
+		MaxPrefixSteps:   3,
+		MaxParallelSteps: 2,
+		ParallelRetries:  2,
+		CloneModel:       func(m int) int { return m },
+		EqualModel:       func(a, b int) bool { return a == b },
+	}, homun.WithPropID("always_sometimes_par_prefix"), homun.WithChecks(30), homun.WithSeed(14), homun.WithWorkers(4),
+		homun.WithExpectReached("parallel_prefix_ge_2"))
+
+	resParAlways := homun.Run("par_prefix_always_fail", stateful.ParallelProperty(stateful.ParallelConfig[*boundedCounterSUT, int]{
+		Config: stateful.Config[*boundedCounterSUT, int]{
+			NewSUT:   func() *boundedCounterSUT { return &boundedCounterSUT{capacity: 100} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*boundedCounterSUT, int]{
+				stateful.StaticRule("Add", 1, gen.IntRange(1, 3),
+					func(s *boundedCounterSUT, d int) int { return s.add(d) },
+					func(m *int, d int, got int) error {
+						*m += d
+						if got != *m {
+							return fmt.Errorf("got %d want %d", got, *m)
+						}
+						return nil
+					},
+				),
+			},
+			AfterStep: func(ht *homun.T, _ *boundedCounterSUT, m int) {
+				ht.Always("prefix_lt_2", m < 2)
+			},
+		},
+		Workers:          2,
+		MaxPrefixSteps:   3,
+		MaxParallelSteps: 2,
+		ParallelRetries:  2,
+		CloneModel:       func(m int) int { return m },
+	}), homun.WithChecks(30), homun.WithSeed(15))
+	if resParAlways.Passed || resParAlways.FailureSig != "id=always:prefix_lt_2" {
+		t.Fatalf("expected id=always:prefix_lt_2 in parallel prefix AfterStep, got passed=%v sig=%q\n%s",
+			resParAlways.Passed, resParAlways.FailureSig, resParAlways.FailureReport)
+	}
+}
+
+func TestLiveness_RearmingMultiSpecFinalTriggeredFinalCanceledAndDelayedNilWhen(t *testing.T) {
+	// 1. Liveness re-arming: arm at step 1 -> resolve at step 2 -> re-arm at step 3 -> fail at step 5 (armed at step 3).
+	t.Run("rearming_uses_second_arm_step", func(t *testing.T) {
+		type st struct {
+			step    int
+			pending bool
+		}
+		cfg := stateful.Config[*st, int]{
+			MaxSteps: 5,
+			NewSUT:   func() *st { return &st{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*st, int]{
+				stateful.NoArgRule("Tick", 1,
+					func(s *st) int {
+						s.step++
+						switch s.step {
+						case 1:
+							s.pending = true // first arm
+						case 2:
+							s.pending = false // resolved -> disarmed
+						case 3:
+							s.pending = true // re-armed!
+						}
+						return s.step
+					},
+					func(m *int, step int) error { *m = step; return nil },
+				),
+			},
+			Liveness: []stateful.LivenessSpec[*st, int]{
+				{
+					Name:        "rearm_prop",
+					WithinSteps: 2,
+					When:        func(s *st, _ int) bool { return s.pending },
+					Hold:        func(s *st, _ int) bool { return !s.pending },
+				},
+			},
+		}
+		// 5 steps of Tick: [1,0, 1,0, 1,0, 1,0, 1,0, 0]
+		ev := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0})
+		if ev.Outcome != tape.OutcomeFail || ev.Sig.String() != "id=stateful:liveness:rearm_prop" {
+			t.Fatalf("expected rearm_prop failure, got outcome=%s sig=%s", ev.Outcome, ev.Sig)
+		}
+		msg := strings.Join(ev.FailMsgs, "\n")
+		if !strings.Contains(msg, "at step 5") || !strings.Contains(msg, "armed at step 3") {
+			t.Fatalf("expected failure at step 5 (armed at step 3), got:\n%s", msg)
+		}
+	})
+
+	// 2. Multi-spec Liveness: first spec passes, second spec violates -> fails with second spec's FailureID.
+	t.Run("multi_spec_second_violates", func(t *testing.T) {
+		type st struct{ a, b bool }
+		cfg := stateful.Config[*st, int]{
+			MaxSteps: 4,
+			NewSUT:   func() *st { return &st{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*st, int]{
+				stateful.NoArgRule("Step", 1,
+					func(s *st) struct{} {
+						s.a = true
+						s.b = true
+						return struct{}{}
+					},
+					func(m *int, _ struct{}) error { *m++; return nil },
+				),
+			},
+			Liveness: []stateful.LivenessSpec[*st, int]{
+				{
+					Name:        "first_ok",
+					WithinSteps: 2,
+					When:        func(s *st, _ int) bool { return s.a },
+					Hold:        func(_ *st, _ int) bool { return true },
+				},
+				{
+					Name:        "second_fails",
+					WithinSteps: 2,
+					When:        func(s *st, _ int) bool { return s.b },
+					Hold:        func(_ *st, _ int) bool { return false },
+				},
+			},
+		}
+		ev := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{1, 0, 1, 0, 1, 0, 0})
+		if ev.Outcome != tape.OutcomeFail || ev.Sig.String() != "id=stateful:liveness:second_fails" {
+			t.Fatalf("expected second_fails FailureID, got outcome=%s sig=%s", ev.Outcome, ev.Sig)
+		}
+	})
+
+	// 3. WithinSteps == 0 triggered ONLY inside Config.Final (never armed during steps).
+	t.Run("within_zero_triggered_in_final", func(t *testing.T) {
+		type st struct{ dirty bool }
+		cfg := stateful.Config[*st, int]{
+			MaxSteps: 2,
+			NewSUT:   func() *st { return &st{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*st, int]{
+				stateful.NoArgRule("Noop", 1, func(*st) struct{} { return struct{}{} }, func(*int, struct{}) error { return nil }),
+			},
+			Final: func(_ *homun.T, s *st, _ int) {
+				s.dirty = true // triggers When=true && Hold=false strictly in Final!
+			},
+			Liveness: []stateful.LivenessSpec[*st, int]{
+				{
+					Name:        "final_triggered",
+					WithinSteps: 0,
+					When:        func(s *st, _ int) bool { return s.dirty },
+					Hold:        func(s *st, _ int) bool { return !s.dirty },
+				},
+			},
+		}
+		ev := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{0})
+		if ev.Outcome != tape.OutcomeFail || ev.Sig.String() != "id=stateful:liveness:final_triggered" {
+			t.Fatalf("expected final_triggered failure on 0-step Final trigger, got outcome=%s sig=%s", ev.Outcome, ev.Sig)
+		}
+	})
+
+	// 4. WithinSteps == 0 armed during steps, then canceled in Config.Final with ResetOnCancel=true -> passes.
+	t.Run("within_zero_canceled_in_final", func(t *testing.T) {
+		type st struct {
+			active bool
+			done   bool
+		}
+		cfg := stateful.Config[*st, int]{
+			MaxSteps: 2,
+			NewSUT:   func() *st { return &st{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*st, int]{
+				stateful.NoArgRule("Arm", 1,
+					func(s *st) struct{} { s.active = true; return struct{}{} },
+					func(m *int, _ struct{}) error { *m++; return nil },
+				),
+			},
+			Final: func(_ *homun.T, s *st, _ int) {
+				s.active = false // cancels obligation while done remains false
+			},
+			Liveness: []stateful.LivenessSpec[*st, int]{
+				{
+					Name:          "final_canceled",
+					WithinSteps:   0,
+					ResetOnCancel: true,
+					When:          func(s *st, _ int) bool { return s.active },
+					Hold:          func(s *st, _ int) bool { return s.done },
+				},
+			},
+		}
+		ev := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{1, 0, 0})
+		if ev.Outcome != tape.OutcomePass {
+			t.Fatalf("expected Final-canceled ResetOnCancel obligation to pass, got outcome=%s sig=%s msgs=%v",
+				ev.Outcome, ev.Sig, ev.FailMsgs)
+		}
+	})
+
+	// 5. When == nil delayed arming: Hold is true at step 0 & step 1, becomes false at step 2 ->
+	//    arms at step 2 (not step 0) and fails at step 2 + WithinSteps(2) = step 4.
+	t.Run("nil_when_delayed_arming", func(t *testing.T) {
+		type st struct{ steps int }
+		cfg := stateful.Config[*st, int]{
+			MaxSteps: 5,
+			NewSUT:   func() *st { return &st{} },
+			NewModel: func() int { return 0 },
+			Actions: []stateful.ActionSpec[*st, int]{
+				stateful.NoArgRule("Step", 1,
+					func(s *st) int { s.steps++; return s.steps },
+					func(m *int, v int) error { *m = v; return nil },
+				),
+			},
+			Liveness: []stateful.LivenessSpec[*st, int]{
+				{
+					Name:        "delayed_nil_when",
+					WithinSteps: 2,
+					When:        nil, // always armed once Hold becomes false
+					Hold:        func(s *st, _ int) bool { return s.steps < 2 },
+				},
+			},
+		}
+		// 3 steps: armed at step 2, elapsed=1 < 2 -> inconclusive pass!
+		evShort := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{1, 0, 1, 0, 1, 0, 0})
+		if evShort.Outcome != tape.OutcomePass {
+			t.Fatalf("expected 3 steps (armed at 2, elapsed 1 < 2) to pass inconclusively, got %s (sig=%s msgs=%v)",
+				evShort.Outcome, evShort.Sig, evShort.FailMsgs)
+		}
+		// 4 steps: armed at step 2, elapsed=2 >= 2 -> fail at step 4 (armed at step 2)!
+		evFail := testhook.EvalShrinkTape(stateful.Property(cfg), []uint64{1, 0, 1, 0, 1, 0, 1, 0, 0})
+		if evFail.Outcome != tape.OutcomeFail || evFail.Sig.String() != "id=stateful:liveness:delayed_nil_when" {
+			t.Fatalf("expected delayed_nil_when failure at step 4, got outcome=%s sig=%s", evFail.Outcome, evFail.Sig)
+		}
+		msg := strings.Join(evFail.FailMsgs, "\n")
+		if !strings.Contains(msg, "at step 4") || !strings.Contains(msg, "armed at step 2") {
+			t.Fatalf("expected failure at step 4 (armed at step 2), got:\n%s", msg)
+		}
 	})
 }

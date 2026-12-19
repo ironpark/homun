@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -935,5 +936,202 @@ func TestUIMoveEventTopologyAndDSTFamilyCache(t *testing.T) {
 	zp.Frame()
 	if !dc.family[99] {
 		t.Fatal("expected dstCanvas to reuse cached family when ev.ID == 0 and focus is unchanged")
+	}
+}
+
+func TestUIEventPlayerAndMoveSchedEventFromUnselected(t *testing.T) {
+	// 1. eventPlayer Next/Prev from -1 and stale index must select ids[0] / ids[len-1] (not skip ids[0]).
+	var m *model
+	p := ggui.ProbeBuilder(func() ggui.Widget {
+		m = newModel(DemoDocument())
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+	}, ggui.Sz(1280, 900))
+	defer p.Close()
+	p.StrictDiagnostics(t)
+	p.Frame()
+
+	// Filter DST to Faults so ids[0] > 0, then test Next/Prev from -1 and from a stale non-member index.
+	p.Tap("Faults")
+	p.Frame()
+	ids := p.Read(m.VisibleDSTIndices)
+	if len(ids) < 2 {
+		t.Fatalf("expected >= 2 Faults events in DemoDocument, got %v", ids)
+	}
+	staleIdx := 0
+	for slices.Contains(ids, staleIdx) {
+		staleIdx++
+	}
+
+	for _, start := range []int{-1, staleIdx} {
+		p.Set(m.SelectedEvent, start)
+		p.Frame()
+		p.Tap("Next")
+		p.Frame()
+		if got := p.Read(m.SelectedEvent); got != ids[0] {
+			t.Fatalf("eventPlayer Next from %d: got %d, want ids[0]=%d (ids=%v)", start, got, ids[0], ids)
+		}
+
+		p.Set(m.SelectedEvent, start)
+		p.Frame()
+		p.Tap("Prev")
+		p.Frame()
+		if got := p.Read(m.SelectedEvent); got != ids[len(ids)-1] {
+			t.Fatalf("eventPlayer Prev from %d: got %d, want ids[last]=%d (ids=%v)", start, got, ids[len(ids)-1], ids)
+		}
+	}
+
+	// 2. moveSchedEvent with pos < 0 (-1 and stale index not in filtered rows).
+	p.Key("ctrl+5")
+	p.Frame()
+	p.Tap("Locks")
+	p.Frame()
+	schedRows := p.Read(m.VisibleSchedIndices)
+	if len(schedRows) < 2 {
+		t.Fatalf("expected >= 2 Locks rows in DemoDocument, got %v", schedRows)
+	}
+	staleSched := 0
+	for slices.Contains(schedRows, staleSched) {
+		staleSched++
+	}
+	canvasFound, ok := p.Find("Concurrency Schedule Diagram")
+	if !ok {
+		t.Fatal("missing Concurrency Schedule Diagram")
+	}
+	// Focus the sched canvas so up/down route through moveSchedEvent.
+	p.Click(ggui.Pt(canvasFound.Rect.Origin.X+220, canvasFound.Rect.Origin.Y+schedTopH+schedRowH*0.5))
+	p.Frame()
+	for _, start := range []int{-1, staleSched} {
+		p.Set(m.SelectedSchedEvent, start)
+		p.Frame()
+		p.Key("down")
+		p.Frame()
+		if got := p.Read(m.SelectedSchedEvent); got != schedRows[0] {
+			t.Fatalf("moveSchedEvent(+1) from %d: got %d, want %d", start, got, schedRows[0])
+		}
+
+		p.Set(m.SelectedSchedEvent, start)
+		p.Frame()
+		p.Key("up")
+		p.Frame()
+		if got := p.Read(m.SelectedSchedEvent); got != schedRows[len(schedRows)-1] {
+			t.Fatalf("moveSchedEvent(-1) from %d: got %d, want %d", start, got, schedRows[len(schedRows)-1])
+		}
+	}
+}
+
+func TestUIEmptyDocumentsTabsAndNavigation(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  *Document
+	}{
+		{"all_nil", &Document{Source: "empty.json"}},
+		{
+			"empty_non_nil",
+			&Document{
+				Source:    "empty-non-nil.json",
+				DST:       &DSTTrace{Title: "Empty DST"},
+				Linearize: &LinearizeTrace{Title: "Empty Linearize", Verdict: "linearizable"},
+				Disks:     []DiskTrace{{Node: "n0", SectorSize: 4096}},
+				Sched:     &SchedTrace{Title: "Empty Sched"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var m *model
+			p := ggui.ProbeBuilder(func() ggui.Widget {
+				m = newModel(tc.doc)
+				return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+			}, ggui.Sz(1240, 820))
+			defer p.Close()
+			p.StrictDiagnostics(t)
+			p.Frame()
+
+			for tabIdx, chord := range []string{"ctrl+1", "ctrl+2", "ctrl+3", "ctrl+4", "ctrl+5"} {
+				p.Key(chord)
+				p.Frame()
+				if got := p.Read(m.Tab); got != tabIdx {
+					t.Fatalf("%s: expected tab %d, got %d", chord, tabIdx, got)
+				}
+				for _, nav := range []string{"home", "end", "up", "down", "left", "right"} {
+					p.Key(nav)
+					p.Frame()
+				}
+			}
+		})
+	}
+}
+
+func TestLoadBytesErrorsLoadFileMissingAndLoadCorpusDirFiltering(t *testing.T) {
+	// 1. LoadBytes error paths & sched:null in bundle.
+	errCases := []struct {
+		name string
+		raw  string
+	}{
+		{"malformed_json", `{"kind":`},
+		{"unknown_kind", `{"schema_version":1,"kind":"mystery"}`},
+		{"malformed_dst", `{"kind":"dst","events":"not-an-array"}`},
+		{"malformed_linearize", `{"kind":"linearize","operations":"bad"}`},
+		{"malformed_sched", `{"kind":"sched","events":"bad"}`},
+		{"malformed_sched_in_bundle", `{"kind":"bundle","sched":{"events":"bad"}}`},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadBytes([]byte(tc.raw), tc.name+".json"); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	doc, err := LoadBytes([]byte(`{"schema_version":1,"kind":"bundle","title":"NullSched","sched":null}`), "nullsched.json")
+	if err != nil {
+		t.Fatalf("bundle with sched:null should succeed, got: %v", err)
+	}
+	if doc.Sched != nil {
+		t.Fatalf("expected doc.Sched == nil for sched:null, got %+v", doc.Sched)
+	}
+
+	// 2. LoadFile on missing path.
+	if _, err := LoadFile(filepath.Join(t.TempDir(), "does-not-exist.json")); err == nil {
+		t.Fatal("expected error from LoadFile on missing file")
+	}
+
+	// 3. LoadCorpusDir ignoring symlinks, non-.replay files, and corrupt v1/v2 tokens.
+	root := t.TempDir()
+	propDir := filepath.Join(root, "TestProp_12345678")
+	if err := os.MkdirAll(propDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validTok := "v1:9ee8f7d7:4:2b51e07be041112d:01020000\n"
+	validPath := filepath.Join(propDir, "valid.replay")
+	if err := os.WriteFile(validPath, []byte(validTok), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt v1 token (truncated hex) and unsupported v2 token.
+	if err := os.WriteFile(filepath.Join(propDir, "corrupt_v1.replay"), []byte("v1:9ee8f7d7:4:2b51e07be041112d:zz\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(propDir, "v2.replay"), []byte("v2:9ee8f7d7:4:2b51e07be041112d:01020000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Non-.replay file with valid token content.
+	if err := os.WriteFile(filepath.Join(propDir, "ignored.txt"), []byte(validTok), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink to valid .replay file must be ignored.
+	symPath := filepath.Join(propDir, "symlink.replay")
+	if err := os.Symlink(validPath, symPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	entries := LoadCorpusDir(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected exactly 1 valid corpus entry, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Path != validPath || entries[0].Property != "TestProp_12345678" || entries[0].Count != 4 {
+		t.Fatalf("unexpected corpus entry: %+v", entries[0])
+	}
+	if got := LoadCorpusDir(""); got != nil {
+		t.Fatalf("LoadCorpusDir(\"\") = %v, want nil", got)
 	}
 }

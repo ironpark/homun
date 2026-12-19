@@ -1,11 +1,14 @@
 package sim_test
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"syscall"
 	"testing"
+	"testing/fstest"
 
 	"github.com/ironpark/homun/sim"
 )
@@ -431,6 +434,54 @@ func TestDiskRoot_UnlinkedPinnedRootGCAndMaxFilesRecovery(t *testing.T) {
 	if err := d.WriteFile("fifth.txt", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
 		t.Fatalf("expected ErrNoSpace on 5th file (6th inode), got %v", err)
 	}
+
+	// Genuine CapacityBytes exhaustion & recovery on an unlinked pinned *Root:
+	// Fill all 4 full 4096-byte sectors inside an unlinked root, assert sim.ErrNoSpace,
+	// then close the unlinked root and prove UsedBytes() == 0 and a fresh 4-sector write succeeds.
+	dCap := sim.NewDisk(sim.DiskConfig{
+		CapacityBytes: 4 * 4096,
+	})
+	if err := dCap.Mkdir("unlinked_cap", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rCap, err := dCap.OpenRoot("unlinked_cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dCap.Remove("unlinked_cap"); err != nil {
+		t.Fatal(err)
+	}
+	twoSectors := bytes.Repeat([]byte("A"), 2*4096)
+	if err := rCap.WriteFile("part1.bin", twoSectors, 0o644); err != nil {
+		t.Fatalf("rCap.WriteFile(part1.bin): %v", err)
+	}
+	if err := rCap.WriteFile("part2.bin", twoSectors, 0o644); err != nil {
+		t.Fatalf("rCap.WriteFile(part2.bin): %v", err)
+	}
+	if got := dCap.UsedBytes(); got != 4*4096 {
+		t.Fatalf("UsedBytes() after filling 4 sectors = %d, want %d", got, 4*4096)
+	}
+	// Disk is now completely full (4/4 sectors): writing even 1 more byte must fail with ErrNoSpace.
+	if err := dCap.WriteFile("overflow_cap.bin", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("expected sim.ErrNoSpace when 4 sectors exhausted, got %v", err)
+	}
+	// Remove the empty overflow file created before write failed so we check pure unlinked GC.
+	_ = dCap.Remove("overflow_cap.bin")
+
+	// Closing the unlinked root must reclaim all 4 sectors -> UsedBytes() == 0.
+	if err := rCap.Close(); err != nil {
+		t.Fatalf("rCap.Close: %v", err)
+	}
+	if got := dCap.UsedBytes(); got != 0 {
+		t.Fatalf("UsedBytes() after closing unlinked root = %d, want 0", got)
+	}
+	fourSectors := bytes.Repeat([]byte("B"), 4*4096)
+	if err := dCap.WriteFile("fresh4.bin", fourSectors, 0o644); err != nil {
+		t.Fatalf("fresh 4-sector write after unlinked root GC failed: %v", err)
+	}
+	if got := dCap.UsedBytes(); got != 4*4096 {
+		t.Fatalf("UsedBytes() after fresh 4-sector write = %d, want %d", got, 4*4096)
+	}
 }
 
 func TestDiskRoot_CloseLinkedDirAndDeepUnlinkedSubtreeGC(t *testing.T) {
@@ -512,5 +563,291 @@ func TestDiskRoot_CloseLinkedDirAndDeepUnlinkedSubtreeGC(t *testing.T) {
 		if err := d2.WriteFile(nm, []byte("ok"), 0o644); err != nil {
 			t.Fatalf("expected freed slot for %s after rInner.Close: %v", nm, err)
 		}
+	}
+}
+
+func TestDiskRoot_TestFSChmodReadDirFaultsAndFlagMatrix(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	if err := d.MkdirAll("box/sub/empty", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("box/alpha.txt", []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("box/sub/beta.txt", []byte("beta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := d.OpenRoot("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// 1. fstest.TestFS on sim.Root.FS().
+	if err := fstest.TestFS(root.FS(), "alpha.txt", "sub", "sub/beta.txt", "sub/empty"); err != nil {
+		t.Fatalf("fstest.TestFS(root.FS()) failed: %v", err)
+	}
+
+	// 2. Direct Root.ReadDir tests.
+	entries, err := root.ReadDir(".")
+	if err != nil {
+		t.Fatalf("root.ReadDir('.'): %v", err)
+	}
+	if len(entries) != 2 || entries[0].Name() != "alpha.txt" || entries[0].IsDir() || entries[1].Name() != "sub" || !entries[1].IsDir() {
+		t.Fatalf("unexpected root.ReadDir('.') entries: %+v", entries)
+	}
+	if _, err := root.ReadDir("alpha.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("root.ReadDir(file) err = %v, want ENOTDIR", err)
+	}
+	if _, err := root.ReadDir("../box"); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("root.ReadDir(escape) err = %v, want ErrInvalid", err)
+	}
+	if _, err := (*sim.Root)(nil).ReadDir("."); err == nil {
+		t.Fatal("nil Root.ReadDir succeeded, want error")
+	}
+
+	// 3. Direct Root.Chmod tests.
+	if err := root.Chmod("alpha.txt", 0o750); err != nil {
+		t.Fatalf("root.Chmod(file): %v", err)
+	}
+	info, err := root.Stat("alpha.txt")
+	if err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("after Chmod(0o750): mode=%v err=%v", info.Mode(), err)
+	}
+	if err := root.Chmod("sub", 0o700); err != nil {
+		t.Fatalf("root.Chmod(dir): %v", err)
+	}
+	dinfo, err := root.Stat("sub")
+	if err != nil || !dinfo.IsDir() || dinfo.Mode().Perm() != 0o700 {
+		t.Fatalf("after dir Chmod(0o700): mode=%v err=%v", dinfo.Mode(), err)
+	}
+	if err := root.Chmod("missing", 0o644); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("root.Chmod(missing) err = %v, want ErrNotExist", err)
+	}
+	if err := (*sim.Root)(nil).Chmod("alpha.txt", 0o644); err == nil {
+		t.Fatal("nil Root.Chmod succeeded, want error")
+	}
+
+	// 4. Root.ReadFile on directory returns fs.ErrInvalid.
+	if _, err := root.ReadFile("sub"); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("root.ReadFile(dir) err = %v, want fs.ErrInvalid", err)
+	}
+
+	// 5. Root.OpenFile flag matrix.
+	// O_CREATE|O_EXCL: fails on existing, succeeds on new.
+	if _, err := root.OpenFile("alpha.txt", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("O_CREATE|O_EXCL on existing err = %v, want fs.ErrExist", err)
+	}
+	fExcl, err := root.OpenFile("excl.txt", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("O_CREATE|O_EXCL on new: %v", err)
+	}
+	if _, err := fExcl.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	_ = fExcl.Close()
+
+	// O_APPEND: appends even after Seek(0, SeekStart).
+	fApp, err := root.OpenFile("excl.txt", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatalf("O_APPEND open: %v", err)
+	}
+	_, _ = fApp.Seek(0, io.SeekStart)
+	if _, err := fApp.Write([]byte("-world")); err != nil {
+		t.Fatal(err)
+	}
+	_ = fApp.Close()
+	if got, err := root.ReadFile("excl.txt"); err != nil || string(got) != "hello-world" {
+		t.Fatalf("after O_APPEND: got %q err=%v", got, err)
+	}
+
+	// O_TRUNC: truncates existing file to 0.
+	fTrunc, err := root.OpenFile("excl.txt", os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatalf("O_TRUNC open: %v", err)
+	}
+	_ = fTrunc.Close()
+	if got, err := root.ReadFile("excl.txt"); err != nil || len(got) != 0 {
+		t.Fatalf("after O_TRUNC: got %q err=%v", got, err)
+	}
+
+	// O_WRONLY on dir -> fs.ErrInvalid; unsupported O_SYNC -> fs.ErrInvalid; O_WRONLY|O_RDWR -> fs.ErrInvalid.
+	if _, err := root.OpenFile("sub", os.O_WRONLY, 0); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("OpenFile(dir, O_WRONLY) err = %v, want fs.ErrInvalid", err)
+	}
+	if _, err := root.OpenFile("alpha.txt", os.O_WRONLY|os.O_SYNC, 0); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("OpenFile(O_SYNC) err = %v, want fs.ErrInvalid", err)
+	}
+	if _, err := root.OpenFile("alpha.txt", os.O_WRONLY|os.O_RDWR, 0); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("OpenFile(O_WRONLY|O_RDWR) err = %v, want fs.ErrInvalid", err)
+	}
+
+	// Root.Create creates and truncates.
+	fCr, err := root.Create("created.txt")
+	if err != nil {
+		t.Fatalf("root.Create: %v", err)
+	}
+	_, _ = fCr.Write([]byte("abc"))
+	_ = fCr.Close()
+	fCr2, err := root.Create("created.txt")
+	if err != nil {
+		t.Fatalf("second root.Create: %v", err)
+	}
+	_ = fCr2.Close()
+	if got, err := root.ReadFile("created.txt"); err != nil || len(got) != 0 {
+		t.Fatalf("root.Create did not truncate: got %q err=%v", got, err)
+	}
+
+	// 6. Root under SetReadOnly / ArmPowerLoss / PowerLoss.
+	d.SetReadOnly(true)
+	if got, err := root.ReadFile("alpha.txt"); err != nil || string(got) != "alpha" {
+		t.Fatalf("read under ReadOnly failed: %q %v", got, err)
+	}
+	if _, err := root.OpenFile("ro.txt", os.O_CREATE|os.O_WRONLY, 0o644); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("OpenFile(CREATE) under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.Mkdir("rodir", 0o755); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("Mkdir under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.MkdirAll("rodir/sub", 0o755); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("MkdirAll under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.Remove("alpha.txt"); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("Remove under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.RemoveAll("sub"); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("RemoveAll under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.Rename("alpha.txt", "alpha2.txt"); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("Rename under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	if err := root.Chmod("alpha.txt", 0o600); !errors.Is(err, sim.ErrReadOnly) {
+		t.Fatalf("Chmod under ReadOnly err = %v, want ErrReadOnly", err)
+	}
+	d.SetReadOnly(false)
+
+	// SyncAll so "box" survives power loss, then ArmPowerLoss on next mutation!
+	if err := d.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	d.ArmPowerLoss(0, sim.CrashPlan{})
+	if err := root.Chmod("alpha.txt", 0o600); !errors.Is(err, sim.ErrPowerLoss) {
+		t.Fatalf("Chmod on armed power loss err = %v, want ErrPowerLoss", err)
+	}
+	if !d.IsDead() {
+		t.Fatal("expected disk to be dead after armed power loss fired")
+	}
+	if _, err := root.Stat("alpha.txt"); !errors.Is(err, sim.ErrPowerLoss) {
+		t.Fatalf("Stat on dead disk err = %v, want ErrPowerLoss", err)
+	}
+	d.Reboot()
+	if _, err := root.Stat("alpha.txt"); !errors.Is(err, sim.ErrFileClosed) {
+		t.Fatalf("Stat on root after Reboot err = %v, want ErrFileClosed", err)
+	}
+}
+
+func TestDiskRoot_RenameAndRemoveEdgeMatrix(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	if err := d.MkdirAll("r/d1/child", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MkdirAll("r/d_empty", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("r/f1.txt", []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("r/f2.txt", []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("r/d1/child/leaf.txt", []byte("leaf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := d.OpenRoot("r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// Rename matrix:
+	// 1. Self-rename is a no-op.
+	if err := root.Rename("f1.txt", "f1.txt"); err != nil {
+		t.Fatalf("self-rename: %v", err)
+	}
+	// 2. File -> existing file overwrites.
+	if err := root.Rename("f1.txt", "f2.txt"); err != nil {
+		t.Fatalf("file->file rename: %v", err)
+	}
+	if got, err := root.ReadFile("f2.txt"); err != nil || string(got) != "one" {
+		t.Fatalf("after overwrite rename: got %q err=%v", got, err)
+	}
+	if _, err := root.Stat("f1.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("old name f1.txt still exists: %v", err)
+	}
+	// 3. File -> dir fails with fs.ErrInvalid; dir -> file fails with fs.ErrInvalid.
+	var le *os.LinkError
+	if err := root.Rename("f2.txt", "d_empty"); !errors.As(err, &le) || !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("file->dir rename err = %v, want *LinkError(ErrInvalid)", err)
+	}
+	if err := root.Rename("d_empty", "f2.txt"); !errors.As(err, &le) || !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("dir->file rename err = %v, want *LinkError(ErrInvalid)", err)
+	}
+	// 4. Dir -> non-empty dir fails with fs.ErrExist.
+	if err := root.Rename("d_empty", "d1"); !errors.As(err, &le) || !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("dir->non-empty dir rename err = %v, want *LinkError(ErrExist)", err)
+	}
+	// 5. Dir -> empty dir succeeds and preserves subtree.
+	if err := root.Rename("d1", "d_empty"); err != nil {
+		t.Fatalf("dir->empty dir rename: %v", err)
+	}
+	if got, err := root.ReadFile("d_empty/child/leaf.txt"); err != nil || string(got) != "leaf" {
+		t.Fatalf("moved dir leaf = %q err=%v", got, err)
+	}
+	// 6. Missing source, missing dst parent, "." / "..", nil root.
+	if err := root.Rename("nope", "x"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing src rename err = %v", err)
+	}
+	if err := root.Rename("f2.txt", "no_parent/x"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing dst parent rename err = %v", err)
+	}
+	if err := root.Rename(".", "x"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("rename '.' err = %v, want EINVAL", err)
+	}
+	if err := root.Rename("f2.txt", "."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("rename to '.' err = %v, want EINVAL", err)
+	}
+	if err := (*sim.Root)(nil).Rename("a", "b"); !errors.As(err, &le) {
+		t.Fatalf("nil Root.Rename err = %v, want *os.LinkError", err)
+	}
+
+	// Remove / RemoveAll edge cases:
+	if err := root.Remove("d_empty"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("Remove non-empty dir err = %v, want fs.ErrExist", err)
+	}
+	if err := root.Remove("no_such_file"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Remove missing err = %v, want fs.ErrNotExist", err)
+	}
+	if err := root.Remove("."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("Remove('.') err = %v, want EINVAL", err)
+	}
+	if err := root.Remove("d_empty/.."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("Remove('d_empty/..') err = %v, want EINVAL", err)
+	}
+	if err := root.RemoveAll("no_such_tree"); err != nil {
+		t.Fatalf("RemoveAll(missing) err = %v, want nil", err)
+	}
+	if err := root.RemoveAll("f2.txt/child"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("RemoveAll(under file) err = %v, want ENOTDIR", err)
+	}
+	if err := root.RemoveAll("d_empty"); err != nil {
+		t.Fatalf("RemoveAll(d_empty): %v", err)
+	}
+	if _, err := root.Stat("d_empty"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("d_empty still exists after RemoveAll: %v", err)
+	}
+	if err := root.Remove("f2.txt"); err != nil {
+		t.Fatalf("Remove(f2.txt): %v", err)
 	}
 }

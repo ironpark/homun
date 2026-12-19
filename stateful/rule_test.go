@@ -439,6 +439,9 @@ func TestRuleCloneArgsCatchesInPlaceMutationSequentialAndParallel(t *testing.T) 
 	if seqRes.Passed {
 		t.Fatal("expected CloneArgs to catch SUT in-place []byte mutation in sequential Run")
 	}
+	if seqRes.FailureSig != "id=stateful:spec:Get" {
+		t.Fatalf("expected FailureSig id=stateful:spec:Get, got %q\n%s", seqRes.FailureSig, seqRes.FailureReport)
+	}
 
 	// Parallel: clean SUT passes, corrupting SUT is caught under -race.
 	cleanPar := stateful.ParallelConfig[*mutatingBlobStore, blobModel]{
@@ -458,6 +461,9 @@ func TestRuleCloneArgsCatchesInPlaceMutationSequentialAndParallel(t *testing.T) 
 		homun.WithChecks(40), homun.WithSeed(2), homun.WithMaxShrinks(200))
 	if parRes.Passed {
 		t.Fatal("expected CloneArgs to catch SUT in-place []byte mutation in RunParallel")
+	}
+	if parRes.FailureSig != "id=stateful:parallel:non_linearizable" && !strings.HasPrefix(parRes.FailureSig, "id=stateful:parallel:prefix_spec:") {
+		t.Fatalf("expected non_linearizable or prefix_spec FailureSig, got %q\n%s", parRes.FailureSig, parRes.FailureReport)
 	}
 }
 

@@ -418,9 +418,14 @@ func TestTransport_ServeHTTPAndHTTPClientBubbleSafe(t *testing.T) {
 			var reqCount atomic.Int32
 			var blockedStarted atomic.Bool
 			var blockedExited atomic.Bool
+			var addrMu sync.Mutex
+			var remoteAddrs []string
 
 			mux := http.NewServeMux()
 			mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+				addrMu.Lock()
+				remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+				addrMu.Unlock()
 				n := reqCount.Add(1)
 				_, _ = fmt.Fprintf(w, "pong-%d", n)
 			})
@@ -468,6 +473,19 @@ func TestTransport_ServeHTTPAndHTTPClientBubbleSafe(t *testing.T) {
 				if gotErr != nil || gotBody != fmt.Sprintf("pong-%d", i) {
 					ht.Fatalf("request %d = (%q, %v), want pong-%d", i, gotBody, gotErr, i)
 				}
+			}
+
+			// Verify genuine HTTP/1.1 keep-alive connection reuse: identical r.RemoteAddr
+			// across both requests and exactly 2 active conn ends (client + server) before
+			// CloseIdleConnections().
+			addrMu.Lock()
+			addrs := append([]string(nil), remoteAddrs...)
+			addrMu.Unlock()
+			if len(addrs) != 2 || addrs[0] == "" || addrs[0] != addrs[1] {
+				ht.Fatalf("expected identical RemoteAddr across keep-alive requests, got %v", addrs)
+			}
+			if active := tr.ActiveConns(); len(active) != 2 {
+				ht.Fatalf("expected len(tr.ActiveConns()) == 2 for single reused keep-alive conn, got %d", len(active))
 			}
 
 			// Start an in-flight blocking handler, pump until handler is running, then call
@@ -807,6 +825,634 @@ func TestNetwork_PumpNoSpinOnBlockedAndNoTrailingAdvance(t *testing.T) {
 		netw.PumpFiltered(3, 10*time.Millisecond, func(sim.Envelope[string]) bool { return true }, func() bool { return false })
 		if gotAdv := netw.Stats().Advances - advBefore; gotAdv != 2 {
 			t.Fatalf("PumpFiltered(maxSteps=3) advances = %d, want 2 (no trailing advance)", gotAdv)
+		}
+	})
+}
+
+type trackingCloseBody struct {
+	r      io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackingCloseBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *trackingCloseBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestPipeHTTP_AbortHandlerPreCanceledWriteBlockedRaceWriteHeaderEdgeAndNil(t *testing.T) {
+	// 1. Nil receiver methods.
+	(*sim.PipeHTTP)(nil).Wait()
+	if err := (*sim.PipeHTTP)(nil).Close(); err != nil {
+		t.Fatalf("nil PipeHTTP.Close = %v, want nil", err)
+	}
+	nilReq, err := http.NewRequest(http.MethodGet, "http://sim/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (*sim.PipeHTTP)(nil).RoundTrip(nilReq); err == nil {
+		t.Fatalf("nil PipeHTTP.RoundTrip succeeded, want error")
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var writeBlockedStarted chan struct{}
+		var writeErrCh chan error
+		var handlerCtxDone atomic.Bool
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/abort-before", func(w http.ResponseWriter, r *http.Request) {
+			panic(http.ErrAbortHandler)
+		})
+		mux.HandleFunc("/abort-after", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("partial"))
+			panic(http.ErrAbortHandler)
+		})
+		mux.HandleFunc("/blocked-write", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			go func() {
+				<-r.Context().Done()
+				handlerCtxDone.Store(true)
+			}()
+			close(writeBlockedStarted)
+			_, err := w.Write([]byte("payload-blocked-in-pipe"))
+			writeErrCh <- err
+		})
+		mux.HandleFunc("/bad-code-99", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(99)
+		})
+		mux.HandleFunc("/bad-code-1000", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(1000)
+		})
+		mux.HandleFunc("/informational-and-dup", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Before", "initial")
+			w.WriteHeader(http.StatusContinue)   // 100 ignored
+			w.WriteHeader(http.StatusEarlyHints) // 103 ignored
+			w.WriteHeader(http.StatusCreated)    // 201 commits
+			w.WriteHeader(http.StatusTeapot)     // second WriteHeader no-op
+			// Post-WriteHeader mutations must not alter snapshot headers.
+			w.Header().Set("X-Before", "mutated")
+			w.Header().Set("X-After", "added-late")
+		})
+		mux.HandleFunc("/multi-trailer", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Trailer", "X-A, X-B")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			w.Header().Set("X-A", "val-a")
+			w.Header().Set("X-B", "val-b")
+		})
+		mux.HandleFunc("/bad-cl", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", r.URL.Query().Get("v"))
+			w.WriteHeader(http.StatusOK)
+		})
+
+		pipe := sim.NewPipeHTTP(mux)
+		client := pipe.Client()
+
+		// 2. panic(http.ErrAbortHandler) before & after headers.
+		if _, err := client.Get("http://sim/abort-before"); !errors.Is(err, http.ErrAbortHandler) {
+			t.Fatalf("GET /abort-before err = %v, want http.ErrAbortHandler", err)
+		}
+		resp, err := client.Get("http://sim/abort-after")
+		if err != nil {
+			t.Fatalf("GET /abort-after headers err = %v", err)
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !errors.Is(readErr, http.ErrAbortHandler) {
+			t.Fatalf("GET /abort-after body err = %v, want http.ErrAbortHandler", readErr)
+		}
+
+		// 3. Pre-canceled ctx closes req.Body and returns context.Canceled.
+		canceledCtx, cancelFn := context.WithCancel(context.Background())
+		cancelFn()
+		preCancelBody := &trackingCloseBody{r: strings.NewReader("ignored")}
+		req, err := http.NewRequestWithContext(canceledCtx, http.MethodPost, "http://sim/multi-trailer", preCancelBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pipe.RoundTrip(req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled RoundTrip err = %v, want context.Canceled", err)
+		}
+		if !preCancelBody.closed.Load() {
+			t.Fatalf("pre-canceled RoundTrip did not close req.Body")
+		}
+
+		// 4. Mid-body client ctx cancel + resp.Body.Close unblocks blocked w.Write with io.ErrClosedPipe.
+		writeBlockedStarted = make(chan struct{})
+		writeErrCh = make(chan error, 1)
+		handlerCtxDone.Store(false)
+		midCtx, midCancel := context.WithCancel(context.Background())
+		midReq, err := http.NewRequestWithContext(midCtx, http.MethodGet, "http://sim/blocked-write", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err = client.Do(midReq)
+		if err != nil {
+			t.Fatalf("GET /blocked-write err = %v", err)
+		}
+		<-writeBlockedStarted
+		midCancel()
+		synctest.Wait()
+		if !handlerCtxDone.Load() {
+			t.Fatalf("mid-body client ctx cancel did not propagate to handler r.Context()")
+		}
+		_ = resp.Body.Close()
+		if wErr := <-writeErrCh; !errors.Is(wErr, io.ErrClosedPipe) {
+			t.Fatalf("blocked w.Write err after resp.Body.Close = %v, want io.ErrClosedPipe", wErr)
+		}
+		pipe.Wait()
+
+		// 5. WriteHeader edge cases: 99/1000 panic, 100/103 ignored, 2nd WriteHeader no-op,
+		// post-WriteHeader header mutation ignored, multi-key Trailer, invalid Content-Length.
+		if _, err := client.Get("http://sim/bad-code-99"); err == nil || !strings.Contains(err.Error(), "invalid WriteHeader code 99") {
+			t.Fatalf("WriteHeader(99) err = %v", err)
+		}
+		if _, err := client.Get("http://sim/bad-code-1000"); err == nil || !strings.Contains(err.Error(), "invalid WriteHeader code 1000") {
+			t.Fatalf("WriteHeader(1000) err = %v", err)
+		}
+
+		resp, err = client.Get("http://sim/informational-and-dup")
+		if err != nil {
+			t.Fatalf("GET /informational-and-dup err = %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("status = %d, want 201", resp.StatusCode)
+		}
+		if resp.Header.Get("X-Before") != "initial" || resp.Header.Get("X-After") != "" {
+			t.Fatalf("post-WriteHeader mutation leaked into resp.Header: %v", resp.Header)
+		}
+
+		resp, err = client.Get("http://sim/multi-trailer")
+		if err != nil {
+			t.Fatalf("GET /multi-trailer err = %v", err)
+		}
+		bodyBytes, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(bodyBytes) != "ok" {
+			t.Fatalf("GET /multi-trailer body = (%q, %v)", bodyBytes, err)
+		}
+		if resp.Trailer.Get("X-A") != "val-a" || resp.Trailer.Get("X-B") != "val-b" {
+			t.Fatalf("multi-key trailers = %v, want X-A=val-a X-B=val-b", resp.Trailer)
+		}
+
+		for _, badCL := range []string{"not-a-number", "-5"} {
+			resp, err = client.Get("http://sim/bad-cl?v=" + badCL)
+			if err != nil {
+				t.Fatalf("GET /bad-cl?v=%s err = %v", badCL, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.ContentLength != -1 {
+				t.Fatalf("invalid Content-Length %q -> resp.ContentLength=%d, want -1", badCL, resp.ContentLength)
+			}
+		}
+
+		// 6. Closed PipeHTTP closes req.Body and returns net.ErrClosed.
+		if err := pipe.Close(); err != nil {
+			t.Fatalf("pipe.Close: %v", err)
+		}
+		closedBody := &trackingCloseBody{r: strings.NewReader("ignored")}
+		req2, err := http.NewRequest(http.MethodPost, "http://sim/multi-trailer", closedBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pipe.RoundTrip(req2); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed RoundTrip err = %v, want net.ErrClosed", err)
+		}
+		if !closedBody.closed.Load() {
+			t.Fatalf("closed PipeHTTP.RoundTrip did not close req.Body")
+		}
+	})
+
+	// 7. Concurrent PipeHTTP.Close() racing with RoundTrip under -race.
+	pipe := sim.NewPipeHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 12 {
+		wg.Go(func() {
+			<-start
+			req, _ := http.NewRequest(http.MethodGet, "http://sim/race", nil)
+			resp, err := pipe.RoundTrip(req)
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		})
+	}
+	wg.Go(func() {
+		<-start
+		_ = pipe.Close()
+	})
+	close(start)
+	wg.Wait()
+}
+
+func TestServeHTTP_ConcurrentFaultedClientsTimeoutPortInUseUnknownNodeAndHijack(t *testing.T) {
+	// 1. PBT: 4 concurrent HTTPClients over faulted Transport (small MaxSegmentSize: 32,
+	// delays, dropped packets, out-of-order delivery).
+	homun.Check(t, func(ht *homun.T) {
+		dropPattern := ht.Draw("drops", gen.SliceOf(gen.IntRange(0, 7), 1, 6))
+		reorderPattern := ht.Draw("reorders", gen.SliceOf(gen.IntRange(0, 5), 1, 6))
+
+		homun.SyncTest(ht, func(ht *homun.T) {
+			clients := []sim.NodeID{"c1", "c2", "c3", "c4"}
+			tr := sim.NewTransport(sim.TransportConfig{
+				Nodes:              append([]sim.NodeID{"api"}, clients...),
+				MaxSegmentSize:     32,
+				RetransmitInterval: 15 * time.Millisecond,
+			})
+			defer tr.Close()
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write(body)
+			})
+			fix, err := tr.ServeHTTP("api", 80, mux)
+			if err != nil {
+				ht.Fatalf("ServeHTTP: %v", err)
+			}
+			defer fix.Close()
+
+			netw := tr.Network()
+			for i, cid := range clients {
+				d := time.Duration(3+i*2) * time.Millisecond
+				netw.SetDelay(cid, "api", d)
+				netw.SetDelay("api", cid, d)
+			}
+
+			httpClients := make([]*http.Client, len(clients))
+			for i, cid := range clients {
+				httpClients[i] = tr.HTTPClient(cid, 5*time.Second)
+				defer httpClients[i].CloseIdleConnections()
+			}
+
+			var doneCount atomic.Int32
+			results := make([]string, len(clients))
+			errs := make([]error, len(clients))
+			wants := make([]string, len(clients))
+
+			var wg sync.WaitGroup
+			for i, cid := range clients {
+				payload := fmt.Sprintf("client-%s-payload-%s", cid, strings.Repeat("x", 48))
+				wants[i] = payload
+				c := httpClients[i]
+				wg.Go(func() {
+					defer doneCount.Add(1)
+					resp, err := c.Post("http://"+fix.Addr+"/echo", "text/plain", strings.NewReader(payload))
+					if err != nil {
+						errs[i] = err
+						return
+					}
+					defer resp.Body.Close()
+					b, err := io.ReadAll(resp.Body)
+					results[i], errs[i] = string(b), err
+				})
+			}
+
+			// Drive network with deterministic drops & out-of-order deliveries, then pump to completion.
+			netw.Settle()
+			for step := 0; step < 80 && int(doneCount.Load()) < len(clients); step++ {
+				netw.Settle()
+				deliv := netw.Deliverable()
+				if len(deliv) == 0 {
+					netw.Advance(5 * time.Millisecond)
+					continue
+				}
+				if step < len(dropPattern) && dropPattern[step] == 0 {
+					netw.Drop(deliv[0].ID)
+					continue
+				}
+				idx := 0
+				if step < len(reorderPattern) {
+					idx = reorderPattern[step] % len(deliv)
+				}
+				netw.Deliver(deliv[idx].ID)
+			}
+			netw.Pump(1000, 5*time.Millisecond, func() bool {
+				return int(doneCount.Load()) == len(clients)
+			})
+			wg.Wait()
+
+			for i, cid := range clients {
+				if errs[i] != nil || results[i] != wants[i] {
+					ht.Fatalf("client %s: got (%q, %v), want %q", cid, results[i], errs[i], wants[i])
+				}
+			}
+		})
+	}, homun.WithChecks(8), homun.WithNoCache())
+
+	// 2. HTTPClient timeout under link partition + clean bubble exit, port-in-use, unknown NodeID.
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{
+			Nodes:              []sim.NodeID{"client", "api"},
+			RetransmitInterval: 10 * time.Millisecond,
+		})
+		defer tr.Close()
+
+		assertPanics(t, "ServeHTTP unknown node", func() {
+			_, _ = tr.ServeHTTP("ghost", 80, http.NewServeMux())
+		})
+		assertPanics(t, "HTTPClient unknown node", func() {
+			_ = tr.HTTPClient("ghost", time.Second)
+		})
+
+		fix, err := tr.ServeHTTP("api", 8080, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		if err != nil {
+			t.Fatalf("ServeHTTP(8080): %v", err)
+		}
+		defer fix.Close()
+
+		// Port-in-use error on duplicate ServeHTTP.
+		if _, err := tr.ServeHTTP("api", 8080, http.NewServeMux()); !errors.Is(err, sim.ErrPortInUse) {
+			t.Fatalf("duplicate ServeHTTP(8080) err = %v, want sim.ErrPortInUse", err)
+		}
+
+		// Partition link and verify HTTPClient times out cleanly and exits bubble without leaks.
+		netw := tr.Network()
+		netw.Cut("client", "api")
+		client := tr.HTTPClient("client", 50*time.Millisecond)
+		defer client.CloseIdleConnections()
+
+		var done atomic.Bool
+		var reqErr error
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer done.Store(true)
+			resp, err := client.Get("http://" + fix.Addr + "/")
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			reqErr = err
+		})
+		netw.Pump(100, 10*time.Millisecond, done.Load)
+		wg.Wait()
+		if reqErr == nil {
+			t.Fatalf("expected timeout error under partition, got nil")
+		}
+		var netErr net.Error
+		if !errors.Is(reqErr, context.DeadlineExceeded) && (!errors.As(reqErr, &netErr) || !netErr.Timeout()) {
+			t.Fatalf("expected timeout error under partition, got %v", reqErr)
+		}
+	})
+
+	// 3. StateHijacked ConnState teardown without hanging fix.Close().
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{
+			Nodes:              []sim.NodeID{"client", "api"},
+			RetransmitInterval: 10 * time.Millisecond,
+		})
+		defer tr.Close()
+
+		hijackedDone := make(chan struct{})
+		hijackedStarted := make(chan struct{})
+		fix, err := tr.ServeHTTP("api", 80, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhijk")
+			_ = rw.Flush()
+			close(hijackedStarted)
+			// Keep hijacked conn open reading until fix.Close() aborts it.
+			go func() {
+				defer close(hijackedDone)
+				defer conn.Close()
+				var buf [16]byte
+				_, _ = conn.Read(buf[:])
+			}()
+		}))
+		if err != nil {
+			t.Fatalf("ServeHTTP hijack: %v", err)
+		}
+
+		client := tr.HTTPClient("client", time.Second)
+		defer client.CloseIdleConnections()
+
+		var reqDone atomic.Bool
+		var gotBody string
+		var reqErr error
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer reqDone.Store(true)
+			resp, err := client.Get("http://" + fix.Addr + "/hijack")
+			if err != nil {
+				reqErr = err
+				return
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			gotBody, reqErr = string(b), err
+		})
+		tr.Network().Pump(200, 10*time.Millisecond, reqDone.Load)
+		wg.Wait()
+		if reqErr != nil || gotBody != "hijk" {
+			t.Fatalf("hijacked GET = (%q, %v), want hijk", gotBody, reqErr)
+		}
+		<-hijackedStarted
+
+		// fix.Close() must NOT hang on connWG (StateHijacked decremented it) and must abort
+		// the hijacked sim.Conn so the background reader goroutine exits cleanly.
+		if err := fix.Close(); err != nil {
+			t.Fatalf("fix.Close after hijack: %v", err)
+		}
+		<-hijackedDone
+		client.CloseIdleConnections()
+		tr.Network().Pump(100, 10*time.Millisecond, nil)
+	})
+}
+
+func TestNetwork_DeliverAllPumpDefaultsFilteredCopiesCutHealAndDeliveryEdgeCases(t *testing.T) {
+	// 1. Default maxSteps == 1000 cap when maxSteps <= 0 for DeliverAll, Pump, PumpFiltered.
+	synctest.Test(t, func(t *testing.T) {
+		var netw *sim.Network[int]
+		netw = sim.New(sim.Config[int]{
+			Nodes: []sim.NodeID{"a", "b"},
+			Deliver: func(env sim.Envelope[int]) {
+				netw.Send(env.To, env.From, env.Payload+1)
+			},
+		})
+		netw.Send("a", "b", 1)
+		if got := netw.DeliverAll(0); got != 1000 {
+			t.Fatalf("DeliverAll(0) = %d, want default cap 1000", got)
+		}
+		if got := netw.DeliverAll(-5); got != 1000 {
+			t.Fatalf("DeliverAll(-5) = %d, want default cap 1000", got)
+		}
+		if got := netw.Pump(0, 0, nil); got != 1000 {
+			t.Fatalf("Pump(0) = %d, want default cap 1000", got)
+		}
+		if got := netw.PumpFiltered(-1, 0, func(sim.Envelope[int]) bool { return true }, nil); got != 1000 {
+			t.Fatalf("PumpFiltered(-1) = %d, want default cap 1000", got)
+		}
+	})
+
+	// 2. PumpFiltered rejecting Copy == 0 and delivering Copy == 1.
+	synctest.Test(t, func(t *testing.T) {
+		var got []sim.Envelope[string]
+		netw := sim.New(sim.Config[string]{
+			Nodes: []sim.NodeID{"a", "b"},
+			Deliver: func(env sim.Envelope[string]) {
+				got = append(got, env)
+			},
+		})
+		netw.Send("a", "b", "dup-payload")
+		netw.Settle()
+		orig := netw.Pending()[0]
+		dup, ok := netw.Duplicate(orig.ID)
+		if !ok || dup.Copy != 1 || dup.DupOf != orig.ID {
+			t.Fatalf("Duplicate = (%+v, %v), want Copy=1 DupOf=%d", dup, ok, orig.ID)
+		}
+		n := netw.PumpFiltered(10, 0, func(env sim.Envelope[string]) bool {
+			return env.Copy == 1
+		}, nil)
+		if n != 1 || len(got) != 1 || got[0].Copy != 1 || got[0].DupOf != orig.ID {
+			t.Fatalf("PumpFiltered(Copy==1) delivered %d (%+v), want 1 copy", n, got)
+		}
+		rem := netw.Pending()
+		if len(rem) != 1 || rem[0].ID != orig.ID || rem[0].Copy != 0 {
+			t.Fatalf("expected Copy==0 original to remain pending, got %+v", rem)
+		}
+	})
+
+	// 3. Pump with delayed message on cut-then-healed link.
+	synctest.Test(t, func(t *testing.T) {
+		var got []string
+		netw := sim.New(sim.Config[string]{
+			Nodes: []sim.NodeID{"a", "b"},
+			Deliver: func(env sim.Envelope[string]) {
+				got = append(got, env.Payload)
+			},
+		})
+		netw.SetDelay("a", "b", 30*time.Millisecond)
+		if !netw.Send("a", "b", "delayed-cut") {
+			t.Fatalf("Send before Cut returned false")
+		}
+		netw.Settle()
+		netw.Cut("a", "b")
+
+		// Pump advances virtual time past the 30ms delay, but link is cut -> 0 delivered.
+		if n := netw.Pump(20, 10*time.Millisecond, nil); n != 0 || len(got) != 0 {
+			t.Fatalf("Pump on cut delayed link delivered %d (%v), want 0", n, got)
+		}
+		// Now heal link -> already-due envelope delivers immediately with no extra advances.
+		netw.Heal("a", "b")
+		advBefore := netw.Stats().Advances
+		if n := netw.Pump(10, 10*time.Millisecond, nil); n != 1 || len(got) != 1 || got[0] != "delayed-cut" {
+			t.Fatalf("Pump after Heal delivered %d (%v), want [delayed-cut]", n, got)
+		}
+		if netw.Stats().Advances != advBefore {
+			t.Fatalf("expected immediate delivery after Heal without extra advances")
+		}
+	})
+
+	// 4. Deliver/Drop/Duplicate edge cases including maxPending (DroppedFull + EventDropFull).
+	synctest.Test(t, func(t *testing.T) {
+		netw := sim.New(sim.Config[string]{
+			Nodes:      []sim.NodeID{"a", "b", "c"},
+			MaxPending: 2,
+			Deliver:    func(sim.Envelope[string]) {},
+		})
+
+		// Unknown IDs return false.
+		if _, ok := netw.Deliver(999); ok {
+			t.Fatalf("Deliver(unknown) = true, want false")
+		}
+		if _, ok := netw.Drop(999); ok {
+			t.Fatalf("Drop(unknown) = true, want false")
+		}
+		if _, ok := netw.Duplicate(999); ok {
+			t.Fatalf("Duplicate(unknown) = true, want false")
+		}
+
+		// Deliver returns false on delayed, cut, or crashed destination.
+		netw.SetDelay("a", "b", 25*time.Millisecond)
+		netw.Send("a", "b", "m0")
+		netw.Settle()
+		m0 := netw.Pending()[0]
+		if _, ok := netw.Deliver(m0.ID); ok {
+			t.Fatalf("Deliver on delayed envelope succeeded before ReadyAt")
+		}
+		netw.Advance(25 * time.Millisecond)
+		netw.Cut("a", "b")
+		if _, ok := netw.Deliver(m0.ID); ok {
+			t.Fatalf("Deliver on cut link succeeded")
+		}
+		netw.Heal("a", "b")
+		netw.Crash("b")
+		if _, ok := netw.Deliver(m0.ID); ok {
+			t.Fatalf("Deliver on crashed recipient succeeded")
+		}
+		netw.Restart("b")
+		netw.SetDelay("a", "b", 0)
+
+		// Fill MaxPending=2, then Send overflows and Duplicate overflows with DroppedFull + EventDropFull.
+		netw.Send("a", "b", "m1")
+		netw.Send("a", "c", "m2")
+		netw.Send("a", "c", "m3-overflow")
+		netw.Settle()
+		if st := netw.Stats(); st.DroppedFull != 1 {
+			t.Fatalf("after overflow Send: DroppedFull = %d, want 1", st.DroppedFull)
+		}
+		pending := netw.Pending()
+		if len(pending) != 2 {
+			t.Fatalf("len(Pending) = %d, want 2", len(pending))
+		}
+		m1, m2 := pending[0], pending[1]
+		if _, ok := netw.Duplicate(m1.ID); ok {
+			t.Fatalf("Duplicate at MaxPending succeeded, want false")
+		}
+		if st := netw.Stats(); st.DroppedFull != 2 {
+			t.Fatalf("after overflow Duplicate: DroppedFull = %d, want 2", st.DroppedFull)
+		}
+		dropFullEvents := 0
+		for _, ev := range netw.Trace() {
+			if ev.Kind == sim.EventDropFull {
+				dropFullEvents++
+			}
+		}
+		if dropFullEvents != 2 {
+			t.Fatalf("EventDropFull trace count = %d, want 2", dropFullEvents)
+		}
+
+		// Drop second envelope to make room, then Duplicate succeeds and tracks DupOf/Copy.
+		if dropped, ok := netw.Drop(m2.ID); !ok || dropped.Payload != "m2" {
+			t.Fatalf("Drop(m2) = (%+v, %v)", dropped, ok)
+		}
+		dup1, ok := netw.Duplicate(m1.ID)
+		if !ok || dup1.DupOf != m1.ID || dup1.Copy != 1 {
+			t.Fatalf("Duplicate(m1) = (%+v, %v), want DupOf=%d Copy=1", dup1, ok, m1.ID)
+		}
+		// Drop m1 so room opens for duplicating dup1 (DupOf must still point to root m1.ID, Copy==2).
+		if _, ok := netw.Drop(m1.ID); !ok {
+			t.Fatalf("Drop(m1) failed")
+		}
+		dup2, ok := netw.Duplicate(dup1.ID)
+		if !ok || dup2.DupOf != m1.ID || dup2.Copy != 2 {
+			t.Fatalf("Duplicate(dup1) = (%+v, %v), want DupOf=%d Copy=2", dup2, ok, m1.ID)
+		}
+		if st := netw.Stats(); st.Duplicated != 2 {
+			t.Fatalf("Stats.Duplicated = %d, want 2", st.Duplicated)
 		}
 	})
 }

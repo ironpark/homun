@@ -127,3 +127,57 @@ func TestAtomicFileWriteAndOverwritePBT(t *testing.T) {
 		}, homun.WithChecks(20), homun.WithNoCache())
 	})
 }
+
+func TestAtomicFileErrorPaths(t *testing.T) {
+	t.Run("parent_path_is_regular_file_fails_mkdir", func(t *testing.T) {
+		base := t.TempDir()
+		blocker := filepath.Join(base, "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		target := filepath.Join(blocker, "nested", "out.html")
+		if err := atomicfile.WriteHTMLFile(target, "hello"); err == nil {
+			t.Fatal("expected WriteHTMLFile to fail when parent path component is a regular file")
+		}
+	})
+
+	t.Run("invalid_tmp_pattern_fails_create_temp_without_leaks", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "out.txt")
+		// os.CreateTemp rejects patterns containing a path separator on all OSes.
+		if err := atomicfile.WriteFile(target, "bad/pattern-*", "content"); err == nil {
+			t.Fatal("expected WriteFile to fail on invalid tmpPattern containing path separator")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero files in dir after CreateTemp error, got %d", len(entries))
+		}
+	})
+
+	t.Run("readonly_dir_fails_create_temp", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("read-only directory permission check skipped on Windows or root")
+		}
+		dir := filepath.Join(t.TempDir(), "ro")
+		if err := os.Mkdir(dir, 0o500); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o700)
+		})
+		target := filepath.Join(dir, "out.html")
+		if err := atomicfile.WriteHTMLFile(target, "hello"); err == nil {
+			t.Fatal("expected WriteHTMLFile into read-only directory to fail")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no leaked files in read-only dir, got %d", len(entries))
+		}
+	})
+}

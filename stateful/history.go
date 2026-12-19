@@ -545,7 +545,8 @@ func (h *History[M]) AttachTrace(t *homun.T, title string) {
 //
 // Outcome handling:
 //   - Linearizable: keeps trace attachment live for subsequent operations and returns cleanly.
-//   - NonLinearizable: freezes the failing snapshot, sets FailureID("stateful:history:non_linearizable"),
+//   - NonLinearizable: freezes the failing snapshot, sets FailureID from final's
+//     homun.WithFailureID error if present (otherwise "stateful:history:non_linearizable"),
 //     and fails t with the annotated BestPrefix/Blocked ASCII timeline.
 //   - Model panic: freezes the failing snapshot, sets FailureID("stateful:history:model_panic"),
 //     and fails t as a harness error.
@@ -585,7 +586,11 @@ func (h *History[M]) Check(t *homun.T, final func(M) error) {
 		t.Assume(false)
 	case linearize.NonLinearizable:
 		h.attachFrozenTrace(t, title, fullOps, true, res, hasClock, horizon)
-		t.FailureID("stateful:history:non_linearizable")
+		if id, ok := homun.FailureIDOf(res.FinalErr); ok {
+			t.FailureID(id)
+		} else {
+			t.FailureID("stateful:history:non_linearizable")
+		}
 		t.Fatalf("stateful history linearizability violation (%s, nodes=%d):\n%s",
 			res.Reason, res.Nodes, timeline)
 	}

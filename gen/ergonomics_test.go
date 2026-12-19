@@ -992,3 +992,334 @@ func TestErgonomicsStrictReplayRoundtrip(t *testing.T) {
 		t.Fatalf("strict Replay mismatch:\nrecorded: %+v\nreplayed: %+v", recorded, replayed)
 	}
 }
+
+func TestExcludingBijectionAndShrinkOrderPBT(t *testing.T) {
+	absU64 := func(v int64) uint64 {
+		if v >= 0 {
+			return uint64(v)
+		}
+		return uint64(0) - uint64(v)
+	}
+
+	t.Run("signed_small_ranges_bijection_and_order", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			lo := ht.Draw("lo", gen.IntRange[int64](-25, 25))
+			hi := ht.Draw("hi", gen.IntRange[int64](lo, lo+25))
+			ex := ht.Draw("excluded", gen.SliceOf(gen.IntRange[int64](lo-5, hi+5), 0, 12))
+
+			exSet := make(map[int64]bool, len(ex))
+			for _, e := range ex {
+				exSet[e] = true
+			}
+			var want []int64
+			for v := lo; v <= hi; v++ {
+				if !exSet[v] {
+					want = append(want, v)
+				}
+			}
+			ht.Assume(len(want) > 0)
+
+			slices.SortFunc(want, func(a, b int64) int {
+				da, db := absU64(a), absU64(b)
+				if da != db {
+					if da < db {
+						return -1
+					}
+					return 1
+				}
+				// On equal distance (+d vs -d), positive comes first (false < true).
+				if a == b {
+					return 0
+				}
+				if a > b {
+					return -1
+				}
+				return 1
+			})
+
+			g := gen.Excluding(lo, hi, ex...)
+			var got []int64
+			exRes := homun.RunExhaust("excluding_signed_bijection", func(et *homun.T) {
+				got = append(got, et.Draw("v", g))
+			}, homun.WithChecks(64))
+			if !exRes.Passed || !exRes.Exhausted {
+				ht.Fatalf("RunExhaust failed: %+v", exRes)
+			}
+			if !slices.Equal(got, want) {
+				ht.Fatalf("Excluding[%d..%d] (ex=%v) emitted %v, want exact shrink order %v", lo, hi, ex, got, want)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(42), homun.WithNoCache())
+	})
+
+	t.Run("unsigned_small_ranges_bijection_and_order", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			lo := ht.Draw("lo", gen.UintRange[uint64](0, 50))
+			hi := ht.Draw("hi", gen.UintRange[uint64](lo, lo+25))
+			ex := ht.Draw("excluded", gen.SliceOf(gen.UintRange[uint64](0, hi+5), 0, 12))
+
+			exSet := make(map[uint64]bool, len(ex))
+			for _, e := range ex {
+				exSet[e] = true
+			}
+			var want []uint64
+			for v := lo; v <= hi; v++ {
+				if !exSet[v] {
+					want = append(want, v)
+				}
+			}
+			ht.Assume(len(want) > 0)
+
+			g := gen.Excluding(lo, hi, ex...)
+			var got []uint64
+			exRes := homun.RunExhaust("excluding_unsigned_bijection", func(et *homun.T) {
+				got = append(got, et.Draw("v", g))
+			}, homun.WithChecks(64))
+			if !exRes.Passed || !exRes.Exhausted {
+				ht.Fatalf("RunExhaust failed: %+v", exRes)
+			}
+			if !slices.Equal(got, want) {
+				ht.Fatalf("Excluding[%d..%d] (ex=%v) emitted %v, want ascending %v", lo, hi, ex, got, want)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(43), homun.WithNoCache())
+	})
+
+	t.Run("64bit_boundary_windows", func(t *testing.T) {
+		// Near MinInt64: closest to 0 is the largest (least negative) value first.
+		minWin := gen.Excluding[int64](math.MinInt64, math.MinInt64+5, math.MinInt64+2, math.MinInt64+5)
+		var gotMin []int64
+		resMin := homun.RunExhaust("excl_min_int64_win", func(et *homun.T) {
+			gotMin = append(gotMin, et.Draw("v", minWin))
+		})
+		wantMin := []int64{math.MinInt64 + 4, math.MinInt64 + 3, math.MinInt64 + 1, math.MinInt64}
+		if !resMin.Passed || !resMin.Exhausted || !slices.Equal(gotMin, wantMin) {
+			t.Fatalf("MinInt64 window: res=%+v got=%v want=%v", resMin, gotMin, wantMin)
+		}
+
+		// Near MaxInt64: ascending from smallest positive value upward.
+		maxWin := gen.Excluding[int64](math.MaxInt64-5, math.MaxInt64, math.MaxInt64-5, math.MaxInt64-2)
+		var gotMax []int64
+		resMax := homun.RunExhaust("excl_max_int64_win", func(et *homun.T) {
+			gotMax = append(gotMax, et.Draw("v", maxWin))
+		})
+		wantMax := []int64{math.MaxInt64 - 4, math.MaxInt64 - 3, math.MaxInt64 - 1, math.MaxInt64}
+		if !resMax.Passed || !resMax.Exhausted || !slices.Equal(gotMax, wantMax) {
+			t.Fatalf("MaxInt64 window: res=%+v got=%v want=%v", resMax, gotMax, wantMax)
+		}
+
+		// Near MaxUint64: ascending without uint64 wraparound.
+		maxUWin := gen.Excluding[uint64](math.MaxUint64-5, math.MaxUint64, math.MaxUint64-3, math.MaxUint64)
+		var gotMaxU []uint64
+		resMaxU := homun.RunExhaust("excl_max_uint64_win", func(et *homun.T) {
+			gotMaxU = append(gotMaxU, et.Draw("v", maxUWin))
+		})
+		wantMaxU := []uint64{math.MaxUint64 - 5, math.MaxUint64 - 4, math.MaxUint64 - 2, math.MaxUint64 - 1}
+		if !resMaxU.Passed || !resMaxU.Exhausted || !slices.Equal(gotMaxU, wantMaxU) {
+			t.Fatalf("MaxUint64 window: res=%+v got=%v want=%v", resMaxU, gotMaxU, wantMaxU)
+		}
+	})
+}
+
+func TestTimeStepPre1970SubSecondAndBigIntShrinking(t *testing.T) {
+	// 1. Pre-1970 sub-second crossing Unix epoch (negative Unix seconds + positive Nanosecond offset).
+	lo := time.Date(1969, 12, 31, 23, 59, 58, 700_000_000, time.UTC)
+	hi := time.Date(1970, 1, 1, 0, 0, 1, 500_000_000, time.UTC)
+	step := 400 * time.Millisecond
+
+	var visited []time.Time
+	exRes := homun.RunExhaust("timestep_pre1970_cross_epoch", func(et *homun.T) {
+		visited = append(visited, et.Draw("ts", gen.TimeStep(lo, hi, step)))
+	})
+	if !exRes.Passed || !exRes.Exhausted {
+		t.Fatalf("RunExhaust pre-1970 failed: %+v", exRes)
+	}
+	want := []time.Time{
+		time.Date(1969, 12, 31, 23, 59, 58, 700_000_000, time.UTC),
+		time.Date(1969, 12, 31, 23, 59, 59, 100_000_000, time.UTC),
+		time.Date(1969, 12, 31, 23, 59, 59, 500_000_000, time.UTC),
+		time.Date(1969, 12, 31, 23, 59, 59, 900_000_000, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 0, 300_000_000, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 0, 700_000_000, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 1, 100_000_000, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 1, 500_000_000, time.UTC),
+	}
+	if !slices.EqualFunc(visited, want, func(a, b time.Time) bool {
+		return a.Equal(b) && a.Location() == time.UTC
+	}) {
+		t.Fatalf("pre-1970 TimeStep mismatch:\ngot:  %v\nwant: %v", visited, want)
+	}
+
+	// 2. Shrinking on >292-year big.Int TimeStep path: shrinks toward earliest failing timestamp.
+	t1500 := time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2500 := time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)
+	// t1500 + 2^64 ns (~584.55 years after 1500): exact 9-byte boundary [1,0,0,0,0,0,0,0,0]
+	// in the multi-limb big.Int path.
+	pow2_64 := new(big.Int).Lsh(big.NewInt(1), 64)
+	secBig, remNS := new(big.Int).QuoRem(pow2_64, big.NewInt(int64(time.Second)), new(big.Int))
+	threshold := time.Unix(t1500.Unix()+secBig.Int64(), remNS.Int64()).UTC()
+
+	var shrunkUncond time.Time
+	resUncond := homun.Run("timestep_bigint_shrink_min", func(ht *homun.T) {
+		shrunkUncond = ht.Draw("ts", gen.TimeStep(t1500, t2500, time.Nanosecond))
+		ht.Fatal("always fail")
+	}, homun.WithChecks(16), homun.WithSeed(1), homun.WithNoCache())
+	if resUncond.Passed || !shrunkUncond.Equal(t1500) {
+		t.Fatalf("expected big.Int TimeStep unconditional fail to shrink to %s, got %s (passed=%v)", t1500, shrunkUncond, resUncond.Passed)
+	}
+
+	var shrunkThresh time.Time
+	resThresh := homun.Run("timestep_bigint_shrink_thresh", func(ht *homun.T) {
+		ts := ht.Draw("ts", gen.TimeStep(t1500, t2500, time.Nanosecond))
+		// Exclude the exact upper boundary t2500 so BigIntRange's 2-choice boundary pick
+		// does not shortlex-dominate interior multi-byte values.
+		if !ts.Before(threshold) && ts.Before(t2500) {
+			shrunkThresh = ts
+			ht.Fatalf("ts %s in [%s, %s)", ts, threshold, t2500)
+		}
+	}, homun.WithChecks(200), homun.WithSeed(7), homun.WithNoCache(), homun.WithMaxShrinks(400))
+	if resThresh.Passed {
+		t.Fatal("expected failure for [threshold, 2500)")
+	}
+	if !shrunkThresh.Equal(threshold) {
+		t.Fatalf("expected big.Int TimeStep in [%s, 2500) to shrink to %s, got %s", threshold, threshold, shrunkThresh)
+	}
+}
+
+func TestDurationStepShrinkingDirections(t *testing.T) {
+	t.Run("crossing_zero_shrinks_to_zero_and_nearest_step", func(t *testing.T) {
+		var shrunkZero time.Duration
+		res := homun.Run("dur_cross_zero", func(ht *homun.T) {
+			shrunkZero = ht.Draw("d", gen.DurationStep(-30*time.Second, 30*time.Second, 5*time.Second))
+			ht.Fatal("always fail")
+		}, homun.WithChecks(16), homun.WithSeed(1), homun.WithNoCache())
+		if res.Passed || shrunkZero != 0 {
+			t.Fatalf("expected crossing-0 DurationStep to shrink to 0, got %s (passed=%v)", shrunkZero, res.Passed)
+		}
+
+		var shrunkNonZero time.Duration
+		resNZ := homun.Run("dur_cross_nonzero", func(ht *homun.T) {
+			d := ht.Draw("d", gen.DurationStep(-30*time.Second, 30*time.Second, 5*time.Second))
+			if d != 0 {
+				shrunkNonZero = d
+				ht.Fatalf("d=%s != 0", d)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(2), homun.WithNoCache())
+		if resNZ.Passed || shrunkNonZero != 5*time.Second {
+			t.Fatalf("expected crossing-0 DurationStep != 0 to shrink to +5s, got %s (passed=%v)", shrunkNonZero, resNZ.Passed)
+		}
+	})
+
+	t.Run("positive_only_shrinks_to_minDur", func(t *testing.T) {
+		var shrunk time.Duration
+		res := homun.Run("dur_pos_min", func(ht *homun.T) {
+			shrunk = ht.Draw("d", gen.DurationStep(7*time.Second, 50*time.Second, 4*time.Second))
+			ht.Fatal("always fail")
+		}, homun.WithChecks(16), homun.WithSeed(3), homun.WithNoCache())
+		if res.Passed || shrunk != 7*time.Second {
+			t.Fatalf("expected positive DurationStep to shrink to minDur 7s, got %s (passed=%v)", shrunk, res.Passed)
+		}
+
+		var shrunkGt time.Duration
+		resGt := homun.Run("dur_pos_gt15", func(ht *homun.T) {
+			d := ht.Draw("d", gen.DurationStep(7*time.Second, 50*time.Second, 4*time.Second))
+			if d > 15*time.Second {
+				shrunkGt = d
+				ht.Fatalf("d=%s > 15s", d)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(4), homun.WithNoCache())
+		// Aligned values: 7s, 11s, 15s, 19s, ...
+		if resGt.Passed || shrunkGt != 19*time.Second {
+			t.Fatalf("expected positive DurationStep >15s to shrink to 19s, got %s (passed=%v)", shrunkGt, resGt.Passed)
+		}
+	})
+
+	t.Run("negative_only_shrinks_to_closest_aligned_to_zero", func(t *testing.T) {
+		// [-20s, -2s] step 3s: anchored at -20s -> -20, -17, -14, -11, -8, -5, -2 -> top = -2s.
+		var shrunk time.Duration
+		res := homun.Run("dur_neg_closest", func(ht *homun.T) {
+			shrunk = ht.Draw("d", gen.DurationStep(-20*time.Second, -3*time.Second, 3*time.Second))
+			ht.Fatal("always fail")
+		}, homun.WithChecks(16), homun.WithSeed(5), homun.WithNoCache())
+		// -20 + 5*3 = -5s (closest aligned to 0 within [-20s, -3s]).
+		if res.Passed || shrunk != -5*time.Second {
+			t.Fatalf("expected negative DurationStep to shrink to -5s, got %s (passed=%v)", shrunk, res.Passed)
+		}
+
+		var shrunkLt time.Duration
+		resLt := homun.Run("dur_neg_lt10", func(ht *homun.T) {
+			d := ht.Draw("d", gen.DurationStep(-20*time.Second, -3*time.Second, 3*time.Second))
+			if d < -10*time.Second {
+				shrunkLt = d
+				ht.Fatalf("d=%s < -10s", d)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(6), homun.WithNoCache())
+		if resLt.Passed || shrunkLt != -11*time.Second {
+			t.Fatalf("expected negative DurationStep <-10s to shrink to -11s, got %s (passed=%v)", shrunkLt, resLt.Passed)
+		}
+	})
+}
+
+func TestSubsequenceEmptyInputAndShrinking(t *testing.T) {
+	t.Run("empty_input_slice", func(t *testing.T) {
+		var seen [][]int
+		res := homun.RunExhaust("subseq_empty", func(et *homun.T) {
+			seen = append(seen, et.Draw("s", gen.Subsequence([]int{}, 0, 0)))
+		})
+		if !res.Passed || !res.Exhausted || res.Cases != 1 || len(seen) != 1 || seen[0] == nil || len(seen[0]) != 0 {
+			t.Fatalf("unexpected empty Subsequence result: res=%+v seen=%#v", res, seen)
+		}
+	})
+
+	t.Run("shrinks_to_min_length_and_earliest_indices", func(t *testing.T) {
+		base := []int{10, 20, 30, 40, 50}
+
+		// Unconditional fail shrinks to xs[:minLen].
+		var shrunkMin []int
+		resMin := homun.Run("subseq_shrink_minlen", func(ht *homun.T) {
+			shrunkMin = ht.Draw("s", gen.Subsequence(base, 2, 5))
+			ht.Fatal("always fail")
+		}, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
+		if resMin.Passed || !slices.Equal(shrunkMin, []int{10, 20}) {
+			t.Fatalf("expected Subsequence(2,5) to shrink to [10 20], got %v (passed=%v)", shrunkMin, resMin.Passed)
+		}
+
+		// Conditional fail requiring len >= 2 (with maxLen < len(base) so k==n zero-draw shortcut
+		// does not apply) shrinks to [10, 20] (min length + earliest indices).
+		var shrunkLen2 []int
+		resLen2 := homun.Run("subseq_shrink_len2", func(ht *homun.T) {
+			s := ht.Draw("s", gen.Subsequence(base, 0, 4))
+			if len(s) >= 2 {
+				shrunkLen2 = s
+				ht.Fatalf("len=%d >= 2 for %v", len(s), s)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(9), homun.WithNoCache())
+		if resLen2.Passed || !slices.Equal(shrunkLen2, []int{10, 20}) {
+			t.Fatalf("expected Subsequence len>=2 to shrink to [10 20], got %v (passed=%v)", shrunkLen2, resLen2.Passed)
+		}
+
+		// Conditional fail requiring element 10 shrinks to single-element [10].
+		var shrunkElem10 []int
+		resElem10 := homun.Run("subseq_shrink_contains10", func(ht *homun.T) {
+			s := ht.Draw("s", gen.Subsequence(base, 0, 4))
+			if slices.Contains(s, 10) {
+				shrunkElem10 = s
+				ht.Fatalf("contains 10: %v", s)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(11), homun.WithNoCache())
+		if resElem10.Passed || !slices.Equal(shrunkElem10, []int{10}) {
+			t.Fatalf("expected Subsequence containing 10 to shrink to [10], got %v (passed=%v)", shrunkElem10, resElem10.Passed)
+		}
+
+		// Conditional fail requiring len>=2 and element 40 shrinks to [10, 40].
+		var shrunkElem40 []int
+		resElem40 := homun.Run("subseq_shrink_len2_contains40", func(ht *homun.T) {
+			s := ht.Draw("s", gen.Subsequence(base, 0, 4))
+			if len(s) >= 2 && slices.Contains(s, 40) {
+				shrunkElem40 = s
+				ht.Fatalf("len>=2 contains 40: %v", s)
+			}
+		}, homun.WithChecks(100), homun.WithSeed(11), homun.WithNoCache())
+		if resElem40.Passed || !slices.Equal(shrunkElem40, []int{10, 40}) {
+			t.Fatalf("expected Subsequence len>=2 containing 40 to shrink to [10 40], got %v (passed=%v)", shrunkElem40, resElem40.Passed)
+		}
+	})
+}

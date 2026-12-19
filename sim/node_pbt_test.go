@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ironpark/homun"
@@ -106,13 +108,92 @@ func TestSimRandAndInjectRand_PBT_BitExactDeterminism(t *testing.T) {
 
 func TestClock_Stateful_MonotonicAndWallModel(t *testing.T) {
 	baseWall := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dyadicRateNums := [...]int64{1, 2, 4, 8, 16} // 0.25x, 0.5x, 1.0x, 2.0x, 4.0x
+	const (
+		timerDeadline = 100 * time.Millisecond
+		tickerPeriod  = 120 * time.Millisecond
+		afDeadline    = 150 * time.Millisecond
+	)
 
 	type clockSUT struct {
 		cluster *sim.Clock
 		node    *sim.NodeClock
+		timer   *sim.Timer
+		ticker  *sim.Ticker
+		af      *sim.Timer
+		afFired atomic.Bool
 	}
 	type clockModel struct {
-		lastMono time.Duration
+		rateNum      int64 // rate = rateNum / 4.0
+		mono         time.Duration
+		wallOffset   time.Duration
+		timerFired   bool
+		tickerNext   time.Duration
+		afShouldFire bool
+	}
+	type stepObs struct {
+		beforeMono time.Duration
+		afterMono  time.Duration
+		beforeNow  time.Time
+		afterNow   time.Time
+		timerGot   bool
+		tickGot    bool
+		tickBurst  bool
+		afFired    bool
+	}
+
+	probeTimers := func(sut *clockSUT) (timerGot, tickGot, tickBurst, afFired bool) {
+		synctest.Wait()
+		select {
+		case <-sut.timer.C():
+			timerGot = true
+		default:
+		}
+		select {
+		case <-sut.ticker.C():
+			tickGot = true
+			synctest.Wait()
+			select {
+			case <-sut.ticker.C():
+				tickBurst = true
+			default:
+			}
+		default:
+		}
+		afFired = sut.afFired.Load()
+		return
+	}
+
+	checkAndUpdateTimers := func(m *clockModel, obs stepObs) error {
+		if obs.tickBurst {
+			return fmt.Errorf("ticker delivered burst tick at mono=%v", m.mono)
+		}
+		if !m.timerFired {
+			wantTimer := m.mono >= timerDeadline
+			if obs.timerGot != wantTimer {
+				return fmt.Errorf("timer fired=%v, want %v at mono=%v (deadline=%v)", obs.timerGot, wantTimer, m.mono, timerDeadline)
+			}
+			if obs.timerGot {
+				m.timerFired = true
+			}
+		} else if obs.timerGot {
+			return fmt.Errorf("one-shot timer fired a second time at mono=%v", m.mono)
+		}
+
+		wantTick := m.mono >= m.tickerNext
+		if obs.tickGot != wantTick {
+			return fmt.Errorf("ticker fired=%v, want %v at mono=%v (next=%v)", obs.tickGot, wantTick, m.mono, m.tickerNext)
+		}
+		if obs.tickGot {
+			steps := (m.mono - m.tickerNext) / tickerPeriod
+			m.tickerNext += (steps + 1) * tickerPeriod
+		}
+
+		m.afShouldFire = m.mono >= afDeadline
+		if obs.afFired != m.afShouldFire {
+			return fmt.Errorf("AfterFunc fired=%v, want %v at mono=%v (deadline=%v)", obs.afFired, m.afShouldFire, m.mono, afDeadline)
+		}
+		return nil
 	}
 
 	prop := stateful.Property(stateful.Config[*clockSUT, clockModel]{
@@ -121,69 +202,172 @@ func TestClock_Stateful_MonotonicAndWallModel(t *testing.T) {
 				Nodes:    []sim.NodeID{"n1"},
 				BaseTime: baseWall,
 			})
-			return &clockSUT{cluster: c, node: c.Node("n1")}
+			n := c.Node("n1")
+			s := &clockSUT{
+				cluster: c,
+				node:    n,
+				timer:   n.NewTimer(timerDeadline),
+				ticker:  n.NewTicker(tickerPeriod),
+			}
+			s.af = n.AfterFunc(afDeadline, func() {
+				s.afFired.Store(true)
+			})
+			return s
 		},
 		CloseSUT: func(s *clockSUT) {
+			s.timer.Stop()
+			s.ticker.Stop()
+			s.af.Stop()
 			s.cluster.Close()
 		},
-		NewModel: func() clockModel { return clockModel{} },
+		NewModel: func() clockModel {
+			return clockModel{
+				rateNum:    4, // 1.0x
+				tickerNext: tickerPeriod,
+			}
+		},
 		MaxSteps: 25,
 		Actions: []stateful.ActionSpec[*clockSUT, clockModel]{
-			stateful.StaticRule("Advance", 3, gen.IntRange(1, 500),
-				func(sut *clockSUT, ms int) time.Duration {
-					homun.Advance(time.Duration(ms) * time.Millisecond)
-					return sut.node.Mono()
-				},
-				func(m *clockModel, _ int, got time.Duration) error {
-					if got < m.lastMono {
-						return fmt.Errorf("monotonic clock regressed: prev=%v got=%v", m.lastMono, got)
+			stateful.StaticRule("Advance", 3, gen.IntRange(1, 40),
+				func(sut *clockSUT, steps4ms int) stepObs {
+					beforeMono := sut.node.Mono()
+					beforeNow := sut.node.Now()
+					homun.Advance(time.Duration(steps4ms) * 4 * time.Millisecond)
+					timerGot, tickGot, tickBurst, afFired := probeTimers(sut)
+					return stepObs{
+						beforeMono: beforeMono,
+						afterMono:  sut.node.Mono(),
+						beforeNow:  beforeNow,
+						afterNow:   sut.node.Now(),
+						timerGot:   timerGot,
+						tickGot:    tickGot,
+						tickBurst:  tickBurst,
+						afFired:    afFired,
 					}
-					m.lastMono = got
-					return nil
+				},
+				func(m *clockModel, steps4ms int, obs stepObs) error {
+					deltaLocal := time.Duration(steps4ms) * time.Duration(m.rateNum) * time.Millisecond
+					m.mono += deltaLocal
+					wantNow := baseWall.Add(m.mono + m.wallOffset)
+					if obs.afterMono != m.mono {
+						return fmt.Errorf("Advance(%dms) at %d/4x: Mono=%v, want %v", steps4ms*4, m.rateNum, obs.afterMono, m.mono)
+					}
+					if !obs.afterNow.Equal(wantNow) {
+						return fmt.Errorf("Advance(%dms) at %d/4x: Now=%v, want %v", steps4ms*4, m.rateNum, obs.afterNow, wantNow)
+					}
+					return checkAndUpdateTimers(m, obs)
 				},
 			),
 			stateful.StaticRule("JumpWall", 2, gen.IntRange(-5000, 5000),
-				func(sut *clockSUT, ms int) [2]time.Duration {
-					before := sut.node.Mono()
+				func(sut *clockSUT, ms int) stepObs {
+					beforeMono := sut.node.Mono()
+					beforeNow := sut.node.Now()
 					sut.cluster.JumpWall("n1", time.Duration(ms)*time.Millisecond)
-					return [2]time.Duration{before, sut.node.Mono()}
+					return stepObs{
+						beforeMono: beforeMono,
+						afterMono:  sut.node.Mono(),
+						beforeNow:  beforeNow,
+						afterNow:   sut.node.Now(),
+						afFired:    sut.afFired.Load(),
+					}
 				},
-				func(m *clockModel, _ int, res [2]time.Duration) error {
-					if res[0] != res[1] {
-						return fmt.Errorf("JumpWall altered Mono(): before=%v after=%v", res[0], res[1])
+				func(m *clockModel, ms int, obs stepObs) error {
+					m.wallOffset += time.Duration(ms) * time.Millisecond
+					wantNow := baseWall.Add(m.mono + m.wallOffset)
+					if obs.beforeMono != m.mono || obs.afterMono != m.mono {
+						return fmt.Errorf("JumpWall altered Mono(): before=%v after=%v want=%v", obs.beforeMono, obs.afterMono, m.mono)
+					}
+					if !obs.afterNow.Equal(wantNow) {
+						return fmt.Errorf("JumpWall(%dms): Now=%v, want %v", ms, obs.afterNow, wantNow)
+					}
+					if obs.afFired != m.afShouldFire {
+						return fmt.Errorf("JumpWall changed AfterFunc state: got=%v want=%v", obs.afFired, m.afShouldFire)
 					}
 					return nil
 				},
 			),
-			stateful.StaticRule("SetRate", 2, gen.IntRange(2, 20),
-				func(sut *clockSUT, tenths int) time.Duration {
-					sut.cluster.SetRate("n1", float64(tenths)/10.0)
-					return sut.node.Mono()
-				},
-				func(m *clockModel, _ int, got time.Duration) error {
-					if got < m.lastMono {
-						return fmt.Errorf("SetRate regressed Mono(): prev=%v got=%v", m.lastMono, got)
+			stateful.StaticRule("SetRate", 2, gen.IntRange(0, len(dyadicRateNums)-1),
+				func(sut *clockSUT, rateIdx int) stepObs {
+					beforeMono := sut.node.Mono()
+					beforeNow := sut.node.Now()
+					sut.cluster.SetRate("n1", float64(dyadicRateNums[rateIdx])/4.0)
+					return stepObs{
+						beforeMono: beforeMono,
+						afterMono:  sut.node.Mono(),
+						beforeNow:  beforeNow,
+						afterNow:   sut.node.Now(),
+						afFired:    sut.afFired.Load(),
 					}
-					m.lastMono = got
+				},
+				func(m *clockModel, rateIdx int, obs stepObs) error {
+					m.rateNum = dyadicRateNums[rateIdx]
+					wantNow := baseWall.Add(m.mono + m.wallOffset)
+					if obs.beforeMono != m.mono || obs.afterMono != m.mono {
+						return fmt.Errorf("SetRate altered Mono(): before=%v after=%v want=%v", obs.beforeMono, obs.afterMono, m.mono)
+					}
+					if !obs.afterNow.Equal(wantNow) {
+						return fmt.Errorf("SetRate altered Now(): got=%v want=%v", obs.afterNow, wantNow)
+					}
+					if obs.afFired != m.afShouldFire {
+						return fmt.Errorf("SetRate changed AfterFunc state: got=%v want=%v", obs.afFired, m.afShouldFire)
+					}
 					return nil
 				},
 			),
-			stateful.StaticRule("JumpMono", 1, gen.IntRange(0, 1000),
-				func(sut *clockSUT, ms int) time.Duration {
+			stateful.StaticRule("JumpMono", 2, gen.IntRange(0, 500),
+				func(sut *clockSUT, ms int) stepObs {
+					beforeMono := sut.node.Mono()
+					beforeNow := sut.node.Now()
 					sut.cluster.JumpMono("n1", time.Duration(ms)*time.Millisecond)
-					return sut.node.Mono()
-				},
-				func(m *clockModel, ms int, got time.Duration) error {
-					wantMin := m.lastMono + time.Duration(ms)*time.Millisecond
-					if got < wantMin {
-						return fmt.Errorf("JumpMono advanced less than requested: prev=%v jump=%dms got=%v", m.lastMono, ms, got)
+					timerGot, tickGot, tickBurst, afFired := probeTimers(sut)
+					return stepObs{
+						beforeMono: beforeMono,
+						afterMono:  sut.node.Mono(),
+						beforeNow:  beforeNow,
+						afterNow:   sut.node.Now(),
+						timerGot:   timerGot,
+						tickGot:    tickGot,
+						tickBurst:  tickBurst,
+						afFired:    afFired,
 					}
-					m.lastMono = got
-					return nil
+				},
+				func(m *clockModel, ms int, obs stepObs) error {
+					delta := time.Duration(ms) * time.Millisecond
+					m.mono += delta
+					wantNow := baseWall.Add(m.mono + m.wallOffset)
+					if obs.afterMono-obs.beforeMono != delta || obs.afterMono != m.mono {
+						return fmt.Errorf("JumpMono(%dms): before=%v after=%v want=%v", ms, obs.beforeMono, obs.afterMono, m.mono)
+					}
+					if obs.afterNow.Sub(obs.beforeNow) != delta || !obs.afterNow.Equal(wantNow) {
+						return fmt.Errorf("JumpMono(%dms): Now before=%v after=%v want=%v", ms, obs.beforeNow, obs.afterNow, wantNow)
+					}
+					return checkAndUpdateTimers(m, obs)
 				},
 			),
 		},
-		CheckInvariant: func(sut *clockSUT, _ clockModel) error {
+		CheckInvariant: func(sut *clockSUT, m clockModel) error {
+			if got := sut.node.Mono(); got != m.mono {
+				return fmt.Errorf("invariant Mono()=%v, want %v", got, m.mono)
+			}
+			wantNow := baseWall.Add(m.mono + m.wallOffset)
+			if got := sut.node.Now(); !got.Equal(wantNow) {
+				return fmt.Errorf("invariant Now()=%v, want %v", got, wantNow)
+			}
+			if got := sut.afFired.Load(); got != m.afShouldFire {
+				return fmt.Errorf("invariant AfterFunc fired=%v, want %v", got, m.afShouldFire)
+			}
+			if !m.timerFired {
+				select {
+				case <-sut.timer.C():
+					return fmt.Errorf("invariant: timer fired prematurely at mono=%v", m.mono)
+				default:
+				}
+			}
+			select {
+			case <-sut.ticker.C():
+				return fmt.Errorf("invariant: ticker fired prematurely at mono=%v (next=%v)", m.mono, m.tickerNext)
+			default:
+			}
 			tm := sut.node.NewTimer(0)
 			if !tm.Stop() {
 				return fmt.Errorf("expected NewTimer(0).Stop() to return true when draining unread tick")

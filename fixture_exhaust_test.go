@@ -1196,3 +1196,270 @@ func TestExhaustMaxDrawsAndCoverThresholds(t *testing.T) {
 		}
 	})
 }
+
+func TestExhaustDynamicGrowthOverrunStrictCoverageChooseAndStats(t *testing.T) {
+	t.Run("dynamic_tape_growth_over_1024_choices", func(t *testing.T) {
+		var seen []bool
+		res := homun.RunExhaust("exhaust_grow_gt1024", func(ht *homun.T) {
+			for range 1099 {
+				_ = ht.Draw("z", gen.IntRange(0, 0))
+			}
+			b := ht.Draw("tail", gen.Bool())
+			seen = append(seen, b)
+		}, homun.WithMaxDraws(2048))
+
+		if !res.Passed || !res.Exhausted || res.Truncated || res.Cases != 2 || res.Discards != 0 {
+			t.Fatalf("expected dynamic >1024-choice exhaust to pass with 2 cases, got %+v", res)
+		}
+		if !slices.Equal(seen, []bool{false, true}) {
+			t.Fatalf("expected [false true], got %v", seen)
+		}
+	})
+
+	t.Run("nondeterministic_choice_overrun", func(t *testing.T) {
+		calls := 0
+		res := homun.RunExhaust("exhaust_overrun", func(ht *homun.T) {
+			calls++
+			if calls == 1 {
+				// First call establishes Max=5 so odometer advances choice[0] to 1.
+				_ = ht.Draw("x", gen.IntRange(0, 5))
+			} else {
+				// Second call shrinks Max to 0 while odometer feeds choice[0]=1 -> choice overrun!
+				_ = ht.Draw("x", gen.IntRange(0, 0))
+			}
+		})
+		if res.Passed || res.Exhausted || res.FailureSig != "overrun" {
+			t.Fatalf("expected FailureSig=overrun, got %+v", res)
+		}
+		if !strings.Contains(res.FailureReport, "overrun") {
+			t.Fatalf("expected overrun explanation in FailureReport, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("strict_coverage_with_CoverOneOf_CoverBool_and_combined_sig", func(t *testing.T) {
+		// 1. CoverOneOf + CoverBool with WithStrictCoverage passes cleanly.
+		passRes := homun.RunExhaust("exhaust_strict_cov_pass", func(ht *homun.T) {
+			k := ht.Draw("k", gen.OneOf("a", "b"))
+			b := ht.Draw("b", gen.Bool())
+			ht.CoverOneOf("k", 40, k, "a", "b")
+			ht.CoverBool("b", 40, 40, b)
+		}, homun.WithStrictCoverage())
+		if !passRes.Passed || !passRes.Exhausted || passRes.Cases != 4 {
+			t.Fatalf("expected strict coverage exhaust to pass, got %+v", passRes)
+		}
+
+		// 2. Vacuous branch-local Cover fails with FailureSig == "vacuous_coverage".
+		vacRes := homun.RunExhaust("exhaust_strict_cov_vacuous", func(ht *homun.T) {
+			b := ht.Draw("b", gen.Bool())
+			if b {
+				ht.Cover("branch_only", 10, true)
+			}
+		}, homun.WithStrictCoverage())
+		if vacRes.Passed || !vacRes.Exhausted || vacRes.FailureSig != "vacuous_coverage" {
+			t.Fatalf("expected vacuous_coverage failure, got %+v", vacRes)
+		}
+
+		// 3. Combined failure: unmet Cover + unmet Sometimes + vacuous Cover (50 cases so Wilson UCB < 50%).
+		combRes := homun.RunExhaust("exhaust_strict_cov_combined", func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 49))
+			ht.Cover("unmet_cov", 50, x > 100)
+			ht.Sometimes("unmet_sometimes", x > 100)
+			if x == 1 {
+				ht.Cover("branch_vacuous", 10, true)
+			}
+		}, homun.WithStrictCoverage())
+		if combRes.Passed || !combRes.Exhausted || combRes.FailureSig != "coverage+assertions+vacuous_coverage" {
+			t.Fatalf("expected combined FailureSig coverage+assertions+vacuous_coverage, got %+v", combRes)
+		}
+	})
+
+	t.Run("choose_uniform_and_weighted_in_RunExhaust", func(t *testing.T) {
+		seen := make(map[string]int)
+		res := homun.RunExhaust("exhaust_choose", func(ht *homun.T) {
+			u := ht.Choose("u",
+				homun.Case("u0", func(*homun.T) {}),
+				homun.Case("u1", func(*homun.T) {}),
+			)
+			w := ht.Choose("w",
+				homun.WeightedCase("w0", 1, func(*homun.T) {}),
+				homun.WeightedCase("w1", 10, func(*homun.T) {}),
+				homun.WeightedCase("w2", 100, func(*homun.T) {}),
+			)
+			seen[u+":"+w]++
+		})
+		if !res.Passed || !res.Exhausted || res.Cases != 6 {
+			t.Fatalf("expected 6 Choose combinations in RunExhaust, got %+v", res)
+		}
+		if len(seen) != 6 {
+			t.Fatalf("expected 6 distinct combinations, got %v", seen)
+		}
+		for k, n := range seen {
+			if n != 1 {
+				t.Fatalf("combination %q visited %d times, want 1", k, n)
+			}
+		}
+	})
+
+	t.Run("Exhaust_WithPropID_and_WithStats", func(t *testing.T) {
+		homun.Exhaust(t, func(ht *homun.T) {
+			b := ht.Draw("b", gen.Bool())
+			ht.Classify("true_branch", b)
+			ht.CoverBool("b", 40, 40, b)
+		}, homun.WithPropID("exhaust_with_propid_and_stats"), homun.WithStats())
+	})
+}
+
+func TestExhaustEnvChecksOverrideSubprocess(t *testing.T) {
+	mode := os.Getenv("HOMUN_EXHAUST_ENV_CHECKS_SUB")
+	if mode == "run" {
+		homun.Exhaust(t, func(ht *homun.T) {
+			_ = ht.Draw("x", gen.IntRange(0, 49))
+		}, homun.WithPropID("exhaust_env_checks"))
+		return
+	}
+
+	// HOMUN_CHECKS=10 truncates a 50-case domain loudly.
+	cmdTrunc := exec.Command(os.Args[0], "-test.run=^TestExhaustEnvChecksOverrideSubprocess$", "-test.v")
+	cmdTrunc.Env = append(os.Environ(), "HOMUN_EXHAUST_ENV_CHECKS_SUB=run", "HOMUN_CHECKS=10")
+	outTrunc, err := cmdTrunc.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected HOMUN_CHECKS=10 to truncate 50-case Exhaust, output:\n%s", string(outTrunc))
+	}
+	if !strings.Contains(string(outTrunc), "exceeded limit of 10") {
+		t.Fatalf("expected limit of 10 message, got:\n%s", string(outTrunc))
+	}
+
+	// HOMUN_CHECKS=50 allows the 50-case domain to exhaust completely.
+	cmdPass := exec.Command(os.Args[0], "-test.run=^TestExhaustEnvChecksOverrideSubprocess$", "-test.v")
+	cmdPass.Env = append(os.Environ(), "HOMUN_EXHAUST_ENV_CHECKS_SUB=run", "HOMUN_CHECKS=50")
+	outPass, err := cmdPass.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected HOMUN_CHECKS=50 to pass Exhaust: %v\n%s", err, string(outPass))
+	}
+}
+
+func TestFixtureTargetHandoffCoverageGuidedMaxFailuresAndSeqCleanupPanic(t *testing.T) {
+	t.Run("workers4_with_target_handoff_setups_eq_cleanups_eq_5", func(t *testing.T) {
+		var setups atomic.Int64
+		var cleanups atomic.Int64
+		homun.CheckWithFixture(t,
+			func(tb testing.TB) (*workerFixture, func()) {
+				id := setups.Add(1)
+				f := &workerFixture{id: id, cleaned: &atomic.Bool{}}
+				return f, func() {
+					cleanups.Add(1)
+					f.cleaned.Store(true)
+				}
+			},
+			func(ht *homun.T, f *workerFixture) {
+				x := ht.Draw("x", gen.IntRange(0, 1000))
+				f.calls++
+				ht.Target(float64(x))
+				if f.cleaned.Load() {
+					ht.Fatalf("fixture %d used after cleanup", f.id)
+				}
+			},
+			homun.WithChecks(60),
+			homun.WithSeed(11),
+			homun.WithWorkers(4),
+			homun.WithNoCache(),
+		)
+		if setups.Load() != 5 || cleanups.Load() != 5 {
+			t.Fatalf("expected setups==cleanups==5 (4 workers + 1 sequential target handoff), got setups=%d cleanups=%d",
+				setups.Load(), cleanups.Load())
+		}
+	})
+
+	t.Run("coverage_guided_with_workers4_forces_sequential_1_fixture", func(t *testing.T) {
+		var setups atomic.Int64
+		var cleanups atomic.Int64
+		res := homun.RunWithFixture("fixture_cov_guided_workers4",
+			func() (*workerFixture, func()) {
+				id := setups.Add(1)
+				f := &workerFixture{id: id, cleaned: &atomic.Bool{}}
+				return f, func() {
+					cleanups.Add(1)
+					f.cleaned.Store(true)
+				}
+			},
+			func(ht *homun.T, f *workerFixture) {
+				x := ht.Draw("x", gen.IntRange(0, 20))
+				f.calls++
+				ht.Sometimes("hit_high", x >= 15)
+			},
+			homun.WithChecks(60),
+			homun.WithSeed(17),
+			homun.WithCoverageGuided(),
+			homun.WithWorkers(4),
+		)
+		if !res.Passed {
+			t.Fatalf("expected pass, got:\n%s", res.FailureReport)
+		}
+		if setups.Load() != 1 || cleanups.Load() != 1 {
+			t.Fatalf("expected setups==cleanups==1 under WithCoverageGuided()+WithWorkers(4), got setups=%d cleanups=%d",
+				setups.Load(), cleanups.Load())
+		}
+	})
+
+	t.Run("max_failures_2_with_workers4", func(t *testing.T) {
+		var setups atomic.Int64
+		var cleanups atomic.Int64
+		res := homun.RunWithFixture("fixture_maxfail2_workers4",
+			func() (*workerFixture, func()) {
+				id := setups.Add(1)
+				f := &workerFixture{id: id, cleaned: &atomic.Bool{}}
+				return f, func() {
+					cleanups.Add(1)
+					f.cleaned.Store(true)
+				}
+			},
+			func(ht *homun.T, f *workerFixture) {
+				x := ht.Draw("x", gen.IntRange(0, 20))
+				f.calls++
+				if x == 3 {
+					ht.FailureID("bug_a")
+					ht.Fatalf("bug a on fix %d", f.id)
+				}
+				if x == 14 {
+					ht.FailureID("bug_b")
+					ht.Fatalf("bug b on fix %d", f.id)
+				}
+			},
+			homun.WithChecks(200),
+			homun.WithSeed(9),
+			homun.WithMaxFailures(2),
+			homun.WithWorkers(4),
+		)
+		if res.Passed {
+			t.Fatal("expected failure")
+		}
+		if len(res.Failures) != 2 {
+			t.Fatalf("expected 2 distinct failures, got %d", len(res.Failures))
+		}
+		if setups.Load() != cleanups.Load() || setups.Load() != 5 {
+			t.Fatalf("expected setups==cleanups==5 (4 workers + 1 shrink), got setups=%d cleanups=%d",
+				setups.Load(), cleanups.Load())
+		}
+	})
+
+	t.Run("sequential_cleanup_panic_propagates", func(t *testing.T) {
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = homun.RunWithFixture("fixture_seq_cleanup_panic",
+				func() (int, func()) {
+					return 1, func() { panic("seq cleanup boom") }
+				},
+				func(ht *homun.T, _ int) {
+					_ = ht.Draw("b", gen.Bool())
+				},
+				homun.WithChecks(5),
+				homun.WithSeed(1),
+				homun.WithWorkers(1),
+			)
+		}()
+		if recovered != "seq cleanup boom" {
+			t.Fatalf("expected sequential cleanup panic %q, got %#v", "seq cleanup boom", recovered)
+		}
+	})
+}

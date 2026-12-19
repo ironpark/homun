@@ -289,3 +289,136 @@ func TestInjectOSTempInvalidPatternPreservesPath(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectOS_CreateTempMkdirTempBoundDiskAndMountedTempDirAndNilFile(t *testing.T) {
+	// 1. BoundDisk with empty dir ("") and non-empty dir ("sub").
+	dBound := sim.NewDisk(sim.DiskConfig{})
+	unbind := sim.BindDisk(dBound)
+	if err := injectos.Mkdir("sub", 0o755); err != nil {
+		unbind()
+		t.Fatal(err)
+	}
+
+	fRoot, err := injectos.CreateTemp("", "bound-*.txt")
+	if err != nil {
+		unbind()
+		t.Fatalf("BoundDisk CreateTemp(''): %v", err)
+	}
+	_, _ = fRoot.WriteString("root-tmp")
+	fRootName := fRoot.Name()
+	_ = fRoot.Close()
+	if got, err := dBound.ReadFile(fRootName); err != nil || string(got) != "root-tmp" {
+		unbind()
+		t.Fatalf("dBound.ReadFile(%q) = (%q, %v)", fRootName, got, err)
+	}
+
+	fSub, err := injectos.CreateTemp("sub", "sub-*.txt")
+	if err != nil {
+		unbind()
+		t.Fatalf("BoundDisk CreateTemp('sub'): %v", err)
+	}
+	_, _ = fSub.WriteString("sub-tmp")
+	fSubName := fSub.Name()
+	_ = fSub.Close()
+	if filepath.Dir(fSubName) != "sub" {
+		unbind()
+		t.Fatalf("BoundDisk CreateTemp('sub').Name() = %q, want dir 'sub'", fSubName)
+	}
+	if got, err := dBound.ReadFile(filepath.ToSlash(fSubName)); err != nil || string(got) != "sub-tmp" {
+		unbind()
+		t.Fatalf("dBound.ReadFile(%q) = (%q, %v)", fSubName, got, err)
+	}
+
+	dirRoot, err := injectos.MkdirTemp("", "bdir-*")
+	if err != nil {
+		unbind()
+		t.Fatalf("BoundDisk MkdirTemp(''): %v", err)
+	}
+	if info, err := dBound.Stat(dirRoot); err != nil || !info.IsDir() {
+		unbind()
+		t.Fatalf("BoundDisk MkdirTemp('') stat = (%v, %v)", info, err)
+	}
+
+	dirSub, err := injectos.MkdirTemp("sub", "sdir-*")
+	if err != nil {
+		unbind()
+		t.Fatalf("BoundDisk MkdirTemp('sub'): %v", err)
+	}
+	if filepath.Dir(dirSub) != "sub" {
+		unbind()
+		t.Fatalf("BoundDisk MkdirTemp('sub') = %q, want dir 'sub'", dirSub)
+	}
+	if info, err := dBound.Stat(filepath.ToSlash(dirSub)); err != nil || !info.IsDir() {
+		unbind()
+		t.Fatalf("BoundDisk MkdirTemp('sub') stat = (%v, %v)", info, err)
+	}
+	unbind()
+
+	// 2. Mounted stdos.TempDir() with empty dir ("") routes to the mounted sim.Disk!
+	dTemp := sim.NewDisk(sim.DiskConfig{})
+	sysTmp := filepath.Clean(stdos.TempDir())
+	unmount := sim.MountDisk(sysTmp, dTemp)
+	defer unmount()
+
+	mtf, err := injectos.CreateTemp("", "mnttmp-*.log")
+	if err != nil {
+		t.Fatalf("mounted TempDir CreateTemp(''): %v", err)
+	}
+	if filepath.Clean(filepath.Dir(mtf.Name())) != filepath.Clean(sysTmp) {
+		_ = mtf.Close()
+		t.Fatalf("mounted TempDir CreateTemp Name() = %q, want under %q", mtf.Name(), sysTmp)
+	}
+	_, _ = mtf.WriteString("mounted-tmp")
+	mtfBase := filepath.Base(mtf.Name())
+	_ = mtf.Close()
+	if got, err := dTemp.ReadFile(mtfBase); err != nil || string(got) != "mounted-tmp" {
+		t.Fatalf("dTemp.ReadFile(%q) = (%q, %v)", mtfBase, got, err)
+	}
+
+	mtd, err := injectos.MkdirTemp("", "mntdir-*")
+	if err != nil {
+		t.Fatalf("mounted TempDir MkdirTemp(''): %v", err)
+	}
+	if filepath.Clean(filepath.Dir(mtd)) != filepath.Clean(sysTmp) {
+		t.Fatalf("mounted TempDir MkdirTemp = %q, want under %q", mtd, sysTmp)
+	}
+	if info, err := dTemp.Stat(filepath.Base(mtd)); err != nil || !info.IsDir() {
+		t.Fatalf("dTemp.Stat(%q) = (%v, %v)", filepath.Base(mtd), info, err)
+	}
+
+	// 3. Nil *injectos.File receiver checks across all remaining File methods.
+	var nf *injectos.File
+	if _, err := nf.ReadAt(nil, 0); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil ReadAt = %v", err)
+	}
+	if _, err := nf.Write(nil); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Write = %v", err)
+	}
+	if _, err := nf.WriteString("x"); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil WriteString = %v", err)
+	}
+	if _, err := nf.WriteAt(nil, 0); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil WriteAt = %v", err)
+	}
+	if _, err := nf.Seek(0, io.SeekStart); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Seek = %v", err)
+	}
+	if err := nf.Truncate(0); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Truncate = %v", err)
+	}
+	if err := nf.Sync(); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Sync = %v", err)
+	}
+	if _, err := nf.Stat(); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Stat = %v", err)
+	}
+	if _, err := nf.ReadDir(-1); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil ReadDir = %v", err)
+	}
+	if _, err := nf.Readdirnames(-1); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Readdirnames = %v", err)
+	}
+	if err := nf.Chmod(0o644); !errors.Is(err, stdos.ErrInvalid) {
+		t.Fatalf("nil Chmod = %v", err)
+	}
+}

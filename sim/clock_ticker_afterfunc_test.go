@@ -3,6 +3,8 @@ package sim_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -406,5 +408,250 @@ func TestClock_ConcurrentCloseSynchronizesAllCallers(t *testing.T) {
 			}
 			wg.Wait()
 		})
+	}
+}
+
+func TestNodeClockTicker_JumpMonoSetRateJumpWallAndResetNode(t *testing.T) {
+	// 1. Ticker + JumpMono: 1 period, 5 periods phase-aligned no burst, and while delivering==true.
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1"},
+			BaseTime: base,
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+		tk := nc.NewTicker(10 * time.Second)
+		defer tk.Stop()
+
+		// 1 period JumpMono: fires tick stamped at +10s, no burst, next at +20s.
+		clk.JumpMono("n1", 10*time.Second)
+		t1 := <-tk.C()
+		if !t1.Equal(base.Add(10 * time.Second)) {
+			t.Fatalf("1-period JumpMono tick = %v, want +10s", t1)
+		}
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("unexpected burst after 1-period JumpMono: %v", v)
+		default:
+		}
+
+		// 5 periods + 5s JumpMono (mono: 10s -> 65s): fires single tick at +20s, no burst,
+		// next phase-aligned tick arrives after 5s at +70s!
+		clk.JumpMono("n1", 55*time.Second)
+		t2 := <-tk.C()
+		if !t2.Equal(base.Add(20 * time.Second)) {
+			t.Fatalf("5-period JumpMono tick = %v, want +20s", t2)
+		}
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("unexpected burst after 5-period JumpMono: %v", v)
+		default:
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("ticker fired before phase-aligned +70s: %v", v)
+		default:
+		}
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		t3 := <-tk.C()
+		if !t3.Equal(base.Add(70 * time.Second)) {
+			t.Fatalf("phase-aligned tick after 5-period jump = %v, want +70s", t3)
+		}
+		synctest.Wait()
+
+		// While delivering == true (tick parked unread on C()), another JumpMono must NOT spawn
+		// a duplicate delivery goroutine or burst.
+		clk.JumpMono("n1", 10*time.Second) // mono=80s -> +80s tick parked (delivering==true)
+		clk.JumpMono("n1", 25*time.Second) // mono=105s -> still only the single +80s tick parked
+		t4 := <-tk.C()
+		if !t4.Equal(base.Add(80 * time.Second)) {
+			t.Fatalf("parked delivering tick = %v, want +80s", t4)
+		}
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("duplicate delivery goroutine burst after JumpMono during delivering: %v", v)
+		default:
+		}
+		// Next phase-aligned tick is at +110s (5s remaining).
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		t5 := <-tk.C()
+		if !t5.Equal(base.Add(110 * time.Second)) {
+			t.Fatalf("next tick after delivering JumpMono = %v, want +110s", t5)
+		}
+	})
+
+	// 2. Ticker + dynamic SetRate mid-period + JumpWall + ResetNode/ResetAll.
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1", "n2"},
+			BaseTime: base,
+		})
+		defer clk.Close()
+		n1 := clk.Node("n1")
+		n2 := clk.Node("n2")
+
+		// 100ms ticker at 1.0x; after 40ms true time, slow to 0.5x -> remaining 60ms local needs 120ms true.
+		tk := n1.NewTicker(100 * time.Millisecond)
+		defer tk.Stop()
+		time.Sleep(40 * time.Millisecond)
+		clk.SetRate("n1", 0.5)
+
+		// JumpWall forward by +1h must NOT trigger the monotonic ticker early.
+		clk.JumpWall("n1", time.Hour)
+		time.Sleep(119 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("ticker fired early at 159ms true time / after JumpWall: %v", v)
+		default:
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		tick := <-tk.C()
+		// Tick wall time reflects the +1h JumpWall and +100ms local elapsed.
+		if want := base.Add(time.Hour + 100*time.Millisecond); !tick.Equal(want) {
+			t.Fatalf("mid-period SetRate+JumpWall tick = %v, want %v", tick, want)
+		}
+		synctest.Wait()
+
+		// Configure n2 skew/rate too, then ResetNode("n1") must reset ONLY n1 and re-arm its ticker at 1.0x!
+		clk.SetRate("n2", 2.0)
+		clk.JumpWall("n2", -5*time.Minute)
+		clk.ResetNode("n1")
+		if clk.Rate("n1") != 1.0 || clk.WallSkew("n1") != 0 {
+			t.Fatalf("ResetNode(n1) left rate=%.3f skew=%v", clk.Rate("n1"), clk.WallSkew("n1"))
+		}
+		if clk.Rate("n2") != 2.0 || clk.WallSkew("n2") == 0 {
+			t.Fatalf("ResetNode(n1) unexpectedly altered n2: rate=%.3f skew=%v", clk.Rate("n2"), clk.WallSkew("n2"))
+		}
+		// Next tick on n1 should now arrive after 100ms true time (since rate was reset to 1.0x).
+		time.Sleep(99 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case v := <-tk.C():
+			t.Fatalf("n1 ticker fired early after ResetNode: %v", v)
+		default:
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-tk.C():
+		default:
+			t.Fatalf("n1 ticker did not fire at 100ms after ResetNode restored 1.0x rate")
+		}
+		_ = n2
+
+		// ResetAll resets remaining node n2 as well.
+		clk.ResetAll()
+		if clk.Rate("n2") != 1.0 || clk.WallSkew("n2") != 0 {
+			t.Fatalf("ResetAll left n2 rate=%.3f skew=%v", clk.Rate("n2"), clk.WallSkew("n2"))
+		}
+	})
+}
+
+func TestNodeClock_TickerAndAfterFuncOnClosedClockAndSetRateStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1"},
+			BaseTime: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		})
+		nc := clk.Node("n1")
+
+		// 1. AfterFunc + SetRate mid-flight & Stop()==false after fire.
+		var afFired atomic.Bool
+		af := nc.AfterFunc(200*time.Millisecond, func() {
+			afFired.Store(true)
+		})
+		time.Sleep(50 * time.Millisecond)
+		clk.SetRate("n1", 0.5) // 150ms remaining local -> 300ms true
+		time.Sleep(299 * time.Millisecond)
+		synctest.Wait()
+		if afFired.Load() {
+			t.Fatalf("AfterFunc fired early after SetRate(0.5)")
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		if !afFired.Load() {
+			t.Fatalf("AfterFunc did not fire at exact 350ms true time")
+		}
+		if af.Stop() {
+			t.Fatalf("AfterFunc.Stop() after firing = true, want false")
+		}
+
+		// Create a live ticker and timer before closing so we can also test Reset on closed Clock.
+		preTk := nc.NewTicker(10 * time.Millisecond)
+		preAf := nc.AfterFunc(10*time.Millisecond, func() {
+			t.Errorf("preAf callback should not fire after Close")
+		})
+		clk.Close()
+
+		// 2. Ticker / AfterFunc created or Reset on closed Clock must never fire or panic.
+		closedTk := nc.NewTicker(5 * time.Millisecond)
+		closedTk.Reset(5 * time.Millisecond)
+		preTk.Reset(5 * time.Millisecond)
+
+		var closedAfFired atomic.Bool
+		closedAf := nc.AfterFunc(5*time.Millisecond, func() {
+			closedAfFired.Store(true)
+		})
+		if closedAf.Stop() {
+			t.Fatalf("AfterFunc created on closed Clock: Stop()=true, want false")
+		}
+		if closedAf.Reset(5 * time.Millisecond) {
+			t.Fatalf("AfterFunc.Reset on closed Clock = true, want false")
+		}
+		if preAf.Reset(5 * time.Millisecond) {
+			t.Fatalf("preAf.Reset on closed Clock = true, want false")
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if closedAfFired.Load() {
+			t.Fatalf("AfterFunc on closed Clock fired unexpectedly")
+		}
+		for _, tk := range []*sim.Ticker{closedTk, preTk} {
+			select {
+			case v := <-tk.C():
+				t.Fatalf("Ticker on closed Clock delivered %v", v)
+			default:
+			}
+			tk.Stop()
+		}
+	})
+}
+
+func TestClock_SubprocessSyncTestDeadlockWithUnstoppedTicker(t *testing.T) {
+	if os.Getenv("HOMUN_SUBPROC_DEADLOCK_TICKER") == "1" {
+		homun.Check(t, func(ht *homun.T) {
+			homun.SyncTest(ht, func(ht *homun.T) {
+				clk := sim.NewClock(sim.ClockConfig{Nodes: []sim.NodeID{"n1"}})
+				_ = clk.Node("n1").NewTicker(10 * time.Millisecond)
+				ch := make(chan struct{})
+				go func() {
+					<-ch
+				}()
+				<-ch
+			})
+		}, homun.WithChecks(1), homun.WithNoCache())
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClock_SubprocessSyncTestDeadlockWithUnstoppedTicker$")
+	cmd.Env = append(os.Environ(), "HOMUN_SUBPROC_DEADLOCK_TICKER=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected subprocess homun.SyncTest deadlock to fail, but exited 0:\n%s", out)
+	}
+	if !strings.Contains(strings.ToLower(string(out)), "deadlock") {
+		t.Fatalf("expected deadlock message in subprocess output, got:\n%s", out)
 	}
 }

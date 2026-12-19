@@ -1097,3 +1097,556 @@ func TestLeakedGrandchild(t *testing.T) {
 		t.Fatalf("expected leaked grandchild to be reaped promptly, took %s", elapsed)
 	}
 }
+
+func TestExploreE2E_FailOnNewMaxFindingsSaturation(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"sat_test.go": `package exploree2e
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestA_Known1(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 5))
+		ht.FailureID("known_1")
+		ht.Fatalf("known 1")
+	}, homun.WithChecks(5))
+}
+
+func TestB_Known2(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 5))
+		ht.FailureID("known_2")
+		ht.Fatalf("known 2")
+	}, homun.WithChecks(5))
+}
+
+func TestZ_BrandNew(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 5))
+		ht.FailureID("brand_new")
+		ht.Fatalf("brand new")
+	}, homun.WithChecks(5))
+}
+`,
+	})
+
+	// Seed corpus entries for TestA_Known1 and TestB_Known2 so they become known failures.
+	var stdout, stderr bytes.Buffer
+	seedRep, seedErr := Run(context.Background(), Options{
+		Dir:        modDir,
+		Packages:   []string{"."},
+		RunPattern: "^(TestA_Known1|TestB_Known2)$",
+		Rounds:     1,
+		Mode:       ModeDefault,
+		SaveCorpus: true,
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(seedErr, &ee) || ee.Code != 1 || seedRep.UniqueFindings != 2 {
+		t.Fatalf("seed run: err=%v rep=%+v", seedErr, seedRep)
+	}
+	for _, f := range seedRep.Findings {
+		if !f.Verified || f.CorpusSavedFile == "" {
+			t.Fatalf("expected corpus saved for %s, got %+v", f.PropID, f)
+		}
+	}
+
+	// Case 1: Both TestA_Known1 and TestB_Known2 are known; MaxFindings=1 drops TestB_Known2 (known).
+	// FailOnNew must exit 0, while FailOnAny must exit 1!
+	stdout.Reset()
+	stderr.Reset()
+	repKnownNew, errKnownNew := Run(context.Background(), Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		RunPattern:  "^(TestA_Known1|TestB_Known2)$",
+		Rounds:      1,
+		Mode:        ModeDefault,
+		MaxFindings: 1,
+		FailOn:      FailOnNew,
+		Stdout:      &stdout,
+		Stderr:      &stderr,
+	})
+	if errKnownNew != nil {
+		t.Fatalf("FailOnNew with only known findings (and dropped known finding) should exit 0, got %v", errKnownNew)
+	}
+	if !repKnownNew.FindingsTruncated || repKnownNew.UniqueFindings != 1 || repKnownNew.KnownFindings != 1 || repKnownNew.NewFindings != 0 {
+		t.Fatalf("unexpected report for known saturation: %+v", repKnownNew)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	repKnownAny, errKnownAny := Run(context.Background(), Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		RunPattern:  "^(TestA_Known1|TestB_Known2)$",
+		Rounds:      1,
+		Mode:        ModeDefault,
+		MaxFindings: 1,
+		FailOn:      FailOnAny,
+		Stdout:      &stdout,
+		Stderr:      &stderr,
+	})
+	if !errors.As(errKnownAny, &ee) || ee.Code != 1 {
+		t.Fatalf("FailOnAny with known findings should exit 1, got err=%v rep=%+v", errKnownAny, repKnownAny)
+	}
+
+	// Case 2: TestA_Known1 fills the single slot (known), TestZ_BrandNew is dropped (new).
+	// FailOnNew must STILL exit 1 because store.DroppedNew() > 0!
+	stdout.Reset()
+	stderr.Reset()
+	repDroppedNew, errDroppedNew := Run(context.Background(), Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		RunPattern:  "^(TestA_Known1|TestZ_BrandNew)$",
+		Rounds:      1,
+		Mode:        ModeDefault,
+		MaxFindings: 1,
+		FailOn:      FailOnNew,
+		Stdout:      &stdout,
+		Stderr:      &stderr,
+	})
+	if !errors.As(errDroppedNew, &ee) || ee.Code != 1 {
+		t.Fatalf("FailOnNew when dropped finding is new must exit 1, got err=%v rep=%+v", errDroppedNew, repDroppedNew)
+	}
+	if !repDroppedNew.FindingsTruncated || repDroppedNew.UniqueFindings != 1 || repDroppedNew.NewFindings != 0 {
+		t.Fatalf("expected TestA_Known1 kept and TestZ_BrandNew dropped, got %+v", repDroppedNew)
+	}
+}
+
+func TestExploreE2E_MultiPackageDiscoveryReplayAndSorting(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"notests/lib.go": `package notests
+
+func Helper() int { return 42 }
+`,
+		"pkgB/b_test.go": `package pkgB
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestBugB(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 10))
+		if x >= 0 {
+			ht.FailureID("bug_b")
+			ht.Fatalf("pkgB fail %d", x)
+		}
+	}, homun.WithChecks(5))
+}
+`,
+		"pkgA/a_test.go": `package pkgA
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestBugA(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 10))
+		if x >= 0 {
+			ht.FailureID("bug_a")
+			ht.Fatalf("pkgA fail %d", x)
+		}
+	}, homun.WithChecks(5))
+}
+`,
+	})
+
+	var stdout, stderr bytes.Buffer
+	rep, err := Run(context.Background(), Options{
+		Dir:      modDir,
+		Packages: []string{"./..."},
+		Rounds:   2,
+		Mode:     ModeDefault,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1, got err=%v rep=%+v", err, rep)
+	}
+	wantSkipped := []string{"example.com/exploree2e/notests"}
+	wantPkgs := []string{"example.com/exploree2e/pkgA", "example.com/exploree2e/pkgB"}
+	if strings.Join(rep.SkippedPackages, ",") != strings.Join(wantSkipped, ",") {
+		t.Fatalf("SkippedPackages = %v, want %v", rep.SkippedPackages, wantSkipped)
+	}
+	if strings.Join(rep.Packages, ",") != strings.Join(wantPkgs, ",") {
+		t.Fatalf("Packages = %v, want %v", rep.Packages, wantPkgs)
+	}
+	if rep.TotalRuns != 4 || rep.RoundsCompleted != 2 {
+		t.Fatalf("expected TotalRuns=4 RoundsCompleted=2, got runs=%d rounds=%d", rep.TotalRuns, rep.RoundsCompleted)
+	}
+	if len(rep.Findings) != 2 {
+		t.Fatalf("expected 2 findings, got %d: %+v", len(rep.Findings), rep.Findings)
+	}
+	if rep.Findings[0].Package != "example.com/exploree2e/pkgA" || rep.Findings[1].Package != "example.com/exploree2e/pkgB" {
+		t.Fatalf("findings not sorted by package: %+v", rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if !f.Verified || !f.ValidToken {
+			t.Fatalf("expected per-package replay verification to succeed for %s, got %+v", f.Package, f)
+		}
+	}
+}
+
+func TestExploreE2E_VerifyReplayNegativeCases(t *testing.T) {
+	modDir := writeTempGoModule(t, map[string]string{
+		"neg_test.go": `package exploree2e
+
+import (
+	"os"
+	"testing"
+	"time"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestFlakyPassOnReplay(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+		if os.Getenv("HOMUN_REPLAY") == "" {
+			ht.FailureID("flaky_sig")
+			ht.Fatalf("fails only during explore")
+		}
+	}, homun.WithChecks(5))
+}
+
+func TestDifferentSigOnReplay(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+		if os.Getenv("HOMUN_REPLAY") == "" {
+			ht.FailureID("sig_explore")
+			ht.Fatalf("explore failure")
+		} else {
+			ht.FailureID("sig_replay_other")
+			ht.Fatalf("different failure on replay")
+		}
+	}, homun.WithChecks(5))
+}
+
+func TestTimeoutOnReplay(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+		if os.Getenv("HOMUN_REPLAY") != "" {
+			time.Sleep(5 * time.Second)
+		}
+		ht.FailureID("timeout_replay_sig")
+		ht.Fatalf("fails quickly in explore")
+	}, homun.WithChecks(5))
+}
+`,
+	})
+
+	var stdout, stderr bytes.Buffer
+	rep, err := Run(context.Background(), Options{
+		Dir:          modDir,
+		Packages:     []string{"."},
+		Rounds:       1,
+		Mode:         ModeDefault,
+		RoundTimeout: 700 * time.Millisecond,
+		SaveCorpus:   true,
+		Stdout:       &stdout,
+		Stderr:       &stderr,
+	})
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		t.Fatalf("expected exit 1, got err=%v rep=%+v", err, rep)
+	}
+	if len(rep.Findings) != 3 {
+		t.Fatalf("expected 3 findings, got %d: %+v", len(rep.Findings), rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Verified {
+			t.Fatalf("expected %s to fail replay verification (Verified=false), got Verified=true: %+v", f.PropID, f)
+		}
+		if f.CorpusSavedFile != "" {
+			t.Fatalf("expected unverified %s to skip -save-corpus promotion, got %q", f.PropID, f.CorpusSavedFile)
+		}
+	}
+}
+
+func TestFormatReproduceCmdNonTokenAndShellQuote(t *testing.T) {
+	// 1. Non-token ModeSwarm + Cover + CoverPkg + SkipPattern + Timeout + Workers + Checks + MaxFailures.
+	fSwarm := &Finding{
+		Kind:       "timeout",
+		Package:    "example.com/app",
+		PropID:     "<package>",
+		TestName:   "",
+		BestMode:   string(ModeSwarm),
+		BestSeed:   777,
+		ValidToken: false,
+	}
+	cmdSwarm := FormatReproduceCmd(fSwarm, Options{
+		Checks:       250,
+		Workers:      4,
+		MaxFailures:  3,
+		RoundTimeout: 5 * time.Second,
+		Cover:        true,
+		CoverPkg:     "./...",
+		RunPattern:   "TestFoo",
+		SkipPattern:  "TestSlow",
+	}, nil, "")
+	for _, want := range []string{
+		"HOMUN_NO_CACHE=1",
+		"HOMUN_SEED=777",
+		"HOMUN_SWARM=1",
+		"HOMUN_CHECKS=250",
+		"HOMUN_WORKERS=4",
+		"HOMUN_MAX_FAILURES=3",
+		"-timeout=5s",
+		"-cover",
+		"-coverpkg=./...",
+		"-run=TestFoo",
+		"-skip=TestSlow",
+	} {
+		if !strings.Contains(cmdSwarm, want) {
+			t.Fatalf("swarm reproduce cmd missing %q:\n%s", want, cmdSwarm)
+		}
+	}
+
+	// 2. Non-token ModeCoverage MUST omit HOMUN_WORKERS even when opts.Workers > 0.
+	fCov := &Finding{
+		Kind:       "test_failure",
+		Package:    "example.com/app",
+		TestName:   "TestCov",
+		BestMode:   string(ModeCoverage),
+		BestSeed:   888,
+		ValidToken: false,
+	}
+	cmdCov := FormatReproduceCmd(fCov, Options{
+		Workers:     4,
+		SkipPattern: "TestSkipIgnoredWhenTestNameSet",
+	}, nil, "")
+	if !strings.Contains(cmdCov, "HOMUN_COVERAGE_GUIDED=1") {
+		t.Fatalf("coverage reproduce cmd missing HOMUN_COVERAGE_GUIDED=1:\n%s", cmdCov)
+	}
+	if strings.Contains(cmdCov, "HOMUN_WORKERS=") {
+		t.Fatalf("coverage reproduce cmd must omit HOMUN_WORKERS:\n%s", cmdCov)
+	}
+	if strings.Contains(cmdCov, "-skip=") {
+		t.Fatalf("reproduce cmd with explicit TestName must omit -skip:\n%s", cmdCov)
+	}
+
+	// 3. shellQuote edge cases.
+	quoteCases := []struct{ in, want string }{
+		{"", "''"},
+		{"abc_123-./:@,=+Z", "abc_123-./:@,=+Z"},
+		{"hello world", "'hello world'"},
+		{"it's$bad;rm", `'it'\''s$bad;rm'`},
+		{"line1\nline2", "'line1\nline2'"},
+	}
+	for _, tc := range quoteCases {
+		if got := shellQuote(tc.in); got != tc.want {
+			t.Fatalf("shellQuote(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWriteArtifactsSymlinkRefusalAndWriteSummary(t *testing.T) {
+	rep := &Report{
+		Schema:           "homun.explore.v1",
+		MasterSeed:       1,
+		MasterSeedHex:    formatSeedHex(1),
+		Mode:             "default",
+		StopReason:       "rounds_completed",
+		UniqueFindings:   1,
+		NewFindings:      1,
+		TotalOccurrences: 1,
+		Findings: []*Finding{{
+			ID:           "f1",
+			Kind:         "failure",
+			Package:      "example.com/p",
+			PropID:       "TestF1",
+			FailureSig:   "sig",
+			ValidToken:   true,
+			ReplayToken:  makeTestV1Token("TestF1", []uint64{1}),
+			ReproduceCmd: "go test example.com/p",
+		}},
+	}
+
+	// 1. Refuse symlinked -out directory.
+	realTarget := t.TempDir()
+	symOut := filepath.Join(t.TempDir(), "out-link")
+	if err := os.Symlink(realTarget, symOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArtifacts(symOut, rep, Options{}, nil, ""); err == nil {
+		t.Fatal("expected WriteArtifacts to refuse symlink -out path")
+	}
+
+	// 2. Refuse symlinked -out/findings directory.
+	outDir := t.TempDir()
+	symFindings := filepath.Join(outDir, "findings")
+	if err := os.Symlink(realTarget, symFindings); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArtifacts(outDir, rep, Options{}, nil, ""); err == nil {
+		t.Fatal("expected WriteArtifacts to refuse symlink -out/findings path")
+	}
+
+	// 3. WriteSummary to a regular file.
+	sumFile := filepath.Join(t.TempDir(), "sub", "summary.md")
+	if err := WriteSummary(sumFile, "# Report\n", nil); err != nil {
+		t.Fatalf("WriteSummary to file failed: %v", err)
+	}
+	gotSum, err := os.ReadFile(sumFile)
+	if err != nil || string(gotSum) != "# Report\n" {
+		t.Fatalf("summary file mismatch: %q err=%v", string(gotSum), err)
+	}
+
+	// 4. WriteSummary("github", ...) when GITHUB_STEP_SUMMARY is unset emits warning & returns nil.
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	var stderr bytes.Buffer
+	if err := WriteSummary("github", "# Report\n", &stderr); err != nil {
+		t.Fatalf("WriteSummary(github) with unset env should return nil, got %v", err)
+	}
+	if !strings.Contains(stderr.String(), "GITHUB_STEP_SUMMARY is unset") {
+		t.Fatalf("expected warning on stderr, got %q", stderr.String())
+	}
+
+	// 5. WriteSummary("", ...) is a no-op.
+	if err := WriteSummary("", "# Report\n", &stderr); err != nil {
+		t.Fatalf("WriteSummary empty target failed: %v", err)
+	}
+}
+
+func TestValidateAndNormalizeOptionsEdgeCases(t *testing.T) {
+	t.Setenv("GOFLAGS", "")
+
+	badOpts := []struct {
+		name string
+		opts Options
+	}{
+		{"invalid_mode", Options{Mode: Mode("bogus")}},
+		{"invalid_fail_on", Options{FailOn: FailOn("bogus")}},
+		{"neg_duration", Options{Duration: -time.Second}},
+		{"neg_rounds", Options{Rounds: -1}},
+		{"neg_checks", Options{Checks: -1}},
+		{"neg_workers", Options{Workers: -1}},
+		{"dash_pkg", Options{Packages: []string{"-race"}}},
+		{"coverpkg_without_cover_default_mode", Options{Mode: ModeDefault, CoverPkg: "./..."}},
+		{"coverpkg_with_cover_false", Options{Mode: ModeMixed, CoverSet: true, Cover: false, CoverPkg: "./..."}},
+		{"inject_deps_without_inject", Options{InjectDeps: true}},
+		{"inject_pkg_without_inject", Options{InjectPkgs: []string{"./a"}}},
+		{"inject_gran_without_inject", Options{InjectGranularity: "atomic"}},
+		{"inject_unknown_target", Options{Inject: "os,bogus"}},
+		{"inject_empty_commas", Options{Inject: " , , "}},
+	}
+	for _, tc := range badOpts {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := validateAndNormalizeOptions(tc.opts); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	// GOFLAGS variants with -inject.
+	for _, gf := range []string{"-covermode=atomic", "--cover", "-coverpkg=./...", "-coverprofile=c.out"} {
+		t.Run("goflags_"+gf, func(t *testing.T) {
+			t.Setenv("GOFLAGS", gf)
+			if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "os"}); err == nil {
+				t.Fatalf("expected GOFLAGS=%q to be rejected with -inject", gf)
+			}
+		})
+	}
+	t.Setenv("GOFLAGS", "")
+
+	// Cross-compile GOOS / GOARCH rejection.
+	t.Run("cross_goos", func(t *testing.T) {
+		otherOS := "linux"
+		if runtime.GOOS == "linux" {
+			otherOS = "darwin"
+		}
+		t.Setenv("GOOS", otherOS)
+		if err := checkNativeExecutionTarget(); err == nil {
+			t.Fatalf("expected error for GOOS=%s on host %s", otherOS, runtime.GOOS)
+		}
+	})
+	t.Run("cross_goarch", func(t *testing.T) {
+		otherArch := "arm64"
+		if runtime.GOARCH == "arm64" {
+			otherArch = "amd64"
+		}
+		t.Setenv("GOARCH", otherArch)
+		if err := checkNativeExecutionTarget(); err == nil {
+			t.Fatalf("expected error for GOARCH=%s on host %s", otherArch, runtime.GOARCH)
+		}
+	})
+}
+
+func TestPromoteCorpusRejections(t *testing.T) {
+	// 1. Empty modRoot returns warning immediately.
+	if warns := promoteCorpus("", nil, nil); len(warns) != 1 || !strings.Contains(warns[0], "main module root") {
+		t.Fatalf("expected empty modRoot warning, got %v", warns)
+	}
+
+	modRoot := t.TempDir()
+	pkgDir := filepath.Join(modRoot, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgDirs := map[string]string{"example.com/pkg": pkgDir}
+	tok := makeTestV1Token("TestRej", []uint64{1, 2})
+
+	// Pre-create a symlink at the exact target .replay path for fSymTarget.
+	sum := sha256.Sum256([]byte(tok))
+	targetName := hex.EncodeToString(sum[:8]) + ".replay"
+	symSubdir := "TestSymTarget_12345678"
+	symPropDir := filepath.Join(pkgDir, "testdata", "homun", symSubdir)
+	if err := os.MkdirAll(symPropDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(t.TempDir(), "victim.replay")
+	if err := os.WriteFile(outsideFile, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symPropDir, targetName)); err != nil {
+		t.Fatal(err)
+	}
+
+	findings := []*Finding{
+		{Kind: "failure", Package: "example.com/pkg", PropID: "Dup", ValidToken: true, Verified: true, ReplayToken: tok, DuplicatePropID: true, CorpusSubdir: "Dup_12345678"},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "Flaky", ValidToken: true, Verified: true, ReplayToken: tok, Flaky: true, CorpusSubdir: "Flaky_12345678"},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "Also", ValidToken: true, Verified: true, ReplayToken: tok, AlsoFound: true, CorpusSubdir: "Also_12345678"},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "Unverified", ValidToken: true, Verified: false, ReplayToken: tok, CorpusSubdir: "Unver_12345678"},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "BadSubdir", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: "bad subdir!"},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "LongSubdir", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: strings.Repeat("a", 81)},
+		{Kind: "failure", Package: "example.com/pkg", PropID: "SymTarget", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: symSubdir},
+	}
+
+	warns := promoteCorpus(modRoot, pkgDirs, findings)
+	for _, f := range findings {
+		if f.CorpusSavedFile != "" {
+			t.Fatalf("expected %s to be rejected from corpus promotion, got %q", f.PropID, f.CorpusSavedFile)
+		}
+	}
+	joined := strings.Join(warns, "\n")
+	for _, wantSub := range []string{
+		"duplicate explicit WithPropID",
+		"unsafe corpus_subdir",
+		"refusing to overwrite non-regular or symlink corpus file",
+	} {
+		if !strings.Contains(joined, wantSub) {
+			t.Fatalf("expected warning containing %q, got:\n%s", wantSub, joined)
+		}
+	}
+	// Verify outside file was never overwritten.
+	victimData, err := os.ReadFile(outsideFile)
+	if err != nil || string(victimData) != "original\n" {
+		t.Fatalf("symlink victim file modified: %q err=%v", string(victimData), err)
+	}
+}

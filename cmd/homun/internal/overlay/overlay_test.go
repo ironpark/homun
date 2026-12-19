@@ -886,3 +886,256 @@ func TestServeFileFSUsesSimDisk(t *testing.T) {
 		t.Fatalf("go test -overlay failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestOverlayInjectOSHTTPMethodsIoutilAndAllowlist(t *testing.T) {
+	rejectCases := []struct {
+		name       string
+		src        string
+		wantErrSub string
+	}{
+		{
+			name: "http_server_ServeTLS_method_value",
+			src: `package p
+import "net/http"
+func F(srv *http.Server) any { fn := srv.ServeTLS; return fn }
+`,
+			wantErrSub: "ServeTLS",
+		},
+		{
+			name: "http_server_ListenAndServeTLS_method_value",
+			src: `package p
+import "net/http"
+func F(srv *http.Server) any { fn := srv.ListenAndServeTLS; return fn }
+`,
+			wantErrSub: "ListenAndServeTLS",
+		},
+		{
+			name: "embedded_http_server_ServeTLS",
+			src: `package p
+import (
+	"net"
+	"net/http"
+)
+type MySrv struct { *http.Server }
+func F(s *MySrv, ln net.Listener) error { return s.ServeTLS(ln, "c.pem", "k.pem") }
+`,
+			wantErrSub: "ServeTLS",
+		},
+		{
+			name: "aliased_http_server_ServeTLS",
+			src: `package p
+import (
+	"net"
+	"net/http"
+)
+type S = http.Server
+func F(s *S, ln net.Listener) error { return s.ServeTLS(ln, "c.pem", "k.pem") }
+`,
+			wantErrSub: "ServeTLS",
+		},
+		{
+			name: "addressable_value_http_server_ServeTLS",
+			src: `package p
+import (
+	"net"
+	"net/http"
+)
+func F(ln net.Listener) error {
+	var s http.Server
+	return s.ServeTLS(ln, "c.pem", "k.pem")
+}
+`,
+			wantErrSub: "ServeTLS",
+		},
+		{
+			name: "io_ioutil_ReadFile_bypass",
+			src: `package p
+import "io/ioutil"
+func F(name string) ([]byte, error) { return ioutil.ReadFile(name) }
+`,
+			wantErrSub: "io/ioutil",
+		},
+		{
+			name: "io_ioutil_dot_import",
+			src: `package p
+import . "io/ioutil"
+func F(name string) ([]byte, error) { return ReadFile(name) }
+`,
+			wantErrSub: "io/ioutil",
+		},
+		{
+			name: "filepath_EvalSymlinks_unsupported",
+			src: `package p
+import "path/filepath"
+func F(p string) (string, error) { return filepath.EvalSymlinks(p) }
+`,
+			wantErrSub: "EvalSymlinks",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			writeGoMod(t, modDir, "example.com/osbypass")
+			mustWrite(t, filepath.Join(modDir, "p.go"), tc.src)
+
+			_, err := overlay.Build(overlay.Options{
+				Dir:      modDir,
+				Packages: []string{"."},
+				InjectOS: true,
+				OutDir:   filepath.Join(t.TempDir(), "out"),
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErrSub)
+			}
+		})
+	}
+
+	// Positive allowlist: srv.Serve(ln) and custom user ServeTLS method MUST be allowed.
+	t.Run("allow_http_Serve_and_custom_ServeTLS", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeGoMod(t, modDir, "example.com/osallow")
+		mustWrite(t, filepath.Join(modDir, "allow.go"), `package allow
+
+import (
+	"net"
+	"net/http"
+	"os"
+)
+
+type CustomServer struct{}
+
+func (c *CustomServer) ServeTLS(ln net.Listener, cert, key string) error { return nil }
+
+func Run(srv *http.Server, ln net.Listener, custom *CustomServer) error {
+	_ = os.WriteFile("ok.txt", []byte("1"), 0o644)
+	if err := custom.ServeTLS(ln, "c", "k"); err != nil {
+		return err
+	}
+	return srv.Serve(ln)
+}
+`)
+		res, err := overlay.Build(overlay.Options{
+			Dir:      modDir,
+			Packages: []string{"."},
+			InjectOS: true,
+			OutDir:   filepath.Join(t.TempDir(), "out"),
+		})
+		if err != nil {
+			t.Fatalf("expected allowlisted srv.Serve and custom ServeTLS to succeed, got: %v", err)
+		}
+		if len(res.Replaced) != 1 {
+			t.Fatalf("expected allow.go to be rewritten, got %v", res.Replaced)
+		}
+	})
+}
+
+func TestOverlayTypeAssertionAndSwitchGuards(t *testing.T) {
+	cases := []struct {
+		name        string
+		src         string
+		injectOS    bool
+		injectTime  bool
+		injectSched bool
+		wantErrSub  string
+	}{
+		{
+			name: "assert_os_Root",
+			src: `package p
+import "os"
+func F(x any) *os.Root { return x.(*os.Root) }
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.Root",
+		},
+		{
+			name: "switch_os_Root",
+			src: `package p
+import "os"
+func F(x any) bool {
+	switch x.(type) {
+	case *os.Root:
+		return true
+	}
+	return false
+}
+`,
+			injectOS:   true,
+			wantErrSub: "type assertion/switch on os.Root",
+		},
+		{
+			name: "assert_time_Timer",
+			src: `package p
+import "time"
+func F(x any) *time.Timer { return x.(*time.Timer) }
+`,
+			injectTime: true,
+			wantErrSub: "type assertion/switch on time.Timer",
+		},
+		{
+			name: "switch_time_Ticker",
+			src: `package p
+import "time"
+func F(x any) bool {
+	switch x.(type) {
+	case *time.Ticker:
+		return true
+	}
+	return false
+}
+`,
+			injectTime: true,
+			wantErrSub: "type assertion/switch on time.Ticker",
+		},
+		{
+			name: "assert_sync_Mutex",
+			src: `package p
+import "sync"
+func F(x any) *sync.Mutex { return x.(*sync.Mutex) }
+`,
+			injectSched: true,
+			wantErrSub:  "type assertion/switch on sync.Mutex",
+		},
+		{
+			name: "switch_sync_WaitGroup",
+			src: `package p
+import "sync"
+func F(x any) bool {
+	switch x.(type) {
+	case sync.WaitGroup:
+		return true
+	}
+	return false
+}
+`,
+			injectSched: true,
+			wantErrSub:  "type assertion/switch on sync.WaitGroup",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			writeGoMod(t, modDir, "example.com/typeassertguard")
+			mustWrite(t, filepath.Join(modDir, "p.go"), tc.src)
+
+			_, err := overlay.Build(overlay.Options{
+				Dir:         modDir,
+				Packages:    []string{"."},
+				InjectOS:    tc.injectOS,
+				InjectTime:  tc.injectTime,
+				InjectSched: tc.injectSched,
+				OutDir:      filepath.Join(t.TempDir(), "out"),
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErrSub)
+			}
+		})
+	}
+}

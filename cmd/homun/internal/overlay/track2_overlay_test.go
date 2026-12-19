@@ -1027,3 +1027,487 @@ func TestAtomicAllTypesBoundaryAndSpinWait(t *testing.T) {
 		t.Fatalf("atomic all-types + spin-wait test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestTrack2SelectDuplicateAliasOver16ShadowingUnboundAndControlFlow(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/selectdeep")
+
+	prodSrc := `package selectdeep
+
+import "sync"
+
+type ChanA chan int
+type ChanB chan int
+
+// 1. Blocking select on duplicate recv/send channels and distinct defined channel types
+// aliasing the same underlying channel.
+func DuplicateAndAliasedSelect() (int, int) {
+	ch := make(chan int)
+	var a ChanA = ch
+	var b ChanB = ch
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ch <- 10
+		ch <- 20
+	}()
+
+	// Duplicate recv cases on same channel via distinct defined channel types A & B.
+	firstChoice := 0
+	select {
+	case v := <-a:
+		firstChoice = 100 + v
+	case v := <-b:
+		firstChoice = 200 + v
+	}
+
+	// Duplicate recv cases on identical channel variable.
+	secondChoice := 0
+	select {
+	case v := <-ch:
+		secondChoice = 100 + v
+	case v := <-ch:
+		secondChoice = 200 + v
+	}
+	wg.Wait()
+	return firstChoice, secondChoice
+}
+
+// Blocking duplicate send on same unbuffered channel.
+func DuplicateSendSelect() int {
+	ch := make(chan int)
+	done := make(chan int, 1)
+	go func() {
+		done <- <-ch
+	}()
+	select {
+	case ch <- 1:
+	case ch <- 2:
+	}
+	return <-done
+}
+
+// 2. >16 comm clauses (20 cases) in a blocking select (exercises heap slice allocation).
+func Over16Select(readyIdx int) int {
+	var chs [20]chan int
+	for i := range chs {
+		chs[i] = make(chan int)
+	}
+	go func() {
+		chs[readyIdx] <- 1000 + readyIdx
+	}()
+	select {
+	case v := <-chs[0]:
+		return v
+	case v := <-chs[1]:
+		return v
+	case v := <-chs[2]:
+		return v
+	case v := <-chs[3]:
+		return v
+	case v := <-chs[4]:
+		return v
+	case v := <-chs[5]:
+		return v
+	case v := <-chs[6]:
+		return v
+	case v := <-chs[7]:
+		return v
+	case v := <-chs[8]:
+		return v
+	case v := <-chs[9]:
+		return v
+	case v := <-chs[10]:
+		return v
+	case v := <-chs[11]:
+		return v
+	case v := <-chs[12]:
+		return v
+	case v := <-chs[13]:
+		return v
+	case v := <-chs[14]:
+		return v
+	case v := <-chs[15]:
+		return v
+	case v := <-chs[16]:
+		return v
+	case v := <-chs[17]:
+		return v
+	case v := <-chs[18]:
+		return v
+	case v := <-chs[19]:
+		return v
+	}
+}
+
+// 3. Predeclared identifier shadowing (bool, true, false, nil, int) around a lowered select.
+func ShadowedPredeclared(c1, c2 chan string) string {
+	type bool int
+	type int string
+	true := bool(1)
+	false := bool(0)
+	nil := int("shadow-nil")
+	_ = true
+	_ = false
+	_ = nil
+
+	var out string
+	select {
+	case v, ok := <-c1:
+		if ok {
+			out = v
+		}
+	case v := <-c2:
+		out = v
+	}
+	return out
+}
+
+// 4. Labeled break (Outer: for { L: select { ... } }, L: select with default),
+// empty same-line clauses, and nested select in channel expression.
+func LabeledAndNestedControlFlow() int {
+	c1 := make(chan int, 2)
+	c2 := make(chan int, 2)
+	c1 <- 1
+	c2 <- 2
+
+	sum := 0
+	iters := 0
+Outer:
+	for {
+		iters++
+	L:
+		select {
+		case v := <-c1:
+			sum += v
+			break L
+		case v := <-c2:
+			sum += v
+			break Outer
+		}
+		if iters > 5 {
+			break
+		}
+	}
+
+	// L: select with default and labeled break inside both comm case and default.
+	var emptyCh1, emptyCh2 chan int
+LDef:
+	select {
+	case <-emptyCh1:
+		sum += 100
+		break LDef
+	case <-emptyCh2:
+		sum += 200
+	default:
+		sum += 7
+		break LDef
+	}
+
+	// Empty same-line clauses.
+	ready := make(chan int, 1)
+	ready <- 1
+	var never chan int
+	select {
+	case <-ready: case <-never:
+	}
+
+	// Nested select inside a channel expression (IIFE returning chan int).
+	inner1 := make(chan int, 1)
+	inner1 <- 55
+	var inner2 chan int
+	outerGot := 0
+	select {
+	case v := <-func() chan int {
+		select {
+		case x := <-inner1:
+			r := make(chan int, 1)
+			r <- x
+			return r
+		case <-inner2:
+			return inner2
+		}
+	}():
+		outerGot = v
+	case <-never:
+	}
+	return sum + outerGot
+}
+`
+	testSrc := `package selectdeep_test
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"example.com/selectdeep"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestSelectDeepSemanticsAndUnbound(t *testing.T) {
+	// Unbound execution OUTSIDE sched.Run exercises the native else branch of lowered selects!
+	c1 := make(chan string, 1)
+	var c2 chan string
+	c1 <- "unbound-ok"
+	if got := selectdeep.ShadowedPredeclared(c1, c2); got != "unbound-ok" {
+		t.Fatalf("unbound ShadowedPredeclared = %q, want unbound-ok", got)
+	}
+	if got := selectdeep.Over16Select(18); got != 1018 {
+		t.Fatalf("unbound Over16Select(18) = %d, want 1018", got)
+	}
+	if got := selectdeep.DuplicateSendSelect(); got != 1 && got != 2 {
+		t.Fatalf("unbound DuplicateSendSelect = %d, want 1 or 2", got)
+	}
+	if got := selectdeep.LabeledAndNestedControlFlow(); got < 62 {
+		t.Fatalf("unbound LabeledAndNestedControlFlow = %d", got)
+	}
+
+	// Under sched.Run: verify all constructs execute cleanly under -race.
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 200}, func(ctx context.Context) {
+			a, b := selectdeep.DuplicateAndAliasedSelect()
+			if (a != 110 && a != 210) || (b != 120 && b != 220) {
+				ht.Fatalf("unexpected DuplicateAndAliasedSelect = (%d, %d)", a, b)
+			}
+			if got := selectdeep.DuplicateSendSelect(); got != 1 && got != 2 {
+				ht.Fatalf("unexpected DuplicateSendSelect = %d", got)
+			}
+			if got := selectdeep.Over16Select(19); got != 1019 {
+				ht.Fatalf("Over16Select(19) = %d, want 1019", got)
+			}
+			sc1 := make(chan string, 1)
+			var sc2 chan string
+			sc1 <- "sched-ok"
+			if got := selectdeep.ShadowedPredeclared(sc1, sc2); got != "sched-ok" {
+				ht.Fatalf("ShadowedPredeclared = %q", got)
+			}
+			if got := selectdeep.LabeledAndNestedControlFlow(); got != 64 && got != 65 {
+				// sum is either (1+2+7)=10 or (2+7)=9 depending on which case ran first, + 55 = 65 or 64.
+				ht.Fatalf("LabeledAndNestedControlFlow = %d, want 64 or 65", got)
+			}
+		})
+	}, homun.WithChecks(16), homun.WithSeed(101), homun.WithNoCache())
+}
+
+func TestSelectDuplicateAliasReplayDeterminism(t *testing.T) {
+	if os.Getenv("RUN_DUP_BUG") != "1" {
+		t.Skip("only run in replay sub-invocation")
+	}
+	homun.Check(t, func(ht *homun.T) {
+		var a, b, send int
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 200}, func(ctx context.Context) {
+			a, b = selectdeep.DuplicateAndAliasedSelect()
+			send = selectdeep.DuplicateSendSelect()
+		})
+		if a == 210 && b == 120 && send == 2 {
+			ht.Fatalf("dup-alias-bug: a=%d b=%d send=%d", a, b, send)
+		}
+	}, homun.WithChecks(200), homun.WithSeed(7), homun.WithNoCache())
+}
+`
+	mustWrite(t, filepath.Join(modDir, "selectdeep.go"), prodSrc)
+	mustWrite(t, filepath.Join(modDir, "selectdeep_test.go"), testSrc)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		InjectSched: true,
+		OutDir:      filepath.Join(t.TempDir(), "out"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build: %v", err)
+	}
+
+	// 1. Passing semantics & unbound native-else tests under -race.
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-run", "^TestSelectDeepSemanticsAndUnbound$", "-overlay="+res.OverlayFile, ".")
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestSelectDeepSemanticsAndUnbound failed: %v\n%s", err, string(out))
+	}
+
+	// 2. Discover duplicate/alias blocking-select branch combination and verify strict v1: replay 3x!
+	failCmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-run", "^TestSelectDuplicateAliasReplayDeterminism$", "-overlay="+res.OverlayFile, ".")
+	failCmd.Dir = modDir
+	failCmd.Env = append(os.Environ(), "RUN_DUP_BUG=1")
+	failOut, failErr := failCmd.CombinedOutput()
+	if failErr == nil || !strings.Contains(string(failOut), "dup-alias-bug: a=210 b=120 send=2") {
+		t.Fatalf("expected dup-alias-bug failure, err=%v\n%s", failErr, string(failOut))
+	}
+	tokenRe := regexp.MustCompile(`v1:[^\s"']+`)
+	token := tokenRe.FindString(string(failOut))
+	if token == "" {
+		t.Fatalf("expected v1: replay token in output:\n%s", string(failOut))
+	}
+	for i := range 3 {
+		repCmd := exec.Command("go", "test", "-v", "-count=1", "-run", "^TestSelectDuplicateAliasReplayDeterminism$", "-overlay="+res.OverlayFile, ".")
+		repCmd.Dir = modDir
+		repCmd.Env = append(os.Environ(), "RUN_DUP_BUG=1", "HOMUN_REPLAY="+token)
+		repOut, repErr := repCmd.CombinedOutput()
+		if repErr == nil || !strings.Contains(string(repOut), "dup-alias-bug: a=210 b=120 send=2") {
+			t.Fatalf("replay #%d failed to reproduce dup-alias-bug: err=%v\n%s", i+1, repErr, string(repOut))
+		}
+	}
+}
+
+func TestTrack2AtomicShadowingGoSelectAndGo123Methods(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/atomicextra")
+
+	prodSrc := `package atomicextra
+
+import (
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
+
+type fakeAtomic struct{ v int64 }
+
+func (f *fakeAtomic) Load() int64     { return f.v }
+func (f *fakeAtomic) Store(v int64)   { f.v = v }
+
+// ShadowedAtomicAndUserStruct must NOT wrap user struct or shadowed local "atomic".
+func ShadowedAtomicAndUserStruct() int64 {
+	atomic := &fakeAtomic{}
+	atomic.Store(99)
+	return atomic.Load()
+}
+
+// ExerciseGo123AndComposites tests Go 1.23+ And/Or, Pointer[T].CAS/Swap, Value.CAS/Swap,
+// unsafe.Pointer funcs, and atomic calls inside go arguments & select operands.
+func ExerciseGo123AndComposites() int64 {
+	var i64 atomic.Int64
+	i64.Store(0b1100)
+	if old := i64.Or(0b0011); old != 0b1100 {
+		panic("Int64.Or mismatch")
+	}
+	if old := i64.And(0b1010); old != 0b1111 {
+		panic("Int64.And mismatch")
+	}
+	if i64.Load() != 0b1010 {
+		panic("Int64 after And mismatch")
+	}
+
+	// Pointer[T].CompareAndSwap & Swap.
+	a, b, c := 1, 2, 3
+	var gp atomic.Pointer[int]
+	gp.Store(&a)
+	if !gp.CompareAndSwap(&a, &b) {
+		panic("Pointer.CAS mismatch")
+	}
+	if prev := gp.Swap(&c); prev != &b || gp.Load() != &c {
+		panic("Pointer.Swap mismatch")
+	}
+
+	// Value.CompareAndSwap & Swap.
+	var val atomic.Value
+	val.Store("v1")
+	if !val.CompareAndSwap("v1", "v2") {
+		panic("Value.CAS mismatch")
+	}
+	if prev := val.Swap("v3"); prev != "v2" || val.Load() != "v3" {
+		panic("Value.Swap mismatch")
+	}
+
+	// Package-level *Pointer funcs.
+	var raw unsafe.Pointer
+	atomic.StorePointer(&raw, unsafe.Pointer(&a))
+	if atomic.LoadPointer(&raw) != unsafe.Pointer(&a) {
+		panic("LoadPointer mismatch")
+	}
+	if !atomic.CompareAndSwapPointer(&raw, unsafe.Pointer(&a), unsafe.Pointer(&b)) {
+		panic("CASPointer mismatch")
+	}
+	if prev := atomic.SwapPointer(&raw, unsafe.Pointer(&c)); prev != unsafe.Pointer(&b) {
+		panic("SwapPointer mismatch")
+	}
+	if *(*int)(atomic.LoadPointer(&raw)) != 3 {
+		panic("final LoadPointer mismatch")
+	}
+
+	// Atomic inside go arguments and select operands.
+	var goRes atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func(x int64) {
+		defer wg.Done()
+		goRes.Store(x)
+	}(i64.Load())
+	wg.Wait()
+
+	ch1 := make(chan int64, 1)
+	var ch2 chan int64
+	select {
+	case ch1 <- goRes.Load():
+	case ch2 <- 0:
+	}
+	return <-ch1 + int64(*gp.Load()) // 10 + 3 = 13
+}
+`
+	testSrc := `package atomicextra_test
+
+import (
+	"context"
+	"testing"
+
+	"example.com/atomicextra"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+)
+
+func TestAtomicExtra(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 300}, func(ctx context.Context) {
+			if got := atomicextra.ShadowedAtomicAndUserStruct(); got != 99 {
+				ht.Fatalf("ShadowedAtomicAndUserStruct = %d, want 99", got)
+			}
+			if got := atomicextra.ExerciseGo123AndComposites(); got != 13 {
+				ht.Fatalf("ExerciseGo123AndComposites = %d, want 13", got)
+			}
+		})
+	}, homun.WithChecks(8), homun.WithSeed(19), homun.WithNoCache())
+}
+`
+	mustWrite(t, filepath.Join(modDir, "atomicextra.go"), prodSrc)
+	mustWrite(t, filepath.Join(modDir, "atomicextra_test.go"), testSrc)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:         modDir,
+		Packages:    []string{"."},
+		InjectSched: true,
+		Granularity: "atomic",
+		OutDir:      filepath.Join(t.TempDir(), "out"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build: %v", err)
+	}
+
+	rewrittenBytes, err := os.ReadFile(res.Replaced[filepath.Join(modDir, "atomicextra.go")])
+	if err != nil {
+		t.Fatalf("read rewritten atomicextra.go: %v", err)
+	}
+	rewritten := string(rewrittenBytes)
+	shadowStart := strings.Index(rewritten, "func ShadowedAtomicAndUserStruct")
+	exStart := strings.Index(rewritten, "func ExerciseGo123AndComposites")
+	if shadowStart < 0 || exStart < 0 || shadowStart >= exStart {
+		t.Fatalf("unexpected function layout:\n%s", rewritten)
+	}
+	if strings.Contains(rewritten[shadowStart:exStart], ".Wrap") {
+		t.Fatalf("shadowed local atomic / user struct must NOT be wrapped:\n%s", rewritten[shadowStart:exStart])
+	}
+	for _, wantWrap := range []string{"i64.Or", "i64.And", "gp.CompareAndSwap", "gp.Swap", "val.CompareAndSwap", "val.Swap", "atomic.LoadPointer", "atomic.StorePointer", "atomic.SwapPointer", "atomic.CompareAndSwapPointer"} {
+		if !strings.Contains(rewritten[exStart:], "("+wantWrap+")") {
+			t.Fatalf("expected atomic wrapper around %s in:\n%s", wantWrap, rewritten[exStart:])
+		}
+	}
+
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, ".")
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestAtomicExtra failed: %v\n%s", err, string(out))
+	}
+}

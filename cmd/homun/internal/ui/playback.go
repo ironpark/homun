@@ -50,8 +50,11 @@ func (a *reveal) eventPlayer(rows ggui.Source[[]int], selected *ggui.StateValue[
 			return ui.Caption(a.tr("No matching events"))
 		}
 		position := ggui.Map(selected, func(id int) int {
-			i, _ := slices.BinarySearch(ids, id)
-			return min(i, len(ids)-1)
+			i, ok := slices.BinarySearch(ids, id)
+			if !ok {
+				return -1
+			}
+			return i
 		})
 		return a.player(position, len(ids)-1, func(u ggui.UI, i int) {
 			u.Set(selected, ids[i])
@@ -131,11 +134,11 @@ func (a *reveal) player(position ggui.Source[int], last int, seek func(ggui.UI, 
 				return
 			}
 			i := u.Peek(position)
-			if u.Peek(a.cursor) == i && u.Peek(a.phase) < 1 {
+			if i >= 0 && u.Peek(a.cursor) == i && u.Peek(a.phase) < 1 {
 				u.Set(playing, true)
 				return
 			}
-			if i == last {
+			if i < 0 || i == last {
 				i = 0
 			}
 			start(u, i)
@@ -149,15 +152,34 @@ func (a *reveal) player(position ggui.Source[int], last int, seek func(ggui.UI, 
 			}
 			seek(u, i)
 		}
-		binding := ggui.Bind(func(r ggui.Read) float64 { return float64(r.Get(position)) }, func(u ggui.UI, v float64) { manual(u, int(math.Round(v))) })
+		binding := ggui.Bind(func(r ggui.Read) float64 { return float64(max(0, r.Get(position))) }, func(u ggui.UI, v float64) { manual(u, int(math.Round(v))) })
 		return a.playBar(playerBar{
 			playing: playing, speed: speed, toggle: toggle, showAll: showAll,
-			full:    ggui.Map(a.cursor, func(i int) bool { return i < 0 }),
-			prev:    func(u ggui.UI) { manual(u, u.Peek(position)-1) },
-			next:    func(u ggui.UI) { manual(u, u.Peek(position)+1) },
+			full: ggui.Map(a.cursor, func(i int) bool { return i < 0 }),
+			prev: func(u ggui.UI) {
+				i := u.Peek(position)
+				if i < 0 {
+					manual(u, last)
+					return
+				}
+				manual(u, i-1)
+			},
+			next: func(u ggui.UI) {
+				i := u.Peek(position)
+				if i < 0 {
+					manual(u, 0)
+					return
+				}
+				manual(u, i+1)
+			},
 			prevKey: "up", nextKey: "down",
 			slider: ui.Slider(binding, 0, float64(last)).Step(1).Name(a.tr("Event playback")),
-			count:  ggui.Map(position, func(i int) string { return fmt.Sprintf("%d / %d", i+1, last+1) }),
+			count: ggui.Map(position, func(i int) string {
+				if i < 0 {
+					return fmt.Sprintf("— / %d", last+1)
+				}
+				return fmt.Sprintf("%d / %d", i+1, last+1)
+			}),
 		})
 	})
 }

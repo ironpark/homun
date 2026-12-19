@@ -718,3 +718,261 @@ func TestChoose_UniformWeightedLoggingShrinkingAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestCoverOneOfAndCoverBool_OutsideAllAndCoverageGuided(t *testing.T) {
+	// 1. CoverOneOf when got is sometimes outside all: all declared variants still record
+	//    both true and false observations (zero vacuous warnings under WithStrictCoverage).
+	outRes := homun.Run("cover_oneof_outside_all", func(ht *homun.T) {
+		kind := ht.Draw("kind", gen.OneOf("a", "b", "other"))
+		ht.CoverOneOf("kind", 15, kind, "a", "b")
+	}, homun.WithChecks(120), homun.WithSeed(13), homun.WithStrictCoverage(), homun.WithStats())
+	if !outRes.Passed {
+		t.Fatalf("expected CoverOneOf with got outside all to pass, got:\n%s", outRes.FailureReport)
+	}
+	if len(outRes.VacuousWarnings) != 0 {
+		t.Fatalf("expected zero vacuous warnings, got %v", outRes.VacuousWarnings)
+	}
+	if outRes.CoverCounts["kind:a"]+outRes.CoverCounts["kind:b"] >= outRes.Checks {
+		t.Fatalf("expected some iterations with kind=='other' outside all, got counts=%v checks=%d", outRes.CoverCounts, outRes.Checks)
+	}
+
+	// 2. CoverOneOf + CoverBool paired with WithCoverageGuided + WithStrictCoverage.
+	guidedRes := homun.Run("cover_guided_strict", func(ht *homun.T) {
+		v := ht.Draw("v", gen.OneOf("red", "green", "blue"))
+		flag := ht.Draw("flag", gen.Bool())
+		ht.CoverOneOf("color", 15, v, "red", "green", "blue")
+		ht.CoverBool("flag", 20, 20, flag)
+	}, homun.WithChecks(150), homun.WithSeed(21), homun.WithCoverageGuided(), homun.WithStrictCoverage(), homun.WithStats())
+	if !guidedRes.Passed {
+		t.Fatalf("expected CoverOneOf+CoverBool with CoverageGuided+StrictCoverage to pass, got:\n%s", guidedRes.FailureReport)
+	}
+	if len(guidedRes.VacuousWarnings) != 0 {
+		t.Fatalf("expected zero vacuous warnings under CoverageGuided, got %v", guidedRes.VacuousWarnings)
+	}
+}
+
+func TestScope_PrecedenceSkipCleanupAndWorkers(t *testing.T) {
+	// 1. Always / Unreachable explicit assertion IDs take precedence over enclosing Scope.
+	alwaysRes := homun.Run("scope_vs_always", func(ht *homun.T) {
+		ht.Scope("outer_scope", func(ht *homun.T) {
+			ht.Always("my_inv", false, "broken")
+		})
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	if alwaysRes.Passed || alwaysRes.FailureSig != "id=always:my_inv" {
+		t.Fatalf("expected Always ID to win over Scope, got passed=%v sig=%q", alwaysRes.Passed, alwaysRes.FailureSig)
+	}
+
+	unreachRes := homun.Run("scope_vs_unreachable", func(ht *homun.T) {
+		ht.Scope("outer_scope", func(ht *homun.T) {
+			ht.Unreachable("dead_path", "hit")
+		})
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	if unreachRes.Passed || unreachRes.FailureSig != "id=unreachable:dead_path" {
+		t.Fatalf("expected Unreachable ID to win over Scope, got passed=%v sig=%q", unreachRes.Passed, unreachRes.FailureSig)
+	}
+
+	// 2. t.Skip inside Scope discards cleanly without failing or stamping scope ID.
+	skipRes := homun.Run("scope_skip", func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 10))
+		ht.Scope("skip_scope", func(ht *homun.T) {
+			if x%2 == 1 {
+				ht.Skip("odd skipped")
+			}
+		})
+		if x%2 != 0 {
+			ht.Fatalf("expected even after skip, got %d", x)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(7))
+	if !skipRes.Passed || skipRes.Discards == 0 {
+		t.Fatalf("expected Skip inside Scope to discard cleanly and pass: passed=%v discards=%d report=%s",
+			skipRes.Passed, skipRes.Discards, skipRes.FailureReport)
+	}
+
+	// 3. t.Cleanup registered inside Scope panicking after Scope exits must NOT inherit popped Scope.
+	cleanupRes := homun.Run("scope_cleanup_after_exit", func(ht *homun.T) {
+		ht.Scope("transient_scope", func(ht *homun.T) {
+			ht.Cleanup(func() {
+				panic("cleanup boom after scope")
+			})
+		})
+	}, homun.WithChecks(5), homun.WithSeed(1))
+	if cleanupRes.Passed {
+		t.Fatal("expected cleanup panic to fail")
+	}
+	if strings.Contains(cleanupRes.FailureSig, "transient_scope") {
+		t.Fatalf("cleanup panic after exiting Scope unexpectedly inherited scope: sig=%q", cleanupRes.FailureSig)
+	}
+	if !strings.Contains(cleanupRes.FailureReport, "cleanup boom after scope") {
+		t.Fatalf("expected cleanup panic message in report, got:\n%s", cleanupRes.FailureReport)
+	}
+
+	// 4. Scope under WithWorkers(4) is race-free and produces deterministic FailureSig.
+	parRes := homun.Run("scope_workers4", func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, 50))
+		ht.Scope("w_outer", func(ht *homun.T) {
+			ht.Scope("w_inner", func(ht *homun.T) {
+				if x >= 12 {
+					ht.Fatalf("failed at %d", x)
+				}
+			})
+		})
+	}, homun.WithChecks(120), homun.WithSeed(19), homun.WithWorkers(4))
+	if parRes.Passed || parRes.FailureSig != "id=w_outer:w_inner" {
+		t.Fatalf("expected id=w_outer:w_inner under WithWorkers(4), got passed=%v sig=%q", parRes.Passed, parRes.FailureSig)
+	}
+	if !strings.Contains(parRes.FailureReport, "failed at 12") {
+		t.Fatalf("expected shrunk failure at 12, got:\n%s", parRes.FailureReport)
+	}
+}
+
+func TestWithFailureID_NestedAndErrorsJoin(t *testing.T) {
+	base := errors.New("root cause")
+	inner := homun.WithFailureID("inner_id", base)
+	outer := homun.WithFailureID("outer_id", inner)
+
+	if id, ok := homun.FailureIDOf(outer); !ok || id != "outer_id" {
+		t.Fatalf("nested WithFailureID: FailureIDOf = (%q, %v), want (\"outer_id\", true)", id, ok)
+	}
+	if !errors.Is(outer, base) {
+		t.Fatal("nested WithFailureID must preserve errors.Is chain to base")
+	}
+
+	joined := errors.Join(errors.New("other"), homun.WithFailureID("joined_id", base))
+	if id, ok := homun.FailureIDOf(joined); !ok || id != "joined_id" {
+		t.Fatalf("errors.Join WithFailureID: FailureIDOf = (%q, %v), want (\"joined_id\", true)", id, ok)
+	}
+	if !errors.Is(joined, base) {
+		t.Fatal("errors.Join must preserve errors.Is chain to base")
+	}
+}
+
+func TestRandReader_TwiceInIterReadNilAndChunkedParity(t *testing.T) {
+	// 1. Calling RandReader twice in one iteration produces two independent streams
+	//    and replays strictly with byte-for-byte parity.
+	var capturedA, capturedB []byte
+	failRes := homun.Run("rand_reader_twice", func(ht *homun.T) {
+		r1 := ht.RandReader()
+		r2 := ht.RandReader()
+
+		// Read(nil) must return (0, nil) without advancing the stream.
+		if n, err := r1.Read(nil); n != 0 || err != nil {
+			ht.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+
+		a := make([]byte, 64)
+		b := make([]byte, 64)
+		if _, err := io.ReadFull(r1, a); err != nil {
+			ht.Fatalf("r1 ReadFull: %v", err)
+		}
+		if _, err := io.ReadFull(r2, b); err != nil {
+			ht.Fatalf("r2 ReadFull: %v", err)
+		}
+		if a[0] != b[0] {
+			capturedA = a
+			capturedB = b
+			ht.Fatalf("capture two distinct streams")
+		}
+	}, homun.WithChecks(40), homun.WithSeed(77))
+	if failRes.Passed || failRes.Replay == "" {
+		t.Fatalf("expected failure with replay token")
+	}
+	if bytes.Equal(capturedA, capturedB) {
+		t.Fatal("two RandReader calls unexpectedly produced identical streams")
+	}
+
+	// Strict replay reading r1 in one full Read and r2 in odd-sized chunks (1, 3, 7, 13, 40)
+	// must match capturedA and capturedB byte-for-byte.
+	var replayFull, replayChunked []byte
+	homun.Replay(t, failRes.Replay, func(ht *homun.T) {
+		r1 := ht.RandReader()
+		r2 := ht.RandReader()
+
+		// Read(nil) before and between chunks must not perturb stream output.
+		if n, err := r2.Read(nil); n != 0 || err != nil {
+			ht.Fatalf("r2 Read(nil) = (%d, %v)", n, err)
+		}
+
+		replayFull = make([]byte, 64)
+		if _, err := io.ReadFull(r1, replayFull); err != nil {
+			ht.Fatalf("replay r1 ReadFull: %v", err)
+		}
+
+		for _, sz := range []int{1, 3, 7, 13, 40} {
+			if n, err := r2.Read(nil); n != 0 || err != nil {
+				ht.Fatalf("r2 mid Read(nil) = (%d, %v)", n, err)
+			}
+			chunk := make([]byte, sz)
+			if _, err := io.ReadFull(r2, chunk); err != nil {
+				ht.Fatalf("replay r2 chunk(%d): %v", sz, err)
+			}
+			replayChunked = append(replayChunked, chunk...)
+		}
+	}, homun.WithPropID("rand_reader_twice"))
+
+	if !bytes.Equal(replayFull, capturedA) {
+		t.Fatalf("r1 strict replay mismatch:\ngot:  %x\nwant: %x", replayFull, capturedA)
+	}
+	if !bytes.Equal(replayChunked, capturedB) {
+		t.Fatalf("r2 chunked vs full Read parity mismatch:\ngot:  %x\nwant: %x", replayChunked, capturedB)
+	}
+}
+
+func TestChoose_SingleBranchNestedInScopeAndWorkers(t *testing.T) {
+	// 1. Single-branch Choose (Max==0) runs cleanly and exhausts in 1 case.
+	var ranSingle int
+	exRes := homun.RunExhaust("choose_single_branch", func(ht *homun.T) {
+		got := ht.Choose("only", homun.Case("sole", func(ht *homun.T) {
+			ranSingle++
+		}))
+		if got != "sole" {
+			ht.Fatalf("got %q, want sole", got)
+		}
+	})
+	if !exRes.Passed || !exRes.Exhausted || exRes.Cases != 1 || ranSingle != 1 {
+		t.Fatalf("single-branch Choose exhaust failed: %+v ran=%d", exRes, ranSingle)
+	}
+
+	// 2. Nested Choose inside Scope shrinks to (outer0, inner0) and stamps enclosing Scope FailureID.
+	nestedRes := homun.Run("choose_nested_scope", func(ht *homun.T) {
+		ht.Scope("choose_scope", func(ht *homun.T) {
+			ht.Choose("outer",
+				homun.Case("o0", func(ht *homun.T) {
+					ht.Choose("inner",
+						homun.Case("i0", func(ht *homun.T) { ht.Fatalf("boom o0:i0") }),
+						homun.Case("i1", func(ht *homun.T) { ht.Fatalf("boom o0:i1") }),
+					)
+				}),
+				homun.Case("o1", func(ht *homun.T) {
+					ht.Choose("inner",
+						homun.Case("i0", func(ht *homun.T) { ht.Fatalf("boom o1:i0") }),
+						homun.Case("i1", func(ht *homun.T) { ht.Fatalf("boom o1:i1") }),
+					)
+				}),
+			)
+		})
+	}, homun.WithChecks(30), homun.WithSeed(55))
+	if nestedRes.Passed {
+		t.Fatal("expected nested Choose failure")
+	}
+	if nestedRes.FailureSig != "id=choose_scope" {
+		t.Fatalf("expected FailureSig id=choose_scope, got %q", nestedRes.FailureSig)
+	}
+	if !strings.Contains(nestedRes.FailureReport, `outer = "o0"`) ||
+		!strings.Contains(nestedRes.FailureReport, `inner = "i0"`) ||
+		!strings.Contains(nestedRes.FailureReport, "boom o0:i0") {
+		t.Fatalf("expected nested Choose to shrink to (o0, i0), got:\n%s", nestedRes.FailureReport)
+	}
+
+	// 3. Choose under WithWorkers(4) is race-free and covers all branches.
+	parRes := homun.Run("choose_workers4", func(ht *homun.T) {
+		picked := ht.Choose("branch",
+			homun.Case("alpha", func(ht *homun.T) {}),
+			homun.Case("beta", func(ht *homun.T) {}),
+			homun.Case("gamma", func(ht *homun.T) {}),
+		)
+		ht.CoverOneOf("branch", 15, picked, "alpha", "beta", "gamma")
+	}, homun.WithChecks(120), homun.WithSeed(41), homun.WithWorkers(4), homun.WithStrictCoverage())
+	if !parRes.Passed {
+		t.Fatalf("expected Choose under WithWorkers(4) to pass, got:\n%s", parRes.FailureReport)
+	}
+}

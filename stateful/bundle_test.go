@@ -1,6 +1,7 @@
 package stateful_test
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 	"github.com/ironpark/homun/stateful"
 )
 
@@ -418,10 +421,109 @@ func TestParallelRebindMismatchDoesNotApproveUnknown(t *testing.T) {
 
 	res := homun.Run("rebind_unknown_guard", stateful.ParallelProperty(cfg),
 		homun.WithChecks(1), homun.WithSeed(9))
-	if res.Passed && res.Checks > 0 && res.Discards == 0 {
-		t.Fatalf("expected rebind mismatch after Unknown attempt 0 to discard rather than pass (checks=%d discards=%d)",
-			res.Checks, res.Discards)
+	if strings.Contains(res.FailureSig, "model_panic") {
+		t.Fatalf("unexpected model_panic: sig=%q\n%s", res.FailureSig, res.FailureReport)
 	}
+	if res.Discards == 0 {
+		t.Fatalf("expected rebind mismatch after Unknown attempt 0 to discard at least once (passed=%v checks=%d discards=%d)",
+			res.Passed, res.Checks, res.Discards)
+	}
+	// Deterministic 2-worker tape: attempt 0 is Unknown, retry 1 hits rebind_mismatch -> must Discard.
+	// Use a dedicated single-choice config so tape layout [continue=1, actIdx=0, v=0, continue=1, actIdx=0, v=0] is exact.
+	var detModelRuns atomic.Int64
+	detCfg := cfg
+	detCfg.NewModel = func() int { return int(detModelRuns.Add(1)) }
+	detCfg.Actions = []stateful.ActionSpec[*struct{}, int]{
+		stateful.Spec("Op", 1, func(m int) homun.Gen[rebindShapeAct] {
+			return homun.Custom(func(s *homun.Source) rebindShapeAct {
+				v := int(s.DrawUint64(5))
+				if m > 1 {
+					_ = s.DrawUint64(5)
+				}
+				return rebindShapeAct{v: v}
+			})
+		}),
+	}
+	ev := testhook.EvalShrinkTape(stateful.ParallelProperty(detCfg), []uint64{1, 0, 0, 0, 1, 0, 0, 0})
+	if ev.Outcome != tape.OutcomeDiscard {
+		t.Fatalf("expected OutcomeDiscard on 2-worker Unknown+rebind_mismatch tape, got %s (sig=%s)", ev.Outcome, ev.Sig)
+	}
+
+	// Verify both parallel:unknown and parallel:rebind_mismatch labels are emitted when a later retry succeeds.
+	var labelAttempt atomic.Int64
+	cfgLabels := stateful.ParallelConfig[*rebindAttemptSUT, int]{
+		NewSUT: func() *rebindAttemptSUT {
+			return &rebindAttemptSUT{attempt: int(labelAttempt.Add(1) - 1)}
+		},
+		NewModel: func() int {
+			return int(labelAttempt.Load() - 1)
+		},
+		Actions: []stateful.ActionSpec[*rebindAttemptSUT, int]{
+			stateful.Spec("Op", 1, func(m int) homun.Gen[rebindLabelAct] {
+				return homun.Custom(func(s *homun.Source) rebindLabelAct {
+					v := s.Draw(gen.IntRange(0, 5))
+					if m == 1 {
+						_ = s.Draw(gen.IntRange(0, 5)) // force rebind_mismatch on retry 1
+					}
+					return rebindLabelAct{v: v}
+				})
+			}),
+		},
+		Workers:           2,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  1,
+		ParallelRetries:   3,
+		MaxLinearizeNodes: 2,
+		CloneModel:        func(m int) int { return m },
+		FinalSnapshot: func(s *rebindAttemptSUT) func(int) error {
+			forceUnknown := s.attempt == 0 && s.ops.Load() >= 2
+			return func(int) error {
+				if forceUnknown {
+					return errors.New("force unknown on attempt 0")
+				}
+				return nil
+			}
+		},
+	}
+	labelProp := stateful.ParallelProperty(cfgLabels)
+	resLabels := homun.Run("rebind_mismatch_labels", func(ht *homun.T) {
+		labelAttempt.Store(0)
+		labelProp(ht)
+	}, homun.WithChecks(10), homun.WithSeed(9))
+	if !resLabels.Passed {
+		t.Fatalf("expected 3-retry label check to pass, got:\n%s", resLabels.FailureReport)
+	}
+	if resLabels.LabelCounts["parallel:unknown"] == 0 {
+		t.Fatalf("expected parallel:unknown > 0, got labels=%v", resLabels.LabelCounts)
+	}
+	if resLabels.LabelCounts["parallel:rebind_mismatch"] == 0 {
+		t.Fatalf("expected parallel:rebind_mismatch > 0, got labels=%v", resLabels.LabelCounts)
+	}
+}
+
+type rebindAttemptSUT struct {
+	attempt int
+	ops     atomic.Int32
+}
+
+type rebindLabelAct struct {
+	stateful.AlwaysPre[int]
+	v int
+}
+
+func (a rebindLabelAct) String() string { return fmt.Sprintf("Op(%d)", a.v) }
+func (a rebindLabelAct) Invoke(s *rebindAttemptSUT) stateful.Observation[int] {
+	s.ops.Add(1)
+	if s.attempt == 0 {
+		return stateful.ObserveIndeterminate("indet", func(m *int) error {
+			*m++
+			return nil
+		})
+	}
+	return stateful.Observe("ok", func(m *int) error {
+		*m++
+		return nil
+	})
 }
 
 type rebindShapeAct struct {
@@ -463,9 +565,57 @@ func TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown(t *testing.T) {
 	}
 	resPre := homun.Run("rebind_preskip_unknown", stateful.ParallelProperty(cfgPre),
 		homun.WithChecks(1), homun.WithSeed(19))
-	if resPre.Passed && resPre.Checks > 0 && resPre.Discards == 0 {
-		t.Fatalf("expected truncated rebindPreSkipped retry not to approve Unknown attempt 0 (checks=%d discards=%d labels=%v)",
-			resPre.Checks, resPre.Discards, resPre.LabelCounts)
+	if strings.Contains(resPre.FailureSig, "model_panic") {
+		t.Fatalf("unexpected model_panic: sig=%q\n%s", resPre.FailureSig, resPre.FailureReport)
+	}
+	if resPre.Discards == 0 {
+		t.Fatalf("expected truncated rebindPreSkipped retry after Unknown attempt 0 to discard at least once (passed=%v checks=%d discards=%d labels=%v)",
+			resPre.Passed, resPre.Checks, resPre.Discards, resPre.LabelCounts)
+	}
+
+	// Verify parallel:unknown and parallel:rebind_pre_skip labels are emitted when a 3rd full-plan retry succeeds.
+	var preLabelAttempt atomic.Int64
+	cfgPreLabels := stateful.ParallelConfig[*rebindAttemptSUT, int]{
+		NewSUT: func() *rebindAttemptSUT {
+			return &rebindAttemptSUT{attempt: int(preLabelAttempt.Add(1) - 1)}
+		},
+		NewModel: func() int {
+			return int(preLabelAttempt.Load() - 1)
+		},
+		Actions: []stateful.ActionSpec[*rebindAttemptSUT, int]{
+			stateful.Spec("Step", 1, func(m int) homun.Gen[condPreLabelAct] {
+				return gen.IntRange(0, 1).Map(func(k int) condPreLabelAct { return condPreLabelAct{k: k} })
+			}),
+		},
+		Workers:           3,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  2,
+		ParallelRetries:   3,
+		MaxLinearizeNodes: 7,
+		CloneModel:        func(m int) int { return m },
+		FinalSnapshot: func(s *rebindAttemptSUT) func(int) error {
+			forceUnknown := s.attempt == 0 && s.ops.Load() >= 3
+			return func(int) error {
+				if forceUnknown {
+					return errors.New("force unknown on attempt 0")
+				}
+				return nil
+			}
+		},
+	}
+	preLabelProp := stateful.ParallelProperty(cfgPreLabels)
+	resPreLabels := homun.Run("rebind_preskip_labels", func(ht *homun.T) {
+		preLabelAttempt.Store(0)
+		preLabelProp(ht)
+	}, homun.WithChecks(20), homun.WithSeed(19))
+	if !resPreLabels.Passed {
+		t.Fatalf("expected 3-retry pre-skip label check to pass, got:\n%s", resPreLabels.FailureReport)
+	}
+	if resPreLabels.LabelCounts["parallel:unknown"] == 0 {
+		t.Fatalf("expected parallel:unknown > 0, got labels=%v", resPreLabels.LabelCounts)
+	}
+	if resPreLabels.LabelCounts["parallel:rebind_pre_skip"] == 0 {
+		t.Fatalf("expected parallel:rebind_pre_skip > 0, got labels=%v", resPreLabels.LabelCounts)
 	}
 
 	// Case 2 (Astra M3): empty attempt-0 sub-tape vs retry adding an optional Repeat(0, 4, ...).
@@ -493,10 +643,86 @@ func TestParallelRebindPreSkipAndExtraRepeatDoNotApproveUnknown(t *testing.T) {
 	}
 	resRep := homun.Run("rebind_extra_repeat_unknown", stateful.ParallelProperty(cfgRep),
 		homun.WithChecks(1), homun.WithSeed(9))
-	if resRep.Passed && resRep.Checks > 0 && resRep.Discards == 0 {
-		t.Fatalf("expected extra optional Repeat on retry to trigger rebindMismatch (checks=%d discards=%d)",
-			resRep.Checks, resRep.Discards)
+	if strings.Contains(resRep.FailureSig, "model_panic") {
+		t.Fatalf("unexpected model_panic: sig=%q\n%s", resRep.FailureSig, resRep.FailureReport)
 	}
+	if resRep.Discards == 0 {
+		t.Fatalf("expected extra optional Repeat on retry to trigger discard (passed=%v checks=%d discards=%d)",
+			resRep.Passed, resRep.Checks, resRep.Discards)
+	}
+	modelRun2.Store(0)
+	evRep := testhook.EvalShrinkTape(stateful.ParallelProperty(cfgRep), []uint64{1, 0, 0, 1, 0, 0, 0})
+	if evRep.Outcome != tape.OutcomeDiscard {
+		t.Fatalf("expected OutcomeDiscard on extra-repeat Unknown+rebind_mismatch tape, got %s (sig=%s)", evRep.Outcome, evRep.Sig)
+	}
+
+	// Verify extra optional Repeat emits both parallel:unknown and parallel:rebind_mismatch on a 3-retry check.
+	var repLabelAttempt atomic.Int64
+	cfgRepLabels := stateful.ParallelConfig[*rebindAttemptSUT, int]{
+		NewSUT: func() *rebindAttemptSUT {
+			return &rebindAttemptSUT{attempt: int(repLabelAttempt.Add(1) - 1)}
+		},
+		NewModel: func() int {
+			return int(repLabelAttempt.Load() - 1)
+		},
+		Actions: []stateful.ActionSpec[*rebindAttemptSUT, int]{
+			stateful.Spec("OptRep", 1, func(m int) homun.Gen[rebindLabelAct] {
+				return homun.Custom(func(s *homun.Source) rebindLabelAct {
+					if m == 1 {
+						_ = s.Draw(gen.SliceOf(gen.IntRange(0, 3), 0, 4))
+					}
+					return rebindLabelAct{v: m}
+				})
+			}),
+		},
+		Workers:           2,
+		MaxPrefixSteps:    0,
+		MaxParallelSteps:  1,
+		ParallelRetries:   3,
+		MaxLinearizeNodes: 2,
+		CloneModel:        func(m int) int { return m },
+		FinalSnapshot: func(s *rebindAttemptSUT) func(int) error {
+			forceUnknown := s.attempt == 0 && s.ops.Load() >= 2
+			return func(int) error {
+				if forceUnknown {
+					return errors.New("force unknown on attempt 0")
+				}
+				return nil
+			}
+		},
+	}
+	repLabelProp := stateful.ParallelProperty(cfgRepLabels)
+	resRepLabels := homun.Run("rebind_extra_repeat_labels", func(ht *homun.T) {
+		repLabelAttempt.Store(0)
+		repLabelProp(ht)
+	}, homun.WithChecks(10), homun.WithSeed(9))
+	if !resRepLabels.Passed {
+		t.Fatalf("expected 3-retry extra-repeat label check to pass, got:\n%s", resRepLabels.FailureReport)
+	}
+	if resRepLabels.LabelCounts["parallel:unknown"] == 0 {
+		t.Fatalf("expected parallel:unknown > 0, got labels=%v", resRepLabels.LabelCounts)
+	}
+	if resRepLabels.LabelCounts["parallel:rebind_mismatch"] == 0 {
+		t.Fatalf("expected parallel:rebind_mismatch > 0, got labels=%v", resRepLabels.LabelCounts)
+	}
+}
+
+type condPreLabelAct struct{ k int }
+
+func (a condPreLabelAct) String() string { return fmt.Sprintf("Step(%d)", a.k) }
+func (a condPreLabelAct) Pre(m int) bool { return m != 1 || a.k == 0 }
+func (a condPreLabelAct) Invoke(s *rebindAttemptSUT) stateful.Observation[int] {
+	s.ops.Add(1)
+	if s.attempt == 0 {
+		return stateful.ObserveIndeterminate("indet", func(m *int) error {
+			*m++
+			return nil
+		})
+	}
+	return stateful.Observe("ok", func(m *int) error {
+		*m++
+		return nil
+	})
 }
 
 type condPreAct struct{ k int }

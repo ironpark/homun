@@ -65,6 +65,21 @@ func TestLivenessSpec_PBT_WithinStepsAndResetOnCancel(t *testing.T) {
 						return nil
 					},
 				),
+				stateful.StaticRule("Cancel", 1, gen.Const(struct{}{}),
+					func(s *sut, _ struct{}) struct{} {
+						s.pending = false
+						s.age = 0
+						return struct{}{}
+					},
+					func(m *model, _ struct{}, _ struct{}) error {
+						m.pending = false
+						m.age = 0
+						return nil
+					},
+					stateful.RuleOpts[model, struct{}]{
+						Pre: func(m model, _ struct{}) bool { return m.pending },
+					},
+				),
 			},
 			Liveness: []stateful.LivenessSpec[*sut, model]{
 				{
@@ -81,6 +96,9 @@ func TestLivenessSpec_PBT_WithinStepsAndResetOnCancel(t *testing.T) {
 			ht.Always("compliant_liveness_passes", res.Passed)
 		} else {
 			ht.Sometimes("violating_liveness_detected", !res.Passed)
+			if !res.Passed {
+				ht.Always("exact_liveness_failure_sig", res.FailureSig == "id=stateful:liveness:eventually_cleared")
+			}
 		}
 	}, homun.WithChecks(30), homun.WithWorkers(4), homun.WithExpectReached("violating_liveness_detected"))
 }

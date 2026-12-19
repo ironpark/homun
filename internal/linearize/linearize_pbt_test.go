@@ -639,24 +639,90 @@ func TestTimelineExportNoPanicAndValidJSONPBT(t *testing.T) {
 			t.Fatal("FormatTimelineWithResult returned empty string")
 		}
 
-		// 2. JSON trace export (default and virtual-clock options).
+		// 2. JSON trace export (default and virtual-clock options) with full structural validation.
+		type decodedOp struct {
+			Idx        int            `json:"idx"`
+			Worker     int            `json:"worker"`
+			Call       time.Duration  `json:"call"`
+			Return     time.Duration  `json:"return"`
+			CallAt     *time.Duration `json:"call_at"`
+			ReturnAt   *time.Duration `json:"return_at"`
+			Incomplete bool           `json:"incomplete"`
+		}
+		type decodedTrace struct {
+			SchemaVersion int         `json:"schema_version"`
+			Kind          string      `json:"kind"`
+			Clock         *string     `json:"clock"`
+			Verdict       string      `json:"verdict"`
+			Operations    []decodedOp `json:"operations"`
+		}
+
+		wantVerdict := "not-checked"
+		if checked {
+			wantVerdict = res.Verdict.String()
+		}
+
 		rawJSON, err := linearize.MarshalTraceJSON(title, replayToken, failure, ops, checked, res)
 		if err != nil {
 			t.Fatalf("MarshalTraceJSON returned error: %v", err)
 		}
-		if !json.Valid(rawJSON) {
-			t.Fatalf("MarshalTraceJSON produced invalid JSON:\n%s", string(rawJSON))
+		var plainDoc decodedTrace
+		if err := json.Unmarshal(rawJSON, &plainDoc); err != nil {
+			t.Fatalf("MarshalTraceJSON invalid JSON: %v\n%s", err, string(rawJSON))
+		}
+		if plainDoc.SchemaVersion != 1 || plainDoc.Kind != "linearize" {
+			t.Fatalf("MarshalTraceJSON header mismatch: version=%d kind=%q", plainDoc.SchemaVersion, plainDoc.Kind)
+		}
+		if plainDoc.Verdict != wantVerdict {
+			t.Fatalf("MarshalTraceJSON verdict = %q, want %q", plainDoc.Verdict, wantVerdict)
+		}
+		if plainDoc.Clock != nil {
+			t.Fatalf("MarshalTraceJSON unexpectedly emitted clock=%q", *plainDoc.Clock)
+		}
+		if len(plainDoc.Operations) != len(ops) {
+			t.Fatalf("MarshalTraceJSON operations len = %d, want %d", len(plainDoc.Operations), len(ops))
+		}
+		for i, jop := range plainDoc.Operations {
+			if jop.CallAt != nil || jop.ReturnAt != nil {
+				t.Fatalf("MarshalTraceJSON op[%d] unexpectedly set call_at=%v return_at=%v", i, jop.CallAt, jop.ReturnAt)
+			}
 		}
 
+		horizon := time.Duration(horizonMs) * time.Millisecond
 		rawVirtJSON, err := linearize.MarshalTraceJSONWithOptions(title, replayToken, failure, ops, checked, res, linearize.TraceJSONOptions{
 			Clock:   "virtual",
-			Horizon: time.Duration(horizonMs) * time.Millisecond,
+			Horizon: horizon,
 		})
 		if err != nil {
 			t.Fatalf("MarshalTraceJSONWithOptions returned error: %v", err)
 		}
-		if !json.Valid(rawVirtJSON) {
-			t.Fatalf("MarshalTraceJSONWithOptions produced invalid JSON:\n%s", string(rawVirtJSON))
+		var virtDoc decodedTrace
+		if err := json.Unmarshal(rawVirtJSON, &virtDoc); err != nil {
+			t.Fatalf("MarshalTraceJSONWithOptions invalid JSON: %v\n%s", err, string(rawVirtJSON))
+		}
+		if virtDoc.SchemaVersion != 1 || virtDoc.Kind != "linearize" || virtDoc.Verdict != wantVerdict {
+			t.Fatalf("MarshalTraceJSONWithOptions header mismatch: %+v (want verdict %q)", virtDoc, wantVerdict)
+		}
+		if virtDoc.Clock == nil || *virtDoc.Clock != "virtual" {
+			t.Fatalf("MarshalTraceJSONWithOptions clock = %v, want \"virtual\"", virtDoc.Clock)
+		}
+		if len(virtDoc.Operations) != len(ops) {
+			t.Fatalf("MarshalTraceJSONWithOptions operations len = %d, want %d", len(virtDoc.Operations), len(ops))
+		}
+		for i, jop := range virtDoc.Operations {
+			if jop.CallAt == nil || jop.ReturnAt == nil {
+				t.Fatalf("MarshalTraceJSONWithOptions op[%d] missing call_at/return_at", i)
+			}
+			if *jop.CallAt != ops[i].CallAt {
+				t.Fatalf("op[%d] call_at = %v, want %v", i, *jop.CallAt, ops[i].CallAt)
+			}
+			wantRetAt := ops[i].ReturnAt
+			if ops[i].Incomplete {
+				wantRetAt = max(horizon, ops[i].CallAt)
+			}
+			if *jop.ReturnAt != wantRetAt {
+				t.Fatalf("op[%d] (incomplete=%v) return_at = %v, want %v", i, ops[i].Incomplete, *jop.ReturnAt, wantRetAt)
+			}
 		}
 
 		// 3. HTML timeline export.

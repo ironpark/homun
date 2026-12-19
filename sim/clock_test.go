@@ -373,3 +373,82 @@ func TestClockActions_ZeroTapeNoOpsAndFormatting(t *testing.T) {
 		t.Fatalf("expected ClockActions to record NoOps on benign/unchanged steps")
 	}
 }
+
+func TestClock_ConfigValidationAndMaxTraceEventsTruncation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assertPanics(t, "empty Nodes", func() {
+			sim.NewClock(sim.ClockConfig{})
+		})
+		assertPanics(t, "negative MaxTraceEvents", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:          []sim.NodeID{"n1"},
+				MaxTraceEvents: -1,
+			})
+		})
+		assertPanics(t, "unknown InitialOffsets node", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:          []sim.NodeID{"n1"},
+				InitialOffsets: map[sim.NodeID]time.Duration{"ghost": time.Second},
+			})
+		})
+		assertPanics(t, "unknown InitialRates node", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:        []sim.NodeID{"n1"},
+				InitialRates: map[sim.NodeID]float64{"ghost": 1.0},
+			})
+		})
+		assertPanics(t, "NaN InitialRates", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:        []sim.NodeID{"n1"},
+				InitialRates: map[sim.NodeID]float64{"n1": math.NaN()},
+			})
+		})
+		assertPanics(t, "Inf InitialRates", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:        []sim.NodeID{"n1"},
+				InitialRates: map[sim.NodeID]float64{"n1": math.Inf(1)},
+			})
+		})
+		assertPanics(t, "out-of-range InitialRates", func() {
+			sim.NewClock(sim.ClockConfig{
+				Nodes:        []sim.NodeID{"n1"},
+				InitialRates: map[sim.NodeID]float64{"n1": 0.05},
+			})
+		})
+
+		// MaxTraceEvents cap retains exact latest events and FormatTrace includes truncation header.
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:          []sim.NodeID{"n1"},
+			MaxTraceEvents: 3,
+		})
+		defer clk.Close()
+
+		// Empty trace format.
+		if emptyTrace := clk.FormatTrace(); !strings.Contains(emptyTrace, "(no clock fault events)") {
+			t.Fatalf("empty FormatTrace = %q", emptyTrace)
+		}
+
+		// Record 7 distinct events -> 4 earlier omitted, 3 latest retained.
+		for i := 1; i <= 7; i++ {
+			clk.JumpWall("n1", time.Duration(i)*time.Millisecond)
+		}
+		tr := clk.Trace()
+		if len(tr) != 3 {
+			t.Fatalf("len(Trace) = %d, want 3", len(tr))
+		}
+		if tr[0].Detail != "+5ms" || tr[1].Detail != "+6ms" || tr[2].Detail != "+7ms" {
+			t.Fatalf("retained trace details = [%s, %s, %s], want [+5ms, +6ms, +7ms]",
+				tr[0].Detail, tr[1].Detail, tr[2].Detail)
+		}
+		formatted := clk.FormatTrace()
+		if !strings.Contains(formatted, "(4 earlier clock events omitted)") {
+			t.Fatalf("expected truncation header in FormatTrace:\n%s", formatted)
+		}
+		if !strings.Contains(formatted, "+5ms") || !strings.Contains(formatted, "+7ms") {
+			t.Fatalf("expected retained events in FormatTrace:\n%s", formatted)
+		}
+		if strings.Contains(formatted, "+1ms") {
+			t.Fatalf("omitted event +1ms unexpectedly present in FormatTrace:\n%s", formatted)
+		}
+	})
+}

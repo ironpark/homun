@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -127,4 +129,199 @@ func TestCorpusListAndPruneSafety(t *testing.T) {
 	if err := runCorpus([]string{"prune", "-stale", "-pkg=."}, &errOut); err == nil || !strings.Contains(err.Error(), "CI") {
 		t.Fatalf("expected CI refusal error for -stale without -dry-run, got: %v", err)
 	}
+}
+
+func TestCorpusPruneStaleProtectDupPropIDDryRunAndSymlink(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	modDir := t.TempDir()
+	goMod := fmt.Sprintf("module example.com/staleprune\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %q\n", filepath.ToSlash(root))
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	testSrc := `package staleprune
+
+import (
+	"os"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func TestStaleProp(t *testing.T) {
+	failMode := os.Getenv("SEED_FAIL") == "1"
+	maxVal := 100 // schema changed from 10 -> 100 so seeded replay is structurally stale
+	if failMode {
+		maxVal = 10
+	}
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, maxVal))
+		if failMode && x >= 0 {
+			ht.Fatalf("seed failure %d", x)
+		}
+	}, homun.WithChecks(5), homun.WithSaveCorpus(true))
+}
+
+func TestDupPropID(t *testing.T) {
+	failMode := os.Getenv("SEED_FAIL") == "1"
+	maxVal := 100
+	if failMode {
+		maxVal = 10
+	}
+	t.Run("First", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, maxVal))
+			if failMode && x >= 0 {
+				ht.Fatalf("seed dup failure %d", x)
+			}
+		}, homun.WithPropID("shared_dup_prop"), homun.WithChecks(5), homun.WithSaveCorpus(true))
+	})
+	t.Run("Second", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			_ = ht.Draw("x", gen.IntRange(0, maxVal))
+		}, homun.WithPropID("shared_dup_prop"), homun.WithChecks(5))
+	})
+}
+
+func TestProtectEmitter(t *testing.T) {
+	failMode := os.Getenv("SEED_FAIL") == "1"
+	maxVal := 100
+	if failMode {
+		maxVal = 10
+	}
+	homun.Check(t, func(ht *homun.T) {
+		x := ht.Draw("x", gen.IntRange(0, maxVal))
+		if failMode && x >= 0 {
+			ht.Fatalf("seed protect failure %d", x)
+		}
+	}, homun.WithPropID("TestProtectGuard"), homun.WithChecks(5), homun.WithSaveCorpus(true))
+}
+
+func TestProtectGuard(t *testing.T) {
+	// Keeps original schema (0..10), so corpus entry validates cleanly and emits PROTECT.
+	homun.Check(t, func(ht *homun.T) {
+		_ = ht.Draw("x", gen.IntRange(0, 10))
+	}, homun.WithChecks(5))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "stale_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed real corpus .replay files for all 3 scenarios.
+	seedTest := func(runPat string) {
+		t.Helper()
+		cmd := exec.Command("go", "test", "-count=1", "-run", runPat, ".")
+		cmd.Dir = modDir
+		cmd.Env = append(os.Environ(), "SEED_FAIL=1")
+		_ = cmd.Run() // Expected to fail while saving corpus entries.
+	}
+	seedTest("^TestStaleProp$")
+	seedTest("^TestDupPropID/First$")
+	seedTest("^TestProtectEmitter$")
+
+	corpusDir := filepath.Join(modDir, "testdata", "homun")
+	beforeFiles, err := collectReplayFiles(corpusDir)
+	if err != nil || len(beforeFiles) != 3 {
+		t.Fatalf("expected 3 seeded corpus files, got %v (err=%v)", beforeFiles, err)
+	}
+	var staleFile, dupFile, protectFile string
+	for _, f := range beforeFiles {
+		switch {
+		case strings.Contains(f, "TestStaleProp"):
+			staleFile = f
+		case strings.Contains(f, "shared_dup_prop"):
+			dupFile = f
+		case strings.Contains(f, "TestProtectGuard"):
+			protectFile = f
+		}
+	}
+	if staleFile == "" || dupFile == "" || protectFile == "" {
+		t.Fatalf("missing expected seeded files: %v", beforeFiles)
+	}
+
+	t.Chdir(modDir)
+
+	// 1. `-stale -dry-run` MUST succeed even when CI=true, previewing STALE and preserving DUP_PROPID & PROTECT!
+	t.Setenv("CI", "true")
+	var dryOut bytes.Buffer
+	if err := runCorpus([]string{"prune", "-stale", "-dry-run", "-pkg=."}, &dryOut); err != nil {
+		t.Fatalf("corpus prune -stale -dry-run under CI=true failed: %v\nout=%s", err, dryOut.String())
+	}
+	for _, want := range []string{
+		"[dry-run] prune stale",
+		"duplicate WithPropID",
+		"validated by another Check in this run",
+	} {
+		if !strings.Contains(dryOut.String(), want) {
+			t.Fatalf("expected %q in dry-run output:\n%s", want, dryOut.String())
+		}
+	}
+	for _, f := range []string{staleFile, dupFile, protectFile} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("dry-run deleted %s: %v", f, err)
+		}
+	}
+
+	// 2. Real `-stale` prune (with CI unset): deletes staleFile, preserves dupFile & protectFile!
+	t.Setenv("CI", "")
+	var pruneOut bytes.Buffer
+	if err := runCorpus([]string{"prune", "-stale", "-pkg=."}, &pruneOut); err != nil {
+		t.Fatalf("corpus prune -stale failed: %v\nout=%s", err, pruneOut.String())
+	}
+	for _, want := range []string{
+		"pruned stale",
+		"duplicate WithPropID",
+		"validated by another Check in this run",
+	} {
+		if !strings.Contains(pruneOut.String(), want) {
+			t.Fatalf("expected %q in prune output:\n%s", want, pruneOut.String())
+		}
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale file %s to be removed, err=%v", staleFile, err)
+	}
+	for _, kept := range []string{dupFile, protectFile} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected protected file %s to be preserved, err=%v", kept, err)
+		}
+	}
+
+	// 3. Verify PROTECT event handling (when a single test emits both STALE and PROTECT for same file,
+	//    or when removeStaleEventConfined refuses symlinks).
+	t.Run("symlink_refusal", func(t *testing.T) {
+		baseDir := t.TempDir()
+		outside := t.TempDir()
+		victim := filepath.Join(outside, "victim.replay")
+		if err := os.WriteFile(victim, []byte("keep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlinked propSubdir refused.
+		if err := os.Symlink(outside, filepath.Join(baseDir, "symdir")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if err := removeStaleEventConfined(baseDir, "symdir", "victim.replay"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink subdir refusal, got: %v", err)
+		}
+
+		// Symlinked .replay file inside real subdir refused.
+		realSub := filepath.Join(baseDir, "realsub")
+		if err := os.MkdirAll(realSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, filepath.Join(realSub, "link.replay")); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeStaleEventConfined(baseDir, "realsub", "link.replay"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink file refusal, got: %v", err)
+		}
+		if _, err := os.Stat(victim); err != nil {
+			t.Fatalf("victim file should still exist: %v", err)
+		}
+	})
 }

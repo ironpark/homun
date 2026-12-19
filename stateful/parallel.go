@@ -488,7 +488,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 			panic(ctrlSignal)
 		}
-		if t.Failed() && !hasAttemptFailure(&attempt0) {
+		if t.Failed() && !hasPrimaryAttemptFailure(&attempt0) {
 			logSecondaryTeardown(t, &attempt0)
 			return
 		}

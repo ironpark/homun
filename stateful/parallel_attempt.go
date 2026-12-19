@@ -69,7 +69,7 @@ func captureInitTape(ts *tape.Source, startChoice, startSpan int) capturedInitTa
 	}
 }
 
-func hasAttemptFailure[M any](res *parallelAttempt[M]) bool {
+func hasPrimaryAttemptFailure[M any](res *parallelAttempt[M]) bool {
 	return res.bubbleDeadlock != "" ||
 		res.workerTimeout != "" ||
 		res.modelPanic != nil ||
@@ -79,7 +79,11 @@ func hasAttemptFailure[M any](res *parallelAttempt[M]) bool {
 		res.initFailPanic != nil ||
 		res.initInvErr != nil ||
 		res.prefixSpecErr != nil ||
-		res.prefixInvErr != nil ||
+		res.prefixInvErr != nil
+}
+
+func hasAttemptFailure[M any](res *parallelAttempt[M]) bool {
+	return hasPrimaryAttemptFailure(res) ||
 		res.closePanic != nil ||
 		res.closeGoexit ||
 		res.closeBlocked ||
@@ -223,15 +227,7 @@ func runParallelReplayAttempt[S any, M any](
 			res.rebindFailed = true
 			return
 		}
-		hasPrimaryFailure := res.bubbleDeadlock != "" ||
-			res.workerTimeout != "" ||
-			res.modelPanic != nil ||
-			res.workerGoexit ||
-			res.sutPanic != nil ||
-			res.initInvErr != nil ||
-			res.prefixSpecErr != nil ||
-			res.prefixInvErr != nil
-		if hasPrimaryFailure || res.prefixIndeterminate || res.rebindFailed {
+		if hasPrimaryAttemptFailure(res) || res.prefixIndeterminate || res.rebindFailed {
 			return
 		}
 		if evalRes.Outcome == tape.OutcomeFail {

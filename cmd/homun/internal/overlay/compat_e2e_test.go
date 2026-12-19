@@ -1,8 +1,10 @@
 package overlay_test
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/homun/cmd/homun/internal/overlay"
@@ -339,5 +341,240 @@ func TestAfterFuncTracked(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go test -inject=sched -inject-granularity=atomic failed: %v\n%s", err, out)
+	}
+}
+
+func TestOverlayTimeAfterFuncUnderInjectOSOnly(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/afterfuncos")
+
+	// File ONLY uses time.AfterFunc(0, fn) from "time" -> verifies "time" import blanking
+	// and NodeEnv inheritance when ONLY InjectOS is enabled (InjectTime: false, InjectSched: false).
+	mustWrite(t, filepath.Join(modDir, "bg", "bg.go"), `package bg
+
+import (
+	"os"
+	"time"
+)
+
+func ScheduleWrite(name, body string, done chan<- error) {
+	time.AfterFunc(0, func() {
+		done <- os.WriteFile(name, []byte(body), 0o644)
+	})
+}
+`)
+	mustWrite(t, filepath.Join(modDir, "bg", "bg_test.go"), `package bg_test
+
+import (
+	"testing"
+
+	"example.com/afterfuncos/bg"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestTimeAfterFuncInheritsNodeEnvUnderInjectOSOnly(t *testing.T) {
+	d1 := sim.NewDisk(sim.DiskConfig{})
+	d2 := sim.NewDisk(sim.DiskConfig{})
+	env1 := &sim.NodeEnv{ID: "n1", Disk: d1}
+	env2 := &sim.NodeEnv{ID: "n2", Disk: d2}
+
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	sim.WithNode(env1, func() {
+		bg.ScheduleWrite("marker.txt", "from-n1", done1)
+	})
+	sim.WithNode(env2, func() {
+		bg.ScheduleWrite("marker.txt", "from-n2", done2)
+	})
+	if err := <-done1; err != nil {
+		t.Fatalf("n1 callback: %v", err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("n2 callback: %v", err)
+	}
+	b1, err := d1.ReadFile("marker.txt")
+	if err != nil || string(b1) != "from-n1" {
+		t.Fatalf("d1 marker.txt = (%q, %v), want from-n1", b1, err)
+	}
+	b2, err := d2.ReadFile("marker.txt")
+	if err != nil || string(b2) != "from-n2" {
+		t.Fatalf("d2 marker.txt = (%q, %v), want from-n2", b2, err)
+	}
+}
+`)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:      modDir,
+		Packages: []string{"./bg"},
+		TestPkgs: []string{"./bg"},
+		InjectOS: true,
+		OutDir:   filepath.Join(t.TempDir(), "out"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build(-inject=os) with time.AfterFunc: %v", err)
+	}
+	replPath := res.Replaced[filepath.Join(modDir, "bg", "bg.go")]
+	replBytes, err := os.ReadFile(replPath)
+	if err != nil {
+		t.Fatalf("read rewritten bg.go: %v", err)
+	}
+	if !strings.Contains(string(replBytes), `_ "time"`) {
+		t.Fatalf("expected unused \"time\" import to be blanked in bg.go:\n%s", string(replBytes))
+	}
+	if !strings.Contains(string(replBytes), ".TimeAfterFunc(") {
+		t.Fatalf("expected sim.TimeAfterFunc rewrite in bg.go:\n%s", string(replBytes))
+	}
+
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./bg")
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test -overlay ./bg failed: %v\n%s", err, out)
+	}
+
+	// Negative check: `import . "time"` must be rejected under InjectOS: true!
+	dotDir := t.TempDir()
+	writeGoMod(t, dotDir, "example.com/dottimeos")
+	mustWrite(t, filepath.Join(dotDir, "p.go"), `package p
+import (
+	"os"
+	. "time"
+)
+func F() {
+	AfterFunc(0, func() { _ = os.WriteFile("x", nil, 0o644) })
+}
+`)
+	if _, err := overlay.Build(overlay.Options{
+		Dir:      dotDir,
+		Packages: []string{"."},
+		InjectOS: true,
+		OutDir:   filepath.Join(t.TempDir(), "out-dot"),
+	}); err == nil || !strings.Contains(err.Error(), `dot import of "time"`) {
+		t.Fatalf("expected dot import of \"time\" rejection under InjectOS, got: %v", err)
+	}
+}
+
+func TestOverlayOpenInRootEscapeAndFilepathWalk(t *testing.T) {
+	modDir := t.TempDir()
+	writeGoMod(t, modDir, "example.com/rootwalk")
+
+	mustWrite(t, filepath.Join(modDir, "rw", "rw.go"), `package rw
+
+import (
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+func RunRootAndWalk(baseDir string) (inRoot string, openInRootEscErr error, rootEscErr error, walked []string, err error) {
+	sub := filepath.Join(baseDir, "jail")
+	if err := os.MkdirAll(filepath.Join(sub, "nested"), 0o755); err != nil {
+		return "", nil, nil, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "secret.txt"), []byte("top-secret"), 0o644); err != nil {
+		return "", nil, nil, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(sub, "nested", "ok.txt"), []byte("inside-jail"), 0o644); err != nil {
+		return "", nil, nil, nil, err
+	}
+
+	// os.OpenInRoot succeeds for relative path inside root.
+	f, err := os.OpenInRoot(sub, "nested/ok.txt")
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	inRoot = string(data)
+
+	// os.OpenInRoot MUST reject escaping path.
+	if fEsc, e := os.OpenInRoot(sub, "../secret.txt"); e == nil {
+		_ = fEsc.Close()
+	} else {
+		openInRootEscErr = e
+	}
+
+	// os.Root MUST reject escaping path.
+	r, err := os.OpenRoot(sub)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	defer r.Close()
+	if fEsc, e := r.Open("../secret.txt"); e == nil {
+		_ = fEsc.Close()
+	} else {
+		rootEscErr = e
+	}
+
+	// filepath.Walk (classic Walk, distinct from WalkDir) walks sim.Disk cleanly.
+	err = filepath.Walk(baseDir, func(p string, info fs.FileInfo, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if !info.IsDir() {
+			rel, rerr := filepath.Rel(baseDir, p)
+			if rerr != nil {
+				return rerr
+			}
+			walked = append(walked, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return inRoot, openInRootEscErr, rootEscErr, walked, err
+}
+`)
+	mustWrite(t, filepath.Join(modDir, "rw", "rw_test.go"), `package rw_test
+
+import (
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"example.com/rootwalk/rw"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestOpenInRootEscapeAndFilepathWalk(t *testing.T) {
+	disk := sim.NewDisk(sim.DiskConfig{})
+	mount := filepath.Join(t.TempDir(), "mnt")
+	defer sim.MountDisk(mount, disk)()
+
+	inRoot, openEscErr, rootEscErr, walked, err := rw.RunRootAndWalk(mount)
+	if err != nil {
+		t.Fatalf("RunRootAndWalk: %v", err)
+	}
+	if inRoot != "inside-jail" {
+		t.Fatalf("OpenInRoot content = %q, want inside-jail", inRoot)
+	}
+	if openEscErr == nil {
+		t.Fatal("expected os.OpenInRoot to reject ../secret.txt escape")
+	}
+	if rootEscErr == nil {
+		t.Fatal("expected os.Root.Open to reject ../secret.txt escape")
+	}
+	wantWalk := []string{"jail/nested/ok.txt", "secret.txt"}
+	if !reflect.DeepEqual(walked, wantWalk) {
+		t.Fatalf("filepath.Walk = %v, want %v", walked, wantWalk)
+	}
+}
+`)
+
+	res, err := overlay.Build(overlay.Options{
+		Dir:      modDir,
+		Packages: []string{"./rw"},
+		TestPkgs: []string{"./rw"},
+		InjectOS: true,
+		OutDir:   filepath.Join(t.TempDir(), "out"),
+	})
+	if err != nil {
+		t.Fatalf("overlay.Build(-inject=os): %v", err)
+	}
+	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./rw")
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test -overlay ./rw failed: %v\n%s", err, out)
 	}
 }

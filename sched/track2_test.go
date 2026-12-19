@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
 	"github.com/ironpark/homun/sched"
 	"github.com/ironpark/homun/sim"
 )
@@ -300,86 +301,214 @@ func TestTrack2TraceJSONFlatAndBundle(t *testing.T) {
 }
 
 func TestTrack2TraceDeterministicIDsOmittedEventsAndCloneSafety(t *testing.T) {
-	homun.Check(t, func(ht *homun.T) {
-		rep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 256}, func(ctx context.Context) {
-			var mu sched.Mutex
-			var rw sched.RWMutex
-			var wg sched.WaitGroup
-			var once sched.Once
+	t.Run("deterministic_ids_small_ring_and_json_roundtrip", func(t *testing.T) {
+		var sawPreemption bool
+		var sawChangeSteps bool
+		homun.Check(t, func(ht *homun.T) {
+			rep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 256}, func(ctx context.Context) {
+				var mu sched.Mutex
+				var rw sched.RWMutex
+				var wg sched.WaitGroup
+				var once sched.Once
 
-			mu.Lock()
-			mu.Unlock()
-			if !rw.TryLock() {
-				ht.Fatal("expected rw.TryLock to succeed")
-			}
-			rw.Unlock()
-			if !rw.TryRLock() {
-				ht.Fatal("expected rw.TryRLock to succeed")
-			}
-			rw.RUnlock()
-			once.Do(func() {})
-			wg.Add(1)
-			sched.Go(func() {
-				wg.Done()
+				mu.Lock()
+				mu.Unlock()
+				if !rw.TryLock() {
+					ht.Fatal("expected rw.TryLock to succeed")
+				}
+				rw.Unlock()
+				if !rw.TryRLock() {
+					ht.Fatal("expected rw.TryRLock to succeed")
+				}
+				rw.RUnlock()
+				once.Do(func() {})
+				wg.Add(1)
+				sched.Go(func() {
+					wg.Done()
+				})
+				wg.Wait()
 			})
-			wg.Wait()
-		})
 
-		seen := make(map[string]bool)
-		sawRWTryLock, sawRTryLock := false, false
-		for _, ev := range rep.Trace {
-			if ev.LockID != "" {
-				seen[ev.LockID] = true
+			seen := make(map[string]bool)
+			sawRWTryLock, sawRTryLock := false, false
+			for _, ev := range rep.Trace {
+				if ev.LockID != "" {
+					seen[ev.LockID] = true
+				}
+				if ev.Kind == "rwtrylock" && ev.LockID == "RW1" {
+					sawRWTryLock = true
+				}
+				if ev.Kind == "rtrylock" && ev.LockID == "RW1" {
+					sawRTryLock = true
+				}
 			}
-			if ev.Kind == "rwtrylock" && ev.LockID == "RW1" {
-				sawRWTryLock = true
+			for _, want := range []string{"M1", "RW1", "WG1", "O1"} {
+				if !seen[want] {
+					ht.Fatalf("expected lock ID %q in trace, seen=%v", want, seen)
+				}
 			}
-			if ev.Kind == "rtrylock" && ev.LockID == "RW1" {
-				sawRTryLock = true
+			if !sawRWTryLock || !sawRTryLock {
+				ht.Fatalf("expected rwtrylock and rtrylock events with RW1: rwtrylock=%v rtrylock=%v", sawRWTryLock, sawRTryLock)
 			}
+
+			// AttachTrace(nil, ...) must be a safe no-op.
+			rep.AttachTrace(nil, "ignored")
+
+			// Verify smallRep (MaxTraceEvents: 4) retains the EXACT latest 4 events and exact
+			// OmittedEvents compared to an unbounded run of the identical deterministic workload.
+			workload := func(ctx context.Context) {
+				var m sched.Mutex
+				for range 10 {
+					m.Lock()
+					m.Unlock()
+				}
+			}
+			fullRep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 1000}, workload)
+			smallRep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 4}, workload)
+
+			if len(smallRep.Trace) != 4 {
+				ht.Fatalf("smallRep len(Trace) = %d, want 4", len(smallRep.Trace))
+			}
+			wantOmitted := len(fullRep.Trace) - 4
+			if wantOmitted <= 0 || smallRep.OmittedEvents != wantOmitted {
+				ht.Fatalf("smallRep OmittedEvents = %d, want %d (full=%d)", smallRep.OmittedEvents, wantOmitted, len(fullRep.Trace))
+			}
+			wantTail := fullRep.Trace[len(fullRep.Trace)-4:]
+			if !slices.Equal(smallRep.Trace, wantTail) {
+				ht.Fatalf("smallRep retained events mismatch:\ngot:  %+v\nwant: %+v", smallRep.Trace, wantTail)
+			}
+
+			// Verify JSON roundtrip of omitted_events, change_steps, preemptions > 0, preempted == true.
+			pctRep := sched.Run(ht, sched.Config{PCTDepth: 2, MaxTraceEvents: 256}, func(ctx context.Context) {
+				var wg sched.WaitGroup
+				for range 2 {
+					wg.Go(func() {
+						for range 6 {
+							sched.Point()
+						}
+					})
+				}
+				wg.Wait()
+			})
+			rawPCT, err := pctRep.MarshalTraceJSON("pct-roundtrip", "v1:pct", "")
+			if err != nil {
+				ht.Fatalf("MarshalTraceJSON(pctRep): %v", err)
+			}
+			if rawPtrRe.Match(rawPCT) {
+				ht.Fatalf("unexpected raw pointer in trace JSON:\n%s", string(rawPCT))
+			}
+			var pctDoc parsedSchedTrace
+			if err := json.Unmarshal(rawPCT, &pctDoc); err != nil {
+				ht.Fatalf("unmarshal pctRep JSON: %v", err)
+			}
+			if len(pctDoc.ChangeSteps) != len(pctRep.Schedule.Changes) {
+				ht.Fatalf("change_steps len=%d, want %d", len(pctDoc.ChangeSteps), len(pctRep.Schedule.Changes))
+			}
+			if len(pctDoc.ChangeSteps) > 0 {
+				sawChangeSteps = true
+			}
+			if pctDoc.Preemptions > 0 {
+				hasPreemptedEv := false
+				for _, ev := range pctDoc.Events {
+					if ev.Preempted {
+						hasPreemptedEv = true
+						break
+					}
+				}
+				if !hasPreemptedEv {
+					ht.Fatalf("preemptions=%d but no event had preempted==true", pctDoc.Preemptions)
+				}
+				sawPreemption = true
+			}
+
+			rawSmall, err := smallRep.MarshalTraceJSON("small-roundtrip", "v1:small", "")
+			if err != nil {
+				ht.Fatalf("MarshalTraceJSON(smallRep): %v", err)
+			}
+			var smallDoc parsedSchedTrace
+			if err := json.Unmarshal(rawSmall, &smallDoc); err != nil {
+				ht.Fatalf("unmarshal smallRep JSON: %v", err)
+			}
+			if smallDoc.OmittedEvents != wantOmitted || len(smallDoc.Events) != 4 {
+				ht.Fatalf("smallDoc omitted_events=%d len(events)=%d, want %d and 4",
+					smallDoc.OmittedEvents, len(smallDoc.Events), wantOmitted)
+			}
+		}, homun.WithChecks(16), homun.WithSeed(7), homun.WithNoCache())
+		if !sawChangeSteps {
+			t.Fatalf("expected at least one PCTDepth=2 run with non-empty change_steps in JSON")
 		}
-		for _, want := range []string{"M1", "RW1", "WG1", "O1"} {
-			if !seen[want] {
-				t.Fatalf("expected lock ID %q in trace, seen=%v", want, seen)
-			}
+		if !sawPreemption {
+			t.Fatalf("expected at least one PCTDepth=2 run with preemptions > 0 and preempted == true")
 		}
-		if !sawRWTryLock || !sawRTryLock {
-			t.Fatalf("expected rwtrylock and rtrylock events with RW1: rwtrylock=%v rtrylock=%v", sawRWTryLock, sawRTryLock)
+	})
+
+	t.Run("attach_trace_clone_safety_and_override", func(t *testing.T) {
+		prop := func(ht *homun.T) {
+			rep := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var muA, muB sched.Mutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					muA.Lock()
+					muB.Lock()
+					muB.Unlock()
+					muA.Unlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					muB.Lock()
+					muA.Lock()
+					muA.Unlock()
+					muB.Unlock()
+				})
+				wg.Wait()
+			})
+			// Populate DeadlockCycle as well so all cloned slices are exercised.
+			rep.DeadlockCycle = []string{"0.0", "0.1", "0.0"}
+
+			// First AttachTrace, then a second AttachTrace that must override it.
+			rep.AttachTrace(ht, "first-title")
+			rep.AttachTrace(ht, "override-title")
+
+			// Mutate every slice on rep AFTER AttachTrace; lazy HOMUN_TRACE_JSON render must
+			// observe zero mutations!
+			for i := range rep.Trace {
+				rep.Trace[i].Kind = "MUTATED"
+			}
+			for i := range rep.Workers {
+				rep.Workers[i].Path = "MUTATED"
+			}
+			for i := range rep.DeadlockCycle {
+				rep.DeadlockCycle[i] = "MUTATED"
+			}
+			for i := range rep.LockOrderWarnings {
+				rep.LockOrderWarnings[i].LockA = "MUTATED"
+			}
+			ht.Fatalf("force trace flush")
 		}
 
-		// Verify MarshalTraceJSON clones defensively and emits no raw pointers.
-		raw1, err := rep.MarshalTraceJSON("clone-test", "v1:test", "")
-		if err != nil {
-			t.Fatalf("MarshalTraceJSON: %v", err)
+		_, _, raw := runExpectFailWithTrace(t, prop, homun.WithSeed(1), homun.WithChecks(2))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
 		}
-		if rawPtrRe.Match(raw1) {
-			t.Fatalf("unexpected raw pointer in trace JSON:\n%s", string(raw1))
+		if strings.Contains(string(raw), "MUTATED") {
+			t.Fatalf("post-AttachTrace mutation leaked into HOMUN_TRACE_JSON:\n%s", string(raw))
 		}
-		repCopy := rep
-		repCopy.AttachTrace(ht, "attached-title")
-		// Mutate slices on rep after AttachTrace; rendered JSON must remain untouched.
-		if len(rep.Trace) > 0 {
-			rep.Trace[0].Kind = "MUTATED"
+		var doc parsedSchedTrace
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal attached trace: %v\n%s", err, string(raw))
 		}
-		if len(rep.Workers) > 0 {
-			rep.Workers[0].Path = "MUTATED"
+		if doc.Title != "override-title" {
+			t.Fatalf("expected second AttachTrace to override title, got %q", doc.Title)
 		}
-		if strings.Contains(string(raw1), "MUTATED") {
-			t.Fatalf("mutation leaked into already marshaled trace")
+		if !slices.Equal(doc.DeadlockCycle, []string{"0.0", "0.1", "0.0"}) {
+			t.Fatalf("DeadlockCycle was corrupted: %v", doc.DeadlockCycle)
 		}
-
-		// Verify OmittedEvents counts ring buffer evictions.
-		smallRep := sched.Run(ht, sched.Config{PCTDepth: -1, MaxTraceEvents: 4}, func(ctx context.Context) {
-			var m sched.Mutex
-			for range 10 {
-				m.Lock()
-				m.Unlock()
-			}
-		})
-		if len(smallRep.Trace) != 4 || smallRep.OmittedEvents <= 0 {
-			t.Fatalf("expected 4 retained events with OmittedEvents > 0, got len=%d omitted=%d", len(smallRep.Trace), smallRep.OmittedEvents)
+		if len(doc.LockOrderWarnings) != 1 || doc.LockOrderWarnings[0].LockA != "M1" {
+			t.Fatalf("LockOrderWarnings corrupted: %+v", doc.LockOrderWarnings)
 		}
-	}, homun.WithChecks(2), homun.WithSeed(1), homun.WithNoCache())
+	})
 }
 
 func TestTrack2MultiRunPreservesFirstFailingSchedSection(t *testing.T) {
@@ -791,6 +920,253 @@ func TestTrack2GoodlockLockOrderDetector(t *testing.T) {
 		if !doc.Deadlock || len(doc.LockOrderWarnings) != 1 {
 			t.Fatalf("expected deadlock=true and 1 lock-order warning in trace, got deadlock=%v warnings=%+v", doc.Deadlock, doc.LockOrderWarnings)
 		}
+	})
+
+	t.Run("shrinking_stability_preserves_failure_lock_order", func(t *testing.T) {
+		prop := func(ht *homun.T) {
+			// Extra draws before sched.Run to ensure shrinking actually shrinks Choice-Tape
+			// while preserving the exact FailureLockOrder bug class.
+			pad := ht.Draw("pad", gen.IntRange(0, 100))
+			flag := ht.Draw("flag", gen.Bool())
+			_ = pad
+			_ = flag
+
+			var muA, muB sched.Mutex
+			sched.Run(ht, sched.Config{PCTDepth: 2, FailOnLockOrder: true}, func(ctx context.Context) {
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					muA.Lock()
+					muB.Lock()
+					muB.Unlock()
+					muA.Unlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					muB.Lock()
+					muA.Lock()
+					muA.Unlock()
+					muB.Unlock()
+				})
+				wg.Wait()
+			})
+		}
+
+		report, token, raw := runExpectFailWithTrace(t, prop, homun.WithSeed(19), homun.WithChecks(16))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
+		}
+		if !strings.Contains(report, sched.FailureLockOrder+":") {
+			t.Fatalf("expected FailureLockOrder in shrunken report:\n%s", report)
+		}
+		var doc parsedSchedTrace
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if doc.Deadlock || len(doc.LockOrderWarnings) != 1 {
+			t.Fatalf("expected deadlock=false and 1 warning after shrink, got deadlock=%v warnings=%+v", doc.Deadlock, doc.LockOrderWarnings)
+		}
+		assertReplayFailsWith(t, token, sched.FailureLockOrder+":", 3)
+	})
+
+	t.Run("rlock_lock_asymmetric_matrix_and_rw_gate", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			// 1. RLock(A)->RLock(B) vs Lock(B)->Lock(A) MUST warn (asymmetric write on other side).
+			repRRvsWW := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var rwA, rwB sched.RWMutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					rwA.RLock()
+					rwB.RLock()
+					rwB.RUnlock()
+					rwA.RUnlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					rwB.Lock()
+					rwA.Lock()
+					rwA.Unlock()
+					rwB.Unlock()
+				})
+				wg.Wait()
+			})
+			if len(repRRvsWW.LockOrderWarnings) != 1 {
+				ht.Fatalf("RLock->RLock vs Lock->Lock: got %+v, want 1 warning", repRRvsWW.LockOrderWarnings)
+			}
+
+			// 2. Lock(A)->RLock(B) vs Lock(B)->Lock(A) MUST warn.
+			repWRvsWW := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var rwA, rwB sched.RWMutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					rwA.Lock()
+					rwB.RLock()
+					rwB.RUnlock()
+					rwA.Unlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					rwB.Lock()
+					rwA.Lock()
+					rwA.Unlock()
+					rwB.Unlock()
+				})
+				wg.Wait()
+			})
+			if len(repWRvsWW.LockOrderWarnings) != 1 {
+				ht.Fatalf("Lock->RLock vs Lock->Lock: got %+v, want 1 warning", repWRvsWW.LockOrderWarnings)
+			}
+
+			// 3. TryRLock(A) outer + Lock(B) vs Lock(B)->Lock(A) MUST warn.
+			repTryROuter := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var rwA, rwB sched.RWMutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					if rwA.TryRLock() {
+						rwB.Lock()
+						rwB.Unlock()
+						rwA.RUnlock()
+					}
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					rwB.Lock()
+					rwA.Lock()
+					rwA.Unlock()
+					rwB.Unlock()
+				})
+				wg.Wait()
+			})
+			if len(repTryROuter.LockOrderWarnings) != 1 {
+				ht.Fatalf("TryRLock outer -> Lock vs Lock->Lock: got %+v, want 1 warning", repTryROuter.LockOrderWarnings)
+			}
+
+			// 4. Lock(A) -> TryRLock(B) target vs Lock(B)->Lock(A) MUST NOT warn.
+			repTryRTarget := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var rwA, rwB sched.RWMutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					rwA.Lock()
+					if rwB.TryRLock() {
+						rwB.RUnlock()
+					}
+					rwA.Unlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					rwB.Lock()
+					rwA.Lock()
+					rwA.Unlock()
+					rwB.Unlock()
+				})
+				wg.Wait()
+			})
+			if len(repTryRTarget.LockOrderWarnings) != 0 {
+				ht.Fatalf("Lock -> TryRLock target: got %+v, want 0 warnings", repTryRTarget.LockOrderWarnings)
+			}
+
+			// 5. Shared RWMutex.Lock() outer gate suppresses warning; RWMutex.RLock() does NOT!
+			repWriteGate := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var gate sched.RWMutex
+				var muA, muB sched.Mutex
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					gate.Lock()
+					muA.Lock()
+					muB.Lock()
+					muB.Unlock()
+					muA.Unlock()
+					gate.Unlock()
+				})
+				wg.Go(func() {
+					gate.Lock()
+					muB.Lock()
+					muA.Lock()
+					muA.Unlock()
+					muB.Unlock()
+					gate.Unlock()
+				})
+				wg.Wait()
+			})
+			if len(repWriteGate.LockOrderWarnings) != 0 {
+				ht.Fatalf("RWMutex.Lock() shared gate should suppress warning, got %+v", repWriteGate.LockOrderWarnings)
+			}
+
+			repReadGate := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var gate sched.RWMutex
+				var muA, muB sched.Mutex
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					gate.RLock()
+					muA.Lock()
+					muB.Lock()
+					muB.Unlock()
+					muA.Unlock()
+					gate.RUnlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					gate.RLock()
+					muB.Lock()
+					muA.Lock()
+					muA.Unlock()
+					muB.Unlock()
+					gate.RUnlock()
+				})
+				wg.Wait()
+			})
+			if len(repReadGate.LockOrderWarnings) != 1 {
+				ht.Fatalf("RWMutex.RLock() shared gate must NOT suppress warning, got %+v", repReadGate.LockOrderWarnings)
+			}
+		}, homun.WithChecks(2), homun.WithSeed(1), homun.WithNoCache())
+	})
+
+	t.Run("compare_lock_id_numeric_sorting_10_plus_locks", func(t *testing.T) {
+		homun.Check(t, func(ht *homun.T) {
+			rep := sched.Run(ht, sched.Config{PCTDepth: -1, DetectLockOrder: true}, func(ctx context.Context) {
+				var mus [11]sched.Mutex
+				// Touch M1..M10 in order so mus[1] is M2 and mus[9] is M10.
+				for i := range 10 {
+					mus[i].Lock()
+					mus[i].Unlock()
+				}
+				turn := make(chan struct{})
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					mus[1].Lock() // M2
+					mus[9].Lock() // M10
+					mus[9].Unlock()
+					mus[1].Unlock()
+					close(turn)
+				})
+				wg.Go(func() {
+					sched.Recv(turn)
+					mus[9].Lock() // M10
+					mus[1].Lock() // M2
+					mus[1].Unlock()
+					mus[9].Unlock()
+				})
+				wg.Wait()
+			})
+			if len(rep.LockOrderWarnings) != 1 {
+				ht.Fatalf("expected 1 warning for M2 vs M10, got %+v", rep.LockOrderWarnings)
+			}
+			w := rep.LockOrderWarnings[0]
+			if w.LockA != "M2" || w.LockB != "M10" {
+				ht.Fatalf("expected numeric sort M2 < M10, got LockA=%q LockB=%q", w.LockA, w.LockB)
+			}
+		}, homun.WithChecks(2), homun.WithSeed(1), homun.WithNoCache())
 	})
 }
 

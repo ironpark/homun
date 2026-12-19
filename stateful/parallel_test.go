@@ -1,6 +1,7 @@
 package stateful_test
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 	"github.com/ironpark/homun/stateful"
 )
 
@@ -140,6 +143,10 @@ func TestRunParallelDetectsLostUpdateAndLinearizablePasses(t *testing.T) {
 		if resNoG.Passed {
 			t.Logf("note: no-Gosched race did not trigger on this CPU schedule")
 		} else {
+			if resNoG.FailureSig != "id=stateful:parallel:non_linearizable" {
+				t.Fatalf("expected non_linearizable sig for no-Gosched race, got %q\n%s",
+					resNoG.FailureSig, resNoG.FailureReport)
+			}
 			t.Logf("No-Gosched race caught: status=%s choices=%d->%d",
 				resNoG.ShrinkStatus, resNoG.OrigChoices, resNoG.MinChoices)
 		}
@@ -497,6 +504,12 @@ func TestRunParallelPanicGoexitAndUnknownHandling(t *testing.T) {
 		}
 		res := homun.Run(t.Name(), stateful.ParallelProperty(cfg),
 			homun.WithChecks(30), homun.WithMaxDiscards(20), homun.WithSeed(1))
+		if strings.Contains(res.FailureSig, "model_panic") {
+			t.Fatalf("Unknown check must never be misclassified as model_panic: %q\n%s", res.FailureSig, res.FailureReport)
+		}
+		if res.FailureSig == "id=stateful:parallel:non_linearizable" {
+			t.Fatalf("Unknown check must never be misclassified as non_linearizable:\n%s", res.FailureReport)
+		}
 		if res.Discards == 0 {
 			t.Fatalf("expected Unknown checks to discard rather than silently pass (passed=%v checks=%d discards=%d)",
 				res.Passed, res.Checks, res.Discards)
@@ -1102,8 +1115,15 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		MaxSteps: 4,
 	}
 	seqRes := homun.Run("indet_seq", stateful.Property(seqCfg), homun.WithChecks(20), homun.WithMaxDiscards(200), homun.WithSeed(1))
-	if strings.Contains(seqRes.FailureSig, "stateful:spec:") {
-		t.Fatalf("sequential Run must NOT falsely fail with spec violation on ObserveIndeterminate: %+v", seqRes)
+	if !seqRes.Passed {
+		t.Fatalf("expected sequential Run with ObserveIndeterminate to pass via discards, got sig=%q\n%s",
+			seqRes.FailureSig, seqRes.FailureReport)
+	}
+	if seqRes.Discards == 0 {
+		t.Fatalf("expected sequential Run to discard on ObserveIndeterminate (discards=%d)", seqRes.Discards)
+	}
+	if strings.Contains(seqRes.FailureSig, "stateful:spec:") || strings.Contains(seqRes.FailureSig, "model_panic") {
+		t.Fatalf("sequential Run must NOT falsely fail with spec/model_panic on ObserveIndeterminate: %+v", seqRes)
 	}
 
 	prefCfg := stateful.ParallelConfig[*ambiguousReg, int]{
@@ -1116,8 +1136,15 @@ func TestPillar3ObserveIndeterminateAndHTMLTimelineExport(t *testing.T) {
 		EqualModel:       func(a, b int) bool { return a == b },
 	}
 	prefRes := homun.Run("indet_prefix", stateful.ParallelProperty(prefCfg), homun.WithChecks(15), homun.WithMaxDiscards(200), homun.WithSeed(1))
-	if strings.Contains(prefRes.FailureSig, "prefix_spec") {
-		t.Fatalf("RunParallel prefix must NOT falsely fail with prefix_spec on ObserveIndeterminate: %+v", prefRes)
+	if !prefRes.Passed {
+		t.Fatalf("expected RunParallel prefix with ObserveIndeterminate to pass via discards, got sig=%q\n%s",
+			prefRes.FailureSig, prefRes.FailureReport)
+	}
+	if prefRes.Discards == 0 {
+		t.Fatalf("expected RunParallel prefix to discard on ObserveIndeterminate (discards=%d)", prefRes.Discards)
+	}
+	if strings.Contains(prefRes.FailureSig, "prefix_spec") || strings.Contains(prefRes.FailureSig, "model_panic") {
+		t.Fatalf("RunParallel prefix must NOT falsely fail with prefix_spec/model_panic on ObserveIndeterminate: %+v", prefRes)
 	}
 
 	// 7. ParallelConfig.AbortSUT unblocks stuck workers cleanly before CloseSUT runs (zero race!),
@@ -1402,4 +1429,323 @@ func TestHTMLTimelineSubprocessHelper(t *testing.T) {
 		HashModel:        func(m int) uint64 { return uint64(m) },
 	}
 	stateful.RunParallel(t, cfg, homun.WithChecks(30), homun.WithMaxShrinks(25), homun.WithSeed(1))
+}
+
+func TestParallelFinalSnapshotCoexistenceLegacyFailureIDShrinkRetriesAndShrinkQuality(t *testing.T) {
+	// 1. FinalSnapshot + CheckInvariant coexistence: CheckInvariant runs at init + prefix ONLY
+	//    (never at quiescent final check), while FinalSnapshot runs ONCE per attempt at quiescence.
+	t.Run("final_snapshot_and_check_invariant_coexistence", func(t *testing.T) {
+		var invCalls, snapCalls, finalClosureCalls atomic.Int64
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				CheckInvariant: func(s *regSUT, m int) error {
+					invCalls.Add(1)
+					if s.Read() != m {
+						return fmt.Errorf("prefix inv sut=%d model=%d", s.Read(), m)
+					}
+					return nil
+				},
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.NoArgRule("Inc", 1,
+						func(s *regSUT) int {
+							s.mu.Lock()
+							s.val++
+							v := s.val
+							s.mu.Unlock()
+							return v
+						},
+						func(m *int, got int) error {
+							*m++
+							if got != *m {
+								return fmt.Errorf("got %d want %d", got, *m)
+							}
+							return nil
+						},
+					),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   2,
+			MaxParallelSteps: 1,
+			ParallelRetries:  2,
+			ShrinkRetries:    2,
+			CloneModel:       func(m int) int { return m },
+			EqualModel:       func(a, b int) bool { return a == b },
+			FinalSnapshot: func(s *regSUT) func(int) error {
+				snapCalls.Add(1)
+				snap := s.Read()
+				return func(m int) error {
+					finalClosureCalls.Add(1)
+					if m != snap {
+						return fmt.Errorf("final snap=%d model=%d", snap, m)
+					}
+					return nil
+				}
+			},
+		}
+		// Exact tape: 2 prefix steps (continue=1, act=0, continue=1, act=0, stop=0),
+		// W0: 1 step (continue=1, act=0, stop=0), W1: 1 step (continue=1, act=0, stop=0).
+		ev := testhook.EvalShrinkTape(stateful.ParallelProperty(cfg), []uint64{
+			1, 0, 1, 0, 0,
+			1, 0, 0,
+			1, 0, 0,
+		})
+		if ev.Outcome != tape.OutcomePass {
+			t.Fatalf("expected coexistence plan to pass, got %s (sig=%s msgs=%v)", ev.Outcome, ev.Sig, ev.FailMsgs)
+		}
+		// 2 attempts x (1 init + 2 prefix) = 6 CheckInvariant calls; NEVER called at quiescence!
+		if got := invCalls.Load(); got != 6 {
+			t.Fatalf("expected exactly 6 CheckInvariant calls (2 attempts * (1 init + 2 prefix)), got %d", got)
+		}
+		// 2 attempts x 1 quiescent snapshot = 2 FinalSnapshot calls!
+		if got := snapCalls.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 FinalSnapshot calls (1 per attempt), got %d", got)
+		}
+		if finalClosureCalls.Load() < 2 {
+			t.Fatalf("expected FinalSnapshot returned closure to run at least once per attempt, got %d", finalClosureCalls.Load())
+		}
+	})
+
+	// 2. Legacy CheckInvariant (without FinalSnapshot) returning %w-wrapped WithFailureID on
+	//    quiescent final check propagates the wrapped FailureID.
+	t.Run("legacy_check_invariant_wrapped_failure_id_on_final", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				CheckInvariant: func(s *regSUT, m int) error {
+					if m >= 2 {
+						inner := homun.WithFailureID("legacy:inv_final_id", errors.New("diverged at quiescence"))
+						return fmt.Errorf("final invariant wrap: %w", inner)
+					}
+					return nil
+				},
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.NoArgRule("Inc", 1,
+						func(s *regSUT) int {
+							s.mu.Lock()
+							s.val++
+							v := s.val
+							s.mu.Unlock()
+							return v
+						},
+						func(m *int, _ int) error { *m++; return nil },
+					),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 2,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			CloneModel:       func(m int) int { return m },
+		}
+		res := homun.Run("legacy_inv_wrapped_id", stateful.ParallelProperty(cfg),
+			homun.WithChecks(20), homun.WithSeed(11))
+		if res.Passed || res.FailureSig != "id=legacy:inv_final_id" {
+			t.Fatalf("expected id=legacy:inv_final_id, got passed=%v sig=%q\n%s",
+				res.Passed, res.FailureSig, res.FailureReport)
+		}
+	})
+
+	// 3. FinalSnapshot closure returning an error whose Error() method panics -> model_panic.
+	t.Run("final_snapshot_panicking_error_is_model_panic", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.NoArgRule("Noop", 1, func(*regSUT) int { return 0 }, func(*int, int) error { return nil }),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			CloneModel:       func(m int) int { return m },
+			FinalSnapshot: func(*regSUT) func(int) error {
+				return func(int) error { return panickingError{} }
+			},
+		}
+		res := homun.Run("final_snap_panicking_err", stateful.ParallelProperty(cfg),
+			homun.WithChecks(5), homun.WithSeed(1))
+		if res.Passed || res.FailureSig != "id=stateful:parallel:model_panic" {
+			t.Fatalf("expected id=stateful:parallel:model_panic, got passed=%v sig=%q\n%s",
+				res.Passed, res.FailureSig, res.FailureReport)
+		}
+	})
+
+	// 4. FinalSnapshot returning WithFailureID on a 0-op parallel plan propagates exact FailureID.
+	t.Run("final_snapshot_with_failure_id_on_zero_op_plan", func(t *testing.T) {
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT:   func() *regSUT { return &regSUT{} },
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.NoArgRule("Noop", 1, func(*regSUT) int { return 0 }, func(*int, int) error { return nil }),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   1,
+			MaxParallelSteps: 1,
+			ParallelRetries:  1,
+			ShrinkRetries:    1,
+			CloneModel:       func(m int) int { return m },
+			FinalSnapshot: func(*regSUT) func(int) error {
+				return func(int) error {
+					return homun.WithFailureID("snap:zero_ops", errors.New("broken even with 0 ops"))
+				}
+			},
+		}
+		// All-zero tape: 0 prefix steps, 0 worker steps -> 0-op parallel plan.
+		ev := testhook.EvalShrinkTape(stateful.ParallelProperty(cfg), []uint64{0, 0, 0})
+		if ev.Outcome != tape.OutcomeFail || ev.Sig.String() != "id=snap:zero_ops" {
+			t.Fatalf("expected id=snap:zero_ops on 0-op plan, got outcome=%s sig=%s", ev.Outcome, ev.Sig)
+		}
+	})
+
+	// 5. ParallelConfig.ShrinkRetries is enforced on homun.Replay (not ParallelRetries).
+	t.Run("shrink_retries_enforced_on_replay", func(t *testing.T) {
+		var attempts atomic.Int64
+		var failOnLast atomic.Bool
+		failOnLast.Store(true)
+
+		cfg := stateful.ParallelConfig[*regSUT, int]{
+			Config: stateful.Config[*regSUT, int]{
+				NewSUT: func() *regSUT {
+					attempts.Add(1)
+					return &regSUT{}
+				},
+				NewModel: func() int { return 0 },
+				Actions: []stateful.ActionSpec[*regSUT, int]{
+					stateful.NoArgRule("Inc", 1,
+						func(s *regSUT) int {
+							s.mu.Lock()
+							s.val++
+							v := s.val
+							s.mu.Unlock()
+							return v
+						},
+						func(m *int, _ int) error { *m++; return nil },
+					),
+				},
+			},
+			Workers:          2,
+			MaxPrefixSteps:   0,
+			MaxParallelSteps: 1,
+			ParallelRetries:  2,
+			ShrinkRetries:    6,
+			CloneModel:       func(m int) int { return m },
+			EqualModel:       func(a, b int) bool { return a == b },
+			FinalSnapshot: func(s *regSUT) func(int) error {
+				snap := s.Read()
+				return func(m int) error {
+					if failOnLast.Load() && snap >= 2 {
+						return errors.New("trigger capture of 2-worker replay token")
+					}
+					return nil
+				}
+			},
+		}
+
+		failRes := homun.Run("shrink_retries_capture", stateful.ParallelProperty(cfg),
+			homun.WithChecks(20), homun.WithSeed(3), homun.WithMaxShrinks(5))
+		if failRes.Passed {
+			t.Fatal("expected capture run to fail on 2-worker plan")
+		}
+
+		// Now switch to passing mode and replay via homun.Replay: must execute all ShrinkRetries=6 attempts!
+		failOnLast.Store(false)
+		attempts.Store(0)
+		homun.Replay(t, failRes.Replay, stateful.ParallelProperty(cfg), homun.WithIgnorePropHash())
+		if got := attempts.Load(); got != 6 {
+			t.Fatalf("expected homun.Replay to run ShrinkRetries=6 attempts (not ParallelRetries=2), got %d", got)
+		}
+	})
+
+	// 6. Parallel history shrinking quality: deterministic 2-worker bug shrinks (MinChoices < OrigChoices)
+	//    and reproduces strictly via EvalStrictReplay with SchemaStatus == OutcomePass.
+	t.Run("parallel_history_shrinking_quality_and_strict_replay", func(t *testing.T) {
+		type buggyPairSUT struct {
+			mu      sync.Mutex
+			val     int
+			bugHit  bool
+			trigger int
+		}
+		makeCfg := func(buggy bool) stateful.ParallelConfig[*buggyPairSUT, int] {
+			return stateful.ParallelConfig[*buggyPairSUT, int]{
+				Config: stateful.Config[*buggyPairSUT, int]{
+					NewSUT:   func() *buggyPairSUT { return &buggyPairSUT{trigger: 5} },
+					NewModel: func() int { return 0 },
+					Actions: []stateful.ActionSpec[*buggyPairSUT, int]{
+						stateful.StaticRule("Add", 3, gen.IntRange(1, 5),
+							func(s *buggyPairSUT, d int) int {
+								s.mu.Lock()
+								defer s.mu.Unlock()
+								s.val += d
+								if buggy && d == s.trigger && s.val >= 6 {
+									s.bugHit = true
+									return s.val + 777
+								}
+								return s.val
+							},
+							func(m *int, d int, got int) error {
+								*m += d
+								if got != *m {
+									return fmt.Errorf("got %d want %d", got, *m)
+								}
+								return nil
+							},
+						),
+						stateful.NoArgRule("Noop", 2,
+							func(s *buggyPairSUT) int {
+								s.mu.Lock()
+								defer s.mu.Unlock()
+								return s.val
+							},
+							func(m *int, got int) error {
+								if got != *m {
+									return fmt.Errorf("noop got %d want %d", got, *m)
+								}
+								return nil
+							},
+						),
+					},
+				},
+				Workers:          2,
+				MaxPrefixSteps:   4,
+				MaxParallelSteps: 5,
+				ParallelRetries:  3,
+				ShrinkRetries:    3,
+				CloneModel:       func(m int) int { return m },
+				EqualModel:       func(a, b int) bool { return a == b },
+			}
+		}
+
+		res := homun.Run("par_shrink_quality", stateful.ParallelProperty(makeCfg(true)),
+			homun.WithChecks(60), homun.WithSeed(42), homun.WithMaxShrinks(200))
+		if res.Passed {
+			t.Fatal("expected deterministic parallel bug to fail")
+		}
+		if res.FailureSig != "id=stateful:parallel:non_linearizable" && !strings.HasPrefix(res.FailureSig, "id=stateful:parallel:prefix_spec:") {
+			t.Fatalf("unexpected FailureSig: %q\n%s", res.FailureSig, res.FailureReport)
+		}
+		if res.MinChoices >= res.OrigChoices {
+			t.Fatalf("expected parallel shrinking to reduce choices: MinChoices=%d OrigChoices=%d\n%s",
+				res.MinChoices, res.OrigChoices, res.FailureReport)
+		}
+
+		evBug, err := testhook.EvalStrictReplay("par_shrink_quality", stateful.ParallelProperty(makeCfg(true)), res.Replay)
+		if err != nil {
+			t.Fatalf("EvalStrictReplay(buggy) error: %v", err)
+		}
+		if evBug.Outcome != tape.OutcomeFail || evBug.SchemaStatus != tape.OutcomePass {
+			t.Fatalf("expected strict replay Fail+SchemaPass on buggy cfg, got outcome=%s schema=%s",
+				evBug.Outcome, evBug.SchemaStatus)
+		}
+		homun.Replay(t, res.Replay, stateful.ParallelProperty(makeCfg(false)), homun.WithIgnorePropHash())
+	})
 }

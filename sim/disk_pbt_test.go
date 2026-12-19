@@ -680,3 +680,294 @@ func TestDiskStatefulPOSIXAndCrashConsistencyPBT(t *testing.T) {
 		},
 	}, homun.WithChecks(60), homun.WithNoCache())
 }
+
+func allDiskEntries(d *sim.Disk) ([]string, error) {
+	var out []string
+	err := fs.WalkDir(d.AsFS(), ".", func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p != "." {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out, err
+}
+
+func testDiskFS(d *sim.Disk) error {
+	entries, err := allDiskEntries(d)
+	if err != nil {
+		return err
+	}
+	return fstest.TestFS(d.AsFS(), entries...)
+}
+
+func compareDiskContents(a, b *sim.Disk) error {
+	ap := a.FilePaths()
+	bp := b.FilePaths()
+	if !slices.Equal(ap, bp) {
+		return fmt.Errorf("FilePaths mismatch: %v vs %v", ap, bp)
+	}
+	for _, p := range ap {
+		ad, err := a.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("a.ReadFile(%q): %v", p, err)
+		}
+		bd, err := b.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("b.ReadFile(%q): %v", p, err)
+		}
+		if !bytes.Equal(ad, bd) {
+			return fmt.Errorf("content mismatch for %q: %x vs %x", p, ad, bd)
+		}
+		ai, err := a.Stat(p)
+		if err != nil {
+			return err
+		}
+		bi, err := b.Stat(p)
+		if err != nil {
+			return err
+		}
+		if ai.Mode() != bi.Mode() {
+			return fmt.Errorf("mode mismatch for %q: %v vs %v", p, ai.Mode(), bi.Mode())
+		}
+	}
+	return nil
+}
+
+func TestDiskPartialCrashPlanAndCrashStatesPBT(t *testing.T) {
+	names := []string{"a", "b", "sub/a", "sub/b"}
+	homun.Check(t, func(ht *homun.T) {
+		d := sim.NewDisk(sim.DiskConfig{SectorSize: 32})
+		_ = d.MkdirAll("sub", 0o755)
+		_ = d.SyncAll()
+
+		nOps := ht.Draw("nOps", gen.IntRange(2, 10))
+		for range nOps {
+			op := ht.Draw("op", gen.IntRange(0, 6))
+			target := names[ht.Draw("target", gen.IntRange(0, len(names)-1))]
+			switch op {
+			case 0: // WriteFile
+				data := ht.Draw("data", gen.Bytes(1, 80))
+				_ = d.WriteFile(target, data, 0o644)
+			case 1: // Append/WriteAt
+				f, err := d.OpenFile(target, os.O_RDWR|os.O_CREATE, 0o644)
+				if err == nil {
+					off := ht.Draw("off", gen.IntRange[int64](0, 48))
+					data := ht.Draw("wdata", gen.Bytes(1, 48))
+					_, _ = f.WriteAt(data, off)
+					if ht.Draw("fsync", gen.Bool()) {
+						_ = f.Sync()
+					}
+					_ = f.Close()
+				}
+			case 2: // Truncate
+				sz := ht.Draw("sz", gen.IntRange[int64](0, 64))
+				_ = d.Truncate(target, sz)
+			case 3: // Chmod
+				mode := fs.FileMode(ht.Draw("mode", gen.OneOf(0o600, 0o644, 0o755)))
+				_ = d.Chmod(target, mode)
+			case 4: // Rename
+				dst := names[ht.Draw("dst", gen.IntRange(0, len(names)-1))]
+				_ = d.Rename(target, dst)
+			case 5: // Remove
+				_ = d.Remove(target)
+			case 6: // SyncDir
+				dir := "."
+				if strings.HasPrefix(target, "sub/") {
+					dir = "sub"
+				}
+				_ = d.SyncDir(dir)
+			}
+		}
+
+		// 1. Bounded-exhaustive d.CrashStates(32): every snapshot must pass fstest.TestFS
+		//    and match CloneAfterPowerLoss(plan) bit-for-bit.
+		count := 0
+		for plan, snap := range d.CrashStates(32) {
+			count++
+			if snap.PendingCount() != 0 {
+				ht.Fatalf("CrashStates(%v) snapshot has PendingCount=%d, want 0", plan, snap.PendingCount())
+			}
+			if err := testDiskFS(snap); err != nil {
+				ht.Fatalf("CrashStates(%v) fstest.TestFS failed: %v", plan, err)
+			}
+			clone, _ := d.CloneAfterPowerLoss(plan)
+			if err := compareDiskContents(snap, clone); err != nil {
+				ht.Fatalf("CrashStates(%v) vs CloneAfterPowerLoss mismatch: %v", plan, err)
+			}
+		}
+		if count == 0 || count > 32 {
+			ht.Fatalf("CrashStates(32) yielded %d states, want in [1, 32]", count)
+		}
+
+		// 2. Arbitrary partial CrashPlan{Keep, Skip, Torn}: CloneAfterPowerLoss must pass
+		//    fstest.TestFS and match in-place PowerLoss(plan) bit-for-bit.
+		pending := d.PendingCount()
+		plan := sim.CrashPlan{
+			Keep: ht.Draw("keep", gen.IntRange(0, pending+2)),
+			Skip: ht.Draw("skip", gen.IntRange(0, pending+2)),
+			Torn: ht.Draw("torn", gen.IntRange(0, 4)),
+		}
+		clone, rep := d.CloneAfterPowerLoss(plan)
+		if rep.TotalDirty != pending || rep.Kept+rep.Dropped != rep.TotalDirty {
+			ht.Fatalf("inconsistent CrashReport %+v for pending=%d", rep, pending)
+		}
+		if err := testDiskFS(clone); err != nil {
+			ht.Fatalf("CloneAfterPowerLoss(%v) fstest.TestFS failed: %v", plan, err)
+		}
+
+		liveRep := d.PowerLoss(plan)
+		if liveRep != rep {
+			ht.Fatalf("PowerLoss report %+v != CloneAfterPowerLoss report %+v", liveRep, rep)
+		}
+		if err := compareDiskContents(d, clone); err != nil {
+			ht.Fatalf("PowerLoss(%v) vs CloneAfterPowerLoss mismatch: %v", plan, err)
+		}
+		if err := testDiskFS(d); err != nil {
+			ht.Fatalf("post-PowerLoss(%v) fstest.TestFS failed: %v", plan, err)
+		}
+	}, homun.WithChecks(60), homun.WithNoCache())
+}
+
+func TestDiskGranularSyncChmodAndArmPowerLossRebootPBT(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		initData := ht.Draw("initData", gen.Bytes(1, 64))
+		newData := ht.Draw("newData", gen.Bytes(1, 64))
+		modeA := fs.FileMode(ht.Draw("modeA", gen.OneOf(0o600, 0o640, 0o755)))
+		modeB := fs.FileMode(ht.Draw("modeB", gen.OneOf(0o600, 0o644, 0o700)))
+		afterN := ht.Draw("afterN", gen.IntRange(0, 3))
+		armPlan := sim.CrashPlan{
+			Keep: ht.Draw("armKeep", gen.IntRange(0, 3)),
+			Skip: ht.Draw("armSkip", gen.IntRange(0, 2)),
+			Torn: ht.Draw("armTorn", gen.IntRange(0, 2)),
+		}
+
+		d := sim.NewDisk(sim.DiskConfig{SectorSize: 32})
+		if err := d.Mkdir("dir", 0o755); err != nil {
+			ht.Fatal(err)
+		}
+		if err := d.SyncDir("."); err != nil {
+			ht.Fatal(err)
+		}
+
+		// 1. File.Sync() without SyncDir() on a newly created file does NOT persist the
+		//    directory entry across CrashPlan{}.
+		fNew, err := d.OpenFile("dir/unlinked_entry.bin", os.O_RDWR|os.O_CREATE, 0o644)
+		if err != nil {
+			ht.Fatal(err)
+		}
+		if _, err := fNew.Write(initData); err != nil {
+			ht.Fatal(err)
+		}
+		if err := d.Chmod("dir/unlinked_entry.bin", modeA); err != nil {
+			ht.Fatal(err)
+		}
+		if err := fNew.Sync(); err != nil {
+			ht.Fatal(err)
+		}
+		_ = fNew.Close()
+
+		cloneBeforeDirSync, _ := d.CloneAfterPowerLoss(sim.CrashPlan{})
+		if _, err := cloneBeforeDirSync.Stat("dir/unlinked_entry.bin"); !errors.Is(err, fs.ErrNotExist) {
+			ht.Fatalf("newly created file survived without SyncDir: err=%v", err)
+		}
+
+		// After SyncDir("dir"), both the entry, synced data, and chmod mode survive!
+		if err := d.SyncDir("dir"); err != nil {
+			ht.Fatal(err)
+		}
+		cloneAfterDirSync, _ := d.CloneAfterPowerLoss(sim.CrashPlan{})
+		got, err := cloneAfterDirSync.ReadFile("dir/unlinked_entry.bin")
+		if err != nil || !bytes.Equal(got, initData) {
+			ht.Fatalf("after SyncDir: data mismatch got=%x err=%v", got, err)
+		}
+		if info, err := cloneAfterDirSync.Stat("dir/unlinked_entry.bin"); err != nil || info.Mode().Perm() != modeA {
+			ht.Fatalf("after SyncDir: mode=%v err=%v, want %v", info.Mode(), err, modeA)
+		}
+
+		// 2. Updating data + Chmod on an already-durable file: unsynced reverts, File.Sync persists.
+		if err := d.WriteFile("dir/unlinked_entry.bin", newData, 0o644); err != nil {
+			ht.Fatal(err)
+		}
+		if err := d.Chmod("dir/unlinked_entry.bin", modeB); err != nil {
+			ht.Fatal(err)
+		}
+		// Unsynced -> CrashPlan{} reverts to initData & modeA.
+		cloneUnsynced, _ := d.CloneAfterPowerLoss(sim.CrashPlan{})
+		if got, err := cloneUnsynced.ReadFile("dir/unlinked_entry.bin"); err != nil || !bytes.Equal(got, initData) {
+			ht.Fatalf("unsynced overwrite leaked to durable plane: got=%x err=%v", got, err)
+		}
+		if info, err := cloneUnsynced.Stat("dir/unlinked_entry.bin"); err != nil || info.Mode().Perm() != modeA {
+			ht.Fatalf("unsynced Chmod leaked to durable plane: mode=%v want %v", info.Mode(), modeA)
+		}
+		// Sync the file handle -> persists both newData & modeB without needing SyncDir.
+		fSync, err := d.Open("dir/unlinked_entry.bin")
+		if err != nil {
+			ht.Fatal(err)
+		}
+		if err := fSync.Sync(); err != nil {
+			ht.Fatal(err)
+		}
+		_ = fSync.Close()
+		cloneSynced, _ := d.CloneAfterPowerLoss(sim.CrashPlan{})
+		if got, err := cloneSynced.ReadFile("dir/unlinked_entry.bin"); err != nil || !bytes.Equal(got, newData) {
+			ht.Fatalf("File.Sync did not persist newData: got=%x err=%v", got, err)
+		}
+		if info, err := cloneSynced.Stat("dir/unlinked_entry.bin"); err != nil || info.Mode().Perm() != modeB {
+			ht.Fatalf("File.Sync did not persist Chmod mode: mode=%v want %v", info.Mode(), modeB)
+		}
+
+		// 3. ArmPowerLoss + Reboot lifecycle.
+		bootBefore := d.BootGen()
+		d.ArmPowerLoss(afterN, armPlan)
+		triggered := false
+		for i := range afterN + 4 {
+			err := d.WriteFile(fmt.Sprintf("dir/arm_%d.bin", i), newData, 0o644)
+			if errors.Is(err, sim.ErrPowerLoss) {
+				triggered = true
+				break
+			}
+			if err != nil {
+				ht.Fatalf("unexpected error before armed power loss: %v", err)
+			}
+		}
+		if !triggered || !d.IsDead() {
+			ht.Fatalf("ArmPowerLoss(after=%d) did not trigger dead state (triggered=%v dead=%v)", afterN, triggered, d.IsDead())
+		}
+		// Operations while dead must fail with ErrPowerLoss.
+		if _, err := d.Stat("dir/unlinked_entry.bin"); !errors.Is(err, sim.ErrPowerLoss) {
+			ht.Fatalf("Stat while dead err = %v, want ErrPowerLoss", err)
+		}
+		// CrashStates on a dead disk yields the single captured armed crash image.
+		deadSnapCount := 0
+		var deadSnap *sim.Disk
+		for _, snap := range d.CrashStates(32) {
+			deadSnapCount++
+			deadSnap = snap
+		}
+		if deadSnapCount != 1 {
+			ht.Fatalf("CrashStates on dead disk yielded %d states, want 1", deadSnapCount)
+		}
+		// Reboot installs the exact captured image and restores disk liveness.
+		d.Reboot()
+		if d.IsDead() || d.PendingCount() != 0 || d.BootGen() <= bootBefore {
+			ht.Fatalf("post-Reboot invariants failed: dead=%v pending=%d bootGen=%d (prev %d)",
+				d.IsDead(), d.PendingCount(), d.BootGen(), bootBefore)
+		}
+		if err := compareDiskContents(d, deadSnap); err != nil {
+			ht.Fatalf("Reboot state != armed CrashStates snapshot: %v", err)
+		}
+		if err := testDiskFS(d); err != nil {
+			ht.Fatalf("post-Reboot fstest.TestFS failed: %v", err)
+		}
+		// Post-reboot durable writes work normally.
+		if err := d.WriteFile("dir/post_reboot.txt", []byte("recovered"), 0o644); err != nil {
+			ht.Fatalf("post-Reboot WriteFile failed: %v", err)
+		}
+		if err := d.SyncAll(); err != nil {
+			ht.Fatalf("post-Reboot SyncAll failed: %v", err)
+		}
+	}, homun.WithChecks(40), homun.WithNoCache())
+}

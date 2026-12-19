@@ -48,23 +48,35 @@ func re2PatternGen() homun.Gen[string] {
 		return fmt.Sprintf("[%s%c-%c]", neg, rune(lo), rune(hi))
 	})
 
+	unicodeClass := gen.OneOf(
+		`\p{L}`,
+		`\p{Nd}`,
+		`\p{Greek}`,
+		`\P{ASCII}`,
+	)
+
 	baseAtom := gen.OneOfGen(
 		escapedLiteral,
 		safeClass,
 		negatedClass,
 		dynamicRangeClass,
+		unicodeClass,
 		gen.OneOf(`.`, `(?s:.)`),
 	)
 
-	quantifier := gen.OneOf(`?`, `+`, `{0,4}`, `{1,3}`, `{2}`, `{0,2}`)
+	quantifier := gen.OneOf(`?`, `*`, `+`, `{0}`, `{2,}`, `{0,4}`, `{1,3}`, `{2}`, `{0,2}`)
 
 	bodyGen := gen.Recursive(3, baseAtom, func(sub homun.Gen[string]) homun.Gen[string] {
 		return gen.OneOfGen(
-			// Bounded quantifier on grouped sub-expression.
+			// Bounded or unbounded quantifier on grouped sub-expression.
 			homun.Custom(func(s *homun.Source) string {
 				inner := s.Draw(sub)
 				q := s.Draw(quantifier)
 				return "(?:" + inner + ")" + q
+			}),
+			// Capturing group.
+			sub.Map(func(inner string) string {
+				return "(" + inner + ")"
 			}),
 			// Alternation.
 			homun.Custom(func(s *homun.Source) string {
@@ -89,6 +101,9 @@ func re2PatternGen() homun.Gen[string] {
 		var b strings.Builder
 		if s.DrawBool(0.25) {
 			b.WriteString("(?i)")
+		}
+		if s.DrawBool(0.25) {
+			b.WriteString("(?m)")
 		}
 		if s.DrawBool(0.4) {
 			b.WriteByte('^')
@@ -120,7 +135,7 @@ func TestRegexGenRandomRE2SoundnessPBT(t *testing.T) {
 
 		g := regexgen.Compile(pat)
 
-		// 1. Drawn strings must ALWAYS match both re and full-anchored fullRe (or cleanly discard).
+		// 1. Drawn strings must ALWAYS match both re and full-anchored fullRe without unexpected give-up.
 		res := homun.Run("regexgen_draw", func(ht *homun.T) {
 			s := ht.Draw("s", g)
 			if !re.MatchString(s) {
@@ -130,29 +145,39 @@ func TestRegexGenRandomRE2SoundnessPBT(t *testing.T) {
 				ht.Fatalf("pattern %q emitted partial-only string %q (fails \\A(?:pat)\\z)", pat, s)
 			}
 		}, homun.WithChecks(8), homun.WithMaxDiscards(16), homun.WithSeed(seed), homun.WithNoCache())
-		if !res.Passed && !strings.Contains(res.FailureReport, "gave up after") {
-			t.Fatalf("soundness violation for pattern %q:\n%s", pat, res.FailureReport)
+		if !res.Passed {
+			t.Fatalf("soundness or unexpected give-up for pattern %q:\n%s", pat, res.FailureReport)
 		}
 
-		// 2. All-zero tape decoding must never panic: either emits a valid matching string or cleanly discards.
+		// 2. All-zero tape decoding must never panic and must emit a valid matching string for satisfiable patterns.
 		var zeroOut string
 		var drew bool
 		zRes := testhook.EvalShrinkTape(func(ht *homun.T) {
 			zeroOut = ht.Draw("s", g)
 			drew = true
 		}, zeroTape)
-		switch zRes.Outcome {
-		case tape.OutcomePass:
-			if !drew {
-				t.Fatalf("zero-tape pass did not draw for pattern %q", pat)
-			}
-			if !re.MatchString(zeroOut) || !fullRe.MatchString(zeroOut) {
-				t.Fatalf("zero-tape for pattern %q emitted non-matching string %q", pat, zeroOut)
-			}
-		case tape.OutcomeDiscard:
-			// Clean discard is allowed (e.g., unsatisfiable patterns).
-		default:
-			t.Fatalf("zero-tape for pattern %q failed unexpectedly: outcome=%s sig=%s", pat, zRes.Outcome, zRes.Sig)
+		if zRes.Outcome != tape.OutcomePass {
+			t.Fatalf("zero-tape for satisfiable pattern %q failed unexpectedly: outcome=%s sig=%s", pat, zRes.Outcome, zRes.Sig)
+		}
+		if !drew {
+			t.Fatalf("zero-tape pass did not draw for pattern %q", pat)
+		}
+		if !re.MatchString(zeroOut) || !fullRe.MatchString(zeroOut) {
+			t.Fatalf("zero-tape for pattern %q emitted non-matching string %q", pat, zeroOut)
 		}
 	}, homun.WithChecks(100), homun.WithNoCache())
+}
+
+func TestRegexGenInvalidPatternPanics(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected regexgen.Compile(\"[unclosed\") to panic")
+		}
+		msg, ok := r.(string)
+		if !ok || !strings.Contains(msg, "invalid regexp") {
+			t.Fatalf("unexpected panic value: %#v", r)
+		}
+	}()
+	_ = regexgen.Compile("[unclosed")
 }

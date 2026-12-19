@@ -2124,3 +2124,417 @@ func _(p *a.SecretPage) { spec.Struct(p, spec.Name("BadPage")) }
 		})
 	}
 }
+
+func TestSpecPtrStructGenericsStatefulAliasesMaxDepthAndZeroTape(t *testing.T) {
+	// 1. Open generic PtrStruct (Box[T], recursive Node[T]), stateful interface with *PtrStruct param,
+	//    defined pointer type wrapping PtrStruct, type alias chain to PtrStruct, MaxDepth field
+	//    collision (RecursiveMaxDepth) + MaxDepth=0 + nil func guard, AND explicit zero-tape termination
+	//    on generated recursive PtrStruct & mutual SCC generators!
+	dir := setupSpecTestModule(t, map[string]string{
+		"deep.go": `package deepfx
+
+import "sync"
+
+type Item struct {
+	mu  sync.Mutex
+	Val int
+}
+
+type ItemPtr *Item
+type ItemAlias1 = Item
+type ItemAlias2 = ItemAlias1
+
+type Box[T any] struct {
+	mu  sync.Mutex
+	Val T
+}
+
+type GenNode[T any] struct {
+	mu   sync.Mutex
+	Val  T
+	Next *GenNode[T]
+}
+
+type PtrHolder struct {
+	DefPtr ItemPtr
+	ViaAl  *ItemAlias2
+}
+
+type DepthCollisionNode struct {
+	mu       sync.Mutex
+	MaxDepth int
+	Next     *DepthCollisionNode
+}
+
+type MutualA struct {
+	mu   sync.Mutex
+	Tag  string
+	Peer *MutualB
+}
+
+type MutualB struct {
+	Code int
+	Back []*MutualA
+}
+
+type Rec struct {
+	Val int
+}
+
+type ItemStore interface {
+	Put(x *Rec) error
+	Get() *Rec
+}
+
+type MemItemStore struct {
+	last *Rec
+}
+
+func (s *MemItemStore) Put(x *Rec) error { s.last = x; return nil }
+func (s *MemItemStore) Get() *Rec        { return s.last }
+`,
+		"deep_test.go": `package deepfx
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
+	"github.com/ironpark/homun/stateful"
+)
+
+func _(it *Item) {
+	spec.PtrStruct(it)
+	spec.Ignore(&it.mu)
+	spec.Range(&it.Val, 1, 50)
+}
+
+func _[T any](b *Box[T]) {
+	spec.PtrStruct(b)
+	spec.Ignore(&b.mu)
+}
+
+func _[T any](n *GenNode[T]) {
+	spec.PtrStruct(n)
+	spec.Ignore(&n.mu)
+}
+
+func _(h *PtrHolder) {
+	spec.Struct(h)
+}
+
+func _(n *DepthCollisionNode) {
+	spec.PtrStruct(n)
+	spec.Ignore(&n.mu)
+	spec.Range(&n.MaxDepth, 10, 20)
+}
+
+func _(a *MutualA) {
+	spec.PtrStruct(a)
+	spec.Ignore(&a.mu)
+	spec.Len(&a.Tag, 1, 5)
+}
+
+func _(b *MutualB) {
+	spec.Struct(b)
+	spec.Range(&b.Code, 0, 9)
+}
+
+func _(r *Rec) {
+	spec.PtrStruct(r)
+	spec.Range(&r.Val, 1, 50)
+}
+
+func _(s ItemStore) {
+	spec.Stateful(s)
+}
+
+type storeModel struct{}
+
+func (storeModel) InitSUT() ItemStore  { return &MemItemStore{} }
+func (storeModel) InitModel() int      { return 0 }
+func (storeModel) ModelPut(m *int, args ItemStorePutArgs, gotErr error) error {
+	if gotErr != nil {
+		return gotErr
+	}
+	if args.X != nil && (args.X.Val < 1 || args.X.Val > 50) {
+		panic("Rec out of range")
+	}
+	*m++
+	return nil
+}
+func (storeModel) ModelGet(m *int, _ *Rec) error { return nil }
+
+func TestPtrStructDeepRuntime(t *testing.T) {
+	// Open generic Box[int] & recursive GenNode[int].
+	homun.Check(t, func(ht *homun.T) {
+		box := ht.Draw("box", DefaultBoxGens[int](gen.IntRange(5, 9)).Gen())
+		if box == nil || box.Val < 5 || box.Val > 9 {
+			ht.Fatalf("invalid Box[int]: %+v", box)
+		}
+		box.mu.Lock()
+		box.mu.Unlock()
+
+		node := ht.Draw("node", DefaultGenNodeGens[int](gen.IntRange(1, 7)).Gen())
+		if node == nil || node.Val < 1 || node.Val > 7 {
+			ht.Fatalf("invalid GenNode[int]: %+v", node)
+		}
+
+		// Defined pointer type & alias chain to PtrStruct.
+		h := ht.Draw("h", DefaultPtrHolderGens().Gen())
+		if h.DefPtr != nil && ((*Item)(h.DefPtr).Val < 1 || (*Item)(h.DefPtr).Val > 50) {
+			ht.Fatalf("invalid DefPtr: %+v", h.DefPtr)
+		}
+		if h.ViaAl != nil && (h.ViaAl.Val < 1 || h.ViaAl.Val > 50) {
+			ht.Fatalf("invalid ViaAl: %+v", h.ViaAl)
+		}
+
+		// MaxDepth field collision -> RecursiveMaxDepth == 0 produces leaf node with Next == nil.
+		leafGens := DefaultDepthCollisionNodeGens()
+		leafGens.RecursiveMaxDepth = 0
+		leaf := ht.Draw("leaf", leafGens.Gen())
+		if leaf == nil || leaf.Next != nil || leaf.MaxDepth < 10 || leaf.MaxDepth > 20 {
+			ht.Fatalf("expected leaf DepthCollisionNode (Next==nil), got %+v", leaf)
+		}
+
+		// Mutual SCC PtrStruct <-> Struct with MaxDepth == 0 produces leaf MutualA with Peer == nil.
+		maGens := DefaultMutualAGens()
+		maGens.MaxDepth = 0
+		maLeaf := ht.Draw("maLeaf", maGens.Gen())
+		if maLeaf == nil || maLeaf.Peer != nil || len(maLeaf.Tag) < 1 {
+			ht.Fatalf("expected leaf MutualA (Peer==nil), got %+v", maLeaf)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(77), homun.WithNoCache())
+
+	// Nil recursive func guard on recursive PtrStruct and mutual SCC must panic clearly.
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"recursive_ptrstruct_nil_func", func() {
+			g := DefaultDepthCollisionNodeGens()
+			g.Next = nil
+			_ = g.Gen()
+		}},
+		{"mutual_scc_nil_func", func() {
+			g := DefaultMutualAGens()
+			g.Peer = nil
+			_ = g.Gen()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(r.(string), "must not be nil") {
+					t.Fatalf("expected nil-func panic, got %v", r)
+				}
+			}()
+			tc.fn()
+		})
+	}
+
+	// Stateful interface referencing *Item (PtrStruct) executes cleanly.
+	stateful.Run(t, NewItemStoreSuite(storeModel{}).MaxSteps(10).Config(), homun.WithChecks(15), homun.WithSeed(99), homun.WithNoCache())
+}
+
+// Explicit zero-tape termination check on recursive PtrStruct & mutual SCC generators!
+func FuzzPtrStructAndMutualZeroTape(f *testing.F) {
+	f.Add(make([]byte, 128))
+	f.Add([]byte{})
+	homun.Fuzz(f, func(ht *homun.T) {
+		gn := ht.Draw("gn", DefaultGenNodeGens[int](gen.IntRange(1, 7)).Gen())
+		if gn == nil || gn.Val != 1 || gn.Next != nil {
+			ht.Fatalf("unexpected zero-tape GenNode[int]: %+v", gn)
+		}
+		dc := ht.Draw("dc", DefaultDepthCollisionNodeGens().Gen())
+		if dc == nil || dc.MaxDepth != 10 || dc.Next != nil {
+			ht.Fatalf("unexpected zero-tape DepthCollisionNode: %+v", dc)
+		}
+		ma := ht.Draw("ma", DefaultMutualAGens().Gen())
+		if ma == nil || ma.Peer != nil || len(ma.Tag) != 1 {
+			ht.Fatalf("unexpected zero-tape MutualA: %+v", ma)
+		}
+		mb := ht.Draw("mb", DefaultMutualBGens().Gen())
+		if mb.Code != 0 || len(mb.Back) != 0 {
+			ht.Fatalf("unexpected zero-tape MutualB: %+v", mb)
+		}
+	})
+}
+`,
+	})
+	_, generated, err := Run(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("codegen.Run deep PtrStruct suite failed: %v", err)
+	}
+	src := string(generated)
+	if !strings.Contains(src, "RecursiveMaxDepth int") {
+		t.Fatalf("expected RecursiveMaxDepth collision-avoidance field:\n%s", src)
+	}
+	if !strings.Contains(src, "ItemPtr(v)") {
+		t.Fatalf("expected defined pointer conversion ItemPtr(v):\n%s", src)
+	}
+	runGoVetInDir(t, dir, "./...")
+	runGoTestInDir(t, dir, "./...")
+}
+
+func TestSpecPtrStructGenericMutualAndCopylocksRejections(t *testing.T) {
+	rejectCases := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{
+			name: "stateful_value_param_referencing_PtrStruct_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Item struct { X int }
+type Store interface { Put(x Item) }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(i *Item) { spec.PtrStruct(i) }
+func _(s Store) { spec.Stateful(s) }
+`,
+			},
+			wantErr: "cannot reference spec.PtrStruct Item",
+		},
+		{
+			name: "alias_chain_value_field_referencing_PtrStruct_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Item struct { X int }
+type A1 = Item
+type A2 = A1
+type Bad struct { V A2 }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(i *Item) { spec.PtrStruct(i) }
+func _(b *Bad)  { spec.Struct(b) }
+`,
+			},
+			wantErr: "cannot reference spec.PtrStruct Item",
+		},
+		{
+			name: "non_uniform_generic_recursion_on_PtrStruct_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Pair[A, B any] struct { First A; Second B; Next *Pair[B, A] }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _[A, B any](p *Pair[A, B]) { spec.PtrStruct(p) }
+`,
+			},
+			wantErr: "non-uniform recursive type",
+		},
+		{
+			name: "min_len_gt_zero_on_recursive_PtrStruct_slice_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Tree struct { Val int; Kids []*Tree }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(tr *Tree) {
+	spec.PtrStruct(tr)
+	spec.Len(&tr.Kids, 1, 3)
+}
+`,
+			},
+			wantErr: "min_len=1 > 0",
+		},
+		{
+			name: "ambiguous_two_named_PtrStruct_siblings_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Item struct { X int }
+type Holder struct { P *Item }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(i *Item)   { spec.PtrStruct(i, spec.Name("ItemA")) }
+func _(i *Item)   { spec.PtrStruct(i, spec.Name("ItemB")) }
+func _(h *Holder) { spec.Struct(h) }
+`,
+			},
+			wantErr: "ambiguous sibling specs for Item",
+		},
+		{
+			name: "ambiguous_two_named_concrete_generic_variants_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Page[T any] struct { Items []T }
+type Holder struct { P Page[int] }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(p *Page[int]) { spec.Struct(p, spec.Name("IntPageA")) }
+func _(p *Page[int]) { spec.Struct(p, spec.Name("IntPageB")) }
+func _(h *Holder)    { spec.Struct(h) }
+`,
+			},
+			wantErr: "ambiguous sibling specs",
+		},
+		{
+			name: "generic_mutual_recursion_rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Alpha[T any] struct { V T; B *Beta[T] }
+type Beta[T any]  struct { V T; A *Alpha[T] }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _[T any](x *Alpha[T]) { spec.Struct(x) }
+func _[T any](x *Beta[T])  { spec.Struct(x) }
+`,
+			},
+			wantErr: "generic mutually recursive struct cycle detected",
+		},
+	}
+
+	// Copylocks rejection on spec.Struct for [2]sync.Mutex and sync.{RWMutex,WaitGroup,Cond,Map,Pool}.
+	copylockTypes := []struct {
+		name string
+		typ  string
+	}{
+		{"array_of_mutex", "[2]sync.Mutex"},
+		{"rwmutex", "sync.RWMutex"},
+		{"waitgroup", "sync.WaitGroup"},
+		{"cond", "sync.Cond"},
+		{"map", "sync.Map"},
+		{"pool", "sync.Pool"},
+	}
+	for _, ct := range copylockTypes {
+		rejectCases = append(rejectCases, struct {
+			name    string
+			files   map[string]string
+			wantErr string
+		}{
+			name: "copylocks_" + ct.name,
+			files: map[string]string{
+				"a.go": "package a\nimport \"sync\"\ntype S struct { lock " + ct.typ + "; X int }\n",
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(s *S) { spec.Struct(s) }
+`,
+			},
+			wantErr: "copylocks",
+		})
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := setupSpecTestModule(t, tc.files)
+			_, _, err := Run(Options{Dir: d})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}

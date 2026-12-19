@@ -320,4 +320,80 @@ func TestTestFlagRegressions(t *testing.T) {
 	if gotPkgs := extractPackageArgs(opts.goTestArgs); !slices.Equal(gotPkgs, []string{"./pkg"}) {
 		t.Fatalf("extractPackageArgs = %v, want [./pkg]", gotPkgs)
 	}
+
+	// Cover flags (-coverpkg, -coverprofile, -covermode=atomic) must be rejected before and after `--`.
+	coverErrCases := [][]string{
+		{"-inject=os", "-coverpkg=./..."},
+		{"-inject=os", "-coverpkg", "./..."},
+		{"-inject=os", "--", "-coverpkg=./..."},
+		{"-inject=os", "-coverprofile=c.out"},
+		{"-inject=os", "-coverprofile", "c.out"},
+		{"-inject=os", "--", "-coverprofile=c.out"},
+		{"-inject=os", "-covermode=atomic"},
+		{"-inject=os", "-covermode", "atomic"},
+		{"-inject=os", "--", "-covermode=atomic"},
+	}
+	for _, tc := range coverErrCases {
+		if _, err := parseTestArgs(tc); err == nil {
+			t.Errorf("parseTestArgs(%v) expected cover conflict error, got nil", tc)
+		}
+	}
+
+	// `-args -cover` (both directly and after `--`) is passed to the test binary and MUST be accepted.
+	for _, tc := range [][]string{
+		{"-inject=os", ".", "-args", "-cover"},
+		{"-inject=os", "--", ".", "-args", "-cover"},
+	} {
+		got, err := parseTestArgs(tc)
+		if err != nil {
+			t.Fatalf("parseTestArgs(%v) unexpectedly failed: %v", tc, err)
+		}
+		if !slices.Contains(got.goTestArgs, "-cover") {
+			t.Fatalf("parseTestArgs(%v) dropped -cover after -args: %v", tc, got.goTestArgs)
+		}
+	}
+
+	// Space-separated `-inject os,time` and `-inject-pkg ./a,./b`.
+	spaceOpts, err := parseTestArgs([]string{"-inject", "os,time", "-inject-pkg", "./a,./b", "."})
+	if err != nil {
+		t.Fatalf("parseTestArgs space-separated inject flags: %v", err)
+	}
+	if !spaceOpts.injectOS || !spaceOpts.injectTime || spaceOpts.injectSched {
+		t.Fatalf("unexpected inject targets: %+v", spaceOpts)
+	}
+	if !slices.Equal(spaceOpts.injectPkgs, []string{"./a", "./b"}) {
+		t.Fatalf("injectPkgs = %v, want [./a ./b]", spaceOpts.injectPkgs)
+	}
+
+	// -keep-overlay preserves overlay.json on disk after dry-run completes.
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	modDir := t.TempDir()
+	goMod := fmt.Sprintf("module example.com/keepov\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %q\n", filepath.ToSlash(root))
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "a.go"), []byte("package keepov\nimport \"os\"\nfunc F(p string) ([]byte, error) { return os.ReadFile(p) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var keepOut, keepErr bytes.Buffer
+	if err := runTestInDir([]string{"-inject=os", "-keep-overlay", "-dry-run", "."}, modDir, &keepOut, &keepErr); err != nil {
+		t.Fatalf("runTestInDir -keep-overlay: %v\nstderr=%s", err, keepErr.String())
+	}
+	var overlayPath string
+	for line := range strings.SplitSeq(keepOut.String(), "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "homun test: overlay written to "); ok {
+			overlayPath = strings.TrimSpace(after)
+			break
+		}
+	}
+	if overlayPath == "" {
+		t.Fatalf("expected overlay: path in output:\n%s", keepOut.String())
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(overlayPath)) })
+	if fi, err := os.Stat(overlayPath); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected -keep-overlay to preserve non-empty overlay.json at %q, err=%v", overlayPath, err)
+	}
 }

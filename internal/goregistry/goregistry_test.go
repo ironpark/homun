@@ -231,3 +231,40 @@ func TestPushNodeConcurrentWithDeleteNeverFalseNegative(t *testing.T) {
 		t.Fatalf("expected NodeActive=false count=0 after stress test, got %v %d", NodeActive(), nodeActiveCount.Load())
 	}
 }
+
+func TestDoubleBindPanicsPreservingCountAndOriginalBinding(t *testing.T) {
+	if Active() || schedActiveCount.Load() != 0 {
+		t.Fatalf("expected clean initial sched state, got Active=%v count=%d", Active(), schedActiveCount.Load())
+	}
+
+	info, unbind := Bind("original-worker")
+	if schedActiveCount.Load() != 1 {
+		unbind()
+		t.Fatalf("schedActiveCount = %d after Bind, want 1", schedActiveCount.Load())
+	}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = Bind("duplicate-worker")
+	}()
+	if recovered == nil {
+		unbind()
+		t.Fatal("expected second Bind on same goroutine to panic")
+	}
+
+	// Active count must stay 1 (rolled back cleanly) and original binding must remain intact.
+	if got := schedActiveCount.Load(); got != 1 {
+		unbind()
+		t.Fatalf("schedActiveCount after double-Bind panic = %d, want 1", got)
+	}
+	if val, ok := LookupByGID(info.GID); !ok || val != "original-worker" {
+		unbind()
+		t.Fatalf("LookupByGID after double-Bind panic = (%v, %v), want (original-worker, true)", val, ok)
+	}
+
+	unbind()
+	if Active() || schedActiveCount.Load() != 0 {
+		t.Fatalf("expected Active=false count=0 after unbind, got Active=%v count=%d", Active(), schedActiveCount.Load())
+	}
+}

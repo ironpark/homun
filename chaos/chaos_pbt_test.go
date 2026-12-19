@@ -141,6 +141,7 @@ func TestHTTPController_PBT_ExactFaultSemantics(t *testing.T) {
 type pbtSQLConnector struct {
 	commits atomic.Int64
 	execs   atomic.Int64
+	queries atomic.Int64
 }
 
 func (c *pbtSQLConnector) Connect(context.Context) (driver.Conn, error) {
@@ -157,6 +158,16 @@ func (m *pbtSQLConn) ExecContext(context.Context, string, []driver.NamedValue) (
 	m.c.execs.Add(1)
 	return driver.RowsAffected(1), nil
 }
+func (m *pbtSQLConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	m.c.queries.Add(1)
+	return &pbtSQLRows{}, nil
+}
+
+type pbtSQLRows struct{}
+
+func (*pbtSQLRows) Columns() []string         { return []string{"v"} }
+func (*pbtSQLRows) Close() error              { return nil }
+func (*pbtSQLRows) Next([]driver.Value) error { return io.EOF }
 
 type pbtSQLStmt struct{ c *pbtSQLConnector }
 
@@ -166,7 +177,10 @@ func (s *pbtSQLStmt) Exec([]driver.Value) (driver.Result, error) {
 	s.c.execs.Add(1)
 	return driver.RowsAffected(1), nil
 }
-func (s *pbtSQLStmt) Query([]driver.Value) (driver.Rows, error) { return nil, errors.New("unused") }
+func (s *pbtSQLStmt) Query([]driver.Value) (driver.Rows, error) {
+	s.c.queries.Add(1)
+	return &pbtSQLRows{}, nil
+}
 
 type pbtSQLTx struct{ c *pbtSQLConnector }
 
@@ -177,49 +191,309 @@ func (tx *pbtSQLTx) Commit() error {
 func (tx *pbtSQLTx) Rollback() error { return nil }
 
 func TestSQLController_PBT_ExactFaultSemantics(t *testing.T) {
+	type sqlOpKind uint8
+	const (
+		opTxCommit sqlOpKind = iota
+		opAutoExec
+		opTxExec
+		opQuery
+		opStmtAutoExec
+		opStmtTxQuery
+		opHeadOfLineSkip
+	)
+
 	homun.Check(t, func(ht *homun.T) {
 		faults := ht.Draw("faults", gen.SliceOf(chaos.GenSQLFault(chaos.DefaultSQLFaultConfig()), 1, 12))
+		ops := ht.Draw("ops", gen.SliceOf(gen.IntRange(int(opTxCommit), int(opHeadOfLineSkip)), len(faults), len(faults)))
+
 		cfg := chaos.DefaultSQLFaultConfig()
 		base := &pbtSQLConnector{}
 		ctrl := chaos.NewSQLController(cfg)
 		db := sql.OpenDB(ctrl.WrapConnector(base))
 		defer db.Close()
 
-		var expectedCommits int64
-		for _, f := range faults {
-			tx, err := db.BeginTx(context.Background(), nil)
-			if err != nil {
-				ht.Fatalf("BeginTx with empty queue failed: %v", err)
-			}
-			beforeCommit := base.commits.Load()
-			ctrl.SetSchedule(f)
-			cErr := tx.Commit()
-			afterCommit := base.commits.Load()
+		var (
+			expectedCommits   int64
+			expectedExecs     int64
+			expectedQueries   int64
+			expectedTotal     int
+			expectedInjected  int
+			expectedAmbiguous int
+		)
 
-			switch f.Kind {
-			case chaos.SQLFaultNone:
-				ht.Always("sql_none_commits", cErr == nil && afterCommit == beforeCommit+1)
-				expectedCommits++
-			case chaos.SQLFaultBadConn:
-				ht.Always("sql_bad_conn_no_commit", errors.Is(cErr, driver.ErrBadConn) && afterCommit == beforeCommit)
-			case chaos.SQLFaultSerialization:
-				ht.Always("sql_serial_no_commit", errors.Is(cErr, chaos.ErrSQLSerialization) && afterCommit == beforeCommit)
-			case chaos.SQLFaultQueryTimeout:
-				ht.Always("sql_timeout_no_commit", errors.Is(cErr, context.DeadlineExceeded) && afterCommit == beforeCommit)
-			case chaos.SQLFaultAmbiguousCommit:
-				ht.Always("sql_ambiguous_committed", cErr != nil && afterCommit == beforeCommit+1)
-				expectedCommits++
+		for i, f := range faults {
+			op := sqlOpKind(ops[i])
+			switch op {
+			case opTxCommit:
+				tx, err := db.BeginTx(context.Background(), nil)
+				if err != nil {
+					ht.Fatalf("BeginTx with empty queue failed: %v", err)
+				}
+				beforeCommit := base.commits.Load()
+				ctrl.SetSchedule(f)
+				cErr := tx.Commit()
+				afterCommit := base.commits.Load()
+				expectedTotal++
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_none_commits", cErr == nil && afterCommit == beforeCommit+1)
+					expectedCommits++
+				case chaos.SQLFaultBadConn:
+					ht.Always("sql_bad_conn_no_commit", errors.Is(cErr, driver.ErrBadConn) && afterCommit == beforeCommit)
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_serial_no_commit", errors.Is(cErr, chaos.ErrSQLSerialization) && afterCommit == beforeCommit)
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_timeout_no_commit", errors.Is(cErr, context.DeadlineExceeded) && afterCommit == beforeCommit)
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					ht.Always("sql_ambiguous_committed", errors.Is(cErr, driver.ErrBadConn) && afterCommit == beforeCommit+1)
+					expectedCommits++
+					expectedInjected++
+					expectedAmbiguous++
+				}
+
+			case opAutoExec:
+				beforeExec := base.execs.Load()
+				ctrl.SetSchedule(f)
+				_, eErr := db.ExecContext(context.Background(), "INSERT INTO t VALUES (1)")
+				afterExec := base.execs.Load()
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_auto_exec_none", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal++
+				case chaos.SQLFaultBadConn:
+					// database/sql transparently retries driver.ErrBadConn once on a fresh conn,
+					// where the now-empty queue returns SQLFaultNone and executes the statement.
+					ht.Always("sql_auto_exec_badconn_retried", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal += 2
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_auto_exec_serial", errors.Is(eErr, chaos.ErrSQLSerialization) && afterExec == beforeExec)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_auto_exec_timeout", errors.Is(eErr, context.DeadlineExceeded) && afterExec == beforeExec)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					ht.Always("sql_auto_exec_ambiguous", errors.Is(eErr, chaos.ErrSQLAmbiguousCommit) && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal++
+					expectedInjected++
+					expectedAmbiguous++
+				}
+
+			case opTxExec:
+				tx, err := db.BeginTx(context.Background(), nil)
+				if err != nil {
+					ht.Fatalf("BeginTx for opTxExec failed: %v", err)
+				}
+				beforeExec := base.execs.Load()
+				ctrl.SetSchedule(f)
+				_, eErr := tx.ExecContext(context.Background(), "UPDATE t SET x=1")
+				afterExec := base.execs.Load()
+				_ = tx.Rollback()
+				expectedTotal++
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_tx_exec_none", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+				case chaos.SQLFaultBadConn:
+					ht.Always("sql_tx_exec_badconn", errors.Is(eErr, driver.ErrBadConn) && afterExec == beforeExec)
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_tx_exec_serial", errors.Is(eErr, chaos.ErrSQLSerialization) && afterExec == beforeExec)
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_tx_exec_timeout", errors.Is(eErr, context.DeadlineExceeded) && afterExec == beforeExec)
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					// AmbiguousCommit is ineligible for in-tx Exec; skipped and exec succeeds.
+					ht.Always("sql_tx_exec_skips_ambiguous", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+				}
+
+			case opQuery:
+				beforeQ := base.queries.Load()
+				ctrl.SetSchedule(f)
+				rows, qErr := db.QueryContext(context.Background(), "SELECT 1")
+				if rows != nil {
+					_ = rows.Close()
+				}
+				afterQ := base.queries.Load()
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_query_none", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+					expectedTotal++
+				case chaos.SQLFaultBadConn:
+					// database/sql transparently retries ErrBadConn on QueryContext.
+					ht.Always("sql_query_badconn_retried", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+					expectedTotal += 2
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_query_serial", errors.Is(qErr, chaos.ErrSQLSerialization) && afterQ == beforeQ)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_query_timeout", errors.Is(qErr, context.DeadlineExceeded) && afterQ == beforeQ)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					// AmbiguousCommit is ineligible for Query; skipped and query succeeds.
+					ht.Always("sql_query_skips_ambiguous", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+					expectedTotal++
+				}
+
+			case opStmtAutoExec:
+				stmt, err := db.PrepareContext(context.Background(), "INSERT INTO t VALUES (2)")
+				if err != nil {
+					ht.Fatalf("PrepareContext failed: %v", err)
+				}
+				beforeExec := base.execs.Load()
+				ctrl.SetSchedule(f)
+				_, eErr := stmt.ExecContext(context.Background())
+				afterExec := base.execs.Load()
+				_ = stmt.Close()
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_stmt_exec_none", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal++
+				case chaos.SQLFaultBadConn:
+					ht.Always("sql_stmt_exec_badconn_retried", eErr == nil && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal += 2
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_stmt_exec_serial", errors.Is(eErr, chaos.ErrSQLSerialization) && afterExec == beforeExec)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_stmt_exec_timeout", errors.Is(eErr, context.DeadlineExceeded) && afterExec == beforeExec)
+					expectedTotal++
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					ht.Always("sql_stmt_exec_ambiguous", errors.Is(eErr, chaos.ErrSQLAmbiguousCommit) && afterExec == beforeExec+1)
+					expectedExecs++
+					expectedTotal++
+					expectedInjected++
+					expectedAmbiguous++
+				}
+
+			case opStmtTxQuery:
+				tx, err := db.BeginTx(context.Background(), nil)
+				if err != nil {
+					ht.Fatalf("BeginTx for opStmtTxQuery failed: %v", err)
+				}
+				stmt, err := tx.PrepareContext(context.Background(), "SELECT 2")
+				if err != nil {
+					_ = tx.Rollback()
+					ht.Fatalf("tx.PrepareContext failed: %v", err)
+				}
+				beforeQ := base.queries.Load()
+				ctrl.SetSchedule(f)
+				rows, qErr := stmt.QueryContext(context.Background())
+				if rows != nil {
+					_ = rows.Close()
+				}
+				afterQ := base.queries.Load()
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				expectedTotal++
+
+				switch f.Kind {
+				case chaos.SQLFaultNone:
+					ht.Always("sql_stmt_query_none", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+				case chaos.SQLFaultBadConn:
+					ht.Always("sql_stmt_query_badconn", errors.Is(qErr, driver.ErrBadConn) && afterQ == beforeQ)
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_stmt_query_serial", errors.Is(qErr, chaos.ErrSQLSerialization) && afterQ == beforeQ)
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_stmt_query_timeout", errors.Is(qErr, context.DeadlineExceeded) && afterQ == beforeQ)
+					expectedInjected++
+				case chaos.SQLFaultAmbiguousCommit:
+					ht.Always("sql_stmt_query_skips_ambiguous", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+				}
+
+			case opHeadOfLineSkip:
+				// Queue [AmbiguousCommit, f]: an in-tx Query skips head-of-line AmbiguousCommit
+				// to consume f (unless f is also AmbiguousCommit), leaving AmbiguousCommit intact
+				// for the subsequent Commit().
+				tx, err := db.BeginTx(context.Background(), nil)
+				if err != nil {
+					ht.Fatalf("BeginTx for opHeadOfLineSkip failed: %v", err)
+				}
+				ctrl.SetSchedule(chaos.SQLFault{Kind: chaos.SQLFaultAmbiguousCommit}, f)
+				beforeQ := base.queries.Load()
+				rows, qErr := tx.QueryContext(context.Background(), "SELECT 3")
+				if rows != nil {
+					_ = rows.Close()
+				}
+				afterQ := base.queries.Load()
+				expectedTotal++
+
+				switch f.Kind {
+				case chaos.SQLFaultNone, chaos.SQLFaultAmbiguousCommit:
+					ht.Always("sql_hol_query_passes", qErr == nil && afterQ == beforeQ+1)
+					expectedQueries++
+				case chaos.SQLFaultBadConn:
+					ht.Always("sql_hol_query_badconn", errors.Is(qErr, driver.ErrBadConn) && afterQ == beforeQ)
+					expectedInjected++
+				case chaos.SQLFaultSerialization:
+					ht.Always("sql_hol_query_serial", errors.Is(qErr, chaos.ErrSQLSerialization) && afterQ == beforeQ)
+					expectedInjected++
+				case chaos.SQLFaultQueryTimeout:
+					ht.Always("sql_hol_query_timeout", errors.Is(qErr, context.DeadlineExceeded) && afterQ == beforeQ)
+					expectedInjected++
+				}
+
+				if f.Kind == chaos.SQLFaultBadConn {
+					// Connection already poisoned; Rollback cleanly without consuming AmbiguousCommit.
+					_ = tx.Rollback()
+				} else {
+					// Leading AmbiguousCommit must still be queued and fire on Commit().
+					beforeC := base.commits.Load()
+					cErr := tx.Commit()
+					afterC := base.commits.Load()
+					ht.Always("sql_hol_commit_fires_ambiguous", errors.Is(cErr, driver.ErrBadConn) && afterC == beforeC+1)
+					expectedCommits++
+					expectedTotal++
+					expectedInjected++
+					expectedAmbiguous++
+				}
 			}
+
 			ctrl.Clear()
 			ht.Sometimes("sql_hit_bad_conn", f.Kind == chaos.SQLFaultBadConn)
 			ht.Sometimes("sql_hit_serial", f.Kind == chaos.SQLFaultSerialization)
 			ht.Sometimes("sql_hit_timeout", f.Kind == chaos.SQLFaultQueryTimeout)
 			ht.Sometimes("sql_hit_ambiguous", f.Kind == chaos.SQLFaultAmbiguousCommit)
+			ht.Sometimes("sql_hit_hol_skip", op == opHeadOfLineSkip)
 		}
 
 		st := ctrl.Stats()
 		ht.Always("sql_commits_exact", base.commits.Load() == expectedCommits)
-		ht.Always("sql_stats_total", st.Total == len(faults))
+		ht.Always("sql_execs_exact", base.execs.Load() == expectedExecs)
+		ht.Always("sql_queries_exact", base.queries.Load() == expectedQueries)
+		ht.Always("sql_stats_total", st.Total == expectedTotal)
+		ht.Always("sql_stats_injected", st.Injected == expectedInjected)
+		ht.Always("sql_stats_ambiguous", st.Ambiguous == expectedAmbiguous)
 		sumByKind := 0
 		for _, n := range st.ByKind {
 			sumByKind += n
@@ -227,7 +501,7 @@ func TestSQLController_PBT_ExactFaultSemantics(t *testing.T) {
 		ht.Always("sql_stats_bykind_total", sumByKind == st.Total)
 		ht.Always("sql_stats_bykind_injected", sumByKind-st.ByKind[chaos.SQLFaultNone] == st.Injected)
 	}, homun.WithChecks(60), homun.WithWorkers(4), homun.WithExpectReached(
-		"sql_hit_bad_conn", "sql_hit_serial", "sql_hit_timeout", "sql_hit_ambiguous",
+		"sql_hit_bad_conn", "sql_hit_serial", "sql_hit_timeout", "sql_hit_ambiguous", "sql_hit_hol_skip",
 	))
 }
 

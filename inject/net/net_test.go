@@ -344,3 +344,180 @@ func TestDialContextDeadlinePreservedWithCancelAndSimClock(t *testing.T) {
 		}
 	})
 }
+
+func TestDialContextEdgeCasesPrecedenceDriftedClockNilReceiversAndUnboundSockets(t *testing.T) {
+	// 1. Unbound DialTCP / DialUDP / ListenPacket & nil *Dialer / *ListenConfig.
+	var nilD *injectnet.Dialer
+	var nilLC *injectnet.ListenConfig
+	_ = nilD.MultipathTCP()
+	_ = nilLC.MultipathTCP()
+
+	ln, err := nilLC.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("nil ListenConfig.Listen unbound: %v", err)
+	}
+	defer ln.Close()
+	tcpAddr := ln.Addr().(*stdnet.TCPAddr).AddrPort()
+	var acceptWG sync.WaitGroup
+	acceptWG.Go(func() {
+		if c, aerr := ln.Accept(); aerr == nil {
+			_ = c.Close()
+		}
+	})
+	tc, err := nilD.DialTCP(context.Background(), "tcp", netip.AddrPort{}, tcpAddr)
+	if err != nil {
+		t.Fatalf("unbound DialTCP: %v", err)
+	}
+	_ = tc.Close()
+	acceptWG.Wait()
+
+	pc, err := nilLC.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unbound ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	udpAddr := pc.LocalAddr().(*stdnet.UDPAddr).AddrPort()
+	uc, err := nilD.DialUDP(context.Background(), "udp", netip.AddrPort{}, udpAddr)
+	if err != nil {
+		t.Fatalf("unbound DialUDP: %v", err)
+	}
+	_ = uc.Close()
+
+	// 2. Bound transport: DialContext(nil) panic, pre-canceled ctx, pre-closed Dialer.Cancel,
+	//    nil *Dialer / *ListenConfig, Timeout vs Deadline precedence both ways, and
+	//    BindTransport-only (simClock==nil) vs drifted NodeClock (2.0x).
+	synctest.Test(t, func(t *testing.T) {
+		nodes := []sim.NodeID{"client", "server"}
+		tr := sim.NewTransport(sim.TransportConfig{Nodes: nodes})
+		defer tr.Close()
+		tr.Network().Cut("client", "server")
+
+		// BindTransport only (simClock == nil):
+		unbind := sim.BindTransport(tr.Node("client"))
+
+		// DialContext(nil) panics with "nil context".
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected DialContext(nil) to panic")
+				}
+			}()
+			_, _ = (&injectnet.Dialer{}).DialContext(nil, "tcp", "server:80")
+		}()
+
+		// Pre-canceled ctx on DialContext & ListenConfig.Listen.
+		preCanceled, cancelFn := context.WithCancel(context.Background())
+		cancelFn()
+		var opErr *stdnet.OpError
+		if _, err := (&injectnet.Dialer{}).DialContext(preCanceled, "tcp", "server:80"); !errors.As(err, &opErr) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled DialContext err = %v, want *net.OpError(Canceled)", err)
+		}
+		if _, err := (&injectnet.ListenConfig{}).Listen(preCanceled, "tcp", ":0"); !errors.As(err, &opErr) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled Listen err = %v, want *net.OpError(Canceled)", err)
+		}
+
+		// Pre-closed Dialer.Cancel returns immediately with Canceled.
+		closedCancel := make(chan struct{})
+		close(closedCancel)
+		if _, err := (&injectnet.Dialer{Cancel: closedCancel}).Dial("tcp", "server:80"); !errors.As(err, &opErr) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-closed Dialer.Cancel err = %v, want *net.OpError(Canceled)", err)
+		}
+
+		// Nil *ListenConfig and nil *Dialer work on bound transport.
+		simLn, err := nilLC.Listen(context.Background(), "tcp", ":0")
+		if err != nil {
+			t.Fatalf("nil ListenConfig.Listen bound: %v", err)
+		}
+		_ = simLn.Close()
+		if _, err := nilD.DialContext(preCanceled, "tcp", "server:80"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("nil Dialer.DialContext bound err = %v, want Canceled", err)
+		}
+
+		// Timeout with BindTransport only (simClock == nil): expires at exact 100ms true time.
+		noClockErrCh := make(chan error, 1)
+		go func() {
+			_, derr := (&injectnet.Dialer{Timeout: 100 * time.Millisecond}).Dial("tcp", "server:80")
+			noClockErrCh <- derr
+		}()
+		synctest.Wait()
+		time.Sleep(99 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-noClockErrCh:
+			t.Fatalf("simClock==nil Timeout fired early at 99ms: %v", err)
+		default:
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		if err := <-noClockErrCh; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("simClock==nil Timeout err = %v, want DeadlineExceeded", err)
+		}
+		unbind()
+
+		// Drifted NodeClock (2.0x): Timeout 100ms expires at 50ms true time!
+		// Also test Timeout vs Deadline precedence both ways!
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:        nodes,
+			BaseTime:     time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC),
+			InitialRates: map[sim.NodeID]float64{"client": 2.0},
+		})
+		defer clk.Close()
+		clientEnv := &sim.NodeEnv{
+			ID:        "client",
+			Clock:     clk.Node("client"),
+			Transport: tr.Node("client"),
+		}
+
+		// Case A: Drifted 2.0x clock, Timeout (60ms) < Deadline (200ms) -> fires at 30ms true time!
+		caseAErr := make(chan error, 1)
+		sim.WithNode(clientEnv, func() {
+			sim.Go(func() {
+				d := &injectnet.Dialer{
+					Timeout:  60 * time.Millisecond,
+					Deadline: clientEnv.Clock.Now().Add(200 * time.Millisecond),
+				}
+				_, derr := d.Dial("tcp", "server:80")
+				caseAErr <- derr
+			})
+		})
+		synctest.Wait()
+		time.Sleep(29 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-caseAErr:
+			t.Fatalf("Timeout<Deadline fired early at 29ms true time: %v", err)
+		default:
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		if err := <-caseAErr; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Timeout<Deadline err = %v, want DeadlineExceeded", err)
+		}
+
+		// Case B: Drifted 2.0x clock, Deadline (40ms) < Timeout (200ms) -> fires at 20ms true time!
+		caseBErr := make(chan error, 1)
+		sim.WithNode(clientEnv, func() {
+			sim.Go(func() {
+				d := &injectnet.Dialer{
+					Timeout:  200 * time.Millisecond,
+					Deadline: clientEnv.Clock.Now().Add(40 * time.Millisecond),
+				}
+				_, derr := d.Dial("tcp", "server:80")
+				caseBErr <- derr
+			})
+		})
+		synctest.Wait()
+		time.Sleep(19 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-caseBErr:
+			t.Fatalf("Deadline<Timeout fired early at 19ms true time: %v", err)
+		default:
+		}
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		if err := <-caseBErr; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Deadline<Timeout err = %v, want DeadlineExceeded", err)
+		}
+	})
+}

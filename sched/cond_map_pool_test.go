@@ -2,6 +2,7 @@ package sched_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
 	"github.com/ironpark/homun/sched"
 )
 
@@ -710,4 +712,459 @@ func TestSchedCond_OutsideUseWhileBubbleOwnedFailsFastAndRecovers(t *testing.T) 
 	if !strings.Contains(report, "--- PASS: "+t.Name()+"/reuse") {
 		t.Fatalf("expected subsequent reuse subtest to PASS cleanly:\n%s", report)
 	}
+}
+
+func TestSchedCond_StrictFIFOOrderingAcrossSeeds(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		var mu sched.Mutex
+		cond := sched.NewCond(&mu)
+		var wokeOrder []int
+
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 1000}, func(_ context.Context) {
+			start2 := make(chan struct{})
+			start3 := make(chan struct{})
+			allParked := make(chan struct{})
+			wokeAck := make(chan int, 1)
+
+			var wg sched.WaitGroup
+			wg.Go(func() {
+				mu.Lock()
+				close(start2)
+				cond.Wait()
+				wokeOrder = append(wokeOrder, 1)
+				mu.Unlock()
+				sched.Send(wokeAck, 1)
+			})
+			wg.Go(func() {
+				sched.Recv(start2)
+				mu.Lock()
+				close(start3)
+				cond.Wait()
+				wokeOrder = append(wokeOrder, 2)
+				mu.Unlock()
+				sched.Send(wokeAck, 2)
+			})
+			wg.Go(func() {
+				sched.Recv(start3)
+				mu.Lock()
+				close(allParked)
+				cond.Wait()
+				wokeOrder = append(wokeOrder, 3)
+				mu.Unlock()
+				sched.Send(wokeAck, 3)
+			})
+			wg.Go(func() {
+				sched.Recv(allParked)
+				for range 3 {
+					mu.Lock()
+					cond.Signal()
+					mu.Unlock()
+					_ = sched.Recv(wokeAck)
+				}
+			})
+			wg.Wait()
+		})
+		if want := []int{1, 2, 3}; !slices.Equal(wokeOrder, want) {
+			ht.Fatalf("Cond.Signal FIFO order = %v, want %v", wokeOrder, want)
+		}
+	}, homun.WithChecks(20), homun.WithSeed(13), homun.WithWorkers(1), homun.WithNoCache())
+}
+
+type signalOnUnlockLocker struct {
+	mu      sched.Mutex
+	onFirst func()
+}
+
+func (l *signalOnUnlockLocker) Lock() { l.mu.Lock() }
+func (l *signalOnUnlockLocker) Unlock() {
+	fn := l.onFirst
+	l.onFirst = nil
+	l.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func TestSchedCond_AbortCleanupLatchedWakeupMultiReaderAndUntracked(t *testing.T) {
+	// 1. Abort cleanup while parked in stateBlockedCond via peer panic & via MaxSteps -> reusable!
+	t.Run("abort_cleanup_panic_and_max_steps_reusable", func(t *testing.T) {
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			var subMu sched.Mutex
+			subCond := sched.NewCond(&subMu)
+
+			t.Run("peer_panic", func(t *testing.T) {
+				homun.Check(t, func(ht *homun.T) {
+					sched.Run(ht, sched.Config{MaxSteps: 300}, func(_ context.Context) {
+						parked := make(chan struct{})
+						sched.Go(func() {
+							subMu.Lock()
+							close(parked)
+							subCond.Wait()
+							subMu.Unlock()
+						})
+						sched.Recv(parked)
+						// Acquire/release subMu so waiter is guaranteed blocked in stateBlockedCond.
+						subMu.Lock()
+						subMu.Unlock()
+						panic("peer-boom")
+					})
+				}, homun.WithChecks(1), homun.WithMaxShrinks(0), homun.WithSeed(1), homun.WithNoCache())
+			})
+
+			t.Run("peer_max_steps", func(t *testing.T) {
+				homun.Check(t, func(ht *homun.T) {
+					sched.Run(ht, sched.Config{MaxSteps: 40}, func(_ context.Context) {
+						parked := make(chan struct{})
+						sched.Go(func() {
+							subMu.Lock()
+							close(parked)
+							subCond.Wait()
+							subMu.Unlock()
+						})
+						sched.Recv(parked)
+						subMu.Lock()
+						subMu.Unlock()
+						for range 100 {
+							sched.Point()
+						}
+					})
+				}, homun.WithChecks(1), homun.WithMaxShrinks(0), homun.WithSeed(1), homun.WithNoCache())
+			})
+
+			t.Run("reuse_clean", func(t *testing.T) {
+				homun.Check(t, func(ht *homun.T) {
+					ready := false
+					sched.Run(ht, sched.Config{MaxSteps: 300}, func(_ context.Context) {
+						var wg sched.WaitGroup
+						wg.Go(func() {
+							subMu.Lock()
+							for !ready {
+								subCond.Wait()
+							}
+							subMu.Unlock()
+						})
+						wg.Go(func() {
+							subMu.Lock()
+							ready = true
+							subCond.Signal()
+							subMu.Unlock()
+						})
+						wg.Wait()
+					})
+				}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+			})
+			return
+		}
+
+		cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+		cmd.Env = append(os.Environ(), "HOMUN_SCHED_SUBPROC=1")
+		out, err := cmd.CombinedOutput()
+		report := string(out)
+		if err == nil {
+			t.Fatalf("expected peer_panic / peer_max_steps subtests to fail:\n%s", report)
+		}
+		if !strings.Contains(report, "peer-boom") {
+			t.Fatalf("expected peer-boom panic failure:\n%s", report)
+		}
+		if !strings.Contains(report, sched.FailureMaxSteps) {
+			t.Fatalf("expected %s in peer_max_steps:\n%s", sched.FailureMaxSteps, report)
+		}
+		if strings.Contains(report, sched.FailureSharedLock) {
+			t.Fatalf("leaked Cond ownership across aborted runs:\n%s", report)
+		}
+		if !strings.Contains(report, "--- PASS: "+t.Name()+"/reuse_clean") {
+			t.Fatalf("expected reuse_clean to PASS after panic + MaxSteps aborts:\n%s", report)
+		}
+	})
+
+	// 2. Latched wakeup during c.L.Unlock(): Signal runs while Wait is inside c.L.Unlock() -> Wait returns immediately.
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{MaxSteps: 300}, func(_ context.Context) {
+			var c *sched.Cond
+			l := &signalOnUnlockLocker{}
+			c = sched.NewCond(l)
+			l.onFirst = func() {
+				c.Signal()
+			}
+			l.Lock()
+			c.Wait()
+			l.Unlock()
+		})
+	}, homun.WithChecks(10), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 3. Multiple readers on rw.RLocker() woken simultaneously by Broadcast().
+	homun.Check(t, func(ht *homun.T) {
+		var rw sched.RWMutex
+		cond := sched.NewCond(rw.RLocker())
+		ready := false
+		var woke atomic.Int32
+
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 600}, func(_ context.Context) {
+			var wg sched.WaitGroup
+			for range 3 {
+				wg.Go(func() {
+					cond.L.Lock()
+					for !ready {
+						cond.Wait()
+					}
+					woke.Add(1)
+					cond.L.Unlock()
+				})
+			}
+			wg.Go(func() {
+				rw.Lock()
+				ready = true
+				cond.Broadcast()
+				rw.Unlock()
+			})
+			wg.Wait()
+		})
+		if got := woke.Load(); got != 3 {
+			ht.Fatalf("expected all 3 RLocker readers woken by Broadcast, got %d", got)
+		}
+	}, homun.WithChecks(15), homun.WithSeed(5), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 4. Untracked raw go calling Cond inside sched.Run -> FailureUntracked.
+	t.Run("untracked_raw_go_cond", func(t *testing.T) {
+		report, _ := runExpectFail(t, func(ht *homun.T) {
+			var mu sched.Mutex
+			c := sched.NewCond(&mu)
+			sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					c.Signal()
+				}()
+				<-done
+			})
+		}, homun.WithChecks(1), homun.WithMaxShrinks(0), homun.WithSeed(1))
+		if !strings.Contains(report, sched.FailureUntracked) {
+			t.Fatalf("expected %s for untracked raw go calling Cond, got:\n%s", sched.FailureUntracked, report)
+		}
+	})
+}
+
+func TestSchedMap_ConcurrentRangePBTDeterminismNaNAndMissingKeys(t *testing.T) {
+	// 1. Concurrent Range + mutators PBT inside sched.Run(PCTDepth: 2):
+	//    strict insertion-ordinal order, pre-Range deleted keys skipped, and identical replay output.
+	runSnapshot := func(ht *homun.T, deleteIdx int) []int {
+		var visited []int
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 800}, func(_ context.Context) {
+			var m sched.Map
+			// Insert keys 0..5 in strict ordinal order; delete deleteIdx BEFORE Range starts.
+			for k := range 6 {
+				m.Store(k, k*10)
+			}
+			m.Delete(deleteIdx)
+
+			var wg sched.WaitGroup
+			wg.Go(func() {
+				m.Range(func(k, v any) bool {
+					visited = append(visited, k.(int))
+					return true
+				})
+			})
+			wg.Go(func() {
+				m.Store(2, 200) // update existing key
+				m.Store(6, 60)  // insert new key after Range snapshot or before
+				m.Delete((deleteIdx + 1) % 6)
+			})
+			wg.Go(func() {
+				m.LoadOrStore(7, 70)
+				m.Swap(3, 300)
+			})
+			wg.Wait()
+		})
+		return visited
+	}
+
+	homun.Check(t, func(ht *homun.T) {
+		delIdx := ht.Draw("delIdx", gen.IntRange(0, 5))
+		visited := runSnapshot(ht, delIdx)
+		for i, k := range visited {
+			if k == delIdx {
+				ht.Fatalf("key %d deleted before Range was visited in %v", delIdx, visited)
+			}
+			if i > 0 && visited[i] <= visited[i-1] {
+				ht.Fatalf("Range order violated strict insertion ordinals: %v", visited)
+			}
+		}
+	}, homun.WithChecks(30), homun.WithSeed(11), homun.WithWorkers(1), homun.WithNoCache())
+
+	// Identical replay determinism check: same seed produces bit-identical visited sequences.
+	var seqA, seqB [][]int
+	for pass := range 2 {
+		homun.Check(t, func(ht *homun.T) {
+			delIdx := ht.Draw("delIdx", gen.IntRange(0, 5))
+			v := runSnapshot(ht, delIdx)
+			if pass == 0 {
+				seqA = append(seqA, v)
+			} else {
+				seqB = append(seqB, v)
+			}
+		}, homun.WithChecks(10), homun.WithSeed(99), homun.WithWorkers(1), homun.WithNoCache())
+	}
+	if fmt.Sprint(seqA) != fmt.Sprint(seqB) {
+		t.Fatalf("Map.Range concurrent replay mismatch:\nA=%v\nB=%v", seqA, seqB)
+	}
+
+	// 2. Full NaN key parity + missing-key Swap / LoadAndDelete / Delete.
+	var m sched.Map
+	nan := math.NaN()
+	if v, ok := m.Load(nan); ok || v != nil {
+		t.Fatalf("Load(NaN) on empty = (%v, %v), want (nil, false)", v, ok)
+	}
+	if actual, loaded := m.LoadOrStore(nan, "n1"); loaded || actual != "n1" {
+		t.Fatalf("LoadOrStore(NaN, n1) = (%v, %v), want (n1, false)", actual, loaded)
+	}
+	if actual, loaded := m.LoadOrStore(nan, "n2"); loaded || actual != "n2" {
+		t.Fatalf("second LoadOrStore(NaN, n2) = (%v, %v), want (n2, false)", actual, loaded)
+	}
+	if prev, loaded := m.Swap(nan, "n3"); loaded || prev != nil {
+		t.Fatalf("Swap(NaN, n3) = (%v, %v), want (nil, false)", prev, loaded)
+	}
+	if v, ok := m.Load(nan); ok || v != nil {
+		t.Fatalf("Load(NaN) after stores = (%v, %v), want (nil, false)", v, ok)
+	}
+	if m.CompareAndSwap(nan, "n1", "x") {
+		t.Fatalf("CompareAndSwap(NaN) = true, want false")
+	}
+	if m.CompareAndDelete(nan, "n1") {
+		t.Fatalf("CompareAndDelete(NaN) = true, want false")
+	}
+	m.Delete(nan) // must NOT remove stored NaN entries
+	var nanVals []string
+	m.Range(func(_, v any) bool {
+		nanVals = append(nanVals, v.(string))
+		return true
+	})
+	if !slices.Equal(nanVals, []string{"n1", "n2", "n3"}) {
+		t.Fatalf("Range NaN entries = %v, want [n1 n2 n3]", nanVals)
+	}
+	m.Clear()
+	nanCount := 0
+	m.Range(func(_, _ any) bool {
+		nanCount++
+		return true
+	})
+	if nanCount != 0 {
+		t.Fatalf("expected Clear() to remove all NaN entries, got %d remaining", nanCount)
+	}
+
+	// Missing-key Swap / LoadAndDelete / Delete.
+	if prev, loaded := m.Swap("missing_swap", 42); loaded || prev != nil {
+		t.Fatalf("Swap(missing) = (%v, %v), want (nil, false)", prev, loaded)
+	}
+	if v, ok := m.Load("missing_swap"); !ok || v != 42 {
+		t.Fatalf("Load after Swap(missing) = (%v, %v), want (42, true)", v, ok)
+	}
+	if v, loaded := m.LoadAndDelete("never_existed"); loaded || v != nil {
+		t.Fatalf("LoadAndDelete(missing) = (%v, %v), want (nil, false)", v, loaded)
+	}
+	m.Delete("never_existed")
+}
+
+func TestSchedPool_UseAfterPutPCTDiscoveryNilNewPerRunIsolationAndUnlockedNew(t *testing.T) {
+	// 1. New == nil returns nil both outside and inside sched.Run.
+	var nilNewPool sched.Pool
+	if v := nilNewPool.Get(); v != nil {
+		t.Fatalf("outside Pool{New:nil}.Get() = %v, want nil", v)
+	}
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			if v := nilNewPool.Get(); v != nil {
+				ht.Fatalf("inside Pool{New:nil}.Get() = %v, want nil", v)
+			}
+		})
+	}, homun.WithChecks(2), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 2. Per-run isolation: Put outside or in run 1 does NOT leak into run 2.
+	var sharedPool sched.Pool
+	sharedPool.Put("outside-only")
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			if v := sharedPool.Get(); v != nil {
+				ht.Fatalf("run 1 observed leaked pool item: %v", v)
+			}
+			sharedPool.Put("run1-item")
+		})
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			if v := sharedPool.Get(); v != nil {
+				ht.Fatalf("run 2 observed leaked item from run 1: %v", v)
+			}
+		})
+	}, homun.WithChecks(3), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 3. Unlocked Pool.New calling sched.Point() + sched.Mutex succeeds without deadlock.
+	homun.Check(t, func(ht *homun.T) {
+		var mu sched.Mutex
+		var n int
+		p := &sched.Pool{
+			New: func() any {
+				sched.Point()
+				mu.Lock()
+				n++
+				v := n
+				mu.Unlock()
+				return v
+			},
+		}
+		sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 400}, func(_ context.Context) {
+			var wg sched.WaitGroup
+			for range 2 {
+				wg.Go(func() {
+					v := p.Get()
+					p.Put(v)
+				})
+			}
+			wg.Wait()
+		})
+	}, homun.WithChecks(10), homun.WithSeed(3), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 4. Multi-worker LIFO reuse & use-after-Put corruption discovery under PCT (PCTDepth: 2) + replay.
+	t.Run("use_after_put_corruption_discovery", func(t *testing.T) {
+		type pooledBuf struct {
+			val atomic.Int32
+		}
+		prop := func(ht *homun.T) {
+			p := &sched.Pool{
+				New: func() any { return &pooledBuf{} },
+			}
+			var corrupted atomic.Bool
+			sched.Run(ht, sched.Config{PCTDepth: 2, MaxSteps: 500}, func(_ context.Context) {
+				var wg sched.WaitGroup
+				wg.Go(func() {
+					b := p.Get().(*pooledBuf)
+					b.val.Store(1)
+					p.Put(b)
+					// BUG: use-after-Put overwrites buffer after returning it to pool!
+					sched.Point()
+					b.val.Store(999)
+				})
+				wg.Go(func() {
+					b := p.Get().(*pooledBuf)
+					b.val.Store(42)
+					sched.Point()
+					if b.val.Load() != 42 {
+						corrupted.Store(true)
+					}
+					p.Put(b)
+				})
+				wg.Wait()
+			})
+			if corrupted.Load() {
+				ht.FailureID("app:pool_use_after_put")
+				ht.Fatalf("pool use-after-Put corruption detected")
+			}
+		}
+
+		report, token := runExpectFail(t, prop, homun.WithSeed(42), homun.WithChecks(64))
+		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+			return
+		}
+		if !strings.Contains(report, "pool use-after-Put corruption detected") {
+			t.Fatalf("expected pool use-after-Put failure:\n%s", report)
+		}
+		assertReplayFailsWith(t, token, "pool use-after-Put corruption detected", 2)
+	})
 }
