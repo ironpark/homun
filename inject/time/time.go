@@ -11,6 +11,7 @@ import (
 	stdtime "time"
 
 	"github.com/ironpark/homun/internal/injectrt"
+	"github.com/ironpark/homun/sched"
 	"github.com/ironpark/homun/sim"
 )
 
@@ -105,4 +106,75 @@ func NewTimer(d stdtime.Duration) *Timer {
 	}
 	tm := stdtime.NewTimer(d)
 	return &Timer{C: tm.C, stdTmr: tm}
+}
+
+// AfterFunc routes time.AfterFunc to the bound *sim.NodeClock or falls back to real time.AfterFunc.
+// Non-nil callbacks are wrapped with sched.Tracked (which also preserves sim.NodeEnv inheritance)
+// so callbacks run deterministically inside active sched.Run bubbles and NodeEnv contexts.
+func AfterFunc(d stdtime.Duration, f func()) *Timer {
+	wrapped := f
+	if f != nil {
+		wrapped = sched.Tracked(f)
+	}
+	if nc := currentClock(); nc != nil {
+		tm := nc.AfterFunc(d, wrapped)
+		return &Timer{C: nil, simTmr: tm}
+	}
+	tm := stdtime.AfterFunc(d, wrapped)
+	return &Timer{C: nil, stdTmr: tm}
+}
+
+// Ticker is a drop-in replacement for *time.Ticker used by `homun test -inject=time` overlays.
+type Ticker struct {
+	C      <-chan stdtime.Time
+	simTkr *sim.Ticker
+	stdTkr *stdtime.Ticker
+}
+
+// Stop turns off the ticker without closing C. Safe on zero/stopped Tickers.
+func (t *Ticker) Stop() {
+	if t == nil {
+		return
+	}
+	if t.simTkr != nil {
+		t.simTkr.Stop()
+		return
+	}
+	if t.stdTkr != nil {
+		t.stdTkr.Stop()
+	}
+}
+
+// Reset stops the ticker and resets its period to d (> 0). Panics if d <= 0.
+func (t *Ticker) Reset(d stdtime.Duration) {
+	if t == nil {
+		panic("time: Reset called on uninitialized Ticker")
+	}
+	if t.simTkr != nil {
+		t.simTkr.Reset(d)
+		return
+	}
+	if t.stdTkr != nil {
+		t.stdTkr.Reset(d)
+		return
+	}
+	panic("time: Reset called on uninitialized Ticker")
+}
+
+// NewTicker routes time.NewTicker to the bound *sim.NodeClock or falls back to real time.NewTicker.
+func NewTicker(d stdtime.Duration) *Ticker {
+	if nc := currentClock(); nc != nil {
+		tk := nc.NewTicker(d)
+		return &Ticker{C: tk.C(), simTkr: tk}
+	}
+	tk := stdtime.NewTicker(d)
+	return &Ticker{C: tk.C, stdTkr: tk}
+}
+
+// Tick routes time.Tick to NewTicker(d).C (returning nil if d <= 0, matching stdlib time.Tick).
+func Tick(d stdtime.Duration) <-chan stdtime.Time {
+	if d <= 0 {
+		return nil
+	}
+	return NewTicker(d).C
 }

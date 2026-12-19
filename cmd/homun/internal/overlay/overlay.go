@@ -639,11 +639,11 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 		if obj := u.Obj(); obj != nil && obj.Pkg() != nil {
 			p := obj.Pkg().Path()
 			n := obj.Name()
-			if opts.InjectOS && p == "os" && n == "File" {
-				return "os", "File", true
+			if opts.InjectOS && p == "os" && (n == "File" || n == "Root") {
+				return "os", n, true
 			}
-			if opts.InjectTime && p == "time" && n == "Timer" {
-				return "time", "Timer", true
+			if opts.InjectTime && p == "time" && (n == "Timer" || n == "Ticker") {
+				return "time", n, true
 			}
 			if opts.InjectSched && p == "sync" && syncSymbolPolicy[n] == symRewrite {
 				return "sync", n, true
@@ -751,7 +751,7 @@ func rewriteFile(
 		if err != nil {
 			continue
 		}
-		if (opts.InjectOS && (impPath == "os" || osBypassPackages[impPath] != nil)) ||
+		if (opts.InjectOS && (impPath == "os" || impPath == "path/filepath" || osBypassPackages[impPath] != nil)) ||
 			(opts.InjectTime && impPath == "time") ||
 			(opts.InjectNet && (impPath == "net" || netBypassPackages[impPath] != nil)) ||
 			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
@@ -768,6 +768,7 @@ func rewriteFile(
 	}
 
 	osAlias := pickHygienicAlias("__homun_os", pkgUsedNames)
+	filepathAlias := pickHygienicAlias("__homun_filepath", pkgUsedNames)
 	timeAlias := pickHygienicAlias("__homun_time", pkgUsedNames)
 	syncAlias := pickHygienicAlias("__homun_sync", pkgUsedNames)
 	netAlias := pickHygienicAlias("__homun_net", pkgUsedNames)
@@ -781,6 +782,7 @@ func rewriteFile(
 	var patches []bytePatch
 	rewrittenIdents := make(map[*ast.Ident]bool)
 	usedOSImport := false
+	usedFilepathImport := false
 	usedTimeImport := false
 	usedSyncImport := false
 	usedNetImport := false
@@ -826,6 +828,10 @@ func rewriteFile(
 				case opts.InjectOS && impPath == "os":
 					policy = osSymbolPolicy[sym]
 					alias = osAlias
+					targetName = "os"
+				case opts.InjectOS && impPath == "path/filepath":
+					policy = filepathSymbolPolicy[sym]
+					alias = filepathAlias
 					targetName = "os"
 				case opts.InjectTime && impPath == "time":
 					policy = timeSymbolPolicy[sym]
@@ -875,6 +881,8 @@ func rewriteFile(
 					switch impPath {
 					case "os":
 						usedOSImport = true
+					case "path/filepath":
+						usedFilepathImport = true
 					case "time":
 						usedTimeImport = true
 					case "net":
@@ -948,7 +956,7 @@ func rewriteFile(
 		if err != nil {
 			continue
 		}
-		if !((opts.InjectOS && impPath == "os") ||
+		if !((opts.InjectOS && (impPath == "os" || impPath == "path/filepath")) ||
 			(opts.InjectTime && impPath == "time") ||
 			(opts.InjectNet && impPath == "net") ||
 			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
@@ -994,6 +1002,9 @@ func rewriteFile(
 	var importStmts strings.Builder
 	if usedOSImport {
 		fmt.Fprintf(&importStmts, "; import %s %q", osAlias, injectOSImportPath)
+	}
+	if usedFilepathImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", filepathAlias, injectFilepathImportPath)
 	}
 	if usedTimeImport {
 		fmt.Fprintf(&importStmts, "; import %s %q", timeAlias, injectTimeImportPath)

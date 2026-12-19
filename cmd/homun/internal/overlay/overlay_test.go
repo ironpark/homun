@@ -353,31 +353,31 @@ func TestOverlayRejectsUnsupportedBypassAndBoundaryEscapes(t *testing.T) {
 		wantErrSub string
 	}{
 		{
-			name: "unsupported os.DirFS",
+			name: "unsupported os.Chown",
 			prodSrc: `package bad
 import "os"
-func F() any { return os.DirFS(".") }
+func F(p string) error { return os.Chown(p, 0, 0) }
 `,
 			injectOS:   true,
-			wantErrSub: "os.DirFS is unsupported",
+			wantErrSub: "os.Chown is unsupported",
 		},
 		{
-			name: "unsupported filepath.Walk bypass",
+			name: "unsupported filepath.Glob",
 			prodSrc: `package bad
 import "path/filepath"
-func F() error { return filepath.Walk(".", nil) }
+func F() ([]string, error) { return filepath.Glob("*") }
 `,
 			injectOS:   true,
-			wantErrSub: "path/filepath.Walk bypasses sim.Disk",
+			wantErrSub: "path/filepath.Glob is unsupported",
 		},
 		{
-			name: "unsupported time.NewTicker",
+			name: "unsupported os.Pipe",
 			prodSrc: `package bad
-import "time"
-func F() { _ = time.NewTicker(time.Second) }
+import "os"
+func F() error { _, _, err := os.Pipe(); return err }
 `,
-			injectTime: true,
-			wantErrSub: "time.NewTicker is unsupported",
+			injectOS:   true,
+			wantErrSub: "os.Pipe is unsupported",
 		},
 		{
 			name: "dot import rejected",
@@ -693,10 +693,10 @@ func TestOverlayScopedInjectPkgWithInjectDepsAndDotTestModule(t *testing.T) {
 import "os"
 func Write(p, v string) error { return os.WriteFile(p, []byte(v), 0o644) }
 `)
-	// Unrelated package uses unsupported os.DirFS; must NOT be instrumented when -inject-pkg=./wal!
+	// Unrelated package uses unsupported os.Chown; must NOT be instrumented when -inject-pkg=./wal!
 	mustWrite(t, filepath.Join(modDir, "other", "other.go"), `package other
 import "os"
-func FS() any { return os.DirFS(".") }
+func Chown() error { return os.Chown(".", 0, 0) }
 `)
 	mustWrite(t, filepath.Join(modDir, "main.go"), `package main
 import "os"

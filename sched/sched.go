@@ -124,6 +124,7 @@ const (
 	stateBlockedRWL
 	stateBlockedWG
 	stateBlockedOnce
+	stateBlockedCond
 	stateBlockedNative
 	stateExited
 )
@@ -220,15 +221,18 @@ type Scheduler struct {
 	abortCh   chan struct{}
 	abortOnce sync.Once
 
-	// Per-run synchronization primitive models (keeps Mutex/RWMutex/WaitGroup/Once zero-value safe).
+	// Per-run synchronization primitive models (keeps sync primitives zero-value safe).
 	mutexModels map[*Mutex]*mutexModel
 	rwModels    map[*RWMutex]*rwModel
 	wgModels    map[*WaitGroup]*wgModel
 	onceModels  map[*Once]*onceModel
+	condModels  map[*Cond]*condModel
+	poolModels  map[*Pool]*poolModel
 	nextMutexID int
 	nextRWID    int
 	nextWGID    int
 	nextOnceID  int
+	nextCondID  int
 
 	// Goodlock lock-order dependency graph (populated when cfg.DetectLockOrder is true).
 	lockEdges map[lockEdgeKey][]lockEdgeWitness
@@ -529,6 +533,8 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			rwModels:     make(map[*RWMutex]*rwModel),
 			wgModels:     make(map[*WaitGroup]*wgModel),
 			onceModels:   make(map[*Once]*onceModel),
+			condModels:   make(map[*Cond]*condModel),
+			poolModels:   make(map[*Pool]*poolModel),
 			anyArrival:   make(chan struct{}, 1),
 		}
 		progressSeq.Add(1)
@@ -916,7 +922,7 @@ func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
 		var target *worker
 		for _, w := range s.workers {
 			switch w.state {
-			case stateRunnable, stateBlockedLock, stateBlockedRWL, stateBlockedWG, stateBlockedOnce:
+			case stateRunnable, stateBlockedLock, stateBlockedRWL, stateBlockedWG, stateBlockedOnce, stateBlockedCond:
 				if target == nil || comparePath(w.path, target.path) < 0 {
 					target = w
 				}
@@ -1021,6 +1027,10 @@ func (s *Scheduler) lockIDOfLocked(obj any) string {
 	case *Once:
 		if om := s.onceModels[x]; om != nil {
 			return om.id
+		}
+	case *Cond:
+		if cm := s.condModels[x]; cm != nil {
+			return cm.id
 		}
 	}
 	return ""
@@ -1402,6 +1412,8 @@ func (st workerState) traceState() string {
 		return "blocked_wg"
 	case stateBlockedOnce:
 		return "blocked_once"
+	case stateBlockedCond:
+		return "blocked_cond"
 	case stateBlockedNative:
 		return "blocked_native"
 	case stateExited:
@@ -1427,6 +1439,8 @@ func (st workerState) String() string {
 		return "blocked(WaitGroup)"
 	case stateBlockedOnce:
 		return "blocked(Once)"
+	case stateBlockedCond:
+		return "blocked(Cond)"
 	case stateBlockedNative:
 		return "blocked(native)"
 	case stateExited:

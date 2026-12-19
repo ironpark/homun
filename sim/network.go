@@ -18,13 +18,13 @@ package sim
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing/synctest"
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
+	"github.com/ironpark/homun/internal/goregistry"
 	"github.com/ironpark/homun/internal/tracesite"
 	"github.com/ironpark/homun/internal/valfmt"
 )
@@ -248,16 +248,11 @@ func New[M any](cfg Config[M]) *Network[M] {
 }
 
 func verifyInBubble(caller string) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "bubble") {
-				panic(caller + ": must be called inside homun.SyncTest or testing/synctest.Test")
-			}
-			panic(r)
-		}
-	}()
-	synctest.Wait()
+	// Inspect the goroutine header bubble ID rather than calling synctest.Wait(), which
+	// panics with "wait already in progress" if constructed inside a sched.Run worker.
+	if goregistry.CurrentInfo().BubbleID == 0 {
+		panic(caller + ": must be called inside homun.SyncTest or testing/synctest.Test")
+	}
 }
 
 func (n *Network[M]) enterDriver(op string) {

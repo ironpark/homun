@@ -216,6 +216,20 @@ func collectSchedRewrites(
 				}
 			}
 
+		case *ast.CallExpr:
+			if !opts.InjectTime && isTimeAfterFuncCall(node, info) {
+				arg := node.Args[1]
+				argStart := tf.Offset(arg.Pos())
+				argEnd := tf.Offset(arg.End())
+				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
+					patches = append(patches,
+						bytePatch{start: argStart, end: argStart, order: patchOrderExprOpen, repl: schedAlias + ".Tracked("},
+						bytePatch{start: argEnd, end: argEnd, order: patchOrderExprClose, repl: ")"},
+					)
+					usedSched = true
+				}
+			}
+
 		case *ast.UnaryExpr:
 			if node.Op == token.ARROW && !selectCommSkip[node] {
 				ck, isCommaOk := commaOkMap[node]

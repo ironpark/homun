@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
@@ -23,6 +24,8 @@ const (
 	defaultDiskTraceEvents = 1024
 	rootInodeID            = uint64(1)
 )
+
+var nextDiskID atomic.Uint64
 
 // Sentinel errors returned by Disk and File operations (wrapped in *fs.PathError where appropriate).
 var (
@@ -192,6 +195,7 @@ type armedPowerLoss struct {
 //   - For deterministic Choice-Tape shrinking and strict homun.Replay, drive Disk from a single
 //     writer goroutine at a time (or stop/join node goroutines before calling PowerLoss/Reboot).
 type Disk struct {
+	diskID         uint64
 	sectorSize     int
 	maxFiles       int
 	traceSites     tracesite.Recorder
@@ -248,6 +252,7 @@ func NewDisk(cfg DiskConfig) *Disk {
 		maxTrace = defaultDiskTraceEvents
 	}
 	return &Disk{
+		diskID:         nextDiskID.Add(1),
 		sectorSize:     sec,
 		maxFiles:       cfg.MaxFiles,
 		traceSites:     tracesite.New(),
@@ -915,11 +920,13 @@ func (d *Disk) Stat(name string) (fs.FileInfo, error) {
 		base = "."
 	}
 	return diskFileInfo{
-		name:   base,
-		size:   in.size,
-		mode:   in.mode,
-		modSeq: in.modSeq,
-		isDir:  in.isDir,
+		diskID:  d.diskID,
+		inodeID: in.id,
+		name:    base,
+		size:    in.size,
+		mode:    in.mode,
+		modSeq:  in.modSeq,
+		isDir:   in.isDir,
 	}, nil
 }
 
@@ -1070,11 +1077,13 @@ func (d *Disk) readDirInodeLocked(in *diskInode) []fs.DirEntry {
 		}
 		out = append(out, diskDirEntry{
 			info: diskFileInfo{
-				name:   nm,
-				size:   cin.size,
-				mode:   cin.mode,
-				modSeq: cin.modSeq,
-				isDir:  cin.isDir,
+				diskID:  d.diskID,
+				inodeID: cid,
+				name:    nm,
+				size:    cin.size,
+				mode:    cin.mode,
+				modSeq:  cin.modSeq,
+				isDir:   cin.isDir,
 			},
 		})
 	}

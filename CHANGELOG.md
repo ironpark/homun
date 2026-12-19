@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Stdlib Compatibility Expansion for `inject` & `sched` (`sim`, `sched`, `inject/{time,sync,os,path/filepath}`, `cmd/homun/internal/overlay`)**:
+  - **`time.Ticker`, `time.Tick`, `time.AfterFunc`**: Added `sim.Ticker` (`NodeClock.NewTicker`) with unbuffered `C()` (`cap == len == 0`), phase-aligned grid timestamps, draining `Stop`/`Reset`, and preserved `synctest` deadlock detection for unread tickers; added `NodeClock.AfterFunc` unifying all 4 fire sites (`onFire`, immediate `d<=0`, `Reset(<=0)`, and `rearmTimersLocked`) unlocked via `commitFireLocked`; wired `inject/time` (`Ticker`, `NewTicker`, `Tick`, `AfterFunc` with `sched.Tracked`) and `-inject=sched`-only `time.AfterFunc` callback tracking.
+  - **`sync.Cond`, `sync.Map`, `sync.Pool`**: Added `sched.Cond` / `sched.NewCond` (`stateBlockedCond` / `"blocked_cond"` / `C1` lock IDs, dynamic forwarding `Locker`, abort-safe wait), `sched.Map` (all 10 Go 1.27 methods backed by owned storage + insertion-sequence `Range` snapshots + `AtomicPoint` spin-wait demotion), and `sched.Pool` (per-run LIFO pool inside `sched.Run`, `sync.Pool` outside), exported through `inject/sync`.
+  - **`os.DirFS`, `os.Root`, `os.OpenRoot`, `os.OpenInRoot`, `os.CopyFS`, `os.Truncate`, `os.SameFile`, `filepath.Walk`, `filepath.WalkDir`**: Added `Disk.Truncate`, `sim.SameFile` (`diskID` + `inodeID`), and inode-/BootGen-pinned `sim.Root` (`Disk.OpenRoot`, component-wise traversal checking `missing/../x` → `ENOENT`, `file/` → `ENOTDIR`, `RemoveAll(".")` → `EINVAL`, high perm rejection, `fs.ReadLinkFS`). Added `inject/os` shims (mount-root `Stat`/`Lstat` basename remapping, call-time `DirFS` returning `*inject/os.File` and `fs.ReadLinkFS`, destination-pinned `CopyFS` returning `errors.ErrUnsupported` on symlinks) and new `github.com/ironpark/homun/inject/path/filepath` shim (`Walk`, `WalkDir`).
+  - **Closed-world overlay enforcement**: Added `filepathSymbolPolicy`, `os.Root`/`time.Ticker` type-assertion escape guards, and exported method-set / field parity checks in `TestClosedWorldStdlibClassification`.
+
+### Fixed
+- Replaced `synctest.Wait()` inside `sim`'s `verifyInBubble` with `goregistry.CurrentInfo().BubbleID == 0`, fixing `"wait already in progress"` panics when constructing `sim.NewClock` / `sim.New` / `sim.NewTransport` inside `sched.Run`.
+
 ## [0.13.1] - 2026-12-19
 
 ### Fixed

@@ -10,14 +10,15 @@ const (
 )
 
 const (
-	injectOSImportPath     = "github.com/ironpark/homun/inject/os"
-	injectTimeImportPath   = "github.com/ironpark/homun/inject/time"
-	injectSyncImportPath   = "github.com/ironpark/homun/inject/sync"
-	injectNetImportPath    = "github.com/ironpark/homun/inject/net"
-	injectRandV1ImportPath = "github.com/ironpark/homun/inject/math/rand"
-	injectRandV2ImportPath = "github.com/ironpark/homun/inject/math/rand/v2"
-	schedImportPath        = "github.com/ironpark/homun/sched"
-	simImportPath          = "github.com/ironpark/homun/sim"
+	injectOSImportPath       = "github.com/ironpark/homun/inject/os"
+	injectFilepathImportPath = "github.com/ironpark/homun/inject/path/filepath"
+	injectTimeImportPath     = "github.com/ironpark/homun/inject/time"
+	injectSyncImportPath     = "github.com/ironpark/homun/inject/sync"
+	injectNetImportPath      = "github.com/ironpark/homun/inject/net"
+	injectRandV1ImportPath   = "github.com/ironpark/homun/inject/math/rand"
+	injectRandV2ImportPath   = "github.com/ironpark/homun/inject/math/rand/v2"
+	schedImportPath          = "github.com/ironpark/homun/sched"
+	simImportPath            = "github.com/ironpark/homun/sim"
 )
 
 // osSymbolPolicy classifies every exported symbol in Go 1.27's stdlib os package.
@@ -25,8 +26,10 @@ const (
 var osSymbolPolicy = map[string]symbolAction{
 	// Rewritten to github.com/ironpark/homun/inject/os.
 	"Chmod":      symRewrite,
+	"CopyFS":     symRewrite,
 	"Create":     symRewrite,
 	"CreateTemp": symRewrite,
+	"DirFS":      symRewrite,
 	"File":       symRewrite,
 	"Lstat":      symRewrite,
 	"Mkdir":      symRewrite,
@@ -34,31 +37,29 @@ var osSymbolPolicy = map[string]symbolAction{
 	"MkdirTemp":  symRewrite,
 	"Open":       symRewrite,
 	"OpenFile":   symRewrite,
+	"OpenInRoot": symRewrite,
+	"OpenRoot":   symRewrite,
 	"ReadDir":    symRewrite,
 	"ReadFile":   symRewrite,
 	"Remove":     symRewrite,
 	"RemoveAll":  symRewrite,
 	"Rename":     symRewrite,
+	"Root":       symRewrite,
+	"SameFile":   symRewrite,
 	"Stat":       symRewrite,
+	"Truncate":   symRewrite,
 	"WriteFile":  symRewrite,
 
 	// Unsupported filesystem operations that would silently diverge from sim.Disk.
-	"Chdir":      symUnsupported,
-	"Chown":      symUnsupported,
-	"Chtimes":    symUnsupported,
-	"CopyFS":     symUnsupported,
-	"DirFS":      symUnsupported,
-	"Lchown":     symUnsupported,
-	"Link":       symUnsupported,
-	"NewFile":    symUnsupported,
-	"OpenInRoot": symUnsupported,
-	"OpenRoot":   symUnsupported,
-	"Pipe":       symUnsupported,
-	"Readlink":   symUnsupported,
-	"Root":       symUnsupported,
-	"SameFile":   symUnsupported,
-	"Symlink":    symUnsupported,
-	"Truncate":   symUnsupported,
+	"Chdir":    symUnsupported,
+	"Chown":    symUnsupported,
+	"Chtimes":  symUnsupported,
+	"Lchown":   symUnsupported,
+	"Link":     symUnsupported,
+	"NewFile":  symUnsupported,
+	"Pipe":     symUnsupported,
+	"Readlink": symUnsupported,
+	"Symlink":  symUnsupported,
 
 	// Safe passthrough constants, error sentinels, pure types, and process/env/stdio utilities.
 	"Args":                symPassthrough,
@@ -153,19 +154,17 @@ var osSymbolPolicy = map[string]symbolAction{
 // Verified exhaustively by TestClosedWorldStdlibClassification.
 var timeSymbolPolicy = map[string]symbolAction{
 	// Rewritten to github.com/ironpark/homun/inject/time.
-	"After":    symRewrite,
-	"NewTimer": symRewrite,
-	"Now":      symRewrite,
-	"Since":    symRewrite,
-	"Sleep":    symRewrite,
-	"Timer":    symRewrite,
-	"Until":    symRewrite,
-
-	// Unsupported timer/ticker APIs that would bypass sim.NodeClock or leak goroutines.
-	"AfterFunc": symUnsupported,
-	"NewTicker": symUnsupported,
-	"Tick":      symUnsupported,
-	"Ticker":    symUnsupported,
+	"After":     symRewrite,
+	"AfterFunc": symRewrite,
+	"NewTicker": symRewrite,
+	"NewTimer":  symRewrite,
+	"Now":       symRewrite,
+	"Since":     symRewrite,
+	"Sleep":     symRewrite,
+	"Tick":      symRewrite,
+	"Ticker":    symRewrite,
+	"Timer":     symRewrite,
+	"Until":     symRewrite,
 
 	// Safe passthrough constants, pure value types, and parsing/timezone helpers.
 	"ANSIC":                  symPassthrough,
@@ -232,14 +231,45 @@ var timeSymbolPolicy = map[string]symbolAction{
 	"Weekday":                symPassthrough,
 }
 
+// filepathSymbolPolicy classifies every exported symbol in Go 1.27's stdlib path/filepath package.
+// Verified exhaustively by TestClosedWorldStdlibClassification.
+var filepathSymbolPolicy = map[string]symbolAction{
+	// Rewritten to github.com/ironpark/homun/inject/path/filepath.
+	"Walk":    symRewrite,
+	"WalkDir": symRewrite,
+
+	// Unsupported host-filesystem operations that would silently bypass sim.Disk.
+	"EvalSymlinks": symUnsupported,
+	"Glob":         symUnsupported,
+
+	// Safe passthrough constants, sentinels, pure lexical helpers, and callback types.
+	"Abs":           symPassthrough,
+	"Base":          symPassthrough,
+	"Clean":         symPassthrough,
+	"Dir":           symPassthrough,
+	"ErrBadPattern": symPassthrough,
+	"Ext":           symPassthrough,
+	"FromSlash":     symPassthrough,
+	"HasPrefix":     symPassthrough,
+	"IsAbs":         symPassthrough,
+	"IsLocal":       symPassthrough,
+	"Join":          symPassthrough,
+	"ListSeparator": symPassthrough,
+	"Localize":      symPassthrough,
+	"Match":         symPassthrough,
+	"Rel":           symPassthrough,
+	"Separator":     symPassthrough,
+	"SkipAll":       symPassthrough,
+	"SkipDir":       symPassthrough,
+	"Split":         symPassthrough,
+	"SplitList":     symPassthrough,
+	"ToSlash":       symPassthrough,
+	"VolumeName":    symPassthrough,
+	"WalkFunc":      symPassthrough,
+}
+
 // osBypassPackages lists non-os stdlib filesystem helpers that bypass sim.Disk when InjectOS is active.
 var osBypassPackages = map[string]map[string]bool{
-	"path/filepath": {
-		"Glob":         true,
-		"Walk":         true,
-		"WalkDir":      true,
-		"EvalSymlinks": true,
-	},
 	"io/ioutil": {
 		"ReadDir":   true,
 		"ReadFile":  true,
@@ -253,21 +283,20 @@ var osBypassPackages = map[string]map[string]bool{
 // Verified exhaustively by TestClosedWorldStdlibClassification.
 var syncSymbolPolicy = map[string]symbolAction{
 	// Rewritten to github.com/ironpark/homun/inject/sync (type aliases to sched.*).
+	"Cond":       symRewrite,
+	"Map":        symRewrite,
 	"Mutex":      symRewrite,
+	"NewCond":    symRewrite,
 	"Once":       symRewrite,
 	"OnceFunc":   symRewrite,
 	"OnceValue":  symRewrite,
 	"OnceValues": symRewrite,
+	"Pool":       symRewrite,
 	"RWMutex":    symRewrite,
 	"WaitGroup":  symRewrite,
 
-	// Passthrough: Locker is a pure interface; Cond is durably blocking & FIFO in synctest;
-	// Pool and Map do not carry user-visible blocking semantics (except Map.Range callbacks).
-	"Cond":    symPassthrough,
-	"Locker":  symPassthrough,
-	"Map":     symPassthrough,
-	"NewCond": symPassthrough,
-	"Pool":    symPassthrough,
+	// Passthrough: Locker is a pure interface.
+	"Locker": symPassthrough,
 }
 
 // randV2SymbolPolicy classifies every exported symbol in Go 1.27's stdlib math/rand/v2 package.

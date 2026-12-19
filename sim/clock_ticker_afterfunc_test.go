@@ -1,0 +1,201 @@
+package sim_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/sched"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestNodeClockTicker_PhaseAlignmentUnbufferedStopResetAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1"},
+			BaseTime: base,
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+
+		// Zero/negative period panics matching stdlib time.NewTicker.
+		assertPanics(t, "NewTicker(0)", func() { nc.NewTicker(0) })
+		assertPanics(t, "NewTicker(-1s)", func() { nc.NewTicker(-time.Second) })
+		var zeroTk sim.Ticker
+		zeroTk.Stop() // no-op
+		assertPanics(t, "zero Ticker.Reset", func() { zeroTk.Reset(time.Second) })
+
+		tk := nc.NewTicker(10 * time.Second)
+		defer tk.Stop()
+		if cap(tk.C()) != 0 || len(tk.C()) != 0 {
+			t.Fatalf("expected unbuffered Ticker.C(), got cap=%d len=%d", cap(tk.C()), len(tk.C()))
+		}
+		assertPanics(t, "Ticker.Reset(0)", func() { tk.Reset(0) })
+
+		// Stall past 3.5 periods (35s): first tick stamped +10s, next aligned tick stamped +40s!
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+
+		first := <-tk.C()
+		if want := base.Add(10 * time.Second); !first.Equal(want) {
+			t.Fatalf("first stalled tick = %v, want %v", first, want)
+		}
+		second := <-tk.C()
+		if want := base.Add(40 * time.Second); !second.Equal(want) {
+			t.Fatalf("second phase-aligned tick = %v, want %v", second, want)
+		}
+
+		// Reset invalidates any pending tick without closing C().
+		time.Sleep(15 * time.Second) // now 55s; +50s tick is pending on unbuffered C()
+		synctest.Wait()
+		tk.Reset(5 * time.Second)
+		synctest.Wait()
+		select {
+		case v, ok := <-tk.C():
+			t.Fatalf("expected no stale tick after Reset, got (%v, ok=%v)", v, ok)
+		default:
+		}
+		third := <-tk.C()
+		if want := base.Add(60 * time.Second); !third.Equal(want) {
+			t.Fatalf("tick after Reset = %v, want %v", third, want)
+		}
+
+		// Stop invalidates pending ticks without closing C().
+		time.Sleep(10 * time.Second) // now 70s; +65s tick is pending
+		synctest.Wait()
+		tk.Stop()
+		synctest.Wait()
+		select {
+		case v, ok := <-tk.C():
+			t.Fatalf("expected no tick after Stop, got (%v, ok=%v)", v, ok)
+		default:
+		}
+	})
+}
+
+func TestNodeClockTicker_UnreadTickerPreservesSynctestDeadlockDetection(t *testing.T) {
+	var panicked atomic.Bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil && strings.Contains(fmt.Sprint(r), "deadlock") {
+				panicked.Store(true)
+			} else if r != nil {
+				panic(r)
+			}
+		}()
+		synctest.Test(t, func(t *testing.T) {
+			clk := sim.NewClock(sim.ClockConfig{Nodes: []sim.NodeID{"n1"}})
+			// Deliberately create an unread ticker and block forever: synctest MUST detect deadlock
+			// immediately instead of spinning billions of self-rearming AfterFunc callbacks!
+			tk := clk.Node("n1").NewTicker(time.Second)
+			ch := make(chan struct{})
+			<-ch
+			tk.Stop()
+			clk.Close()
+		})
+	}()
+	if !panicked.Load() {
+		t.Fatalf("expected unread sim.Ticker + blocked root to trigger immediate synctest deadlock panic")
+	}
+}
+
+func TestNodeClockAfterFunc_AllFireSitesAndCancelSafety(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    []sim.NodeID{"n1"},
+			BaseTime: base,
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+
+		// 1. C() is nil and callback runs unlocked (can call Reset/Now safely).
+		var fires atomic.Int32
+		var tmPtr atomic.Pointer[sim.Timer]
+		tm := nc.AfterFunc(5*time.Second, func() {
+			n := fires.Add(1)
+			_ = nc.Now()
+			if n == 1 {
+				// Reset(<=0) must fire asynchronously without blocking on nil C().
+				tmPtr.Load().Reset(0)
+			}
+		})
+		tmPtr.Store(tm)
+		if tm.C() != nil {
+			t.Fatalf("expected AfterFunc timer C() == nil")
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if got := fires.Load(); got != 2 {
+			t.Fatalf("expected 2 fires (normal + Reset(0)), got %d", got)
+		}
+
+		// 2. JumpMono must fire due AfterFunc callbacks (never silently drop them).
+		var jumpFired atomic.Bool
+		nc.AfterFunc(30*time.Second, func() {
+			jumpFired.Store(true)
+		})
+		clk.JumpMono("n1", 30*time.Second)
+		if !jumpFired.Load() {
+			t.Fatalf("expected JumpMono to fire due AfterFunc callback")
+		}
+
+		// 3. Nil callback can be created and safely stopped before expiry.
+		nilTm := nc.AfterFunc(time.Minute, nil)
+		if !nilTm.Stop() {
+			t.Fatalf("expected Stop() on armed nil-callback AfterFunc to return true")
+		}
+
+		// 4. Immediate AfterFunc(0, f) fires asynchronously without holding lock.
+		var immFired atomic.Bool
+		nc.AfterFunc(0, func() {
+			_ = nc.Now()
+			immFired.Store(true)
+		})
+		synctest.Wait()
+		if !immFired.Load() {
+			t.Fatalf("expected immediate AfterFunc(0) to fire")
+		}
+	})
+}
+
+func TestNewClockInsideSchedRunWithRateAndOffset(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		base := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			// Must NOT panic with "wait already in progress" (verifyInBubble uses BubbleID).
+			clk := sim.NewClock(sim.ClockConfig{
+				Nodes:          []sim.NodeID{"n1"},
+				BaseTime:       base,
+				InitialOffsets: map[sim.NodeID]time.Duration{"n1": time.Hour},
+				InitialRates:   map[sim.NodeID]float64{"n1": 2.0},
+			})
+			defer clk.Close()
+			nc := clk.Node("n1")
+			if got := nc.Now(); !got.Equal(base.Add(time.Hour)) {
+				ht.Fatalf("expected offset +1h, got %v", got)
+			}
+			// At 2x rate, 10s of virtual sleep advances local Mono by 20s!
+			var done atomic.Bool
+			tk := nc.NewTicker(10 * time.Second)
+			defer tk.Stop()
+			sched.Go(func() {
+				tick := <-tk.C()
+				if !tick.Equal(base.Add(time.Hour + 10*time.Second)) {
+					ht.Fatalf("expected 2x-rate ticker at +1h10s, got %v", tick)
+				}
+				done.Store(true)
+			})
+			sched.Sleep(5 * time.Second) // 5s true * 2.0 rate = 10s local
+			for !done.Load() {
+				sched.Sleep(time.Second)
+			}
+		})
+	}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+}

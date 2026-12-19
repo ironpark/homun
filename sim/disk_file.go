@@ -467,11 +467,13 @@ func (fl *File) Stat() (fs.FileInfo, error) {
 		base = "."
 	}
 	return diskFileInfo{
-		name:   base,
-		size:   in.size,
-		mode:   in.mode,
-		modSeq: in.modSeq,
-		isDir:  in.isDir,
+		diskID:  fl.disk.diskID,
+		inodeID: fl.inodeID,
+		name:    base,
+		size:    in.size,
+		mode:    in.mode,
+		modSeq:  in.modSeq,
+		isDir:   in.isDir,
 	}, nil
 }
 
@@ -613,11 +615,23 @@ var (
 var deterministicEpoch = time.Unix(1_700_000_000, 0).UTC()
 
 type diskFileInfo struct {
-	name   string
-	size   int64
-	mode   fs.FileMode
-	modSeq uint64
-	isDir  bool
+	diskID  uint64
+	inodeID uint64
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modSeq  uint64
+	isDir   bool
+}
+
+// SameFile reports whether fi1 and fi2 describe the same virtual file on the same Disk instance.
+func SameFile(fi1, fi2 fs.FileInfo) bool {
+	a, ok1 := fi1.(diskFileInfo)
+	b, ok2 := fi2.(diskFileInfo)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return a.diskID != 0 && a.diskID == b.diskID && a.inodeID == b.inodeID
 }
 
 func (fi diskFileInfo) Name() string      { return fi.name }

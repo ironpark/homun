@@ -1,0 +1,223 @@
+package os_test
+
+import (
+	"errors"
+	"io/fs"
+	stdos "os"
+	"path/filepath"
+	"testing"
+	"testing/fstest"
+
+	injectos "github.com/ironpark/homun/inject/os"
+	"github.com/ironpark/homun/sim"
+)
+
+func TestInjectOS_TruncateSameFileOpenRootOpenInRoot(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	mount := filepath.Join(t.TempDir(), "vfs")
+	unmount := sim.MountDisk(mount, d)
+	defer unmount()
+
+	// Also verify host OS fallback side-by-side on a separate temp dir.
+	hostDir := t.TempDir()
+
+	for _, tc := range []struct {
+		name string
+		base string
+	}{
+		{name: "sim", base: mount},
+		{name: "host", base: hostDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := filepath.Join(tc.base, "sub")
+			if err := injectos.MkdirAll(sub, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fPath := filepath.Join(sub, "hello.txt")
+			if err := injectos.WriteFile(fPath, []byte("hello world"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Truncate.
+			if err := injectos.Truncate(fPath, 5); err != nil {
+				t.Fatal(err)
+			}
+			got, err := injectos.ReadFile(fPath)
+			if err != nil || string(got) != "hello" {
+				t.Fatalf("after Truncate(5): got %q err=%v", got, err)
+			}
+
+			// SameFile across rename.
+			fi1, err := injectos.Stat(fPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			moved := filepath.Join(sub, "moved.txt")
+			if err := injectos.Rename(fPath, moved); err != nil {
+				t.Fatal(err)
+			}
+			fi2, err := injectos.Stat(moved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !injectos.SameFile(fi1, fi2) {
+				t.Fatal("expected SameFile(before, after rename) == true")
+			}
+
+			// OpenRoot & OpenInRoot.
+			r, err := injectos.OpenRoot(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if err := r.WriteFile("inside.txt", []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Open("../escape.txt"); err == nil {
+				t.Fatal("Open(../escape.txt) succeeded, want error")
+			}
+			if got, err := r.ReadFile("inside.txt"); err != nil || string(got) != "ok" {
+				t.Fatalf("root.ReadFile got %q err=%v", got, err)
+			}
+
+			f, err := injectos.OpenInRoot(sub, "inside.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if fi, err := f.Stat(); err != nil || fi.Size() != 2 {
+				t.Fatalf("OpenInRoot file Stat fi=%v err=%v", fi, err)
+			}
+			if tc.name == "sim" {
+				if err := r.Chown("inside.txt", 0, 0); !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("sim Root.Chown err=%v, want ErrUnsupported", err)
+				}
+				if _, err := r.Readlink("inside.txt"); !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("sim Root.Readlink err=%v, want ErrUnsupported", err)
+				}
+				if err := r.Symlink("a", "b"); !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("sim Root.Symlink err=%v, want ErrUnsupported", err)
+				}
+				if err := r.Link("inside.txt", "hard"); !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("sim Root.Link err=%v, want ErrUnsupported", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInjectOS_DirFSAndMountRootNameRemap(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	mount := filepath.Join(t.TempDir(), "appfs")
+	if err := d.MkdirAll("dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("dir/a.txt", []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unmount := sim.MountDisk(mount, d)
+	defer unmount()
+
+	// Mount root Stat/Lstat must report basename ("appfs"), not ".".
+	st, err := injectos.Stat(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Name() != "appfs" {
+		t.Fatalf("mount root Stat().Name() = %q, want %q", st.Name(), "appfs")
+	}
+
+	// DirFS resolves dynamically at call time and returns *injectos.File from Open.
+	fsys := injectos.DirFS(mount)
+	f, err := fsys.Open("dir/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.(*injectos.File); !ok {
+		f.Close()
+		t.Fatalf("DirFS.Open returned %T, want *injectos.File", f)
+	}
+	f.Close()
+
+	rl, ok := fsys.(fs.ReadLinkFS)
+	if !ok {
+		t.Fatal("DirFS does not implement fs.ReadLinkFS")
+	}
+	if _, err := rl.ReadLink("dir/a.txt"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("sim DirFS.ReadLink err=%v, want ErrUnsupported", err)
+	}
+	if err := fstest.TestFS(fsys, "dir/a.txt"); err != nil {
+		t.Fatalf("fstest.TestFS(DirFS): %v", err)
+	}
+}
+
+// unmountOnOpenFS unmounts a disk during CopyFS traversal to prove destination root pinning.
+type unmountOnOpenFS struct {
+	base    fs.FS
+	unmount func()
+	fired   bool
+}
+
+func (u *unmountOnOpenFS) Open(name string) (fs.File, error) {
+	if !u.fired && name == "b.txt" {
+		u.fired = true
+		u.unmount()
+	}
+	return u.base.Open(name)
+}
+
+func TestInjectOS_CopyFSPinnedAndSymlinkUnsupported(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	mount := filepath.Join(t.TempDir(), "dst")
+	unmount := sim.MountDisk(mount, d)
+	unmounted := false
+	safeUnmount := func() {
+		if !unmounted {
+			unmounted = true
+			unmount()
+		}
+	}
+	defer safeUnmount()
+
+	src := fstest.MapFS{
+		"a.txt":     {Data: []byte("aaa"), Mode: 0o644},
+		"sub/b.txt": {Data: []byte("bbb"), Mode: 0o755},
+	}
+	if err := injectos.CopyFS(filepath.Join(mount, "copy1"), src); err != nil {
+		t.Fatalf("CopyFS: %v", err)
+	}
+	got, err := d.ReadFile("copy1/sub/b.txt")
+	if err != nil || string(got) != "bbb" {
+		t.Fatalf("copy1/sub/b.txt got %q err=%v", got, err)
+	}
+	// Copying again must fail with fs.ErrExist (O_EXCL semantics).
+	if err := injectos.CopyFS(filepath.Join(mount, "copy1"), src); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("second CopyFS err=%v, want fs.ErrExist", err)
+	}
+	// Symlink entries must return errors.ErrUnsupported on sim.Disk.
+	withSym := fstest.MapFS{
+		"lnk": {Data: []byte("target"), Mode: fs.ModeSymlink | 0o777},
+	}
+	if err := injectos.CopyFS(filepath.Join(mount, "copy_sym"), withSym); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CopyFS symlink err=%v, want ErrUnsupported", err)
+	}
+
+	// Pinning test: unmount mid-traversal; "b.txt" must still land on sim.Disk, NOT host OS.
+	dstDir := filepath.Join(mount, "pinned")
+	pinSrc := &unmountOnOpenFS{
+		base: fstest.MapFS{
+			"a.txt": {Data: []byte("1"), Mode: 0o644},
+			"b.txt": {Data: []byte("2"), Mode: 0o644},
+		},
+		unmount: safeUnmount,
+	}
+	if err := injectos.CopyFS(dstDir, pinSrc); err != nil {
+		t.Fatalf("pinned CopyFS: %v", err)
+	}
+	if got, err := d.ReadFile("pinned/b.txt"); err != nil || string(got) != "2" {
+		t.Fatalf("pinned/b.txt missing from sim.Disk: got %q err=%v", got, err)
+	}
+	if _, err := stdos.Stat(filepath.Join(dstDir, "b.txt")); !errors.Is(err, stdos.ErrNotExist) {
+		t.Fatalf("pinned CopyFS leaked write to host OS: err=%v", err)
+	}
+}

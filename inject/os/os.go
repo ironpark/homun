@@ -371,6 +371,8 @@ func MkdirAll(path string, perm fs.FileMode) error {
 }
 
 // Stat routes os.Stat to the matching mounted/bound sim.Disk or falls back to stdlib os.Stat.
+// When a mounted root reports Name() == ".", it is remapped to filepath.Base(name) so idioms
+// like filepath.WalkDir skipping dotfiles never accidentally skip the entire root.
 func Stat(name string) (fs.FileInfo, error) {
 	d, diskPath, _, err := resolve("stat", name)
 	if err != nil {
@@ -378,7 +380,7 @@ func Stat(name string) (fs.FileInfo, error) {
 	}
 	if d != nil {
 		info, err := d.Stat(diskPath)
-		return info, remapPathErr(err, name)
+		return remapRootInfoName(info, name), remapPathErr(err, name)
 	}
 	return stdos.Stat(name)
 }
@@ -391,9 +393,23 @@ func Lstat(name string) (fs.FileInfo, error) {
 	}
 	if d != nil {
 		info, err := d.Stat(diskPath)
-		return info, remapPathErr(err, name)
+		return remapRootInfoName(info, name), remapPathErr(err, name)
 	}
 	return stdos.Lstat(name)
+}
+
+type renamedFileInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (r renamedFileInfo) Name() string { return r.name }
+
+func remapRootInfoName(info fs.FileInfo, rawPath string) fs.FileInfo {
+	if info == nil || info.Name() != "." || rawPath == "" || rawPath == "." {
+		return info
+	}
+	return renamedFileInfo{FileInfo: info, name: filepath.Base(rawPath)}
 }
 
 // ReadDir routes os.ReadDir to the matching mounted/bound sim.Disk or falls back to stdlib os.ReadDir.

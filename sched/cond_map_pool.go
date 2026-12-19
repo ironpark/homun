@@ -1,0 +1,499 @@
+package sched
+
+import (
+	"cmp"
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+)
+
+// Cond is a zero-copy-safe controlled condition variable matching sync.Cond.
+// Outside an active sched.Run bubble it delegates to sync.Cond through a forwarding Locker
+// that reads c.L dynamically on each Lock/Unlock (avoiding stale nil snapshots on early Signal
+// or races mutating stdCond.L). Inside sched.Run it maintains a deterministic FIFO waiter queue
+// modeled per-run on the Scheduler with full abort handling and homun ui visibility ("C1"...).
+//
+// When using a raw stdlib sync.Mutex (instead of sched.Mutex) as L inside sched.Run, note that
+// aborting Wait unwinds without re-locking L, so a deferred raw Mutex.Unlock may trigger a
+// runtime fatal. Prefer sched.Mutex / sched.RWMutex (or -inject=sched).
+type Cond struct {
+	L sync.Locker
+
+	once    sync.Once
+	stdCond sync.Cond
+}
+
+type condLocker struct {
+	c *Cond
+}
+
+func (l condLocker) Lock()   { l.c.L.Lock() }
+func (l condLocker) Unlock() { l.c.L.Unlock() }
+
+type condWaiter struct {
+	w        *worker
+	signaled bool
+}
+
+type condModel struct {
+	id      string
+	waiters []*condWaiter
+}
+
+// NewCond returns a new Cond with Locker l (matching sync.NewCond).
+func NewCond(l sync.Locker) *Cond {
+	return &Cond{L: l}
+}
+
+func (c *Cond) initStd() {
+	c.once.Do(func() {
+		c.stdCond.L = condLocker{c: c}
+	})
+}
+
+func (s *Scheduler) getCondModelLocked(c *Cond) *condModel {
+	cm, ok := s.condModels[c]
+	if !ok {
+		var id string
+		if !s.aborted && !s.traceFrozen {
+			s.nextCondID++
+			id = fmt.Sprintf("C%d", s.nextCondID)
+		}
+		cm = &condModel{id: id}
+		s.condModels[c] = cm
+	}
+	return cm
+}
+
+// Wait atomically unlocks c.L, suspends execution until Signal/Broadcast wakes the caller,
+// and re-locks c.L before returning.
+func (c *Cond) Wait() {
+	s, w, active := lookupCurrent("Cond.Wait")
+	if !active {
+		c.initStd()
+		c.stdCond.Wait()
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	condID := s.getCondModelLocked(c).id
+	s.mu.Unlock()
+
+	// Pre-point before waiter registration allows unlocked-predicate lost-wakeup bugs to surface.
+	w.parkRunnableWithLock("cond_wait_pre", condID, pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	cm := s.getCondModelLocked(c)
+	cw := &condWaiter{w: w}
+	cm.waiters = append(cm.waiters, cw)
+	s.mu.Unlock()
+
+	// Release c.L strictly without holding s.mu. If another worker calls Signal/Broadcast
+	// during Unlock, cw.signaled is latched so we never miss the wakeup.
+	c.L.Unlock()
+
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		cm.waiters = slices.DeleteFunc(cm.waiters, func(x *condWaiter) bool { return x == cw })
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	if !cw.signaled {
+		w.lastPC = pc
+		w.state = stateBlockedCond
+		w.waitingLock = c
+		if s.tokenHolder == w {
+			s.tokenHolder = nil
+		}
+		s.recordTraceWithLockLocked(w.pathStr, "block_cond", cm.id, pc)
+		ch := w.resumeCh
+		s.mu.Unlock()
+
+		if act := <-ch; act == tokenAbort {
+			s.mu.Lock()
+			cm.waiters = slices.DeleteFunc(cm.waiters, func(x *condWaiter) bool { return x == cw })
+			s.mu.Unlock()
+			panic(schedAbortSignal{})
+		}
+	} else {
+		s.mu.Unlock()
+	}
+
+	c.L.Lock()
+}
+
+// Signal wakes one waiter in FIFO order (matching sync.Cond.Signal semantics).
+func (c *Cond) Signal() {
+	s, w, active := lookupCurrent("Cond.Signal")
+	if !active {
+		c.initStd()
+		c.stdCond.Signal()
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		return
+	}
+	condID := s.getCondModelLocked(c).id
+	s.mu.Unlock()
+
+	w.parkRunnableWithLock("cond_signal_pre", condID, pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		return
+	}
+	cm := s.getCondModelLocked(c)
+	s.recordTraceWithLockLocked(w.pathStr, "cond_signal", cm.id, pc)
+	if len(cm.waiters) > 0 {
+		cw := cm.waiters[0]
+		cm.waiters[0] = nil
+		cm.waiters = cm.waiters[1:]
+		if len(cm.waiters) == 0 {
+			cm.waiters = nil
+		}
+		cw.signaled = true
+		if cw.w.state == stateBlockedCond && cw.w.waitingLock == c {
+			cw.w.state = stateRunnable
+			cw.w.waitingLock = nil
+			s.signalArrivalLocked()
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Broadcast wakes all waiters waiting on c (matching sync.Cond.Broadcast semantics).
+func (c *Cond) Broadcast() {
+	s, w, active := lookupCurrent("Cond.Broadcast")
+	if !active {
+		c.initStd()
+		c.stdCond.Broadcast()
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		return
+	}
+	condID := s.getCondModelLocked(c).id
+	s.mu.Unlock()
+
+	w.parkRunnableWithLock("cond_broadcast_pre", condID, pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		return
+	}
+	cm := s.getCondModelLocked(c)
+	s.recordTraceWithLockLocked(w.pathStr, "cond_broadcast", cm.id, pc)
+	woke := false
+	for _, cw := range cm.waiters {
+		cw.signaled = true
+		if cw.w.state == stateBlockedCond && cw.w.waitingLock == c {
+			cw.w.state = stateRunnable
+			cw.w.waitingLock = nil
+			woke = true
+		}
+	}
+	cm.waiters = nil
+	if woke {
+		s.signalArrivalLocked()
+	}
+	s.mu.Unlock()
+}
+
+// Map is a controlled, insertion-order-deterministic drop-in replacement for Go 1.27's sync.Map.
+// It owns its backing storage so values remain consistent across bubble boundaries while
+// maintaining strict insertion ordinals so Range never depends on randomized Go map hashing
+// or pointer addresses.
+type Map struct {
+	mu      sync.Mutex
+	entries map[any]mapEntry
+	nextSeq uint64
+}
+
+type mapEntry struct {
+	seq uint64
+	val any
+}
+
+type mapRangeKey struct {
+	key any
+	seq uint64
+}
+
+func (m *Map) ensureInitLocked() {
+	if m.entries == nil {
+		m.entries = make(map[any]mapEntry)
+	}
+}
+
+// Load returns the value stored in the map for a key, or nil if no value is present.
+func (m *Map) Load(key any) (value any, ok bool) {
+	AtomicPoint()
+	m.mu.Lock()
+	e, exists := m.entries[key]
+	m.mu.Unlock()
+	if !exists {
+		return nil, false
+	}
+	return e.val, true
+}
+
+// Store sets the value for a key.
+func (m *Map) Store(key, value any) {
+	Point()
+	m.mu.Lock()
+	m.ensureInitLocked()
+	if cur, exists := m.entries[key]; exists {
+		cur.val = value
+		m.entries[key] = cur
+	} else {
+		m.nextSeq++
+		m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
+	}
+	m.mu.Unlock()
+}
+
+// Clear deletes all entries, resulting in an empty Map.
+func (m *Map) Clear() {
+	Point()
+	m.mu.Lock()
+	clear(m.entries)
+	m.mu.Unlock()
+}
+
+// LoadOrStore returns the existing value for key if present; otherwise stores and returns value.
+func (m *Map) LoadOrStore(key, value any) (actual any, loaded bool) {
+	AtomicPoint()
+	m.mu.Lock()
+	m.ensureInitLocked()
+	if cur, exists := m.entries[key]; exists {
+		m.mu.Unlock()
+		return cur.val, true
+	}
+	m.nextSeq++
+	m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
+	m.mu.Unlock()
+	return value, false
+}
+
+// LoadAndDelete deletes the value for key, returning the previous value if any.
+func (m *Map) LoadAndDelete(key any) (value any, loaded bool) {
+	Point()
+	m.mu.Lock()
+	cur, exists := m.entries[key]
+	if exists {
+		delete(m.entries, key)
+	}
+	m.mu.Unlock()
+	if !exists {
+		return nil, false
+	}
+	return cur.val, true
+}
+
+// Delete deletes the value for a key.
+func (m *Map) Delete(key any) {
+	Point()
+	m.mu.Lock()
+	delete(m.entries, key)
+	m.mu.Unlock()
+}
+
+// Swap swaps the value for a key and returns the previous value if any.
+func (m *Map) Swap(key, value any) (previous any, loaded bool) {
+	Point()
+	m.mu.Lock()
+	m.ensureInitLocked()
+	if cur, exists := m.entries[key]; exists {
+		prev := cur.val
+		cur.val = value
+		m.entries[key] = cur
+		m.mu.Unlock()
+		return prev, true
+	}
+	m.nextSeq++
+	m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
+	m.mu.Unlock()
+	return nil, false
+}
+
+// CompareAndSwap swaps the old and new values for key if the value stored equals old.
+func (m *Map) CompareAndSwap(key, old, new any) (swapped bool) {
+	AtomicPoint()
+	m.mu.Lock()
+	cur, exists := m.entries[key]
+	if exists && cur.val == old {
+		cur.val = new
+		m.entries[key] = cur
+		m.mu.Unlock()
+		return true
+	}
+	m.mu.Unlock()
+	return false
+}
+
+// CompareAndDelete deletes the entry for key if its value is equal to old.
+func (m *Map) CompareAndDelete(key, old any) (deleted bool) {
+	AtomicPoint()
+	m.mu.Lock()
+	cur, exists := m.entries[key]
+	if exists && cur.val == old {
+		delete(m.entries, key)
+		m.mu.Unlock()
+		return true
+	}
+	m.mu.Unlock()
+	return false
+}
+
+// Range calls f sequentially for each key and value present in the map.
+// Keys are visited in deterministic insertion order without holding m.mu across f.
+func (m *Map) Range(f func(key, value any) bool) {
+	Point()
+	m.mu.Lock()
+	snap := make([]mapRangeKey, 0, len(m.entries))
+	for k, e := range m.entries {
+		snap = append(snap, mapRangeKey{key: k, seq: e.seq})
+	}
+	m.mu.Unlock()
+
+	slices.SortFunc(snap, func(a, b mapRangeKey) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	for _, item := range snap {
+		m.mu.Lock()
+		cur, exists := m.entries[item.key]
+		m.mu.Unlock()
+		if !exists {
+			continue
+		}
+		if !f(item.key, cur.val) {
+			break
+		}
+	}
+}
+
+// Pool is a controlled drop-in replacement for sync.Pool.
+// Outside sched.Run it delegates to sync.Pool (calling p.New unlocked when Get returns nil).
+// Inside sched.Run it uses a deterministic per-run LIFO slice (zero GC eviction, nil ignored,
+// popped slots cleared, post-Put and pre-Get scheduling points, zero Choice-Tape consumption).
+type Pool struct {
+	New func() any
+	std sync.Pool
+}
+
+type poolModel struct {
+	items []any
+}
+
+func (s *Scheduler) getPoolModelLocked(p *Pool) *poolModel {
+	pm, ok := s.poolModels[p]
+	if !ok {
+		pm = &poolModel{}
+		s.poolModels[p] = pm
+	}
+	return pm
+}
+
+// Put adds x to the pool (ignoring nil, matching sync.Pool.Put).
+func (p *Pool) Put(x any) {
+	s, w, active := lookupCurrent("Pool.Put")
+	if !active {
+		p.std.Put(x)
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	if x == nil {
+		return
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	pm := s.getPoolModelLocked(p)
+	pm.items = append(pm.items, x)
+	s.mu.Unlock()
+
+	// Post-Put point exposes use-after-Put bugs where a caller continues mutating x.
+	w.parkRunnable("pool_put", pc)
+}
+
+// Get removes and returns an arbitrary item from the pool (LIFO inside sched.Run), or calls
+// p.New if the pool is empty and p.New != nil.
+func (p *Pool) Get() any {
+	s, w, active := lookupCurrent("Pool.Get")
+	if !active {
+		if v := p.std.Get(); v != nil {
+			return v
+		}
+		if p.New != nil {
+			return p.New()
+		}
+		return nil
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	w.parkRunnable("pool_get", pc)
+
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	pm := s.getPoolModelLocked(p)
+	if n := len(pm.items); n > 0 {
+		v := pm.items[n-1]
+		pm.items[n-1] = nil
+		pm.items = pm.items[:n-1]
+		s.mu.Unlock()
+		return v
+	}
+	newFn := p.New
+	s.mu.Unlock()
+	if newFn != nil {
+		return newFn()
+	}
+	return nil
+}
