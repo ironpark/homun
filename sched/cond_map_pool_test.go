@@ -2,10 +2,12 @@ package sched_test
 
 import (
 	"context"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/sched"
@@ -277,4 +279,111 @@ func TestSchedPool_LIFOAndNilAndNewOutsideLock(t *testing.T) {
 			}
 		})
 	}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+}
+
+func TestSchedMap_NaNRangeAndRecoveredPanicSafety(t *testing.T) {
+	var m sched.Map
+	// 1. Recovered panic on unhashable key must NOT permanently lock m.mu.
+	func() {
+		defer func() { _ = recover() }()
+		m.Store([]int{1}, "bad")
+	}()
+	m.Store("ok", 1)
+	if v, ok := m.Load("ok"); !ok || v != 1 {
+		t.Fatalf("Map wedged after recovered panic: got (%v, %v)", v, ok)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		m.Store("slice", []int{1})
+		m.CompareAndSwap("slice", []int{1}, []int{2})
+	}()
+	if _, ok := m.Load("ok"); !ok {
+		t.Fatalf("Map wedged after recovered CompareAndSwap panic")
+	}
+
+	// 2. Range must visit all NaN keys in insertion order (matching Go 1.27 sync.Map.Range).
+	var nanMap sched.Map
+	nanMap.Store(math.NaN(), "a")
+	nanMap.Store(math.NaN(), "b")
+	var vals []string
+	nanMap.Range(func(k, v any) bool {
+		vals = append(vals, v.(string))
+		return true
+	})
+	if !slices.Equal(vals, []string{"a", "b"}) {
+		t.Fatalf("Range NaN keys = %v, want [a b]", vals)
+	}
+}
+
+type panicOnceUnlockLocker struct {
+	mu          sched.Mutex
+	panicUnlock bool
+}
+
+func (l *panicOnceUnlockLocker) Lock() { l.mu.Lock() }
+func (l *panicOnceUnlockLocker) Unlock() {
+	if l.panicUnlock {
+		l.panicUnlock = false
+		panic("boom unlock")
+	}
+	l.mu.Unlock()
+}
+
+func TestSchedCond_CopyCheckerAndPanickingUnlockCleanup(t *testing.T) {
+	// 1. Waiter registered before a panicking Unlock must be cleaned up so Signal wakes the live waiter.
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{MaxSteps: 300}, func(_ context.Context) {
+			l := &panicOnceUnlockLocker{panicUnlock: true}
+			c := sched.NewCond(l)
+			l.Lock()
+			func() {
+				defer func() {
+					if r := recover(); r == nil {
+						ht.Fatalf("expected unlock panic")
+					}
+				}()
+				c.Wait()
+			}()
+			ready := false
+			var wg sched.WaitGroup
+			wg.Add(1)
+			sched.Go(func() {
+				defer wg.Done()
+				l.Lock()
+				for !ready {
+					c.Wait()
+				}
+				l.Unlock()
+			})
+			sched.Yield()
+			ready = true
+			c.Signal()
+			l.Unlock()
+			wg.Wait()
+		})
+	}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+
+	// 2. Copying a Cond after first use inside sched.Run must panic matching sync.Cond.
+	var panicked atomic.Bool
+	homun.Check(t, func(ht *homun.T) {
+		sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+			var mu sched.Mutex
+			c1 := sched.Cond{L: &mu}
+			c1.Signal()
+			var c2 sched.Cond // intentional illegal copy after first use (bypassing go vet copylocks)
+			copy(
+				unsafe.Slice((*byte)(unsafe.Pointer(&c2)), unsafe.Sizeof(c2)),
+				unsafe.Slice((*byte)(unsafe.Pointer(&c1)), unsafe.Sizeof(c1)),
+			)
+			defer func() {
+				if r := recover(); r != nil && strings.Contains(r.(string), "copied") {
+					panicked.Store(true)
+				}
+			}()
+			c2.Signal()
+		})
+	}, homun.WithChecks(1), homun.WithWorkers(1), homun.WithNoCache())
+	if !panicked.Load() {
+		t.Fatalf("expected copied sched.Cond to panic inside sched.Run")
+	}
 }

@@ -3,6 +3,7 @@ package sim
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/ironpark/homun/internal/goregistry"
 )
@@ -84,6 +85,15 @@ func AfterFunc(ctx context.Context, fn func()) (stop func() bool) {
 		return context.AfterFunc(ctx, nil)
 	}
 	return context.AfterFunc(ctx, BindFunc(fn))
+}
+
+// TimeAfterFunc wraps stdlib time.AfterFunc while preserving the calling goroutine's current
+// NodeEnv when fn executes. Passing fn == nil preserves Go 1.27 stdlib semantics.
+func TimeAfterFunc(d time.Duration, fn func()) *time.Timer {
+	if fn == nil {
+		return time.AfterFunc(d, nil)
+	}
+	return time.AfterFunc(d, BindFunc(fn))
 }
 
 // WrapHTTPHandler wraps h so every incoming ServeHTTP call executes inside WithNode(env, ...).

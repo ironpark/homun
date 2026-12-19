@@ -51,11 +51,10 @@ func TestNodeClockTicker_PhaseAlignmentUnbufferedStopResetAndClose(t *testing.T)
 			t.Fatalf("second phase-aligned tick = %v, want %v", second, want)
 		}
 
-		// Reset invalidates any pending tick without closing C().
+		// Reset cancels any pending tick immediately without requiring an extra synctest.Wait().
 		time.Sleep(15 * time.Second) // now 55s; +50s tick is pending on unbuffered C()
 		synctest.Wait()
 		tk.Reset(5 * time.Second)
-		synctest.Wait()
 		select {
 		case v, ok := <-tk.C():
 			t.Fatalf("expected no stale tick after Reset, got (%v, ok=%v)", v, ok)
@@ -66,14 +65,34 @@ func TestNodeClockTicker_PhaseAlignmentUnbufferedStopResetAndClose(t *testing.T)
 			t.Fatalf("tick after Reset = %v, want %v", third, want)
 		}
 
-		// Stop invalidates pending ticks without closing C().
+		// Stop cancels any pending tick immediately without closing C().
 		time.Sleep(10 * time.Second) // now 70s; +65s tick is pending
 		synctest.Wait()
 		tk.Stop()
-		synctest.Wait()
 		select {
 		case v, ok := <-tk.C():
 			t.Fatalf("expected no tick after Stop, got (%v, ok=%v)", v, ok)
+		default:
+		}
+	})
+}
+
+func TestNodeClock_MaxDurationHalfRateDoesNotSpin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:        []sim.NodeID{"n1"},
+			InitialRates: map[sim.NodeID]float64{"n1": 0.5},
+		})
+		defer clk.Close()
+		nc := clk.Node("n1")
+		tm := nc.NewTimer(time.Duration(1 << 62))
+		defer tm.Stop()
+		// Must not overflow bubble.now + trueDelay into an infinite re-arm spin.
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		select {
+		case v := <-tm.C():
+			t.Fatalf("saturated 0.5x timer fired unexpectedly: %v", v)
 		default:
 		}
 	})

@@ -147,16 +147,63 @@ func TestDiskRoot_PathValidationAndEdgeCases(t *testing.T) {
 		t.Fatal("MkdirAll with high perm bit succeeded, want error")
 	}
 
-	// RemoveAll(".") must fail with EINVAL and preserve contents.
-	if err := root.RemoveAll("."); !errors.Is(err, syscall.EINVAL) && err == nil {
-		t.Fatalf("RemoveAll('.') err=%v, want error", err)
-	} else if err == nil {
-		t.Fatal("RemoveAll('.') succeeded, want EINVAL")
-	} else if err.Error() == "" || !errors.Is(err, fs.ErrInvalid) && err.(*fs.PathError).Err.Error() != "invalid argument" {
-		t.Fatalf("RemoveAll('.') unexpected err=%v", err)
+	// RemoveAll(".") must fail with syscall.EINVAL and preserve contents.
+	if err := root.RemoveAll("."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("RemoveAll('.') err=%v, want syscall.EINVAL", err)
 	}
 	if _, err := root.Stat("file.txt"); err != nil {
 		t.Fatalf("RemoveAll('.') deleted contents: %v", err)
+	}
+
+	// Trailing "." / ".." / NUL / trailing slash parity checks.
+	if _, err := root.Stat("file.txt/."); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("Stat(file.txt/.) err=%v, want ENOTDIR", err)
+	}
+	if _, err := root.OpenFile("newfile/.", os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		t.Fatal("OpenFile(newfile/.) succeeded, want error")
+	}
+	if err := root.Remove("sub/."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("Remove(sub/.) err=%v, want EINVAL", err)
+	}
+	if err := root.RemoveAll("sub/."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("RemoveAll(sub/.) err=%v, want EINVAL", err)
+	}
+	if err := root.RemoveAll("sub/nested/.."); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("RemoveAll(sub/nested/..) err=%v, want EINVAL", err)
+	}
+	if err := root.Rename("file.txt", "newfile/"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("Rename(file, newfile/) err=%v, want ENOTDIR", err)
+	}
+	if _, err := root.Open("bad\x00name"); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("Open(NUL) err=%v, want ErrInvalid", err)
+	}
+	if err := d.WriteFile("jail/rmslash.txt", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.RemoveAll("rmslash.txt/"); err != nil {
+		t.Fatalf("RemoveAll(file/) failed: %v", err)
+	}
+
+	// simRootFS.Open must return untyped nil fs.File on error.
+	if f, err := root.FS().Open("does-not-exist"); err == nil || f != nil {
+		t.Fatalf("Root.FS().Open(missing) = (%v, %v), want (nil, err)", f, err)
+	}
+
+	// Zero-byte Root.ReadFile must propagate read errors (FailNextRead).
+	if err := d.WriteFile("jail/empty.txt", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.FailNextRead(0, sim.ErrIO)
+	if _, err := root.ReadFile("empty.txt"); !errors.Is(err, sim.ErrIO) {
+		t.Fatalf("Root.ReadFile(empty) with FailNextRead err=%v, want ErrIO", err)
+	}
+
+	// Nil and zero *Root must return errors instead of panicking.
+	if _, err := (*sim.Root)(nil).Open("file.txt"); err == nil {
+		t.Fatal("nil Root.Open succeeded, want error")
+	}
+	if err := (&sim.Root{}).Close(); err != nil {
+		t.Fatalf("zero Root.Close err=%v, want nil", err)
 	}
 
 	// Renaming a directory into its own descendant must fail.
@@ -251,5 +298,22 @@ func TestDisk_SameFile(t *testing.T) {
 	}
 	if !sim.SameFile(a1, fInfo) {
 		t.Fatal("File.Stat must match Disk.Stat via SameFile")
+	}
+	// Cloned disks (CloneAfterPowerLoss / CrashStates) must have non-zero isolated diskIDs.
+	d1.SyncAll()
+	clone, _ := d1.CloneAfterPowerLoss(sim.CrashPlan{})
+	ca1, err := clone.Stat("a_renamed.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca2, err := clone.Stat("a_renamed.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sim.SameFile(ca1, ca2) {
+		t.Fatal("SameFile must return true for same inode within a cloned disk")
+	}
+	if sim.SameFile(a1Renamed, ca1) {
+		t.Fatal("SameFile must return false across live disk and cloned disk")
 	}
 }

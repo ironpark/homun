@@ -409,7 +409,11 @@ func remapRootInfoName(info fs.FileInfo, rawPath string) fs.FileInfo {
 	if info == nil || info.Name() != "." || rawPath == "" || rawPath == "." {
 		return info
 	}
-	return renamedFileInfo{FileInfo: info, name: filepath.Base(rawPath)}
+	base := filepath.Base(rawPath)
+	if base == "." {
+		return info
+	}
+	return renamedFileInfo{FileInfo: info, name: base}
 }
 
 // ReadDir routes os.ReadDir to the matching mounted/bound sim.Disk or falls back to stdlib os.ReadDir.

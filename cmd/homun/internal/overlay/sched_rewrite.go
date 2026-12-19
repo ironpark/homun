@@ -212,21 +212,28 @@ func collectSchedRewrites(
 							}
 							return
 						}
+					case "time":
+						if !opts.InjectTime && sym == "AfterFunc" {
+							start := tf.Offset(node.Pos())
+							end := tf.Offset(node.End())
+							if start >= 0 && end <= len(src) && start < end {
+								nlCount := bytes.Count(src[start:end], []byte("\n"))
+								repl := schedAlias + ".TimeAfterFunc"
+								if nlCount > 0 {
+									repl = schedAlias + "./*" + strings.Repeat("\n", nlCount) + "*/TimeAfterFunc"
+								}
+								patches = append(patches, bytePatch{
+									start: start,
+									end:   end,
+									order: patchOrderDefault,
+									repl:  repl,
+								})
+								rewrittenIdents[id] = true
+								usedSched = true
+							}
+							return
+						}
 					}
-				}
-			}
-
-		case *ast.CallExpr:
-			if !opts.InjectTime && isTimeAfterFuncCall(node, info) {
-				arg := node.Args[1]
-				argStart := tf.Offset(arg.Pos())
-				argEnd := tf.Offset(arg.End())
-				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
-					patches = append(patches,
-						bytePatch{start: argStart, end: argStart, order: patchOrderExprOpen, repl: schedAlias + ".Tracked("},
-						bytePatch{start: argEnd, end: argEnd, order: patchOrderExprClose, repl: ")"},
-					)
-					usedSched = true
 				}
 			}
 
@@ -521,7 +528,8 @@ func collectNodeEnvRewrites(
 		case *ast.SelectorExpr:
 			if id, ok := node.X.(*ast.Ident); ok {
 				if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil {
-					if pkgName.Imported().Path() == "context" && node.Sel.Name == "AfterFunc" {
+					impPath := pkgName.Imported().Path()
+					if impPath == "context" && node.Sel.Name == "AfterFunc" {
 						start := tf.Offset(node.Pos())
 						end := tf.Offset(node.End())
 						if start >= 0 && end <= len(src) && start < end {
@@ -541,23 +549,32 @@ func collectNodeEnvRewrites(
 						}
 						return
 					}
+					if !opts.InjectTime && impPath == "time" && node.Sel.Name == "AfterFunc" {
+						start := tf.Offset(node.Pos())
+						end := tf.Offset(node.End())
+						if start >= 0 && end <= len(src) && start < end {
+							nlCount := bytes.Count(src[start:end], []byte("\n"))
+							repl := simAlias + ".TimeAfterFunc"
+							if nlCount > 0 {
+								repl = simAlias + "./*" + strings.Repeat("\n", nlCount) + "*/TimeAfterFunc"
+							}
+							patches = append(patches, bytePatch{
+								start: start,
+								end:   end,
+								order: patchOrderDefault,
+								repl:  repl,
+							})
+							rewrittenIdents[id] = true
+							usedSim = true
+						}
+						return
+					}
 				}
 			}
 
 		case *ast.CallExpr:
 			if argIdx, ok := syncWaitGroupGoArgIndex(node, info); ok {
 				arg := node.Args[argIdx]
-				argStart := tf.Offset(arg.Pos())
-				argEnd := tf.Offset(arg.End())
-				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
-					patches = append(patches,
-						bytePatch{start: argStart, end: argStart, order: patchOrderExprOpen, repl: simAlias + ".BindFunc("},
-						bytePatch{start: argEnd, end: argEnd, order: patchOrderExprClose, repl: ")"},
-					)
-					usedSim = true
-				}
-			} else if !opts.InjectTime && isTimeAfterFuncCall(node, info) {
-				arg := node.Args[1]
 				argStart := tf.Offset(arg.Pos())
 				argEnd := tf.Offset(arg.End())
 				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
@@ -644,18 +661,6 @@ func syncWaitGroupGoArgIndex(call *ast.CallExpr, info *types.Info) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-func isTimeAfterFuncCall(call *ast.CallExpr, info *types.Info) bool {
-	if call == nil || call.Ellipsis.IsValid() || len(call.Args) != 2 {
-		return false
-	}
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || sel.Sel == nil || sel.Sel.Name != "AfterFunc" {
-		return false
-	}
-	fnObj, ok := info.Uses[sel.Sel].(*types.Func)
-	return ok && fnObj != nil && fnObj.Pkg() != nil && fnObj.Pkg().Path() == "time"
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {

@@ -4,7 +4,6 @@
 package filepath
 
 import (
-	"errors"
 	"io/fs"
 	stdfilepath "path/filepath"
 
@@ -12,7 +11,7 @@ import (
 )
 
 // WalkDir walks the file tree rooted at root using inject/os.Lstat and inject/os.ReadDir,
-// matching stdlib path/filepath.WalkDir ordering, OS path separators, and SkipDir/SkipAll rules.
+// matching stdlib path/filepath.WalkDir ordering, OS path separators, and exact SkipDir/SkipAll rules.
 func WalkDir(root string, fn fs.WalkDirFunc) error {
 	info, err := injectos.Lstat(root)
 	if err != nil {
@@ -20,7 +19,7 @@ func WalkDir(root string, fn fs.WalkDirFunc) error {
 	} else {
 		err = walkDir(root, fs.FileInfoToDirEntry(info), fn)
 	}
-	if errors.Is(err, stdfilepath.SkipDir) || errors.Is(err, stdfilepath.SkipAll) {
+	if err == stdfilepath.SkipDir || err == stdfilepath.SkipAll {
 		return nil
 	}
 	return err
@@ -31,7 +30,7 @@ func walkDir(path string, d fs.DirEntry, fn fs.WalkDirFunc) error {
 		return fn(path, d, nil)
 	}
 	if err := fn(path, d, nil); err != nil {
-		if errors.Is(err, stdfilepath.SkipDir) {
+		if err == stdfilepath.SkipDir {
 			return nil
 		}
 		return err
@@ -40,30 +39,31 @@ func walkDir(path string, d fs.DirEntry, fn fs.WalkDirFunc) error {
 	if err != nil {
 		err = fn(path, d, err)
 		if err != nil {
-			if errors.Is(err, stdfilepath.SkipDir) {
+			if err == stdfilepath.SkipDir {
 				return nil
 			}
 			return err
 		}
-		return nil
+		// Match Go stdlib: if fn returns nil after a partial ReadDir error, visit returned entries.
 	}
 	for _, entry := range dirs {
 		child := stdfilepath.Join(path, entry.Name())
 		if err := walkDir(child, entry, fn); err != nil {
-			if errors.Is(err, stdfilepath.SkipDir) {
+			if err == stdfilepath.SkipDir {
 				if !entry.IsDir() {
 					return nil
 				}
-				continue
+			} else {
+				return err
 			}
-			return err
 		}
 	}
 	return nil
 }
 
 // Walk walks the file tree rooted at root using inject/os.Lstat and inject/os.ReadDir,
-// matching stdlib path/filepath.Walk ordering and SkipDir/SkipAll rules.
+// matching Go stdlib path/filepath.Walk ordering, single-callback ReadDir error handling,
+// and exact SkipDir/SkipAll rules.
 func Walk(root string, fn stdfilepath.WalkFunc) error {
 	info, err := injectos.Lstat(root)
 	if err != nil {
@@ -71,7 +71,7 @@ func Walk(root string, fn stdfilepath.WalkFunc) error {
 	} else {
 		err = walk(root, info, fn)
 	}
-	if errors.Is(err, stdfilepath.SkipDir) || errors.Is(err, stdfilepath.SkipAll) {
+	if err == stdfilepath.SkipDir || err == stdfilepath.SkipAll {
 		return nil
 	}
 	return err
@@ -81,28 +81,25 @@ func walk(path string, info fs.FileInfo, fn stdfilepath.WalkFunc) error {
 	if !info.IsDir() {
 		return fn(path, info, nil)
 	}
-	if err := fn(path, info, nil); err != nil {
-		if errors.Is(err, stdfilepath.SkipDir) {
-			return nil
-		}
-		return err
-	}
+	// Read directory names before invoking fn so fn is called exactly once per directory
+	// (matching Go stdlib path/filepath.Walk).
 	entries, err := injectos.ReadDir(path)
-	if err != nil {
-		return fn(path, info, err)
+	err1 := fn(path, info, err)
+	if err != nil || err1 != nil {
+		return err1
 	}
 	for _, entry := range entries {
 		filename := stdfilepath.Join(path, entry.Name())
 		fileInfo, err := injectos.Lstat(filename)
 		if err != nil {
-			if err := fn(filename, fileInfo, err); err != nil && !errors.Is(err, stdfilepath.SkipDir) {
+			if err := fn(filename, fileInfo, err); err != nil && err != stdfilepath.SkipDir {
 				return err
 			}
 			continue
 		}
 		err = walk(filename, fileInfo, fn)
 		if err != nil {
-			if !fileInfo.IsDir() || !errors.Is(err, stdfilepath.SkipDir) {
+			if !fileInfo.IsDir() || err != stdfilepath.SkipDir {
 				return err
 			}
 		}

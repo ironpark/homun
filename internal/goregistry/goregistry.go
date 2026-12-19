@@ -97,8 +97,12 @@ func parseStackHeader(b []byte) Info {
 	}
 	info.GID = gid
 
-	if idx := bytes.Index(rest[consumed:], bubbleMarker); idx >= 0 {
-		tail := rest[consumed+idx+len(bubbleMarker):]
+	header := rest[consumed:]
+	if rb := bytes.IndexByte(header, ']'); rb >= 0 {
+		header = header[:rb]
+	}
+	if idx := bytes.Index(header, bubbleMarker); idx >= 0 {
+		tail := header[idx+len(bubbleMarker):]
 		bid, n := parseUintPrefix(tail)
 		if n > 0 {
 			info.BubbleID = bid

@@ -679,6 +679,11 @@ func (st *nodeClockState) rearmTimersLocked(nowTrue time.Time) (int, []func()) {
 		}
 		rem := tm.deadlineMono - curMono
 		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, st.fracPPM)
+		if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+			tm.deadlineMono = time.Duration(math.MaxInt64)
+			tm.neverFire = true
+			continue
+		}
 		gen := tm.gen
 		tm.inner = time.AfterFunc(trueDelay, func() {
 			tm.onFire(gen)
@@ -724,12 +729,19 @@ func (st *nodeClockState) rearmTickersLocked(nowTrue time.Time) int {
 			schedWall := st.wallForMonoLocked(curMono, tk.deadlineMono, nowTrue)
 			tk.delivering = true
 			cancelCh := tk.cancelCh
+			doneCh := make(chan struct{})
+			tk.doneCh = doneCh
 			fired++
-			go tk.deliverAndRearm(gen, schedWall, cancelCh)
+			go tk.deliverAndRearm(gen, schedWall, cancelCh, doneCh)
 			continue
 		}
 		rem := tk.deadlineMono - curMono
 		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, curFrac)
+		if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+			tk.deadlineMono = time.Duration(math.MaxInt64)
+			tk.neverFire = true
+			continue
+		}
 		tk.inner = time.AfterFunc(trueDelay, func() {
 			tk.onFire(gen)
 		})
@@ -820,9 +832,15 @@ func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
 		st.timers[tm] = struct{}{}
 		return tm
 	}
+	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tm.deadlineMono = time.Duration(math.MaxInt64)
+		tm.neverFire = true
+		st.timers[tm] = struct{}{}
+		return tm
+	}
 	tm.deadlineMono = curMono + d
 	st.timers[tm] = struct{}{}
-	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
 	gen := tm.gen
 	tm.inner = time.AfterFunc(trueDelay, func() {
 		tm.onFire(gen)
@@ -887,7 +905,8 @@ func (nc *NodeClock) SleepContext(ctx context.Context, d time.Duration) error {
 // AfterFunc waits for local monotonic duration d to elapse on this node and then calls f
 // in its own goroutine, matching stdlib time.AfterFunc. The returned *Timer has C() == nil.
 // If f is nil, firing panics in the spawned goroutine (matching Go 1.27 stdlib); calling Stop
-// before expiry cancels safely.
+// before expiry cancels safely. Note: direct NodeClock.AfterFunc does not inherit sim.NodeEnv
+// automatically (use inject/time.AfterFunc or wrap f with sim.BindFunc / sched.Tracked).
 func (nc *NodeClock) AfterFunc(d time.Duration, f func()) *Timer {
 	nowTrue := time.Now()
 	st := nc.st
@@ -923,9 +942,16 @@ func (nc *NodeClock) AfterFunc(d time.Duration, f func()) *Timer {
 		st.mu.Unlock()
 		return tm
 	}
+	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tm.deadlineMono = time.Duration(math.MaxInt64)
+		tm.neverFire = true
+		st.timers[tm] = struct{}{}
+		st.mu.Unlock()
+		return tm
+	}
 	tm.deadlineMono = curMono + d
 	st.timers[tm] = struct{}{}
-	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
 	gen := tm.gen
 	tm.inner = time.AfterFunc(trueDelay, func() {
 		tm.onFire(gen)
@@ -937,7 +963,8 @@ func (nc *NodeClock) AfterFunc(d time.Duration, f func()) *Timer {
 // NewTicker returns a new deterministic Ticker whose unbuffered C() channel delivers
 // phase-aligned virtual wall-clock ticks every period d (> 0). Because C() is unbuffered
 // and the ticker only re-arms after a tick is received, an unread ticker never spins or
-// defeats synctest/sched deadlock detection. Panics if d <= 0 (matching stdlib time.NewTicker).
+// defeats synctest/sched deadlock detection. Call Stop() or Clock.Close() before bubble exit.
+// Panics if d <= 0 (matching stdlib time.NewTicker).
 func (nc *NodeClock) NewTicker(d time.Duration) *Ticker {
 	if d <= 0 {
 		panic("non-positive interval for NewTicker")
@@ -968,8 +995,14 @@ func (nc *NodeClock) NewTicker(d time.Duration) *Ticker {
 		tk.neverFire = true
 		return tk
 	}
-	tk.deadlineMono = curMono + d
 	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tk.deadlineMono = time.Duration(math.MaxInt64)
+		tk.neverFire = true
+		return tk
+	}
+	st.parent.timersCreated.Add(1)
+	tk.deadlineMono = curMono + d
 	gen := tk.gen
 	tk.inner = time.AfterFunc(trueDelay, func() {
 		tk.onFire(gen)
@@ -1099,9 +1132,16 @@ func (tm *Timer) Reset(d time.Duration) bool {
 		st.mu.Unlock()
 		return wasActive
 	}
+	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tm.deadlineMono = time.Duration(math.MaxInt64)
+		tm.neverFire = true
+		st.timers[tm] = struct{}{}
+		st.mu.Unlock()
+		return wasActive
+	}
 	tm.deadlineMono = curMono + d
 	st.timers[tm] = struct{}{}
-	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
 	gen := tm.gen
 	tm.inner = time.AfterFunc(trueDelay, func() {
 		tm.onFire(gen)
@@ -1123,6 +1163,12 @@ func (tm *Timer) onFire(gen uint64) {
 		// Re-arm for remaining local duration (e.g. if rate slowed right before callback).
 		rem := tm.deadlineMono - curMono
 		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, curFrac)
+		if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+			tm.deadlineMono = time.Duration(math.MaxInt64)
+			tm.neverFire = true
+			st.mu.Unlock()
+			return
+		}
 		tm.inner = time.AfterFunc(trueDelay, func() {
 			tm.onFire(gen)
 		})
@@ -1141,6 +1187,7 @@ func (tm *Timer) onFire(gen uint64) {
 // Ticker holds an unbuffered channel that delivers phase-aligned virtual clock ticks.
 // Matches Go 1.23+/1.27 time.Ticker semantics: len(C()) == 0, cap(C()) == 0, Stop and Reset
 // cancel any pending tick without closing C(), and slow consumers never cause tick bursts.
+// Call Stop() or Clock.Close() before exiting a testing/synctest bubble.
 type Ticker struct {
 	st           *nodeClockState
 	id           uint64
@@ -1153,12 +1200,13 @@ type Ticker struct {
 	deadlineMono time.Duration
 	inner        *time.Timer
 	cancelCh     chan struct{}
+	doneCh       chan struct{}
 }
 
 // C returns the unbuffered channel on which virtual wall-clock ticks are delivered.
 func (tk *Ticker) C() <-chan time.Time { return tk.ch }
 
-func (tk *Ticker) cancelCurrentLocked() {
+func (tk *Ticker) cancelCurrentLocked() chan struct{} {
 	tk.active = false
 	tk.neverFire = false
 	tk.delivering = false
@@ -1171,22 +1219,30 @@ func (tk *Ticker) cancelCurrentLocked() {
 		close(tk.cancelCh)
 		tk.cancelCh = nil
 	}
+	done := tk.doneCh
+	tk.doneCh = nil
+	return done
 }
 
 // Stop turns off the ticker. After Stop, no more ticks will be delivered; C() is not closed.
-// Safe to call on a zero or stopped Ticker (no-op).
+// Waits for any in-flight delivery goroutine to exit before returning so no stale tick can
+// race with a subsequent receive. Safe to call on a zero or stopped Ticker (no-op).
 func (tk *Ticker) Stop() {
 	if tk == nil || tk.st == nil {
 		return
 	}
 	st := tk.st
 	st.mu.Lock()
-	tk.cancelCurrentLocked()
+	done := tk.cancelCurrentLocked()
 	delete(st.tickers, tk)
 	st.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // Reset stops the ticker and resets its period to d (> 0). Panics if d <= 0 or tk is nil/zero.
+// Waits for any in-flight delivery goroutine to exit before returning so no stale tick arrives.
 func (tk *Ticker) Reset(d time.Duration) {
 	if d <= 0 {
 		panic("non-positive interval for Ticker.Reset")
@@ -1197,9 +1253,18 @@ func (tk *Ticker) Reset(d time.Duration) {
 	nowTrue := time.Now()
 	st := tk.st
 	st.mu.Lock()
-	defer st.mu.Unlock()
+	done := tk.cancelCurrentLocked()
+	myGen := tk.gen
+	st.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 
-	tk.cancelCurrentLocked()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if tk.gen != myGen {
+		return
+	}
 	tk.period = d
 	if st.closed {
 		delete(st.tickers, tk)
@@ -1214,8 +1279,14 @@ func (tk *Ticker) Reset(d time.Duration) {
 		tk.neverFire = true
 		return
 	}
-	tk.deadlineMono = curMono + d
 	trueDelay := scaleLocalToTrueCeil(d, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tk.deadlineMono = time.Duration(math.MaxInt64)
+		tk.neverFire = true
+		return
+	}
+	st.parent.timersCreated.Add(1)
+	tk.deadlineMono = curMono + d
 	gen := tk.gen
 	tk.inner = time.AfterFunc(trueDelay, func() {
 		tk.onFire(gen)
@@ -1234,6 +1305,12 @@ func (tk *Ticker) onFire(gen uint64) {
 	if curMono < tk.deadlineMono {
 		rem := tk.deadlineMono - curMono
 		trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, curFrac)
+		if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+			tk.deadlineMono = time.Duration(math.MaxInt64)
+			tk.neverFire = true
+			st.mu.Unlock()
+			return
+		}
 		tk.inner = time.AfterFunc(trueDelay, func() {
 			tk.onFire(gen)
 		})
@@ -1244,16 +1321,19 @@ func (tk *Ticker) onFire(gen uint64) {
 	tk.delivering = true
 	schedWall := st.wallForMonoLocked(curMono, tk.deadlineMono, nowTrue)
 	cancelCh := tk.cancelCh
+	doneCh := make(chan struct{})
+	tk.doneCh = doneCh
 	st.mu.Unlock()
 
-	tk.deliverAndRearm(gen, schedWall, cancelCh)
+	tk.deliverAndRearm(gen, schedWall, cancelCh, doneCh)
 }
 
-func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-chan struct{}) {
+func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
 	st := tk.st
 	// Block durably on unbuffered tk.ch so an unread ticker never spins or defeats
 	// synctest/sched deadlock detection. Closing cancelCh (Stop/Reset) or closedCh
-	// (Clock.Close) unwinds this goroutine immediately with zero stale tick delivered.
+	// (Clock.Close) unwinds this goroutine immediately; Stop/Reset wait on doneCh.
 	select {
 	case tk.ch <- schedWall:
 	case <-cancelCh:
@@ -1269,6 +1349,7 @@ func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-ch
 		return
 	}
 	tk.delivering = false
+	tk.doneCh = nil
 	st.parent.timersFired.Add(1)
 	curMono, curFrac := st.monoFracLocked(nowTrue)
 	nextDeadline, neverFire := advanceGridDeadline(tk.deadlineMono, curMono, tk.period)
@@ -1279,9 +1360,35 @@ func (tk *Ticker) deliverAndRearm(gen uint64, schedWall time.Time, cancelCh <-ch
 	}
 	rem := tk.deadlineMono - curMono
 	trueDelay := scaleLocalToTrueCeil(rem, st.ratePPM, curFrac)
+	if shouldNeverFireTrueDelay(nowTrue, trueDelay) {
+		tk.deadlineMono = time.Duration(math.MaxInt64)
+		tk.neverFire = true
+		return
+	}
+	st.parent.timersCreated.Add(1)
 	tk.inner = time.AfterFunc(trueDelay, func() {
 		tk.onFire(gen)
 	})
+}
+
+// shouldNeverFireTrueDelay reports whether adding trueDelay to nowTrue would overflow Go's
+// int64 timer deadline inside testing/synctest (where time.when clamps negative now+d back
+// to math.MaxInt64, causing an infinite re-arm spin).
+func shouldNeverFireTrueDelay(nowTrue time.Time, trueDelay time.Duration) bool {
+	if trueDelay >= time.Duration(math.MaxInt64) {
+		return true
+	}
+	const nsPerSec int64 = 1_000_000_000
+	const maxUnixSec = int64(math.MaxInt64) / nsPerSec
+	const maxUnixNsec = int64(math.MaxInt64) % nsPerSec
+	sec := nowTrue.Unix()
+	if sec < 0 {
+		return false
+	}
+	if sec > maxUnixSec || (sec == maxUnixSec && int64(nowTrue.Nanosecond()) > maxUnixNsec) {
+		return true
+	}
+	return nowTrue.UnixNano() > math.MaxInt64-int64(trueDelay)
 }
 
 // advanceGridDeadline advances deadline strictly past curMono on the original phase grid:
@@ -1293,10 +1400,10 @@ func advanceGridDeadline(deadline, curMono, period time.Duration) (time.Duration
 	if curMono < deadline {
 		return deadline, false
 	}
-	skip := (curMono-deadline)/period + 1
+	steps := (curMono - deadline) / period
 	maxSteps := (time.Duration(math.MaxInt64) - deadline) / period
-	if skip > maxSteps {
+	if steps >= maxSteps {
 		return time.Duration(math.MaxInt64), true
 	}
-	return deadline + skip*period, false
+	return deadline + (steps+1)*period, false
 }

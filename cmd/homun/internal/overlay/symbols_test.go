@@ -4,6 +4,7 @@ import (
 	"go/importer"
 	"go/types"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -15,6 +16,8 @@ import (
 //  2. Every symRewrite entry in the policy table actually exists in the corresponding
 //     github.com/ironpark/homun/inject/* shim, and no stale/non-existent stdlib symbol keys
 //     linger in the tables.
+//  3. Exported method sets (both value and pointer), normalized method signatures, and
+//     exported struct fields/embeddedness of rewritten concrete types match stdlib.
 func TestClosedWorldStdlibClassification(t *testing.T) {
 	imp := importer.Default()
 
@@ -86,9 +89,126 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 	syncShim := checkShim("inject/sync", syncSymbolPolicy)
 	checkShim("inject/math/rand", randV1SymbolPolicy)
 	checkShim("inject/math/rand/v2", randV2SymbolPolicy)
-	checkShim("inject/net", netSymbolPolicy)
+	netShim := checkShim("inject/net", netSymbolPolicy)
 
-	// Check exported method-set and field parity for rewritten concrete types.
+	// Normalize rewritten shim package paths back to their stdlib paths and resolve type
+	// aliases (e.g. os.FileMode == io/fs.FileMode) so types loaded via importer.Default()
+	// and packages.Load compare cleanly by structural identity.
+	shimToStd := map[string]string{
+		injectOSImportPath:       "os",
+		injectFilepathImportPath: "path/filepath",
+		injectTimeImportPath:     "time",
+		injectSyncImportPath:     "sync",
+		injectNetImportPath:      "net",
+		schedImportPath:          "sync",
+	}
+	qual := func(pkg *types.Package) string {
+		if pkg == nil {
+			return ""
+		}
+		p := pkg.Path()
+		if std, ok := shimToStd[p]; ok {
+			return std
+		}
+		return p
+	}
+	var canonicalType func(types.Type) string
+	canonicalType = func(ty types.Type) string {
+		if ty == nil {
+			return "<nil>"
+		}
+		ty = types.Unalias(ty)
+		switch u := ty.(type) {
+		case *types.Named:
+			return types.TypeString(u, qual)
+		case *types.Pointer:
+			return "*" + canonicalType(u.Elem())
+		case *types.Slice:
+			return "[]" + canonicalType(u.Elem())
+		case *types.Array:
+			return types.TypeString(types.NewArray(types.Typ[types.Bool], u.Len()), qual)[:len(types.TypeString(types.NewArray(types.Typ[types.Bool], u.Len()), qual))-4] + canonicalType(u.Elem())
+		case *types.Chan:
+			switch u.Dir() {
+			case types.SendOnly:
+				return "chan<- " + canonicalType(u.Elem())
+			case types.RecvOnly:
+				return "<-chan " + canonicalType(u.Elem())
+			default:
+				return "chan " + canonicalType(u.Elem())
+			}
+		case *types.Map:
+			return "map[" + canonicalType(u.Key()) + "]" + canonicalType(u.Elem())
+		case *types.Signature:
+			var b strings.Builder
+			b.WriteString("func(")
+			for i := range u.Params().Len() {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				p := u.Params().At(i)
+				if u.Variadic() && i == u.Params().Len()-1 {
+					b.WriteString("...")
+					b.WriteString(canonicalType(p.Type().(*types.Slice).Elem()))
+				} else {
+					b.WriteString(canonicalType(p.Type()))
+				}
+			}
+			b.WriteByte(')')
+			switch n := u.Results().Len(); n {
+			case 0:
+			case 1:
+				b.WriteByte(' ')
+				b.WriteString(canonicalType(u.Results().At(0).Type()))
+			default:
+				b.WriteString(" (")
+				for i := range n {
+					if i > 0 {
+						b.WriteString(", ")
+					}
+					b.WriteString(canonicalType(u.Results().At(i).Type()))
+				}
+				b.WriteByte(')')
+			}
+			return b.String()
+		default:
+			return types.TypeString(u, qual)
+		}
+	}
+
+	checkMethodSet := func(label string, stdSet, shimSet *types.MethodSet, omitted map[string]bool) {
+		t.Helper()
+		shimMethods := make(map[string]*types.Signature, shimSet.Len())
+		for i := range shimSet.Len() {
+			sel := shimSet.At(i)
+			if sel.Obj().Exported() {
+				shimMethods[sel.Obj().Name()] = sel.Type().(*types.Signature)
+			}
+		}
+		for i := range stdSet.Len() {
+			sel := stdSet.At(i)
+			name := sel.Obj().Name()
+			if !sel.Obj().Exported() {
+				continue
+			}
+			if omitted[name] {
+				if _, exists := shimMethods[name]; exists {
+					t.Errorf("%s method %s is in omitted allowlist but implemented in shim", label, name)
+				}
+				continue
+			}
+			gotSig, exists := shimMethods[name]
+			if !exists {
+				t.Errorf("%s method %s is exported in stdlib but missing from shim", label, name)
+				continue
+			}
+			wantStr := canonicalType(sel.Type())
+			gotStr := canonicalType(gotSig)
+			if wantStr != gotStr {
+				t.Errorf("%s method %s signature mismatch:\n  want: %s\n  got:  %s", label, name, wantStr, gotStr)
+			}
+		}
+	}
+
 	checkTypeParity := func(stdPkgPath string, shimPkg *types.Package, typeName string, omitted map[string]bool) {
 		t.Helper()
 		stdPkg, err := imp.Import(stdPkgPath)
@@ -100,42 +220,33 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 		if stdObj == nil || shimObj == nil {
 			t.Fatalf("missing type %s in stdlib (%v) or shim (%v)", typeName, stdObj != nil, shimObj != nil)
 		}
-		stdPtr := types.NewMethodSet(types.NewPointer(stdObj.Type()))
-		shimPtr := types.NewMethodSet(types.NewPointer(shimObj.Type()))
-		shimMethods := make(map[string]bool, shimPtr.Len())
-		for i := range shimPtr.Len() {
-			shimMethods[shimPtr.At(i).Obj().Name()] = true
-		}
-		for i := range stdPtr.Len() {
-			sel := stdPtr.At(i)
-			name := sel.Obj().Name()
-			if !sel.Obj().Exported() {
-				continue
-			}
-			if omitted[name] {
-				if shimMethods[name] {
-					t.Errorf("%s.%s method %s is in omitted allowlist but implemented in shim", stdPkgPath, typeName, name)
-				}
-				continue
-			}
-			if !shimMethods[name] {
-				t.Errorf("%s.%s method %s is exported in stdlib but missing from shim", stdPkgPath, typeName, name)
-			}
-		}
+		checkMethodSet(stdPkgPath+"."+typeName, types.NewMethodSet(stdObj.Type()), types.NewMethodSet(shimObj.Type()), omitted)
+		checkMethodSet("*"+stdPkgPath+"."+typeName, types.NewMethodSet(types.NewPointer(stdObj.Type())), types.NewMethodSet(types.NewPointer(shimObj.Type())), omitted)
 		if stdStruct, ok := stdObj.Type().Underlying().(*types.Struct); ok {
 			shimStruct, ok := shimObj.Type().Underlying().(*types.Struct)
 			if !ok {
 				t.Fatalf("%s.%s shim underlying type is not struct", stdPkgPath, typeName)
 			}
-			shimFields := make(map[string]bool, shimStruct.NumFields())
+			shimFields := make(map[string]*types.Var, shimStruct.NumFields())
 			for f := range shimStruct.Fields() {
 				if f.Exported() {
-					shimFields[f.Name()] = true
+					shimFields[f.Name()] = f
 				}
 			}
 			for f := range stdStruct.Fields() {
-				if f.Exported() && !shimFields[f.Name()] {
+				if !f.Exported() {
+					continue
+				}
+				sf, ok := shimFields[f.Name()]
+				if !ok {
 					t.Errorf("%s.%s exported field %s missing from shim", stdPkgPath, typeName, f.Name())
+					continue
+				}
+				if sf.Embedded() != f.Embedded() {
+					t.Errorf("%s.%s field %s embedded=%v, want %v", stdPkgPath, typeName, f.Name(), sf.Embedded(), f.Embedded())
+				}
+				if wantStr, gotStr := canonicalType(f.Type()), canonicalType(sf.Type()); wantStr != gotStr {
+					t.Errorf("%s.%s field %s type mismatch: want %s, got %s", stdPkgPath, typeName, f.Name(), wantStr, gotStr)
 				}
 			}
 		}
@@ -159,4 +270,6 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 	checkTypeParity("sync", syncShim, "Cond", nil)
 	checkTypeParity("sync", syncShim, "Map", nil)
 	checkTypeParity("sync", syncShim, "Pool", nil)
+	checkTypeParity("net", netShim, "Dialer", nil)
+	checkTypeParity("net", netShim, "ListenConfig", nil)
 }

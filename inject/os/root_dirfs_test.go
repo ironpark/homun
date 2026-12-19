@@ -127,8 +127,33 @@ func TestInjectOS_DirFSAndMountRootNameRemap(t *testing.T) {
 		t.Fatalf("mount root Stat().Name() = %q, want %q", st.Name(), "appfs")
 	}
 
-	// DirFS resolves dynamically at call time and returns *injectos.File from Open.
+	// DirFS resolves dynamically at call time, returns *injectos.File from Open,
+	// and reports Name() == "." for Stat(".") (matching stdlib os.DirFS).
 	fsys := injectos.DirFS(mount)
+	dotInfo, err := fs.Stat(fsys, ".")
+	if err != nil || dotInfo.Name() != "." {
+		t.Fatalf("DirFS.Stat('.') = (%v, %v), want Name()=='.'", dotInfo, err)
+	}
+	r, err := injectos.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Name() != mount {
+		r.Close()
+		t.Fatalf("OpenRoot().Name() = %q, want %q", r.Name(), mount)
+	}
+	rf, err := r.Open("dir/a.txt")
+	if err != nil {
+		r.Close()
+		t.Fatal(err)
+	}
+	if want := filepath.Join(mount, "dir/a.txt"); rf.Name() != want {
+		rf.Close()
+		r.Close()
+		t.Fatalf("Root.Open().Name() = %q, want %q", rf.Name(), want)
+	}
+	rf.Close()
+	r.Close()
 	f, err := fsys.Open("dir/a.txt")
 	if err != nil {
 		t.Fatal(err)

@@ -1130,7 +1130,7 @@ func OnceValues[T1, T2 any](f func() (T1, T2)) func() (T1, T2) {
 func (s *Scheduler) wakeAllLocked(waiters []*worker) {
 	woke := false
 	for _, w := range waiters {
-		if w.state == stateBlockedLock || w.state == stateBlockedRWL || w.state == stateBlockedWG || w.state == stateBlockedOnce || w.state == stateBlockedCond {
+		if w.state == stateBlockedLock || w.state == stateBlockedRWL || w.state == stateBlockedWG || w.state == stateBlockedOnce {
 			w.state = stateRunnable
 			w.waitingLock = nil
 			w.waitingRead = false

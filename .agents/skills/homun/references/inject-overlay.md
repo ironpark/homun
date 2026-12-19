@@ -48,7 +48,7 @@ sim.WithNode(envA, func() {
 ## 3. Closed-World Shim Coverage & Bypass Policy
 
 - **Supported shims**:
-  - `inject/time`: `Now`, `Since`, `Until`, `Sleep`, `After`, `NewTimer`/`Timer`, `NewTicker`/`Ticker`/`Tick` (unbuffered, phase-aligned, draining `Stop`/`Reset`, preserves `synctest` deadlock detection), `AfterFunc` (all 4 fire sites unlocked, wrapped via `sched.Tracked`).
+  - `inject/time`: `Now`, `Since`, `Until`, `Sleep`, `After`, `NewTimer`/`Timer`, `NewTicker`/`Ticker`/`Tick` (unbuffered, phase-aligned, canceling `Stop`/`Reset`, preserves `synctest` deadlock detection), `AfterFunc` (unlocked across all 4 fire sites, wrapped via `sched.Tracked`; when `-inject=time` is off, `time.AfterFunc` selectors rewrite to nil-safe `sched.TimeAfterFunc` / `sim.TimeAfterFunc`).
   - `inject/os`: `Open`/`Create`/`OpenFile`/`File`/`ReadFile`/`WriteFile`/`ReadDir`/`Stat`/`Lstat`/`Mkdir`/`MkdirAll`/`Remove`/`RemoveAll`/`Rename`/`Chmod`/`CreateTemp`/`MkdirTemp`, plus `Truncate`, `SameFile`, `DirFS` (call-time, `*inject/os.File`, `fs.ReadLinkFS`), `OpenRoot`/`OpenInRoot`/`Root` (inode- & `BootGen`-pinned, component-wise checks, `fs.ReadLinkFS`; `Chown`/`Lchown`/`Chtimes`/`Link`/`Symlink`/`Readlink` return `errors.ErrUnsupported` on `sim.Disk` and delegate when host-backed), and `CopyFS` (destination-pinned, symlink `errors.ErrUnsupported` on `sim.Disk`).
   - `inject/path/filepath`: `Walk`, `WalkDir` (mount-root basename remapping).
   - `inject/sync`: `Mutex`, `RWMutex`, `Cond`/`NewCond`, `Map`, `Pool`, `WaitGroup`, `Once`/`OnceFunc`/`OnceValue`/`OnceValues`.

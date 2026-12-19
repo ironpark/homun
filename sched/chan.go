@@ -154,6 +154,16 @@ func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
 	return context.AfterFunc(ctx, Tracked(f))
 }
 
+// TimeAfterFunc wraps stdlib time.AfterFunc so non-nil callbacks execute as tracked child
+// goroutines under the active controlled Scheduler (preserving sim.NodeEnv inheritance too).
+// Passing f == nil preserves Go 1.27 stdlib time.AfterFunc semantics (safe to Stop before fire).
+func TimeAfterFunc(d time.Duration, f func()) *time.Timer {
+	if f == nil {
+		return time.AfterFunc(d, nil)
+	}
+	return time.AfterFunc(d, Tracked(f))
+}
+
 // Point introduces an explicit cooperative preemption point in a controlled sched.Run.
 // Outside an active sched.Run bubble, Point is a fast single-atomic-load no-op (~1ns).
 func Point() {

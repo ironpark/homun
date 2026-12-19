@@ -6,13 +6,15 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // Cond is a zero-copy-safe controlled condition variable matching sync.Cond.
 // Outside an active sched.Run bubble it delegates to sync.Cond through a forwarding Locker
-// that reads c.L dynamically on each Lock/Unlock (avoiding stale nil snapshots on early Signal
-// or races mutating stdCond.L). Inside sched.Run it maintains a deterministic FIFO waiter queue
-// modeled per-run on the Scheduler with full abort handling and homun ui visibility ("C1"...).
+// that reads c.L dynamically on each Lock/Unlock (avoiding snapshotting nil c.L in once.Do).
+// Inside sched.Run it maintains a deterministic FIFO waiter queue modeled per-run on the
+// Scheduler with full abort handling, copy checking, and homun ui visibility ("C1"...).
 //
 // When using a raw stdlib sync.Mutex (instead of sched.Mutex) as L inside sched.Run, note that
 // aborting Wait unwinds without re-locking L, so a deferred raw Mutex.Unlock may trigger a
@@ -20,8 +22,19 @@ import (
 type Cond struct {
 	L sync.Locker
 
+	checker condCopyChecker
 	once    sync.Once
 	stdCond sync.Cond
+}
+
+type condCopyChecker uintptr
+
+func (cc *condCopyChecker) check() {
+	if uintptr(*cc) != uintptr(unsafe.Pointer(cc)) &&
+		!atomic.CompareAndSwapUintptr((*uintptr)(cc), 0, uintptr(unsafe.Pointer(cc))) &&
+		uintptr(*cc) != uintptr(unsafe.Pointer(cc)) {
+		panic("sync.Cond is copied")
+	}
 }
 
 type condLocker struct {
@@ -69,6 +82,7 @@ func (s *Scheduler) getCondModelLocked(c *Cond) *condModel {
 // Wait atomically unlocks c.L, suspends execution until Signal/Broadcast wakes the caller,
 // and re-locks c.L before returning.
 func (c *Cond) Wait() {
+	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Wait")
 	if !active {
 		c.initStd()
@@ -102,6 +116,16 @@ func (c *Cond) Wait() {
 	cm.waiters = append(cm.waiters, cw)
 	s.mu.Unlock()
 
+	// Ensure waiter cleanup if c.L.Unlock() or ensureToken panics/unwinds before blocking.
+	registered := true
+	defer func() {
+		if registered {
+			s.mu.Lock()
+			cm.waiters = slices.DeleteFunc(cm.waiters, func(x *condWaiter) bool { return x == cw })
+			s.mu.Unlock()
+		}
+	}()
+
 	// Release c.L strictly without holding s.mu. If another worker calls Signal/Broadcast
 	// during Unlock, cw.signaled is latched so we never miss the wakeup.
 	c.L.Unlock()
@@ -110,6 +134,7 @@ func (c *Cond) Wait() {
 
 	s.mu.Lock()
 	if s.aborted {
+		registered = false
 		cm.waiters = slices.DeleteFunc(cm.waiters, func(x *condWaiter) bool { return x == cw })
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
@@ -126,12 +151,15 @@ func (c *Cond) Wait() {
 		s.mu.Unlock()
 
 		if act := <-ch; act == tokenAbort {
+			registered = false
 			s.mu.Lock()
 			cm.waiters = slices.DeleteFunc(cm.waiters, func(x *condWaiter) bool { return x == cw })
 			s.mu.Unlock()
 			panic(schedAbortSignal{})
 		}
+		registered = false
 	} else {
+		registered = false
 		s.mu.Unlock()
 	}
 
@@ -140,6 +168,7 @@ func (c *Cond) Wait() {
 
 // Signal wakes one waiter in FIFO order (matching sync.Cond.Signal semantics).
 func (c *Cond) Signal() {
+	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Signal")
 	if !active {
 		c.initStd()
@@ -188,6 +217,7 @@ func (c *Cond) Signal() {
 
 // Broadcast wakes all waiters waiting on c (matching sync.Cond.Broadcast semantics).
 func (c *Cond) Broadcast() {
+	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Broadcast")
 	if !active {
 		c.initStd()
@@ -236,35 +266,55 @@ func (c *Cond) Broadcast() {
 // Map is a controlled, insertion-order-deterministic drop-in replacement for Go 1.27's sync.Map.
 // It owns its backing storage so values remain consistent across bubble boundaries while
 // maintaining strict insertion ordinals so Range never depends on randomized Go map hashing
-// or pointer addresses.
+// or pointer addresses (and visits NaN keys reliably, matching sync.Map.Range).
 type Map struct {
 	mu      sync.Mutex
-	entries map[any]mapEntry
+	entries map[any]*mapEntry
 	nextSeq uint64
 }
 
 type mapEntry struct {
-	seq uint64
-	val any
-}
-
-type mapRangeKey struct {
-	key any
-	seq uint64
+	key     any
+	seq     uint64
+	val     any
+	deleted bool
 }
 
 func (m *Map) ensureInitLocked() {
 	if m.entries == nil {
-		m.entries = make(map[any]mapEntry)
+		m.entries = make(map[any]*mapEntry)
+	}
+}
+
+func (m *Map) mapPoint(op string, atomicOp bool) {
+	s, w, active := lookupCurrent(op)
+	if !active {
+		return
+	}
+	if w == nil {
+		runtime.Goexit()
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(schedAbortSignal{})
+	}
+	s.mu.Unlock()
+	if atomicOp {
+		AtomicPoint()
+	} else {
+		Point()
 	}
 }
 
 // Load returns the value stored in the map for a key, or nil if no value is present.
 func (m *Map) Load(key any) (value any, ok bool) {
-	AtomicPoint()
+	m.mapPoint("Map.Load", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	e, exists := m.entries[key]
-	m.mu.Unlock()
 	if !exists {
 		return nil, false
 	}
@@ -273,134 +323,134 @@ func (m *Map) Load(key any) (value any, ok bool) {
 
 // Store sets the value for a key.
 func (m *Map) Store(key, value any) {
-	Point()
+	m.mapPoint("Map.Store", false)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.ensureInitLocked()
 	if cur, exists := m.entries[key]; exists {
 		cur.val = value
-		m.entries[key] = cur
-	} else {
-		m.nextSeq++
-		m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
+		return
 	}
-	m.mu.Unlock()
+	m.nextSeq++
+	m.entries[key] = &mapEntry{key: key, seq: m.nextSeq, val: value}
 }
 
 // Clear deletes all entries, resulting in an empty Map.
 func (m *Map) Clear() {
-	Point()
+	m.mapPoint("Map.Clear", false)
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.entries {
+		e.deleted = true
+	}
 	clear(m.entries)
-	m.mu.Unlock()
 }
 
 // LoadOrStore returns the existing value for key if present; otherwise stores and returns value.
 func (m *Map) LoadOrStore(key, value any) (actual any, loaded bool) {
-	AtomicPoint()
+	m.mapPoint("Map.LoadOrStore", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.ensureInitLocked()
 	if cur, exists := m.entries[key]; exists {
-		m.mu.Unlock()
 		return cur.val, true
 	}
 	m.nextSeq++
-	m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
-	m.mu.Unlock()
+	m.entries[key] = &mapEntry{key: key, seq: m.nextSeq, val: value}
 	return value, false
 }
 
 // LoadAndDelete deletes the value for key, returning the previous value if any.
 func (m *Map) LoadAndDelete(key any) (value any, loaded bool) {
-	Point()
+	m.mapPoint("Map.LoadAndDelete", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	cur, exists := m.entries[key]
-	if exists {
-		delete(m.entries, key)
-	}
-	m.mu.Unlock()
 	if !exists {
 		return nil, false
 	}
+	cur.deleted = true
+	delete(m.entries, key)
 	return cur.val, true
 }
 
 // Delete deletes the value for a key.
 func (m *Map) Delete(key any) {
-	Point()
+	m.mapPoint("Map.Delete", true)
 	m.mu.Lock()
-	delete(m.entries, key)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if cur, exists := m.entries[key]; exists {
+		cur.deleted = true
+		delete(m.entries, key)
+	}
 }
 
 // Swap swaps the value for a key and returns the previous value if any.
 func (m *Map) Swap(key, value any) (previous any, loaded bool) {
-	Point()
+	m.mapPoint("Map.Swap", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.ensureInitLocked()
 	if cur, exists := m.entries[key]; exists {
 		prev := cur.val
 		cur.val = value
-		m.entries[key] = cur
-		m.mu.Unlock()
 		return prev, true
 	}
 	m.nextSeq++
-	m.entries[key] = mapEntry{seq: m.nextSeq, val: value}
-	m.mu.Unlock()
+	m.entries[key] = &mapEntry{key: key, seq: m.nextSeq, val: value}
 	return nil, false
 }
 
 // CompareAndSwap swaps the old and new values for key if the value stored equals old.
 func (m *Map) CompareAndSwap(key, old, new any) (swapped bool) {
-	AtomicPoint()
+	m.mapPoint("Map.CompareAndSwap", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	cur, exists := m.entries[key]
 	if exists && cur.val == old {
 		cur.val = new
-		m.entries[key] = cur
-		m.mu.Unlock()
 		return true
 	}
-	m.mu.Unlock()
 	return false
 }
 
 // CompareAndDelete deletes the entry for key if its value is equal to old.
 func (m *Map) CompareAndDelete(key, old any) (deleted bool) {
-	AtomicPoint()
+	m.mapPoint("Map.CompareAndDelete", true)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	cur, exists := m.entries[key]
 	if exists && cur.val == old {
+		cur.deleted = true
 		delete(m.entries, key)
-		m.mu.Unlock()
 		return true
 	}
-	m.mu.Unlock()
 	return false
 }
 
 // Range calls f sequentially for each key and value present in the map.
-// Keys are visited in deterministic insertion order without holding m.mu across f.
+// Keys are visited in deterministic insertion order (including NaN keys) without holding m.mu across f.
 func (m *Map) Range(f func(key, value any) bool) {
-	Point()
+	m.mapPoint("Map.Range", false)
 	m.mu.Lock()
-	snap := make([]mapRangeKey, 0, len(m.entries))
-	for k, e := range m.entries {
-		snap = append(snap, mapRangeKey{key: k, seq: e.seq})
+	snap := make([]*mapEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		snap = append(snap, e)
 	}
 	m.mu.Unlock()
 
-	slices.SortFunc(snap, func(a, b mapRangeKey) int {
+	slices.SortFunc(snap, func(a, b *mapEntry) int {
 		return cmp.Compare(a.seq, b.seq)
 	})
-	for _, item := range snap {
+	for _, e := range snap {
 		m.mu.Lock()
-		cur, exists := m.entries[item.key]
+		deleted := e.deleted
+		val := e.val
 		m.mu.Unlock()
-		if !exists {
+		if deleted {
 			continue
 		}
-		if !f(item.key, cur.val) {
+		if !f(e.key, val) {
 			break
 		}
 	}
@@ -465,8 +515,8 @@ func (p *Pool) Get() any {
 		if v := p.std.Get(); v != nil {
 			return v
 		}
-		if p.New != nil {
-			return p.New()
+		if newFn := p.New; newFn != nil {
+			return newFn()
 		}
 		return nil
 	}

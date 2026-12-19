@@ -672,6 +672,7 @@ func (d *Disk) CloneAfterPowerLoss(plan CrashPlan) (*Disk, CrashReport) {
 
 func newIsolatedDiskClone(projected diskState, sec, maxFiles, maxTrace int, fsyncMode FsyncFailMode, opSeq, nextIno uint64, capBytes int64) *Disk {
 	return &Disk{
+		diskID:         nextDiskID.Add(1),
 		sectorSize:     sec,
 		maxFiles:       maxFiles,
 		traceSites:     tracesite.New(),

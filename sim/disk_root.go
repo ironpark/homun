@@ -3,6 +3,7 @@ package sim
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,10 +13,10 @@ import (
 )
 
 var (
-	errEmptyPath     = errors.New("empty path")
-	errPathEscapes   = errors.New("path escapes from parent")
-	errNotDirectory  = errors.New("not a directory")
-	errInvalidHandle = errors.New("invalid argument")
+	errEmptyPath      = errors.New("empty path")
+	errPathEscapes    = errors.New("path escapes from parent")
+	errOpenRootNotDir = errors.New("not a directory")
+	errNotDirectory   = syscall.ENOTDIR
 )
 
 // Truncate changes the size of the named file directly under Disk.mu without opening a
@@ -24,6 +25,7 @@ func (d *Disk) Truncate(name string, size int64) error {
 	if size < 0 {
 		return &fs.PathError{Op: "truncate", Path: name, Err: fs.ErrInvalid}
 	}
+	trailingSlash := strings.HasSuffix(filepath.ToSlash(name), "/")
 	cleaned, err := cleanDiskPath(name)
 	if err != nil {
 		return &fs.PathError{Op: "truncate", Path: name, Err: err}
@@ -40,6 +42,9 @@ func (d *Disk) Truncate(name string, size int64) error {
 	}
 	if in.isDir {
 		return &fs.PathError{Op: "truncate", Path: name, Err: fs.ErrInvalid}
+	}
+	if trailingSlash {
+		return &fs.PathError{Op: "truncate", Path: name, Err: errNotDirectory}
 	}
 	if err := d.checkArmedPowerLossLocked("truncate", name); err != nil {
 		return err
@@ -80,7 +85,7 @@ func (d *Disk) OpenRoot(name string) (*Root, error) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
 	if !in.isDir {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: errNotDirectory}
+		return nil, &fs.PathError{Op: "open", Path: name, Err: errOpenRootNotDir}
 	}
 	d.openCount[id]++
 	return &Root{
@@ -102,7 +107,7 @@ func (r *Root) Name() string {
 // Close releases the root directory reference. Subsequent calls return nil; already-opened
 // *File handles remain valid.
 func (r *Root) Close() error {
-	if r == nil {
+	if r == nil || r.disk == nil {
 		return nil
 	}
 	r.mu.Lock()
@@ -129,10 +134,14 @@ func (r *Root) Close() error {
 	return nil
 }
 
-func (r *Root) checkRootLocked(op, rawPath string) (*diskInode, error) {
-	if r == nil {
-		return nil, &fs.PathError{Op: op, Path: rawPath, Err: os.ErrInvalid}
+func checkNilRoot(r *Root, op, rawPath string) error {
+	if r == nil || r.disk == nil {
+		return &fs.PathError{Op: op, Path: rawPath, Err: os.ErrInvalid}
 	}
+	return nil
+}
+
+func (r *Root) checkRootLocked(op, rawPath string) (*diskInode, error) {
 	if r.closed {
 		return nil, &fs.PathError{Op: op, Path: rawPath, Err: fs.ErrClosed}
 	}
@@ -150,25 +159,36 @@ func (r *Root) checkRootLocked(op, rawPath string) (*diskInode, error) {
 }
 
 // splitLocalRootComponents validates rawName without collapsing "missing/../x" and returns
-// individual path components plus whether rawName carried a trailing slash.
-func splitLocalRootComponents(op, rawName string) (parts []string, trailingSlash bool, err error) {
+// individual path components plus whether rawName carried a trailing slash or trailing ".".
+func splitLocalRootComponents(op, rawName string) (parts []string, trailingSlash bool, trailingDot bool, err error) {
 	if rawName == "" {
-		return nil, false, &fs.PathError{Op: op, Path: rawName, Err: errEmptyPath}
+		return nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errEmptyPath}
+	}
+	if strings.ContainsRune(rawName, 0) {
+		return nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrInvalid}
+	}
+	if filepath.VolumeName(rawName) != "" {
+		return nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
 	}
 	slash := filepath.ToSlash(rawName)
 	if strings.HasPrefix(slash, "/") || filepath.IsAbs(rawName) {
-		return nil, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
+		return nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
 	}
 	trailingSlash = strings.HasSuffix(slash, "/")
+	lastNonEmpty := ""
 	depth := 0
 	for _, seg := range strings.Split(slash, "/") {
-		if seg == "" || seg == "." {
+		if seg == "" {
+			continue
+		}
+		lastNonEmpty = seg
+		if seg == "." {
 			continue
 		}
 		if seg == ".." {
 			depth--
 			if depth < 0 {
-				return nil, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
+				return nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
 			}
 			parts = append(parts, seg)
 			continue
@@ -176,13 +196,14 @@ func splitLocalRootComponents(op, rawName string) (parts []string, trailingSlash
 		depth++
 		parts = append(parts, seg)
 	}
-	return parts, trailingSlash, nil
+	trailingDot = lastNonEmpty == "."
+	return parts, trailingSlash, trailingDot, nil
 }
 
 // resolveWalkLocked walks components step-by-step from rootIn using a stack so "missing/../x"
-// properly returns ENOENT and "file/" returns ENOTDIR.
+// properly returns ENOENT and "file/" or "file/." returns ENOTDIR.
 func (r *Root) resolveWalkLocked(op, rawName string, rootIn *diskInode) (targetID uint64, targetIn *diskInode, parentID uint64, parentIn *diskInode, base string, err error) {
-	parts, trailingSlash, err := splitLocalRootComponents(op, rawName)
+	parts, trailingSlash, trailingDot, err := splitLocalRootComponents(op, rawName)
 	if err != nil {
 		return 0, nil, 0, nil, "", err
 	}
@@ -215,7 +236,7 @@ func (r *Root) resolveWalkLocked(op, rawName string, rootIn *diskInode) (targetI
 		parentID, parentIn, base = cur.id, cur.in, seg
 	}
 	top := stack[len(stack)-1]
-	if trailingSlash && !top.in.isDir {
+	if (trailingSlash || trailingDot) && !top.in.isDir {
 		return 0, nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
 	}
 	if len(stack) == 1 {
@@ -224,21 +245,19 @@ func (r *Root) resolveWalkLocked(op, rawName string, rootIn *diskInode) (targetI
 	return top.id, top.in, parentID, parentIn, base, nil
 }
 
-// resolveForCreateLocked walks all components except the final entry name (which must not be
-// empty or "." or "..").
-func (r *Root) resolveForCreateLocked(op, rawName string, rootIn *diskInode) (parentID uint64, parentIn *diskInode, base string, existingID uint64, existingIn *diskInode, trailingSlash bool, err error) {
-	parts, trailing, err := splitLocalRootComponents(op, rawName)
+// resolveForCreateLocked walks all components except the final entry name.
+func (r *Root) resolveForCreateLocked(op, rawName string, rootIn *diskInode) (parentID uint64, parentIn *diskInode, base string, existingID uint64, existingIn *diskInode, trailingSlash bool, trailingDot bool, err error) {
+	parts, trailing, dot, err := splitLocalRootComponents(op, rawName)
 	if err != nil {
-		return 0, nil, "", 0, nil, false, err
+		return 0, nil, "", 0, nil, false, false, err
 	}
 	if len(parts) == 0 {
-		return 0, nil, "", r.inodeID, rootIn, trailing, nil
+		return 0, nil, "", r.inodeID, rootIn, trailing, dot, nil
 	}
 	last := parts[len(parts)-1]
 	if last == ".." {
-		// Parent directory target itself.
 		tid, tin, _, _, _, werr := r.resolveWalkLocked(op, rawName, rootIn)
-		return 0, nil, "", tid, tin, trailing, werr
+		return 0, nil, "", tid, tin, trailing, dot, werr
 	}
 	type frame struct {
 		id uint64
@@ -248,39 +267,39 @@ func (r *Root) resolveForCreateLocked(op, rawName string, rootIn *diskInode) (pa
 	for _, seg := range parts[:len(parts)-1] {
 		cur := stack[len(stack)-1]
 		if !cur.in.isDir {
-			return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
+			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
 		}
 		if seg == ".." {
 			if len(stack) <= 1 {
-				return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
+				return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
 			}
 			stack = stack[:len(stack)-1]
 			continue
 		}
 		cid, ok := cur.in.entries[seg]
 		if !ok {
-			return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
+			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
 		}
 		cin := r.disk.volatile.inodes[cid]
 		if cin == nil {
-			return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
+			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
 		}
 		stack = append(stack, frame{id: cid, in: cin})
 	}
 	par := stack[len(stack)-1]
 	if !par.in.isDir {
-		return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
+		return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
 	}
 	if cid, ok := par.in.entries[last]; ok {
 		cin := r.disk.volatile.inodes[cid]
 		if cin != nil {
-			if trailing && !cin.isDir {
-				return 0, nil, "", 0, nil, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
+			if (trailing || dot) && !cin.isDir {
+				return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
 			}
-			return par.id, par.in, last, cid, cin, trailing, nil
+			return par.id, par.in, last, cid, cin, trailing, dot, nil
 		}
 	}
-	return par.id, par.in, last, 0, nil, trailing, nil
+	return par.id, par.in, last, 0, nil, trailing, dot, nil
 }
 
 // Open opens the named file or directory inside r for reading.
@@ -310,6 +329,9 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 	canWrite := access == os.O_WRONLY || access == os.O_RDWR
 	wantsMutate := canWrite || (flag&(os.O_CREATE|os.O_TRUNC)) != 0
 
+	if err := checkNilRoot(r, "openat", name); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -324,7 +346,7 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 		d.stats.InjectedErrors++
 		return nil, &fs.PathError{Op: "openat", Path: name, Err: ErrReadOnly}
 	}
-	parentID, parentIn, base, existingID, existingIn, trailing, err := r.resolveForCreateLocked("openat", name, rootIn)
+	parentID, parentIn, base, existingID, existingIn, trailing, dot, err := r.resolveForCreateLocked("openat", name, rootIn)
 	if err != nil {
 		return nil, err
 	}
@@ -364,6 +386,9 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 		}, nil
 	}
 	if flag&os.O_CREATE == 0 {
+		return nil, &fs.PathError{Op: "openat", Path: name, Err: fs.ErrNotExist}
+	}
+	if dot {
 		return nil, &fs.PathError{Op: "openat", Path: name, Err: fs.ErrNotExist}
 	}
 	if trailing {
@@ -417,6 +442,9 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 
 // OpenRoot opens a nested subdirectory inside r and returns an independent inode-pinned *Root.
 func (r *Root) OpenRoot(name string) (*Root, error) {
+	if err := checkNilRoot(r, "openat", name); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -432,7 +460,7 @@ func (r *Root) OpenRoot(name string) (*Root, error) {
 		return nil, err
 	}
 	if !tin.isDir {
-		return nil, &fs.PathError{Op: "openat", Path: name, Err: errNotDirectory}
+		return nil, &fs.PathError{Op: "openat", Path: name, Err: errOpenRootNotDir}
 	}
 	d.openCount[tid]++
 	return &Root{
@@ -445,6 +473,9 @@ func (r *Root) OpenRoot(name string) (*Root, error) {
 
 // Stat returns FileInfo for the named file or directory inside r.
 func (r *Root) Stat(name string) (fs.FileInfo, error) {
+	if err := checkNilRoot(r, "statat", name); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -482,19 +513,10 @@ func (r *Root) ReadFile(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
+	if f.isDir {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
-	buf := make([]byte, info.Size())
-	n, rerr := f.ReadAt(buf, 0)
-	if rerr != nil && n < len(buf) {
-		return buf[:n], rerr
-	}
-	return buf[:n], nil
+	return io.ReadAll(f)
 }
 
 // WriteFile writes data to the named file inside r, creating it if necessary.
@@ -513,6 +535,9 @@ func (r *Root) WriteFile(name string, data []byte, perm fs.FileMode) error {
 
 // Mkdir creates a directory inside r.
 func (r *Root) Mkdir(name string, perm fs.FileMode) error {
+	if err := checkNilRoot(r, "mkdirat", name); err != nil {
+		return err
+	}
 	if perm > fs.ModePerm {
 		return &fs.PathError{Op: "mkdirat", Path: name, Err: fs.ErrInvalid}
 	}
@@ -529,11 +554,11 @@ func (r *Root) Mkdir(name string, perm fs.FileMode) error {
 	if err := d.checkWritableLocked("mkdirat", name); err != nil {
 		return err
 	}
-	parentID, parentIn, base, existingID, _, _, err := r.resolveForCreateLocked("mkdirat", name, rootIn)
+	parentID, parentIn, base, existingID, _, _, dot, err := r.resolveForCreateLocked("mkdirat", name, rootIn)
 	if err != nil {
 		return err
 	}
-	if existingID != 0 {
+	if existingID != 0 || dot {
 		return &fs.PathError{Op: "mkdirat", Path: name, Err: fs.ErrExist}
 	}
 	if d.maxFiles > 0 && len(d.volatile.inodes) >= d.maxFiles {
@@ -543,22 +568,17 @@ func (r *Root) Mkdir(name string, perm fs.FileMode) error {
 	if err := d.checkArmedPowerLossLocked("mkdirat", name); err != nil {
 		return err
 	}
-	mode := perm.Perm()
-	if mode == 0 {
-		mode = 0o755
-	}
-	d.mkdirOneLocked(parentID, parentIn, base, mode, name)
+	d.mkdirOneLocked(parentID, parentIn, base, perm.Perm(), name)
 	return nil
 }
 
 // MkdirAll creates a directory and any missing parents inside r.
 func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
+	if err := checkNilRoot(r, "mkdirat", name); err != nil {
+		return err
+	}
 	if perm > fs.ModePerm {
 		return &fs.PathError{Op: "mkdirat", Path: name, Err: fs.ErrInvalid}
-	}
-	parts, _, err := splitLocalRootComponents("mkdirat", name)
-	if err != nil {
-		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -567,6 +587,10 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 	defer d.mu.Unlock()
 
 	rootIn, err := r.checkRootLocked("mkdirat", name)
+	if err != nil {
+		return err
+	}
+	parts, _, _, err := splitLocalRootComponents("mkdirat", name)
 	if err != nil {
 		return err
 	}
@@ -612,7 +636,7 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 		if err := d.checkArmedPowerLossLocked("mkdirat", name); err != nil {
 			return err
 		}
-		newID := d.mkdirOneLocked(cur.id, cur.in, seg, mode, name)
+		newID := d.mkdirOneLocked(cur.id, cur.in, seg, mode, seg)
 		stack = append(stack, frame{id: newID, in: d.volatile.inodes[newID]})
 	}
 	return nil
@@ -620,6 +644,9 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
 
 // Remove deletes the named file or empty directory inside r.
 func (r *Root) Remove(name string) error {
+	if err := checkNilRoot(r, "unlinkat", name); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -632,6 +659,13 @@ func (r *Root) Remove(name string) error {
 	}
 	if err := d.checkWritableLocked("unlinkat", name); err != nil {
 		return err
+	}
+	parts, _, dot, err := splitLocalRootComponents("unlinkat", name)
+	if err != nil {
+		return err
+	}
+	if dot || len(parts) == 0 || parts[len(parts)-1] == ".." {
+		return &fs.PathError{Op: "unlinkat", Path: name, Err: syscall.EINVAL}
 	}
 	tid, tin, parentID, parentIn, base, err := r.resolveWalkLocked("unlinkat", name, rootIn)
 	if err != nil {
@@ -650,15 +684,11 @@ func (r *Root) Remove(name string) error {
 	return nil
 }
 
-// RemoveAll deletes the named path and any children inside r. Rejects "." with EINVAL
-// matching Go 1.27's os.Root.RemoveAll.
+// RemoveAll deletes the named path and any children inside r. Rejects ".", "sub/.", and trailing
+// ".." with syscall.EINVAL matching Go 1.27's os.Root.RemoveAll.
 func (r *Root) RemoveAll(name string) error {
-	parts, _, err := splitLocalRootComponents("removeall", name)
-	if err != nil {
+	if err := checkNilRoot(r, "RemoveAll", name); err != nil {
 		return err
-	}
-	if len(parts) == 0 {
-		return &fs.PathError{Op: "removeall", Path: name, Err: errInvalidHandle}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -666,14 +696,25 @@ func (r *Root) RemoveAll(name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	rootIn, err := r.checkRootLocked("removeall", name)
+	rootIn, err := r.checkRootLocked("RemoveAll", name)
 	if err != nil {
 		return err
 	}
-	if err := d.checkWritableLocked("removeall", name); err != nil {
+	trimmed := name
+	if slash := filepath.ToSlash(name); strings.HasSuffix(slash, "/") && strings.TrimRight(slash, "/") != "" {
+		trimmed = strings.TrimRight(slash, "/")
+	}
+	parts, _, dot, err := splitLocalRootComponents("RemoveAll", trimmed)
+	if err != nil {
 		return err
 	}
-	tid, _, parentID, parentIn, base, err := r.resolveWalkLocked("removeall", name, rootIn)
+	if dot || len(parts) == 0 || parts[len(parts)-1] == ".." {
+		return &fs.PathError{Op: "RemoveAll", Path: name, Err: syscall.EINVAL}
+	}
+	if err := d.checkWritableLocked("RemoveAll", name); err != nil {
+		return err
+	}
+	tid, _, parentID, parentIn, base, err := r.resolveWalkLocked("RemoveAll", trimmed, rootIn)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -681,13 +722,16 @@ func (r *Root) RemoveAll(name string) error {
 		return err
 	}
 	if tid == r.inodeID {
-		return &fs.PathError{Op: "removeall", Path: name, Err: errInvalidHandle}
+		return &fs.PathError{Op: "RemoveAll", Path: name, Err: syscall.EINVAL}
 	}
 	return d.removeSubtreeLocked(parentID, parentIn, base, tid, name, make(map[uint64]bool))
 }
 
 // Rename atomically renames oldname to newname within r.
 func (r *Root) Rename(oldname, newname string) error {
+	if err := checkNilRoot(r, "renameat", oldname); err != nil {
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -696,43 +740,53 @@ func (r *Root) Rename(oldname, newname string) error {
 
 	rootIn, err := r.checkRootLocked("renameat", oldname)
 	if err != nil {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
 	}
 	if err := d.checkWritableLocked("renameat", oldname); err != nil {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+	}
+	oldParts, _, oldDot, err := splitLocalRootComponents("renameat", oldname)
+	if err != nil {
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+	}
+	if oldDot || len(oldParts) == 0 || oldParts[len(oldParts)-1] == ".." {
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.EINVAL}
 	}
 	srcID, srcIn, srcParentID, srcParentIn, srcBase, err := r.resolveWalkLocked("renameat", oldname, rootIn)
 	if err != nil {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
 	}
 	if srcID == r.inodeID {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: syscall.EINVAL}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.EINVAL}
 	}
-	dstParentID, dstParentIn, dstBase, dstID, dstIn, _, err := r.resolveForCreateLocked("renameat", newname, rootIn)
+	dstParentID, dstParentIn, dstBase, dstID, dstIn, dstTrailing, dstDot, err := r.resolveForCreateLocked("renameat", newname, rootIn)
 	if err != nil {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
 	}
-	if dstBase == "" || dstBase == "." || dstID == r.inodeID {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: syscall.EINVAL}
+	if dstDot || dstBase == "" || dstBase == "." || dstBase == ".." || dstID == r.inodeID {
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.EINVAL}
+	}
+	if dstTrailing && !srcIn.isDir {
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: errNotDirectory}
 	}
 	if srcParentID == dstParentID && srcBase == dstBase {
 		return nil
 	}
 	if srcIn.isDir && isSubtreeDescendant(d.volatile, srcID, dstParentID) {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: fs.ErrInvalid}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: fs.ErrInvalid}
 	}
 	var victimID uint64
 	if dstID != 0 {
 		if srcIn.isDir != dstIn.isDir {
-			return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: fs.ErrInvalid}
+			return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: fs.ErrInvalid}
 		}
 		if dstIn.isDir && len(dstIn.entries) > 0 {
-			return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: fs.ErrExist}
+			return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: fs.ErrExist}
 		}
 		victimID = dstID
 	}
 	if err := d.checkArmedPowerLossLocked("renameat", oldname); err != nil {
-		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: ErrPowerLoss}
+		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
 	}
 	seq := d.nextSeqLocked()
 	delete(srcParentIn.entries, srcBase)
@@ -763,6 +817,9 @@ func (r *Root) Rename(oldname, newname string) error {
 
 // Chmod updates permission bits for the named file or directory inside r.
 func (r *Root) Chmod(name string, mode fs.FileMode) error {
+	if err := checkNilRoot(r, "chmodat", name); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d := r.disk
@@ -823,7 +880,11 @@ func (s simRootFS) Open(name string) (fs.File, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	return s.r.Open(name)
+	f, err := s.r.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 func (s simRootFS) Stat(name string) (fs.FileInfo, error) {
@@ -844,6 +905,18 @@ func (s simRootFS) ReadLink(name string) (string, error) {
 	if !fs.ValidPath(name) {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
 	}
+	if err := checkNilRoot(s.r, "readlink", name); err != nil {
+		return "", err
+	}
+	s.r.mu.Lock()
+	d := s.r.disk
+	d.mu.Lock()
+	_, err := s.r.checkRootLocked("readlink", name)
+	d.mu.Unlock()
+	s.r.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
 	return "", &fs.PathError{Op: "readlink", Path: name, Err: errors.ErrUnsupported}
 }
 
@@ -857,6 +930,9 @@ func (s simRootFS) ReadFile(name string) ([]byte, error) {
 func (s simRootFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+	if err := checkNilRoot(s.r, "readdir", name); err != nil {
+		return nil, err
 	}
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()

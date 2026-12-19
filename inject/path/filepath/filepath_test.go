@@ -100,15 +100,24 @@ func TestInjectFilepath_WalkDirAndWalk(t *testing.T) {
 		t.Fatalf("WalkDir SkipAll = %v, want [. a]", stopped)
 	}
 
-	// Walk matches WalkDir order and tolerates a file deleted inside the callback.
+	// Walk matches WalkDir order, calls ReadDir before fn (so in-callback creations are NOT
+	// visited in the same walk), and tolerates a file deleted inside the callback.
 	var gotWalk []string
 	err = injectfp.Walk(mount, func(p string, info fs.FileInfo, err error) error {
 		if err != nil {
+			if errors.Is(err, stdos.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		rel, _ := stdfp.Rel(mount, p)
 		rel = stdfp.ToSlash(rel)
 		gotWalk = append(gotWalk, rel)
+		if rel == "a" {
+			if werr := d.WriteFile("a/late.txt", []byte("late"), 0o644); werr != nil {
+				return werr
+			}
+		}
 		if rel == "a/2.txt" {
 			if rerr := d.Remove("a/b/3.txt"); rerr != nil {
 				return rerr
@@ -119,7 +128,8 @@ func TestInjectFilepath_WalkDirAndWalk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Walk: %v", err)
 	}
-	// After deleting a/b/3.txt while visiting a/2.txt, a/b is still visited but 3.txt is gone.
+	// a/late.txt was created after ReadDir("a") ran, so it is NOT visited; a/b/3.txt was removed
+	// before Lstat so its error callback is skipped cleanly.
 	wantWalk := []string{".", "a", "a/1.txt", "a/2.txt", "a/b", "c", "c/4.txt", "z.txt"}
 	if !reflect.DeepEqual(gotWalk, wantWalk) {
 		t.Fatalf("Walk = %v, want %v", gotWalk, wantWalk)

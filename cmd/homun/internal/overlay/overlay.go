@@ -752,7 +752,7 @@ func rewriteFile(
 			continue
 		}
 		if (opts.InjectOS && (impPath == "os" || impPath == "path/filepath" || osBypassPackages[impPath] != nil)) ||
-			(opts.InjectTime && impPath == "time") ||
+			((opts.InjectTime || opts.InjectSched || needsNodeEnv) && impPath == "time") ||
 			(opts.InjectNet && (impPath == "net" || netBypassPackages[impPath] != nil)) ||
 			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
 			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||
@@ -957,7 +957,7 @@ func rewriteFile(
 			continue
 		}
 		if !((opts.InjectOS && (impPath == "os" || impPath == "path/filepath")) ||
-			(opts.InjectTime && impPath == "time") ||
+			((opts.InjectTime || opts.InjectSched || needsNodeEnv) && impPath == "time") ||
 			(opts.InjectNet && impPath == "net") ||
 			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
 			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||

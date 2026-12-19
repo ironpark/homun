@@ -174,7 +174,7 @@ homun test -inject=all -dry-run ./...
 | `-dry-run` | Build, type-check, and print the overlay mapping without invoking `go test` |
 | `--` / `[go test flags...]` | Remaining flags and package arguments are forwarded to `go test`; build-affecting flags (`-race`, `-msan`, `-asan`, `-tags`, `-mod`, `-modfile`) are automatically mirrored into `go/packages` analysis (`-overlay` and `-C` are rejected explicitly) |
 
-- Every rewritten package (including in-package `*_test.go` files under `-inject=sched`) is re-typechecked in memory before invoking `go test`, reporting closed-world bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and boundary escapes at original `file:line` positions.
+- Every rewritten package (including in-package `*_test.go` files under `-inject=sched`) is re-typechecked in memory before invoking `go test`, reporting remaining closed-world bypasses (`os.Chdir`/`Chown`/`Lchown`/`Chtimes`/`Link`/`Symlink`/`Readlink`/`Pipe`/`NewFile`, `filepath.Glob`/`EvalSymlinks`, `io/ioutil`, dot imports) and boundary escapes at original `file:line` positions.
 - See [`docs/SCHED.md`](SCHED.md) and [`docs/DST.md` §9](DST.md#9-zero-leak-overlay-injection-homun-test--injectostimesched) for binding APIs (`sim.MountDisk`, `sim.BindDisk`, `sim.BindClock`, `sched.Run`) and failure diagnostics.
 
 ---

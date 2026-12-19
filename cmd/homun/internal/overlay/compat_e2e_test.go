@@ -8,21 +8,20 @@ import (
 	"github.com/ironpark/homun/cmd/homun/internal/overlay"
 )
 
-// TestOverlayTrack5StdlibCompatE2E exercises unmodified Go stdlib production code using:
-//   - time.NewTicker, time.Tick, time.AfterFunc
+// TestOverlayStdlibCompatE2E exercises unmodified Go stdlib code using:
+//   - time.NewTicker, time.AfterFunc
 //   - sync.Cond, sync.Map, sync.Pool
 //   - os.OpenRoot, os.DirFS, os.Truncate, os.SameFile, os.CopyFS, path/filepath.WalkDir
 //
 // under:
-//  1. -inject=all (verifies all shims cooperate end-to-end under -race),
-//  2. -inject=time,sched with a bound NodeClock carrying a non-zero offset and 2x rate
-//     (proves time.* calls inside sched.Run hit the simulated clock instead of falling back to stdlib),
-//  3. -inject=sched alone (verifies time.AfterFunc callbacks are wrapped with sched.Tracked).
-func TestOverlayTrack5StdlibCompatE2E(t *testing.T) {
+//  1. -inject=all (verifies all shims cooperate end-to-end under -race and route writes strictly
+//     to sim.Disk with exact DirFS/Truncate contents and 2x-rate NodeClock bubble elapsed time),
+//  2. -inject=sched -inject-granularity=atomic (verifies time.AfterFunc(d, nil), function-value
+//     aliases, and atomic.Pointer.Load() callbacks compile cleanly and stay tracked).
+func TestOverlayStdlibCompatE2E(t *testing.T) {
 	modDir := t.TempDir()
 	writeGoMod(t, modDir, "example.com/compat")
 
-	// Unmodified production package: ZERO homun imports.
 	mustWrite(t, filepath.Join(modDir, "svc", "svc.go"), `package svc
 
 import (
@@ -40,47 +39,48 @@ type Job struct {
 
 var jobPool = sync.Pool{New: func() any { return &Job{} }}
 
-func RunFSWorkflow(rootDir string) ([]string, bool, error) {
+func RunFSWorkflow(rootDir string) (walked []string, dirRead string, same bool, err error) {
 	if err := os.MkdirAll(filepath.Join(rootDir, "src"), 0o755); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	if err := os.WriteFile(filepath.Join(rootDir, "src", "item.txt"), []byte("hello world"), 0o644); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	if err := os.Truncate(filepath.Join(rootDir, "src", "item.txt"), 5); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	fi1, err := os.Stat(filepath.Join(rootDir, "src", "item.txt"))
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	fi2, err := os.Stat(filepath.Join(rootDir, "src", "item.txt"))
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	same := os.SameFile(fi1, fi2)
+	same = os.SameFile(fi1, fi2)
 
 	r, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	defer r.Close()
 	if err := r.WriteFile("src/rooted.txt", []byte("ok"), 0o644); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 
 	if err := os.CopyFS(filepath.Join(rootDir, "copied"), fstest.MapFS{
 		"a.txt": {Data: []byte("alpha"), Mode: 0o644},
 	}); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 
 	dirFS := os.DirFS(rootDir)
-	if _, err := fs.ReadFile(dirFS, "src/item.txt"); err != nil {
-		return nil, false, err
+	b, err := fs.ReadFile(dirFS, "src/item.txt")
+	if err != nil {
+		return nil, "", false, err
 	}
+	dirRead = string(b)
 
-	var walked []string
 	err = filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -94,10 +94,10 @@ func RunFSWorkflow(rootDir string) ([]string, bool, error) {
 		}
 		return nil
 	})
-	return walked, same, err
+	return walked, dirRead, same, err
 }
 
-func RunSyncAndTimeWorkflow() (gotStart time.Time, gotTick time.Time, gotAfterSleep time.Time, gotAfter bool, gotRange []string) {
+func RunSyncAndTimeWorkflow() (gotStart time.Time, gotTick time.Time, gotAfterSleep time.Time, gotRange []string) {
 	gotStart = time.Now()
 
 	tk := time.NewTicker(100 * time.Millisecond)
@@ -144,8 +144,7 @@ func RunSyncAndTimeWorkflow() (gotStart time.Time, gotTick time.Time, gotAfterSl
 	})
 	defer tm.Stop()
 	<-done
-	gotAfter = true
-	return gotStart, gotTick, gotAfterSleep, gotAfter, gotRange
+	return gotStart, gotTick, gotAfterSleep, gotRange
 }
 `)
 
@@ -153,6 +152,9 @@ func RunSyncAndTimeWorkflow() (gotStart time.Time, gotTick time.Time, gotAfterSl
 
 import (
 	"context"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -171,12 +173,28 @@ func TestCompatAll(t *testing.T) {
 		defer sim.MountDisk(mount, disk)()
 
 		sched.Run(t, sched.Config{PCTDepth: 1}, func(ctx context.Context) {
-			walked, same, err := svc.RunFSWorkflow(mount)
+			walked, dirRead, same, err := svc.RunFSWorkflow(mount)
 			if err != nil {
 				t.Fatalf("RunFSWorkflow: %v", err)
 			}
 			if !same {
 				t.Fatalf("expected os.SameFile == true on sim.Disk")
+			}
+			if dirRead != "hello" {
+				t.Fatalf("DirFS read after Truncate(5) = %q, want %q", dirRead, "hello")
+			}
+			for path, want := range map[string]string{
+				"src/item.txt":   "hello",
+				"src/rooted.txt": "ok",
+				"copied/a.txt":   "alpha",
+			} {
+				got, rerr := disk.ReadFile(path)
+				if rerr != nil || string(got) != want {
+					t.Fatalf("sim.Disk %s = %q (err=%v), want %q", path, got, rerr, want)
+				}
+			}
+			if _, serr := os.Stat(mount); !errors.Is(serr, fs.ErrNotExist) {
+				t.Fatalf("expected mount %s absent on host OS, err=%v", mount, serr)
 			}
 			wantWalk := []string{"copied/a.txt", "src/item.txt", "src/rooted.txt"}
 			if !reflect.DeepEqual(walked, wantWalk) {
@@ -192,13 +210,12 @@ func TestCompatAll(t *testing.T) {
 			})
 			defer clk.Close()
 			nc := clk.Node("n0")
-			// Bind node clock inside sched.Run; offset + 2x rate prove stdlib time was NOT used.
 			// svc_test.go is an external _test package so time.Now() here is the un-overlaid
-			// true synctest bubble clock: Sleep(100ms) + AfterFunc(50ms) at 2.0x rate = 75ms true!
+			// true synctest bubble clock: Sleep(100ms) + AfterFunc(50ms) at 2.0x rate = 75ms true.
 			env := &sim.NodeEnv{ID: "n0", Clock: nc}
 			sim.WithNode(env, func() {
 				trueStart := time.Now()
-				gotStart, gotTick, gotAfterSleep, gotAfter, gotRange := svc.RunSyncAndTimeWorkflow()
+				gotStart, gotTick, gotAfterSleep, gotRange := svc.RunSyncAndTimeWorkflow()
 				trueElapsed := time.Since(trueStart)
 				if wantStart := base.Add(time.Hour); !gotStart.Equal(wantStart) {
 					t.Fatalf("expected injected clock %v (got %v), stdlib fallback suspected", wantStart, gotStart)
@@ -211,9 +228,6 @@ func TestCompatAll(t *testing.T) {
 				}
 				if trueElapsed != 75*time.Millisecond {
 					t.Fatalf("expected 2x rate true elapsed 75ms (50ms sleep + 25ms AfterFunc), got %v", trueElapsed)
-				}
-				if !gotAfter {
-					t.Fatalf("AfterFunc callback did not fire")
 				}
 				wantRange := []string{"k1", "k2"}
 				if !reflect.DeepEqual(gotRange, wantRange) {
@@ -255,19 +269,31 @@ func TestOverlayTimeAfterFuncTrackedUnderSchedOnly(t *testing.T) {
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 func RunAfterFunc() int {
+	// Nil callback must be safe to register and stop (matches Go 1.27 stdlib).
+	nilTm := time.AfterFunc(time.Minute, nil)
+	if !nilTm.Stop() {
+		return -1
+	}
+
 	var mu sync.Mutex
 	val := 0
 	done := make(chan struct{})
-	tm := time.AfterFunc(10*time.Millisecond, func() {
+	var fnPtr atomic.Pointer[func()]
+	cb := func() {
 		mu.Lock()
 		val = 42
 		mu.Unlock()
 		close(done)
-	})
+	}
+	fnPtr.Store(&cb)
+	// Function-value alias + atomic.Pointer.Load() callback must compile and stay tracked.
+	af := time.AfterFunc
+	tm := af(10*time.Millisecond, *fnPtr.Load())
 	defer tm.Stop()
 	<-done
 	mu.Lock()
@@ -302,15 +328,16 @@ func TestAfterFuncTracked(t *testing.T) {
 		Packages:    []string{"./cb"},
 		TestPkgs:    []string{"./cb"},
 		InjectSched: true,
+		Granularity: "atomic",
 		OutDir:      filepath.Join(t.TempDir(), "overlay_sched"),
 	})
 	if err != nil {
-		t.Fatalf("overlay.Build(-inject=sched): %v", err)
+		t.Fatalf("overlay.Build(-inject=sched -inject-granularity=atomic): %v", err)
 	}
 	cmd := exec.Command("go", "test", "-v", "-count=1", "-race", "-overlay="+res.OverlayFile, "./cb")
 	cmd.Dir = modDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go test -inject=sched failed: %v\n%s", err, out)
+		t.Fatalf("go test -inject=sched -inject-granularity=atomic failed: %v\n%s", err, out)
 	}
 }
