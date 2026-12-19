@@ -20,7 +20,7 @@ func parseStatefulSpec(
 	dotImported bool,
 ) (*statefulTarget, error) {
 	pos := pkg.Fset.Position(fnDecl.Pos())
-	tn, declTyp, err := extractTargetTypeName(pkg, fnDecl.Pos(), paramObj.Type(), funcTPs)
+	tn, declTyp, _, err := extractTargetTypeName(pkg, fnDecl.Pos(), paramObj.Type(), funcTPs, false)
 	if err != nil {
 		return nil, err
 	}

@@ -24,6 +24,8 @@ type testCLIOptions struct {
 	injectOS    bool
 	injectTime  bool
 	injectSched bool
+	injectNet   bool
+	injectRand  bool
 	injectDeps  bool
 	injectPkgs  []string
 	buildFlags  []string
@@ -31,6 +33,21 @@ type testCLIOptions struct {
 	dryRun      bool
 	help        bool
 	goTestArgs  []string
+}
+
+var injectTargetSetters = map[string]func(*testCLIOptions){
+	"os":    func(o *testCLIOptions) { o.injectOS = true },
+	"time":  func(o *testCLIOptions) { o.injectTime = true },
+	"sched": func(o *testCLIOptions) { o.injectSched = true },
+	"net":   func(o *testCLIOptions) { o.injectNet = true },
+	"rand":  func(o *testCLIOptions) { o.injectRand = true },
+	"all": func(o *testCLIOptions) {
+		o.injectOS = true
+		o.injectTime = true
+		o.injectSched = true
+		o.injectNet = true
+		o.injectRand = true
+	},
 }
 
 // goTestValueFlags lists standard `go test` flags that consume the following argument
@@ -113,8 +130,8 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		printTestUsage(stderr)
 		return nil
 	}
-	if !opts.injectOS && !opts.injectTime && !opts.injectSched {
-		return errors.New("homun test: -inject is required (e.g. -inject=os, -inject=time, -inject=sched, or -inject=all)")
+	if !opts.injectOS && !opts.injectTime && !opts.injectSched && !opts.injectNet && !opts.injectRand {
+		return errors.New("homun test: -inject is required (e.g. -inject=os, -inject=time, -inject=sched, -inject=net, -inject=rand, or -inject=all)")
 	}
 
 	testPkgs := extractPackageArgs(opts.goTestArgs)
@@ -142,6 +159,8 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		InjectOS:    opts.injectOS,
 		InjectTime:  opts.injectTime,
 		InjectSched: opts.injectSched,
+		InjectNet:   opts.injectNet,
+		InjectRand:  opts.injectRand,
 		InjectDeps:  opts.injectDeps,
 		OutDir:      tmpDir,
 	})
@@ -243,26 +262,17 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		case "inject":
 			if !hasEq {
 				if i+1 >= len(args) {
-					return opts, errors.New("homun test: -inject requires a value (e.g. -inject=os,time,sched)")
+					return opts, errors.New("homun test: -inject requires a value (e.g. -inject=os,time,sched,net,rand)")
 				}
 				i++
 				val = args[i]
 			}
 			for _, tok := range splitCSV(val) {
-				switch strings.ToLower(tok) {
-				case "os":
-					opts.injectOS = true
-				case "time":
-					opts.injectTime = true
-				case "sched":
-					opts.injectSched = true
-				case "all":
-					opts.injectOS = true
-					opts.injectTime = true
-					opts.injectSched = true
-				default:
-					return opts, fmt.Errorf("homun test: unknown -inject target %q (supported: os, time, sched, all)", tok)
+				setter, ok := injectTargetSetters[strings.ToLower(tok)]
+				if !ok {
+					return opts, fmt.Errorf("homun test: unknown -inject target %q (supported: os, time, sched, net, rand, all)", tok)
 				}
+				setter(&opts)
 			}
 		case "inject-pkg":
 			if !hasEq {
@@ -396,15 +406,15 @@ func printOverlaySummary(w io.Writer, res *overlay.Result, keep bool) {
 
 func printTestUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
-  homun test -inject=os,time,sched [homun test flags] [--] [go test flags & packages...]
+  homun test -inject=os,time,sched,net,rand [homun test flags] [--] [go test flags & packages...]
 
 Runs `+"`go test -overlay=...`"+` with type-checked AST overlays that redirect stdlib os,
-time, and/or sync/go/channel concurrency operations in production packages to
-github.com/ironpark/homun/{inject/*,sched} without modifying source files on disk
+time, net, math/rand, and/or sync/go/channel concurrency operations in production packages
+to github.com/ironpark/homun/{inject/*,sched,sim} without modifying source files on disk
 (preserving exact line numbers and embedded field names).
 
 Flags:
-  -inject=<targets>          Comma-separated stdlib targets to inject: os, time, sched, all (required)
+  -inject=<targets>          Comma-separated stdlib targets to inject: os, time, sched, net, rand, all (required)
   -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps               Also instrument same-module non-stdlib transitive dependencies
   -keep-overlay              Keep temporary overlay directory and print overlay.json path

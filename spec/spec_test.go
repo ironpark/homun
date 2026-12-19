@@ -66,6 +66,11 @@ func _[T any](g *sampleGeneric[T]) {
 	spec.Len(&g.Items, 0, 5)
 }
 
+func _(g *sampleGeneric[int]) {
+	spec.PtrStruct(g, spec.Name("SampleIntGenericPtr"), spec.SkipUnexported())
+	spec.Len(&g.Items, 0, 3)
+}
+
 func _(i sampleIface) {
 	spec.Stateful(i, spec.Name("SampleIface"))
 	spec.Skip(i.Close)
@@ -78,6 +83,7 @@ func _(i sampleIface) {
 func TestSpecStubsAreNoOps(t *testing.T) {
 	var s sampleStruct
 	spec.Struct(&s)
+	spec.PtrStruct(&s, spec.Name("SamplePtr"), spec.SkipUnexported())
 	spec.Ignore(&s.Ignored)
 	spec.Range(&s.Count, 1, 2)
 	spec.Min(&s.Count, 1)

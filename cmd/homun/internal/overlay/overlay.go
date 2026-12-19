@@ -30,6 +30,8 @@ type Options struct {
 	InjectOS    bool     // Rewrite stdlib os filesystem calls & os.File -> inject/os.
 	InjectTime  bool     // Rewrite stdlib time calls & time.Timer -> inject/time.
 	InjectSched bool     // Rewrite sync primitives, go statements, channels & runtime.Gosched -> sched.
+	InjectNet   bool     // Rewrite stdlib net Listen/Dial/DialTimeout/Dialer/ListenConfig -> inject/net.
+	InjectRand  bool     // Rewrite stdlib math/rand & math/rand/v2 top-level calls -> inject/math/rand*.
 	InjectDeps  bool     // Also instrument same-module non-stdlib transitive dependencies.
 	OutDir      string   // Directory where rewritten files & overlay.json are written.
 }
@@ -65,8 +67,8 @@ type bytePatch struct {
 // `*_test` packages uninstrumented) so tests sharing `sync` types or spawning goroutines
 // inside `sched.Run` compile and stay tracked seamlessly.
 func Build(opts Options) (*Result, error) {
-	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched {
-		return nil, fmt.Errorf("overlay: at least one injection target (os, time, or sched) must be enabled")
+	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched && !opts.InjectNet && !opts.InjectRand {
+		return nil, fmt.Errorf("overlay: at least one injection target (os, time, sched, net, or rand) must be enabled")
 	}
 	if len(opts.Packages) == 0 {
 		return nil, fmt.Errorf("overlay: at least one target package pattern is required")
@@ -233,6 +235,8 @@ func Build(opts Options) (*Result, error) {
 			testOpts := opts
 			testOpts.InjectOS = false
 			testOpts.InjectTime = false
+			testOpts.InjectNet = false
+			testOpts.InjectRand = false
 			if err := processPkgFiles(tp, true, pkgUsedNames, testOpts); err != nil {
 				return nil, err
 			}
@@ -264,6 +268,8 @@ func Build(opts Options) (*Result, error) {
 			testOpts := opts
 			testOpts.InjectOS = false
 			testOpts.InjectTime = false
+			testOpts.InjectNet = false
+			testOpts.InjectRand = false
 			if err := processPkgFiles(tp, true, collectPackageIdentNames(tp), testOpts); err != nil {
 				return nil, err
 			}
@@ -280,10 +286,19 @@ func Build(opts Options) (*Result, error) {
 		}
 	}
 
+	overlayReplace := make(map[string]string, len(replaced)*2)
+	for orig, repl := range replaced {
+		overlayReplace[orig] = repl
+		if realOrig, err := filepath.EvalSymlinks(orig); err == nil && realOrig != orig {
+			if _, exists := overlayReplace[realOrig]; !exists {
+				overlayReplace[realOrig] = repl
+			}
+		}
+	}
 	overlayDoc := struct {
 		Replace map[string]string `json:"Replace"`
 	}{
-		Replace: replaced,
+		Replace: overlayReplace,
 	}
 	rawJSON, err := json.MarshalIndent(overlayDoc, "", "  ")
 	if err != nil {
@@ -440,13 +455,18 @@ func verifyOverlaidPackages(
 	replaced map[string]string,
 	reverseMap map[string]string,
 ) error {
-	overlayBytes := make(map[string][]byte, len(replaced))
+	overlayBytes := make(map[string][]byte, len(replaced)*2)
 	for orig, repl := range replaced {
 		b, err := os.ReadFile(repl)
 		if err != nil {
 			return fmt.Errorf("overlay: read rewritten file %s: %w", repl, err)
 		}
 		overlayBytes[orig] = b
+		if realOrig, err := filepath.EvalSymlinks(orig); err == nil && realOrig != orig {
+			if _, exists := overlayBytes[realOrig]; !exists {
+				overlayBytes[realOrig] = b
+			}
+		}
 	}
 
 	cfg := &packages.Config{
@@ -618,6 +638,9 @@ func findRewrittenStdType(t types.Type, opts Options, seen map[types.Type]bool) 
 			if opts.InjectSched && p == "sync" && syncSymbolPolicy[n] == symRewrite {
 				return "sync", n, true
 			}
+			if opts.InjectNet && p == "net" && (n == "Dialer" || n == "ListenConfig") {
+				return "net", n, true
+			}
 		}
 		// Inspect generic type arguments too (e.g. Box[*os.File]).
 		if targs := u.TypeArgs(); targs != nil {
@@ -707,6 +730,8 @@ func rewriteFile(
 		return nil, 0, fmt.Errorf("overlay: source file %s changed on disk during analysis (parsed %d bytes, read %d bytes)", origPath, tf.Size(), len(src))
 	}
 
+	needsNodeEnv := (opts.InjectOS || opts.InjectTime || opts.InjectNet || opts.InjectRand) && !opts.InjectSched
+
 	// Reject dot imports of instrumented stdlib packages and bypass packages.
 	for _, imp := range file.Imports {
 		if imp.Name == nil || imp.Name.Name != "." {
@@ -718,7 +743,10 @@ func rewriteFile(
 		}
 		if (opts.InjectOS && (impPath == "os" || osBypassPackages[impPath] != nil)) ||
 			(opts.InjectTime && impPath == "time") ||
-			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) {
+			(opts.InjectNet && (impPath == "net" || netBypassPackages[impPath] != nil)) ||
+			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
+			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||
+			(needsNodeEnv && impPath == "context") {
 			pos := fset.Position(imp.Pos())
 			return nil, 0, fmt.Errorf("overlay: %s:%d: dot import of %q is unsupported under -inject", origPath, pos.Line, impPath)
 		}
@@ -731,7 +759,11 @@ func rewriteFile(
 	osAlias := pickHygienicAlias("__homun_os", pkgUsedNames)
 	timeAlias := pickHygienicAlias("__homun_time", pkgUsedNames)
 	syncAlias := pickHygienicAlias("__homun_sync", pkgUsedNames)
+	netAlias := pickHygienicAlias("__homun_net", pkgUsedNames)
+	randV1Alias := pickHygienicAlias("__homun_randv1", pkgUsedNames)
+	randV2Alias := pickHygienicAlias("__homun_randv2", pkgUsedNames)
 	schedAlias := pickHygienicAlias("__homun_sched", pkgUsedNames)
+	simAlias := pickHygienicAlias("__homun_sim", pkgUsedNames)
 	goVarPrefix := pickHygienicPrefix("__homun_go", pkgUsedNames)
 
 	var patches []bytePatch
@@ -739,7 +771,11 @@ func rewriteFile(
 	usedOSImport := false
 	usedTimeImport := false
 	usedSyncImport := false
+	usedNetImport := false
+	usedRandV1Import := false
+	usedRandV2Import := false
 	usedSchedImport := false
+	usedSimImport := false
 	var firstErr error
 
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -763,16 +799,38 @@ func rewriteFile(
 						return false
 					}
 				}
+				if opts.InjectNet {
+					if bypassSyms, ok := netBypassPackages[impPath]; ok && bypassSyms[sym] {
+						pos := fset.Position(sel.Pos())
+						firstErr = fmt.Errorf("overlay: %s:%d: %s.%s bypasses sim.Transport and is unsupported under -inject=net", origPath, pos.Line, impPath, sym)
+						return false
+					}
+				}
 
 				var policy symbolAction
 				var alias string
+				var targetName string
 				switch {
 				case opts.InjectOS && impPath == "os":
 					policy = osSymbolPolicy[sym]
 					alias = osAlias
+					targetName = "os"
 				case opts.InjectTime && impPath == "time":
 					policy = timeSymbolPolicy[sym]
 					alias = timeAlias
+					targetName = "time"
+				case opts.InjectNet && impPath == "net":
+					policy = netSymbolPolicy[sym]
+					alias = netAlias
+					targetName = "net"
+				case opts.InjectRand && impPath == "math/rand":
+					policy = randV1SymbolPolicy[sym]
+					alias = randV1Alias
+					targetName = "rand"
+				case opts.InjectRand && impPath == "math/rand/v2":
+					policy = randV2SymbolPolicy[sym]
+					alias = randV2Alias
+					targetName = "rand"
 				default:
 					return true
 				}
@@ -782,11 +840,11 @@ func rewriteFile(
 					return true
 				case symUnsupported:
 					pos := fset.Position(sel.Pos())
-					firstErr = fmt.Errorf("overlay: %s:%d: %s.%s is unsupported under -inject=%s (would diverge from simulated runtime)", origPath, pos.Line, impPath, sym, impPath)
+					firstErr = fmt.Errorf("overlay: %s:%d: %s.%s is unsupported under -inject=%s (would diverge from simulated runtime)", origPath, pos.Line, impPath, sym, targetName)
 					return false
 				case symUnknown:
 					pos := fset.Position(sel.Pos())
-					firstErr = fmt.Errorf("overlay: %s:%d: unclassified stdlib symbol %s.%s under -inject=%s", origPath, pos.Line, impPath, sym, impPath)
+					firstErr = fmt.Errorf("overlay: %s:%d: unclassified stdlib symbol %s.%s under -inject=%s", origPath, pos.Line, impPath, sym, targetName)
 					return false
 				case symRewrite:
 					// Patch ONLY the qualifier sel.X so newlines/comments between qualifier
@@ -802,10 +860,17 @@ func rewriteFile(
 						repl:  alias,
 					})
 					rewrittenIdents[id] = true
-					if impPath == "os" {
+					switch impPath {
+					case "os":
 						usedOSImport = true
-					} else {
+					case "time":
 						usedTimeImport = true
+					case "net":
+						usedNetImport = true
+					case "math/rand":
+						usedRandV1Import = true
+					case "math/rand/v2":
+						usedRandV2Import = true
 					}
 					return false
 				}
@@ -823,13 +888,26 @@ func rewriteFile(
 		var schedRewritten map[*ast.Ident]bool
 		patches, usedSyncImport, usedSchedImport, schedRewritten, extraFileAliases, err = collectSchedRewrites(
 			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames,
-			opts, osAlias, timeAlias, syncAlias, schedAlias, goVarPrefix,
-			&usedOSImport, &usedTimeImport, patches,
+			opts, osAlias, timeAlias, syncAlias, netAlias, schedAlias, goVarPrefix,
+			&usedOSImport, &usedTimeImport, &usedNetImport, patches,
 		)
 		if err != nil {
 			return nil, 0, err
 		}
 		for id := range schedRewritten {
+			rewrittenIdents[id] = true
+		}
+	} else if needsNodeEnv {
+		var nodeEnvRewritten map[*ast.Ident]bool
+		patches, usedSimImport, nodeEnvRewritten, extraFileAliases, err = collectNodeEnvRewrites(
+			fset, file, typesPkg, info, src, tf, origPath, pkgUsedNames,
+			opts, osAlias, timeAlias, netAlias, simAlias, goVarPrefix,
+			&usedOSImport, &usedTimeImport, &usedNetImport, patches,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		for id := range nodeEnvRewritten {
 			rewrittenIdents[id] = true
 		}
 	}
@@ -860,7 +938,10 @@ func rewriteFile(
 		}
 		if !((opts.InjectOS && impPath == "os") ||
 			(opts.InjectTime && impPath == "time") ||
-			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context"))) {
+			(opts.InjectNet && impPath == "net") ||
+			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
+			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||
+			(needsNodeEnv && impPath == "context")) {
 			continue
 		}
 		if imp.Name != nil && imp.Name.Name == "_" {
@@ -908,8 +989,20 @@ func rewriteFile(
 	if usedSyncImport {
 		fmt.Fprintf(&importStmts, "; import %s %q", syncAlias, injectSyncImportPath)
 	}
+	if usedNetImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", netAlias, injectNetImportPath)
+	}
+	if usedRandV1Import {
+		fmt.Fprintf(&importStmts, "; import %s %q", randV1Alias, injectRandV1ImportPath)
+	}
+	if usedRandV2Import {
+		fmt.Fprintf(&importStmts, "; import %s %q", randV2Alias, injectRandV2ImportPath)
+	}
 	if usedSchedImport {
 		fmt.Fprintf(&importStmts, "; import %s %q", schedAlias, schedImportPath)
+	}
+	if usedSimImport {
+		fmt.Fprintf(&importStmts, "; import %s %q", simAlias, simImportPath)
 	}
 	pkgEnd := tf.Offset(file.Name.End())
 	patches = append(patches, bytePatch{

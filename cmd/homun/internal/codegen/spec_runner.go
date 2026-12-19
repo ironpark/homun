@@ -367,22 +367,23 @@ func emitSpecUnit(u *specUnit, buildExpr string) ([]byte, error) {
 	}
 
 	g := &generator{
-		relPkg:           pkg.Types,
-		sizes:            pkg.TypesSizes,
-		outPkg:           pkg.Name,
-		outPkgPath:       pkg.Types.Path(),
-		outScope:         outScope,
-		outFset:          pkg.Fset,
-		imports:          newImportSet(reserved),
-		siblingsByObj:    make(map[*types.TypeName]*structTarget, len(u.structTargets)),
-		siblingsByOrigin: make(map[*types.TypeName]*structTarget, len(u.structTargets)),
-		declared:         make(map[string]bool),
-		mutualSCC:        make(map[*structTarget]map[*structTarget]bool),
-		mutualHelper:     make(map[*structTarget]string),
+		relPkg:             pkg.Types,
+		sizes:              pkg.TypesSizes,
+		outPkg:             pkg.Name,
+		outPkgPath:         pkg.Types.Path(),
+		outScope:           outScope,
+		outFset:            pkg.Fset,
+		imports:            newImportSet(reserved),
+		siblingsByObj:      make(map[*types.TypeName]*structTarget, len(u.structTargets)),
+		siblingsByOrigin:   make(map[*types.TypeName]*structTarget, len(u.structTargets)),
+		siblingsByConcrete: make(map[string]*structTarget),
+		ambiguousSiblings:  make(map[string][]string),
+		siblingSet:         make(map[*structTarget]bool, len(u.structTargets)),
+		declared:           make(map[string]bool),
+		mutualSCC:          make(map[*structTarget]map[*structTarget]bool),
+		mutualHelper:       make(map[*structTarget]string),
 	}
-	for _, st := range u.structTargets {
-		g.registerStructTarget(st)
-	}
+	g.registerStructTargets(u.structTargets)
 	g.homunAlias = g.imports.add("github.com/ironpark/homun", "homun")
 
 	if err := g.analyzeSiblingSCCs(u.structTargets); err != nil {

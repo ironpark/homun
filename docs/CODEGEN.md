@@ -87,7 +87,7 @@ func _(s SessionStore) {
   - **Guarded mutually recursive structs** (`Expr <-> CallExpr`, 3-way cycles `A -> B -> C -> A`) among non-generic sibling `spec.Struct` targets are detected via Tarjan's SCC analysis and generated using shared depth-bounded helpers with `s.Node(...)` spans, configurable `MaxDepth` (default `4`), eager `nil` hook checks, and guaranteed all-zero tape termination. Note: field overrides on a root `<A>Gens` propagate across direct `A -> A` links, while cross-type hops (`A -> B`) instantiate `Default<B>Gens()` unless customized via the peer field hook on `<A>Gens`. Structs with multiple recursive slice/map fields should set explicit `spec.MaxLen(&n.Children, 2)` or `3` to avoid wide branching fan-out.
   - Non-terminable `min_len > 0` recursive containers, unguarded value cycles (`A{B B}; B{A *A}`), non-uniform generic recursion (`Weird[T]` referencing `*Weird[int]`), and generic mutual cycles are rejected with actionable errors pointing to `spec.Custom(&x.F, fn)` or `spec.Ignore(&x.F)`.
 - **Struct field constraint helpers (`github.com/ironpark/homun/spec`)**:
-  - `spec.Struct(x, opts...)` — register struct target; options: `spec.Name("Stem")` (rename emitted symbols), `spec.SkipUnexported()` (skip inaccessible unexported fields on external structs).
+  - `spec.Struct(x, opts...)` / `spec.PtrStruct(x, opts...)` — register value (`Gen[T]`) or pointer (`Gen[*T]`, allocated via `new(T)` to avoid whole-struct `copylocks` on protobuf/lock-bearing structs while still checking populated fields) struct target; options: `spec.Name("Stem")` (rename or declare multiple explicitly named variants, or target concrete generic instantiations like `func _(p *Page[int])`), `spec.SkipUnexported()` (skip inaccessible unexported fields on external structs).
   - `spec.Ignore(&x.F)` — omit field from generation (leaves zero value).
   - `spec.Range(&x.F, lo, hi)` / `spec.Min(&x.F, lo)` / `spec.Max(&x.F, hi)` — closed numeric or `time.Duration` bounds (lossless `go/constant` evaluation for full `uint64`, bit-width-exact `float32`/`float64`, and `time.Duration`).
   - `spec.ComplexRange(&x.F, minReal, maxReal, minImag, maxImag)` — closed real/imaginary bounds for `complex64` / `complex128` (`gen.ComplexRange`).
@@ -153,11 +153,12 @@ func _(s SessionStore) {
 
 ---
 
-## 2. `homun test` — Zero-Leak Overlay Injection (`-inject=os,time,sched`)
+## 2. `homun test` — Zero-Leak Overlay Injection (`-inject=os,time,sched,net,rand`)
 
-Runs unmodified Go packages (importing standard `os`, `time`, `sync`, `runtime`, and native channels/`go`) against `sim.Disk`, `sim.NodeClock`, and `sched.Run` via a temporary `go test -overlay` file without modifying source files on disk:
+Runs unmodified Go packages (importing standard `os`, `time`, `net`, `math/rand`, `math/rand/v2`, `sync`, `runtime`, and native channels/`go`) against `sim.NodeEnv` (`Disk`, `NodeClock`, `NodeTransport`, `Rand`) and `sched.Run` via a temporary `go test -overlay` file without modifying source files on disk:
 
 ```bash
+homun test -inject=os,time,net,rand -v -race ./...
 homun test -inject=os,time,sched -v -race ./...
 homun test -inject=sched -inject-pkg=./internal/cache -inject-deps -v ./...
 homun test -inject=all -dry-run ./...
@@ -165,7 +166,7 @@ homun test -inject=all -dry-run ./...
 
 | Flag | Description |
 | --- | --- |
-| `-inject=<targets>` | Required comma-separated targets: `os`, `time`, `sched`, or `all` |
+| `-inject=<targets>` | Required comma-separated targets: `os`, `time`, `sched`, `net`, `rand`, or `all` |
 | `-inject-pkg=<patterns>` | Package patterns to instrument (repeatable or comma-separated; defaults to the tested package arguments) |
 | `-inject-deps` | Also instrument transitive same-module dependencies imported by target packages |
 | `-keep-overlay` | Retain the temporary overlay directory after `go test` exits and print its path for inspection |

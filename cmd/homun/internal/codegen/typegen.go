@@ -198,6 +198,9 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 			if fc.HasAnyConstraint() {
 				return "", fmt.Errorf("constraints are not valid on recursive struct field %s", g.typeString(t))
 			}
+			if selfRec.rootTarget != nil && selfRec.rootTarget.isPtr {
+				return "", g.errNonPtrRefToPtrStruct(t, selfRec.rootTarget, isStructField)
+			}
 			if selfRec.mutual != nil && selfRec.mutual.scc[selfRec.rootTarget] {
 				return selfRec.mutual.record(selfRec.rootTarget), nil
 			}
@@ -215,38 +218,10 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 			break
 		}
 		if sib := g.lookupSiblingObj(alias.Obj()); sib != nil {
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on struct field %s", sib.stem)
+			if sib.isPtr {
+				return "", g.errNonPtrRefToPtrStruct(t, sib, isStructField)
 			}
-			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[sib] {
-				if selfRec.blockReason != "" {
-					return "", fmt.Errorf("recursive type %s: %s; use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t), selfRec.blockReason)
-				}
-				if !selfRec.guarded {
-					return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
-				}
-				return selfRec.mutual.record(sib), nil
-			}
-			if targs := alias.TypeArgs(); targs != nil && targs.Len() > 0 {
-				var typeArgStrs, genArgStrs []string
-				for ta := range targs.Types() {
-					typeArgStrs = append(typeArgStrs, g.typeString(ta))
-					var childSelf *selfRecCtx
-					if selfRec != nil && selfRec.guarded {
-						childSelf = selfRec.child(true, "")
-					}
-					ge, err := g.genExprForTypeRec(ta, FieldConstraint{}, visiting, isStructField, childSelf)
-					if err != nil {
-						return "", err
-					}
-					if childSelf != nil && childSelf.usedSelf {
-						selfRec.usedSelf = true
-					}
-					genArgStrs = append(genArgStrs, ge)
-				}
-				return fmt.Sprintf("Default%sGens[%s](%s).Gen()", sib.stem, strings.Join(typeArgStrs, ", "), strings.Join(genArgStrs, ", ")), nil
-			}
-			return fmt.Sprintf("Default%sGens().Gen()", sib.stem), nil
+			return g.genExprForSiblingRef(t, sib, alias.TypeArgs(), fc, visiting, isStructField, selfRec)
 		}
 		cur = alias.Rhs()
 	}
@@ -257,39 +232,16 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 			return expr, err
 		}
 
-		if sib := g.lookupSiblingNamed(named); sib != nil {
-			if fc.HasAnyConstraint() {
-				return "", fmt.Errorf("constraints are not valid on struct field %s", sib.stem)
+		sib, ambigStems := g.lookupSiblingNamedWithAmbiguity(named)
+		if len(ambigStems) > 0 {
+			return "", fmt.Errorf("ambiguous sibling specs for %s (%s); declare one default spec without spec.Name(...) or use spec.Custom(&x.<Field>, fn)",
+				g.formatTypeForError(named), strings.Join(ambigStems, ", "))
+		}
+		if sib != nil {
+			if sib.isPtr {
+				return "", g.errNonPtrRefToPtrStruct(t, sib, isStructField)
 			}
-			if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[sib] {
-				if selfRec.blockReason != "" {
-					return "", fmt.Errorf("recursive type %s: %s; use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t), selfRec.blockReason)
-				}
-				if !selfRec.guarded {
-					return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
-				}
-				return selfRec.mutual.record(sib), nil
-			}
-			if targs := named.TypeArgs(); targs != nil && targs.Len() > 0 {
-				var typeArgStrs, genArgStrs []string
-				for ta := range targs.Types() {
-					typeArgStrs = append(typeArgStrs, g.typeString(ta))
-					var childSelf *selfRecCtx
-					if selfRec != nil && selfRec.guarded {
-						childSelf = selfRec.child(true, "")
-					}
-					ge, err := g.genExprForTypeRec(ta, FieldConstraint{}, visiting, isStructField, childSelf)
-					if err != nil {
-						return "", err
-					}
-					if childSelf != nil && childSelf.usedSelf {
-						selfRec.usedSelf = true
-					}
-					genArgStrs = append(genArgStrs, ge)
-				}
-				return fmt.Sprintf("Default%sGens[%s](%s).Gen()", sib.stem, strings.Join(typeArgStrs, ", "), strings.Join(genArgStrs, ", ")), nil
-			}
-			return fmt.Sprintf("Default%sGens().Gen()", sib.stem), nil
+			return g.genExprForSiblingRef(t, sib, named.TypeArgs(), fc, visiting, isStructField, selfRec)
 		}
 	}
 
@@ -315,6 +267,25 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 		innerFC := fc
 		innerFC.WrapElem = false
 		childSelf := selfRec.child(true, "")
+		// Recognize PtrStruct self-recursion, PtrStruct mutual SCC members, and PtrStruct siblings
+		// directly via gen.OrNil(0.3, ...) so we never emit double-pointer homun.Gen[**T].
+		if innerFC.CustomIdent == "" {
+			if ptrExpr, handled, err := g.genExprForPtrStructElem(u.Elem(), innerFC, visiting, isStructField, childSelf); handled || err != nil {
+				if err != nil {
+					return "", err
+				}
+				if childSelf != nil && childSelf.usedSelf {
+					selfRec.usedSelf = true
+				}
+				genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+				base := fmt.Sprintf("%s.OrNil(0.3, %s)", genAlias, ptrExpr)
+				if isDefined {
+					underExpr := g.typeString(u)
+					return fmt.Sprintf("%s.Map(func(v %s) %s { return %s(v) })", base, underExpr, typeExpr, typeExpr), nil
+				}
+				return base, nil
+			}
+		}
 		elemExpr, err := g.genExprForTypeRec(u.Elem(), innerFC, visiting, isStructField, childSelf)
 		if err != nil {
 			return "", err
@@ -449,6 +420,113 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 		}
 		return "", fmt.Errorf("unsupported parameter type %s (declare a sibling spec.Struct or use spec.CustomArgs)", typeExpr)
 	}
+}
+
+func (g *generator) errNonPtrRefToPtrStruct(t types.Type, sib *structTarget, isStructField bool) error {
+	targetStr := g.formatTypeForError(sib.typ)
+	if isStructField {
+		return fmt.Errorf("non-pointer value field of type %s cannot reference spec.PtrStruct %s (which generates homun.Gen[*%s]); use a pointer field *%s, spec.Custom(&x.<Field>, fn), or declare spec.Struct",
+			g.formatTypeForError(t), sib.stem, targetStr, targetStr)
+	}
+	return fmt.Errorf("non-pointer parameter of type %s cannot reference spec.PtrStruct %s (which generates homun.Gen[*%s]); use a pointer parameter *%s, spec.CustomArgs, or declare spec.Struct",
+		g.formatTypeForError(t), sib.stem, targetStr, targetStr)
+}
+
+func (g *generator) genExprForSiblingRef(t types.Type, sib *structTarget, targs *types.TypeList, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, error) {
+	if fc.HasAnyConstraint() {
+		return "", fmt.Errorf("constraints are not valid on struct field %s", sib.stem)
+	}
+	if selfRec != nil && selfRec.mutual != nil && selfRec.mutual.scc[sib] {
+		if selfRec.blockReason != "" {
+			return "", fmt.Errorf("recursive type %s: %s; use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t), selfRec.blockReason)
+		}
+		if !selfRec.guarded {
+			return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
+		}
+		return selfRec.mutual.record(sib), nil
+	}
+	if sibTPs := typeParamsOf(sib.typ); sibTPs != nil && sibTPs.Len() > 0 && targs != nil && targs.Len() > 0 {
+		var typeArgStrs, genArgStrs []string
+		for ta := range targs.Types() {
+			typeArgStrs = append(typeArgStrs, g.typeString(ta))
+			var childSelf *selfRecCtx
+			if selfRec != nil && selfRec.guarded {
+				childSelf = selfRec.child(true, "")
+			}
+			ge, err := g.genExprForTypeRec(ta, FieldConstraint{}, visiting, isStructField, childSelf)
+			if err != nil {
+				return "", err
+			}
+			if childSelf != nil && childSelf.usedSelf {
+				selfRec.usedSelf = true
+			}
+			genArgStrs = append(genArgStrs, ge)
+		}
+		return fmt.Sprintf("Default%sGens[%s](%s).Gen()", sib.stem, strings.Join(typeArgStrs, ", "), strings.Join(genArgStrs, ", ")), nil
+	}
+	return fmt.Sprintf("Default%sGens().Gen()", sib.stem), nil
+}
+
+// genExprForPtrStructElem checks whether pointer element type elem resolves to a PtrStruct
+// self-recursion, PtrStruct mutual SCC member, or PtrStruct sibling (returning its
+// homun.Gen[*T] expression to be wrapped in gen.OrNil(0.3, ...)).
+func (g *generator) genExprForPtrStructElem(elem types.Type, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, bool, error) {
+	elemUnaliased := types.Unalias(elem)
+	elemVisitKey := elemUnaliased
+	if named, ok := elemUnaliased.(*types.Named); ok {
+		elemVisitKey = named.Origin()
+	}
+
+	// 1. PtrStruct self-recursion (or self-edge in a mutual SCC).
+	if visiting[elemVisitKey] {
+		if selfRec != nil && elemVisitKey == selfRec.rootOrigin && selfRec.rootTarget != nil && selfRec.rootTarget.isPtr {
+			if selfRec.blockReason != "" {
+				return "", true, fmt.Errorf("recursive type %s: %s; use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(elem), selfRec.blockReason)
+			}
+			if !selfRec.matchesUniformSelf(elemUnaliased) {
+				return "", true, fmt.Errorf("non-uniform recursive type %s requires spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(elem))
+			}
+			if fc.HasAnyConstraint() {
+				return "", true, fmt.Errorf("constraints are not valid on recursive struct field %s", g.typeString(elem))
+			}
+			if selfRec.mutual != nil && selfRec.mutual.scc[selfRec.rootTarget] {
+				return selfRec.mutual.record(selfRec.rootTarget), true, nil
+			}
+			selfRec.usedSelf = true
+			return selfRec.subVar, true, nil
+		}
+		return "", false, nil
+	}
+
+	// 2. Alias chain pointing to a PtrStruct sibling.
+	for cur := elem; cur != nil; {
+		alias, ok := cur.(*types.Alias)
+		if !ok {
+			break
+		}
+		if sib := g.lookupSiblingObj(alias.Obj()); sib != nil {
+			if !sib.isPtr {
+				return "", false, nil
+			}
+			expr, err := g.genExprForSiblingRef(elem, sib, alias.TypeArgs(), fc, visiting, isStructField, selfRec)
+			return expr, true, err
+		}
+		cur = alias.Rhs()
+	}
+
+	// 3. Named type matching a PtrStruct sibling (or ambiguous sibling set).
+	if named, ok := elemUnaliased.(*types.Named); ok && named.Obj().Pkg() != nil {
+		sib, ambigStems := g.lookupSiblingNamedWithAmbiguity(named)
+		if len(ambigStems) > 0 {
+			return "", true, fmt.Errorf("ambiguous sibling specs for %s (%s); declare one default spec without spec.Name(...) or use spec.Custom(&x.<Field>, fn)",
+				g.formatTypeForError(named), strings.Join(ambigStems, ", "))
+		}
+		if sib != nil && sib.isPtr {
+			expr, err := g.genExprForSiblingRef(elem, sib, named.TypeArgs(), fc, visiting, isStructField, selfRec)
+			return expr, true, err
+		}
+	}
+	return "", false, nil
 }
 
 func (g *generator) genExprForNamedStdlib(named *types.Named, fc FieldConstraint, visiting map[types.Type]bool, isStructField bool, selfRec *selfRecCtx) (string, bool, error) {

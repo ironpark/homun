@@ -10,14 +10,25 @@ import (
 	"github.com/ironpark/homun/internal/goregistry"
 )
 
-// Go spawns fn as a tracked child goroutine under the active controlled Scheduler.
-// Outside an active sched.Run bubble, Go executes `go fn()` directly.
+// Go spawns fn as a tracked child goroutine under the active controlled Scheduler,
+// inheriting any active per-goroutine sim.NodeEnv binding.
+// Outside an active sched.Run bubble, Go executes `go fn()` directly (still propagating
+// any active sim.NodeEnv binding).
 func Go(fn func()) {
 	if fn == nil {
 		panic("sched.Go: fn must not be nil")
 	}
+	parentNode, _ := goregistry.LookupNode()
 	s, w, active := lookupCurrent("Go")
 	if !active {
+		if parentNode != nil {
+			go func() {
+				_, pop := goregistry.PushNode(parentNode)
+				defer pop()
+				fn()
+			}()
+			return
+		}
 		go fn()
 		return
 	}
@@ -37,7 +48,7 @@ func Go(fn func()) {
 	childPath := make([]int, len(w.path)+1)
 	copy(childPath, w.path)
 	childPath[len(w.path)] = childIdx
-	s.spawnWorkerLocked(childPath, fn, nil)
+	s.spawnWorkerLocked(childPath, fn, nil, parentNode)
 	s.mu.Unlock()
 
 	// Yield a preemption point right after spawning so the scheduler can choose whether
@@ -47,17 +58,27 @@ func Go(fn func()) {
 
 // Tracked wraps fn so that even if invoked via an external spawner (e.g. errgroup.Group.Go
 // or context.AfterFunc) inside a controlled bubble, the closure executes as a tracked child
-// goroutine with a unique deterministic spawn path.
+// goroutine with a unique deterministic spawn path and inherits the sim.NodeEnv active when
+// Tracked was constructed.
 //
 // Each invocation of the returned wrapper receives a distinct child path, always unblocks
-// cleanly on scheduler abort, and falls back directly to fn() if called after Run finishes.
+// cleanly on scheduler abort, and falls back directly to fn() (still preserving the captured
+// sim.NodeEnv) if called outside sched.Run or after Run finishes.
 func Tracked(fn func()) func() {
 	if fn == nil {
 		panic("sched.Tracked: fn must not be nil")
 	}
+	parentNode, _ := goregistry.LookupNode()
 	s, w, active := lookupCurrent("Tracked")
 	if !active || w == nil {
-		return fn
+		if parentNode == nil {
+			return fn
+		}
+		return func() {
+			_, pop := goregistry.PushNode(parentNode)
+			defer pop()
+			fn()
+		}
 	}
 	pc := captureUserPC()
 	w.ensureToken(pc)
@@ -84,6 +105,10 @@ func Tracked(fn func()) func() {
 		s.mu.Lock()
 		if s.finished {
 			s.mu.Unlock()
+			if parentNode != nil {
+				_, pop := goregistry.PushNode(parentNode)
+				defer pop()
+			}
 			fn()
 			return
 		}
@@ -91,7 +116,7 @@ func Tracked(fn func()) func() {
 			s.mu.Unlock()
 			return
 		}
-		s.spawnWorkerLocked(childPath, fn, closeDone)
+		s.spawnWorkerLocked(childPath, fn, closeDone, parentNode)
 		s.mu.Unlock()
 
 		// If invoked synchronously from an already-tracked worker in this scheduler, wait

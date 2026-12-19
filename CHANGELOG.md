@@ -4,6 +4,24 @@ All notable changes to `homun` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Multi-Node In-Process DST & Stdlib Overlay Injection (`sim`, `sched`, `inject/{net,math/rand,math/rand/v2}`, `homun test -inject=net,rand`)**:
+  - Split `internal/goregistry` into independent `sched` and `node` maps/counters (`PushNode` LIFO swap, `NodeActive`, `DeleteNodeByGID`) with zero fast-path regression and leak-free `sched.abortAndDrain` cleanup.
+  - Added goroutine-heritable `sim.NodeEnv{ID, Disk, Clock, Transport, Rand}`, `sim.WithNode`, `sim.CurrentNode`, `sim.Go`, `sim.BindFunc`, `sim.AfterFunc`, `sim.NewRand` / `sim.BindRand`, `(*sim.Transport).Node(id)` (`*sim.NodeTransport`) / `sim.BindTransport`, and explicit stdlib `net/http` helpers `sim.WrapHTTPHandler`, `sim.NewHTTPTransport`, `sim.NewHTTPClient` (parallel-safe under `homun.WithWorkers`).
+  - Added 100%-stdlib shim packages `github.com/ironpark/homun/inject/math/rand/v2`, `github.com/ironpark/homun/inject/math/rand`, and `github.com/ironpark/homun/inject/net` with closed-world classification in `cmd/homun/internal/overlay`, `-inject=net,rand` (and expanded `-inject=all`) in `homun test`, and automatic lightweight `go` / `wg.Go` / `context.AfterFunc` `NodeEnv` inheritance without requiring `-inject=sched`.
+- **Antithesis-Style Property Assertions & Stateful Liveness (`homun`, `stateful`)**:
+  - Added `(*homun.T).Always`, `AlwaysOrUnreachable`, `Sometimes`, `Unreachable`, `homun.WithExpectReached`, and `Result.AlwaysCounts` / `SometimesCounts` (zero Choice-Tape draws; `Sometimes` integrated with `WithCoverageGuided()` novelty without disabling `WithSwarm()`).
+  - Added sequential `stateful.LivenessSpec[S, M]` (`Config.Liveness`) with anti-truncation executed-step counting (`WithinSteps > 0`), `ResetOnCancel`, post-`Config.Final` evaluation (`WithinSteps == 0`), and `ParallelConfig` rejection.
+- **Pointer-Target & Multi-Variant Static Codegen (`gen`, `spec`, `cmd/homun/internal/codegen`)**:
+  - Added `gen.OrNil[T any](nilProb, homun.Gen[*T]) homun.Gen[*T]` (zero-copy nullable pointer combinator).
+  - Added `spec.PtrStruct[T any]` emitting `Gen() homun.Gen[*T]` via in-place `new(T)` allocation (unblocking protobuf and lock-bearing structs while enforcing per-field `copylocks` checks and `gen.OrNil` for recursive/sibling `*T` fields).
+  - Added support for multiple explicitly named variants (`spec.Name(...)`) per canonical type (with deterministic default-over-renamed sibling priority and SCC isolation) and concrete generic instantiations (`func _(p *Page[int]) { spec.Struct(p, spec.Name("IntPage")) }`).
+- **100%-Stdlib Backend HTTP & SQL Chaos Adapters (`github.com/ironpark/homun/chaos`)**:
+  - Added `chaos.HTTPController` / `RoundTripper` / `GenHTTPFault` / `HTTPFaultAction` (`HTTPFaultNone`, `HTTPFaultStatus`, `HTTPFaultConnReset`, `HTTPFaultTimeout`, `HTTPFaultTruncatedBody`, `HTTPFaultAmbiguousCommit`) with full `req.Body` / `resp.Body` drain-and-close hygiene.
+  - Added `chaos.SQLController` / `WrapConnector` / `WrapDriver` / `GenSQLFault` / `SQLFaultAction` (`SQLFaultNone`, `SQLFaultBadConn`, `SQLFaultSerialization`, `SQLFaultQueryTimeout`, `SQLFaultAmbiguousCommit`) with exact `database/sql/driver` `ErrSkip` delegation and zero global `sql.Register` pollution.
+
 ## [0.11.1] - 2026-12-19
 
 ### Changed

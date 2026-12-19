@@ -1416,3 +1416,711 @@ func TestBrokenExt(t *testing.T) { _ = removedSymbolInExt }
 		t.Fatalf("expected ErrDrift on symlink in -check, got: %v", err)
 	}
 }
+
+func runGoVetInDir(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmdArgs := append([]string{"vet"}, args...)
+	cmd := exec.Command("go", cmdArgs...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go %s failed: %v\n%s", strings.Join(cmdArgs, " "), err, string(out))
+	}
+	return string(out)
+}
+
+func TestSpecPtrStructProtoLocksRecursionAndMutualSCC(t *testing.T) {
+	// 1. External protobuf-like struct with unexported lock state (SkipUnexported) +
+	//    in-package lock-bearing struct (Ignore(&x.mu)) + pointer-receiver Lock/Unlock +
+	//    recursive *Node (gen.OrNil, no **) + mixed PtrStruct <-> Struct mutual SCC.
+	dir := setupSpecTestModule(t, map[string]string{
+		"proto.go": `package protofx
+
+import "sync"
+
+type noCopy struct{}
+func (*noCopy) Lock()   {}
+func (*noCopy) Unlock() {}
+
+type fakeMessageState struct {
+	noCopy
+}
+
+type FakeProtoOrder struct {
+	state         fakeMessageState
+	sizeCache     int32
+	unknownFields []byte
+	ID            string
+	Qty           int32
+	Child         *FakeProtoOrder
+}
+
+type LockableRecord struct {
+	mu    sync.Mutex
+	Label string
+	Next  *LockableRecord
+}
+
+func (*LockableRecord) Lock()   {}
+func (*LockableRecord) Unlock() {}
+
+type LockedExpr struct {
+	mu   sync.Mutex
+	Name string
+	Call *CallNode
+	Self *LockedExpr
+}
+
+type CallNode struct {
+	Fn   string
+	Args []*LockedExpr
+}
+`,
+		"proto_test.go": `package protofx
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(r *LockableRecord) {
+	spec.PtrStruct(r)
+	spec.Ignore(&r.mu)
+	spec.Len(&r.Label, 1, 8)
+}
+
+func _(e *LockedExpr) {
+	spec.PtrStruct(e)
+	spec.Ignore(&e.mu)
+	spec.Len(&e.Name, 1, 6)
+}
+
+func _(c *CallNode) {
+	spec.Struct(c)
+	spec.Len(&c.Fn, 1, 6)
+}
+
+func TestInPkgPtrStructAndMutualSCCRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		r := ht.Draw("r", DefaultLockableRecordGens().Gen())
+		if r == nil || len(r.Label) < 1 || len(r.Label) > 8 {
+			ht.Fatalf("invalid LockableRecord: %+v", r)
+		}
+		r.mu.Lock()
+		r.mu.Unlock()
+
+		e := ht.Draw("e", DefaultLockedExprGens().Gen())
+		if e == nil || len(e.Name) < 1 || len(e.Name) > 6 {
+			ht.Fatalf("invalid LockedExpr: %+v", e)
+		}
+		e.mu.Lock()
+		e.mu.Unlock()
+
+		c := ht.Draw("c", DefaultCallNodeGens().Gen())
+		if len(c.Fn) < 1 || len(c.Fn) > 6 {
+			ht.Fatalf("invalid CallNode: %+v", c)
+		}
+	}, homun.WithChecks(40), homun.WithSeed(101))
+}
+`,
+		"proto_ext_test.go": `package protofx_test
+
+import (
+	"testing"
+
+	"example.com/spectest"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *protofx.FakeProtoOrder) {
+	spec.PtrStruct(o, spec.SkipUnexported())
+	spec.Len(&o.ID, 2, 10)
+	spec.Range(&o.Qty, 1, 50)
+}
+
+func TestExternalProtoPtrStructRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		o := ht.Draw("o", DefaultFakeProtoOrderGens().Gen())
+		if o == nil || len(o.ID) < 2 || len(o.ID) > 10 || o.Qty < 1 || o.Qty > 50 {
+			ht.Fatalf("invalid FakeProtoOrder: %+v", o)
+		}
+		if o.Child != nil && (o.Child.Qty < 1 || o.Child.Qty > 50) {
+			ht.Fatalf("invalid child FakeProtoOrder: %+v", o.Child)
+		}
+	}, homun.WithChecks(40), homun.WithSeed(202))
+}
+`,
+	})
+	if _, _, err := Run(Options{Dir: dir}); err != nil {
+		t.Fatalf("codegen.Run PtrStruct failed: %v", err)
+	}
+	inGen, err := os.ReadFile(filepath.Join(dir, defaultInPkgSpecOut))
+	if err != nil {
+		t.Fatalf("read in-pkg gen: %v", err)
+	}
+	extGen, err := os.ReadFile(filepath.Join(dir, defaultExtPkgSpecOut))
+	if err != nil {
+		t.Fatalf("read ext-pkg gen: %v", err)
+	}
+	inSrc := string(inGen)
+	extSrc := string(extGen)
+	if !strings.Contains(inSrc, "gen.OrNil(0.3,") || strings.Contains(inSrc, "**LockableRecord") || strings.Contains(inSrc, "**LockedExpr") {
+		t.Fatalf("expected gen.OrNil and zero double pointers in in-pkg output:\n%s", inSrc)
+	}
+	if !strings.Contains(extSrc, "gen.OrNil(0.3,") || !strings.Contains(extSrc, "new(protofx.FakeProtoOrder)") || strings.Contains(extSrc, "**protofx.FakeProtoOrder") {
+		t.Fatalf("expected gen.OrNil and new(protofx.FakeProtoOrder) in ext output:\n%s", extSrc)
+	}
+	runGoVetInDir(t, dir, "./...")
+	runGoTestInDir(t, dir, "./...")
+
+	// 2. Rejections: populated lock field on PtrStruct, non-pointer value field referencing PtrStruct sibling,
+	//    and non-pointer self-recursive slice referencing PtrStruct.
+	rejectCases := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{
+			name: "populated in-pkg lock field on PtrStruct rejected",
+			files: map[string]string{
+				"a.go": `package a
+import "sync"
+type S struct { mu sync.Mutex; X int }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(s *S) { spec.PtrStruct(s) }
+`,
+			},
+			wantErr: "spec.Ignore(&x.mu)",
+		},
+		{
+			name: "populated exported lock field on external PtrStruct rejected even with SkipUnexported",
+			files: map[string]string{
+				"a.go": `package a
+import "sync"
+type S struct { hidden int; Mu sync.Mutex; X int }
+`,
+				"a_ext_test.go": `package a_test
+import (
+	"example.com/spectest"
+	"github.com/ironpark/homun/spec"
+)
+func _(s *a.S) { spec.PtrStruct(s, spec.SkipUnexported()) }
+`,
+			},
+			wantErr: "spec.Ignore(&x.Mu)",
+		},
+		{
+			name: "non-pointer value field referencing PtrStruct sibling rejected",
+			files: map[string]string{
+				"a.go": `package a
+import "sync"
+type Child struct { mu sync.Mutex; X int }
+type Parent struct { C Child }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(c *Child) { spec.PtrStruct(c); spec.Ignore(&c.mu) }
+func _(p *Parent) { spec.PtrStruct(p) }
+`,
+			},
+			wantErr: "spec.Ignore(&x.C)",
+		},
+		{
+			name: "non-pointer value field referencing lock-free PtrStruct sibling rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Child struct { X int }
+type Parent struct { C Child }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(c *Child) { spec.PtrStruct(c) }
+func _(p *Parent) { spec.Struct(p) }
+`,
+			},
+			wantErr: "cannot reference spec.PtrStruct Child",
+		},
+		{
+			name: "non-pointer self-recursive slice on PtrStruct rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Node struct { X int; Kids []Node }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(n *Node) { spec.PtrStruct(n) }
+`,
+			},
+			wantErr: "cannot reference spec.PtrStruct Node",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := setupSpecTestModule(t, tc.files)
+			_, _, err := Run(Options{Dir: d})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestSpecNamedVariantsAndSiblingPriority(t *testing.T) {
+	// 1. Default + named variants (Struct + PtrStruct) + sibling resolution to default +
+	//    named variants on a mutual SCC member without corrupting the SCC.
+	dir := setupSpecTestModule(t, map[string]string{
+		"shop.go": `package shop
+
+type Order struct {
+	Qty int
+}
+
+type Batch struct {
+	Orders []Order
+}
+
+type Expr struct {
+	Tag  string
+	Call *CallExpr
+}
+
+type CallExpr struct {
+	Fn   string
+	Args []*Expr
+}
+`,
+		"shop_test.go": `package shop
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(o *Order) {
+	spec.Struct(o)
+	spec.Range(&o.Qty, 1, 10)
+}
+
+func _(o *Order) {
+	spec.Struct(o, spec.Name("InvalidOrder"))
+	spec.Range(&o.Qty, -10, 0)
+}
+
+func _(o *Order) {
+	spec.PtrStruct(o, spec.Name("OrderPtr"))
+	spec.Range(&o.Qty, 100, 200)
+}
+
+func _(b *Batch) {
+	spec.Struct(b)
+	spec.Len(&b.Orders, 1, 3)
+}
+
+func _(e *Expr) {
+	spec.Struct(e)
+	spec.Len(&e.Tag, 1, 4)
+}
+
+func _(e *Expr) {
+	spec.Struct(e, spec.Name("LeafExpr"))
+	spec.Len(&e.Tag, 1, 4)
+	spec.Ignore(&e.Call)
+}
+
+func _(e *Expr) {
+	spec.Struct(e, spec.Name("AltExpr"))
+	spec.Len(&e.Tag, 2, 5)
+}
+
+func _(c *CallExpr) {
+	spec.Struct(c)
+	spec.Len(&c.Fn, 1, 4)
+}
+
+func TestNamedVariantsRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		okOrder := ht.Draw("ok", DefaultOrderGens().Gen())
+		if okOrder.Qty < 1 || okOrder.Qty > 10 {
+			ht.Fatalf("default Order out of range: %d", okOrder.Qty)
+		}
+		badOrder := ht.Draw("bad", DefaultInvalidOrderGens().Gen())
+		if badOrder.Qty < -10 || badOrder.Qty > 0 {
+			ht.Fatalf("InvalidOrder out of range: %d", badOrder.Qty)
+		}
+		ptrOrder := ht.Draw("ptr", DefaultOrderPtrGens().Gen())
+		if ptrOrder == nil || ptrOrder.Qty < 100 || ptrOrder.Qty > 200 {
+			ht.Fatalf("OrderPtr out of range: %v", ptrOrder)
+		}
+		batch := ht.Draw("batch", DefaultBatchGens().Gen())
+		for _, o := range batch.Orders {
+			if o.Qty < 1 || o.Qty > 10 {
+				ht.Fatalf("Batch.Orders did not use default Order spec: %d", o.Qty)
+			}
+		}
+		leaf := ht.Draw("leaf", DefaultLeafExprGens().Gen())
+		if leaf.Call != nil {
+			ht.Fatalf("LeafExpr.Call should be ignored (nil), got %+v", leaf.Call)
+		}
+		alt := ht.Draw("alt", DefaultAltExprGens().Gen())
+		if len(alt.Tag) < 2 || len(alt.Tag) > 5 {
+			ht.Fatalf("AltExpr.Tag out of range: %q", alt.Tag)
+		}
+		_ = ht.Draw("expr", DefaultExprGens().Gen())
+		_ = ht.Draw("call", DefaultCallExprGens().Gen())
+	}, homun.WithChecks(40), homun.WithSeed(303))
+}
+`,
+	})
+	_, generated, err := Run(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("codegen.Run named variants failed: %v", err)
+	}
+	src := string(generated)
+	if strings.Contains(src, "_homunGenDepthLeafExpr") || strings.Contains(src, "_homunGenDepthAltExpr") {
+		t.Fatalf("non-sibling named variants must be excluded from mutual SCC:\n%s", src)
+	}
+	if !strings.Contains(src, "_homunGenDepthExpr") || !strings.Contains(src, "_homunGenDepthCallExpr") {
+		t.Fatalf("expected Expr <-> CallExpr mutual SCC helpers:\n%s", src)
+	}
+	if !strings.Contains(src, `s.Node("Expr",`) {
+		t.Fatalf("expected canonical nodeLabel \"Expr\" preserved for tape stability:\n%s", src)
+	}
+	runGoVetInDir(t, dir, "./...")
+	runGoTestInDir(t, dir, "./...")
+
+	// 2. Single renamed spec (no unnamed default) registers as sibling (backward compatible).
+	dirSingleNamed := setupSpecTestModule(t, map[string]string{
+		"a.go": `package a
+type Item struct { N int }
+type Box struct { Items []Item }
+`,
+		"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(i *Item) { spec.Struct(i, spec.Name("CustomItem")); spec.Range(&i.N, 5, 9) }
+func _(b *Box)  { spec.Struct(b) }
+`,
+	})
+	_, genSingle, err := Run(Options{Dir: dirSingleNamed})
+	if err != nil {
+		t.Fatalf("single renamed sibling failed: %v", err)
+	}
+	if !strings.Contains(string(genSingle), "DefaultCustomItemGens().Gen()") {
+		t.Fatalf("expected Box to delegate to single renamed sibling CustomItem:\n%s", string(genSingle))
+	}
+
+	// 3. Rejections: duplicate unnamed default (Struct + PtrStruct), duplicate stem,
+	//    and ambiguous 2+ named specs referenced as sibling (plus resolution via spec.Custom).
+	rejectCases := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{
+			name: "duplicate unnamed default across Struct and PtrStruct",
+			files: map[string]string{
+				"a.go": "package a\ntype S struct{ X int }\n",
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(s *S) { spec.Struct(s) }
+func _(s *S) { spec.PtrStruct(s) }
+`,
+			},
+			wantErr: "duplicate default spec",
+		},
+		{
+			name: "duplicate generated stem via explicit spec.Name",
+			files: map[string]string{
+				"a.go": "package a\ntype S struct{ X int }\n",
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(s *S) { spec.Struct(s) }
+func _(s *S) { spec.Struct(s, spec.Name("S")) }
+`,
+			},
+			wantErr: "duplicate generated stem",
+		},
+		{
+			name: "ambiguous 2+ named specs referenced as sibling field",
+			files: map[string]string{
+				"a.go": `package a
+type Item struct { N int }
+type Box struct { Items []Item }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(i *Item) { spec.Struct(i, spec.Name("ItemA")) }
+func _(i *Item) { spec.Struct(i, spec.Name("ItemB")) }
+func _(b *Box)  { spec.Struct(b) }
+`,
+			},
+			wantErr: "ambiguous sibling specs for Item",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := setupSpecTestModule(t, tc.files)
+			_, _, err := Run(Options{Dir: d})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// Verify spec.Custom resolves ambiguity cleanly.
+	dirCustomResolve := setupSpecTestModule(t, map[string]string{
+		"a.go": `package a
+type Item struct { N int }
+type Box struct { Items []Item }
+`,
+		"a_test.go": `package a
+import (
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
+)
+func genItemsA() homun.Gen[[]Item] { return gen.SliceOf(DefaultItemAGens().Gen(), 0, 3) }
+func _(i *Item) { spec.Struct(i, spec.Name("ItemA")) }
+func _(i *Item) { spec.Struct(i, spec.Name("ItemB")) }
+func _(b *Box) {
+	spec.Struct(b)
+	spec.Custom(&b.Items, genItemsA)
+}
+`,
+	})
+	if _, _, err := Run(Options{Dir: dirCustomResolve}); err != nil {
+		t.Fatalf("expected spec.Custom to resolve ambiguous siblings, got: %v", err)
+	}
+	runGoTestInDir(t, dirCustomResolve, "./...")
+}
+
+func TestSpecConcreteGenericInstantiations(t *testing.T) {
+	// 1. Concrete generic Struct + PtrStruct + self-recursive concrete generic +
+	//    coexistence with open generic Page[T] + sibling dispatch (Page[int] -> IntPage,
+	//    *Page[string] -> gen.OrNil(0.3, StrPagePtr), Page[bool] -> open Page[T]).
+	dir := setupSpecTestModule(t, map[string]string{
+		"page.go": `package pagefx
+
+import "sync"
+
+type Page[T any] struct {
+	mu    sync.Mutex
+	Items []T
+	Total int
+}
+
+type PlainPage[T any] struct {
+	Items []T
+	Total int
+}
+
+type List[T any] struct {
+	mu   sync.Mutex
+	Val  T
+	Next *List[T]
+}
+
+type Dashboard struct {
+	Ints   PlainPage[int]
+	StrPtr *Page[string]
+	Bools  PlainPage[bool]
+}
+`,
+		"page_test.go": `package pagefx
+
+import (
+	"testing"
+
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+	"github.com/ironpark/homun/spec"
+)
+
+func _[T any](p *PlainPage[T]) {
+	spec.Struct(p)
+	spec.Range(&p.Total, 0, 50)
+}
+
+func _(p *PlainPage[int]) {
+	spec.Struct(p, spec.Name("IntPage"))
+	spec.Len(&p.Items, 1, 3)
+	spec.Range(&p.Total, 100, 200)
+}
+
+func _(p *Page[string]) {
+	spec.PtrStruct(p, spec.Name("StrPagePtr"))
+	spec.Ignore(&p.mu)
+	spec.Len(&p.Items, 1, 2)
+	spec.Range(&p.Total, 300, 400)
+}
+
+func _(l *List[int]) {
+	spec.PtrStruct(l, spec.Name("IntListPtr"))
+	spec.Ignore(&l.mu)
+	spec.Range(&l.Val, 1, 9)
+}
+
+func _(d *Dashboard) {
+	spec.Struct(d)
+}
+
+func TestConcreteGenericRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		ip := ht.Draw("ip", DefaultIntPageGens().Gen())
+		if len(ip.Items) < 1 || len(ip.Items) > 3 || ip.Total < 100 || ip.Total > 200 {
+			ht.Fatalf("IntPage out of range: %+v", ip)
+		}
+		sp := ht.Draw("sp", DefaultStrPagePtrGens().Gen())
+		if sp == nil || len(sp.Items) < 1 || len(sp.Items) > 2 || sp.Total < 300 || sp.Total > 400 {
+			ht.Fatalf("StrPagePtr out of range: %+v", sp)
+		}
+		sp.mu.Lock()
+		sp.mu.Unlock()
+
+		openP := ht.Draw("open", DefaultPlainPageGens[bool](gen.Bool()).Gen())
+		if openP.Total < 0 || openP.Total > 50 {
+			ht.Fatalf("open PlainPage[bool] out of range: %+v", openP)
+		}
+
+		lst := ht.Draw("lst", DefaultIntListPtrGens().Gen())
+		if lst == nil || lst.Val < 1 || lst.Val > 9 {
+			ht.Fatalf("IntListPtr out of range: %+v", lst)
+		}
+
+		dash := ht.Draw("dash", DefaultDashboardGens().Gen())
+		if dash.Ints.Total < 100 || dash.Ints.Total > 200 {
+			ht.Fatalf("Dashboard.Ints did not use IntPage: %+v", dash.Ints)
+		}
+		if dash.StrPtr != nil && (dash.StrPtr.Total < 300 || dash.StrPtr.Total > 400) {
+			ht.Fatalf("Dashboard.StrPtr did not use StrPagePtr: %+v", dash.StrPtr)
+		}
+		if dash.Bools.Total < 0 || dash.Bools.Total > 50 {
+			ht.Fatalf("Dashboard.Bools did not fall back to open PlainPage[T]: %+v", dash.Bools)
+		}
+	}, homun.WithChecks(40), homun.WithSeed(404))
+}
+`,
+		"page_ext_test.go": `package pagefx_test
+
+import (
+	"testing"
+
+	"example.com/spectest"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/spec"
+)
+
+func _(p *pagefx.Page[int]) {
+	spec.PtrStruct(p, spec.Name("ExtIntPagePtr"), spec.SkipUnexported())
+	spec.Range(&p.Total, 10, 20)
+}
+
+func TestExtConcreteGenericRuntime(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		p := ht.Draw("p", DefaultExtIntPagePtrGens().Gen())
+		if p == nil || p.Total < 10 || p.Total > 20 {
+			ht.Fatalf("ExtIntPagePtr out of range: %+v", p)
+		}
+	}, homun.WithChecks(30), homun.WithSeed(505))
+}
+`,
+	})
+	_, generated, err := Run(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("codegen.Run concrete generic failed: %v", err)
+	}
+	src := string(generated)
+	if !strings.Contains(src, "DefaultIntPageGens().Gen()") {
+		t.Fatalf("expected Dashboard.Ints to call DefaultIntPageGens().Gen() without type args:\n%s", src)
+	}
+	if !strings.Contains(src, "gen.OrNil(0.3, DefaultStrPagePtrGens().Gen())") {
+		t.Fatalf("expected Dashboard.StrPtr to call gen.OrNil(0.3, DefaultStrPagePtrGens().Gen()):\n%s", src)
+	}
+	if !strings.Contains(src, "DefaultPlainPageGens[bool](gen.Bool()).Gen()") {
+		t.Fatalf("expected Dashboard.Bools to fall back to open generic DefaultPlainPageGens[bool]:\n%s", src)
+	}
+	runGoVetInDir(t, dir, "./...")
+	runGoTestInDir(t, dir, "./...")
+
+	// 2. Rejections: missing spec.Name on PtrStruct concrete generic, Page[int] must NOT collide
+	//    with Page[string], and unexported type argument from external test package rejected.
+	rejectCases := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{
+			name: "concrete generic PtrStruct missing spec.Name rejected",
+			files: map[string]string{
+				"a.go": `package a
+type Box[T any] struct { V T }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(b *Box[int]) { spec.PtrStruct(b) }
+`,
+			},
+			wantErr: "requires an explicit spec.Name",
+		},
+		{
+			name: "concrete Page[int] does not match sibling field Page[string]",
+			files: map[string]string{
+				"a.go": `package a
+type Page[T any] struct { Items []T }
+type Holder struct { S Page[string] }
+`,
+				"a_test.go": `package a
+import "github.com/ironpark/homun/spec"
+func _(p *Page[int]) { spec.Struct(p, spec.Name("IntPage")) }
+func _(h *Holder)    { spec.Struct(h) }
+`,
+			},
+			wantErr: "unsupported type Page[string]",
+		},
+		{
+			name: "unexported type arg via external package rejected",
+			files: map[string]string{
+				"a.go": `package a
+type secret struct { X int }
+type Page[T any] struct { Items []T }
+type SecretPage = Page[secret]
+`,
+				"a_ext_test.go": `package a_test
+import (
+	"example.com/spectest"
+	"github.com/ironpark/homun/spec"
+)
+func _(p *a.SecretPage) { spec.Struct(p, spec.Name("BadPage")) }
+`,
+			},
+			wantErr: "unexported type secret is not accessible from package a_test",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := setupSpecTestModule(t, tc.files)
+			_, _, err := Run(Options{Dir: d})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}

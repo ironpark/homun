@@ -59,14 +59,17 @@ func (fc FieldConstraint) HasAnyConstraint() bool {
 		fc.HasRegex || fc.HasOneOf
 }
 
-// structTarget represents one struct generator target declared via `spec.Struct`.
+// structTarget represents one struct generator target declared via `spec.Struct` or `spec.PtrStruct`.
 type structTarget struct {
-	stem           string                  // generated identifier stem (e.g. "Order", or renamed via spec.Name)
-	nodeLabel      string                  // Source.Node label (canonical declared name for tape stability)
-	obj            *types.TypeName         // target type object (may be an alias or named type)
-	typ            types.Type              // target type (preserves alias if targeted via alias)
-	constraints    map[int]FieldConstraint // field index -> effective constraint
-	skipUnexported bool                    // opt-in via spec.SkipUnexported() for external plain-data structs
+	stem            string                  // generated identifier stem (e.g. "Order", or renamed via spec.Name)
+	nodeLabel       string                  // Source.Node label (canonical declared name for tape stability)
+	obj             *types.TypeName         // target type object (may be an alias or named type)
+	typ             types.Type              // target type (preserves alias if targeted via alias, or concrete instantiation)
+	constraints     map[int]FieldConstraint // field index -> effective constraint
+	skipUnexported  bool                    // opt-in via spec.SkipUnexported() for external plain-data structs
+	isPtr           bool                    // true when declared via spec.PtrStruct (emits Gen() homun.Gen[*T])
+	hasExplicitName bool                    // true when spec.Name(...) was explicitly provided
+	isConcreteInst  bool                    // true when targeting a concrete generic instantiation (e.g. Page[int])
 }
 
 // statefulTarget represents one stateful interface suite target declared via `spec.Stateful`.

@@ -134,6 +134,30 @@ func StaticSpec[S any, M any, A Action[S, M]](name string, weight int, g homun.G
 	}
 }
 
+// LivenessSpec specifies an eventual-progress / liveness property verified during
+// sequential stateful execution (stateful.Run / stateful.Property).
+//
+// Anti-shrinking-cheat semantics:
+//   - When WithinSteps > 0, once When(sut, m) becomes true (or immediately if When == nil)
+//     while Hold(sut, m) is false, a pending obligation is armed at the current executed step
+//     count. Skipped steps (Pre == false) do not advance the step counter. The obligation
+//     fails with FailureID("stateful:liveness:" + Name) only when
+//     execCount - startExecCount >= WithinSteps while Hold remains false. If the run ends
+//     before WithinSteps executed steps elapse, t.Label("liveness:inconclusive:" + Name) is
+//     emitted instead of failing, preventing shrinking from truncating traces into vacuous
+//     liveness failures.
+//   - When WithinSteps == 0, Config.Final must be non-nil; the obligation is checked strictly
+//     after Config.Final completes. If still armed and Hold(sut, m) is false, it fails with
+//     FailureID("stateful:liveness:" + Name).
+//   - Not supported in ParallelConfig (panics).
+type LivenessSpec[S any, M any] struct {
+	Name          string
+	WithinSteps   int                   // >0: executed steps after trigger; 0: must hold after Config.Final
+	ResetOnCancel bool                  // if true, clear pending obligation when When turns false
+	When          func(sut S, m M) bool // nil = always armed
+	Hold          func(sut S, m M) bool // required goal predicate
+}
+
 // Config configures sequential stateful testing via Run / Property.
 type Config[S any, M any] struct {
 	MaxSteps       int                    // Maximum generated action steps per run (default 50).
@@ -142,6 +166,10 @@ type Config[S any, M any] struct {
 	NewModel       func() M               // Required: constructs a fresh initial reference model.
 	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
 	CheckInvariant func(sut S, m M) error // Optional: global invariant checked initially and after each step.
+	// Liveness registers bounded or post-Final liveness obligations checked initially (step 0)
+	// and after each executed step (never skipped Pre == false steps).
+	// Not supported in ParallelConfig (panics).
+	Liveness []LivenessSpec[S, M]
 	// AfterStep is an optional hook called after the initial invariant check and after each
 	// executed step (skipped steps with Pre == false do not invoke AfterStep).
 	// Use it for t.Target / t.TargetNamed / t.Classify / t.Cover observations.
@@ -199,6 +227,30 @@ func validateConfig[S any, M any](cfg Config[S, M]) validatedConfig[S, M] {
 			name = fmt.Sprintf("action_%d", i)
 		}
 		names[i] = name
+	}
+	if len(cfg.Liveness) > 0 {
+		seenLiveness := make(map[string]struct{}, len(cfg.Liveness))
+		for i, ls := range cfg.Liveness {
+			if strings.TrimSpace(ls.Name) == "" {
+				panic(fmt.Sprintf("stateful: Config.Liveness[%d].Name must not be empty", i))
+			}
+			if _, dup := seenLiveness[ls.Name]; dup {
+				panic(fmt.Sprintf("stateful: duplicate Config.Liveness name %q", ls.Name))
+			}
+			seenLiveness[ls.Name] = struct{}{}
+			if ls.Hold == nil {
+				panic(fmt.Sprintf("stateful: Config.Liveness[%d] (%q) has nil Hold", i, ls.Name))
+			}
+			if ls.WithinSteps < 0 {
+				panic(fmt.Sprintf("stateful: Config.Liveness[%d] (%q) has negative WithinSteps %d", i, ls.Name, ls.WithinSteps))
+			}
+			if ls.WithinSteps > maxSteps {
+				panic(fmt.Sprintf("stateful: Config.Liveness[%d] (%q) WithinSteps (%d) exceeds MaxSteps (%d)", i, ls.Name, ls.WithinSteps, maxSteps))
+			}
+			if ls.WithinSteps == 0 && cfg.Final == nil {
+				panic(fmt.Sprintf("stateful: Config.Liveness[%d] (%q) with WithinSteps == 0 requires Config.Final", i, ls.Name))
+			}
+		}
 	}
 	return validatedConfig[S, M]{
 		maxSteps: maxSteps,
@@ -307,8 +359,66 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			model = cfg.NewModel()
 		})
 
+		type livenessState struct {
+			armed          bool
+			startExecCount int
+		}
+		var liveness []livenessState
+		if len(cfg.Liveness) > 0 {
+			liveness = make([]livenessState, len(cfg.Liveness))
+		}
+		evalLivenessWhen := func(spec LivenessSpec[S, M], where string) bool {
+			if spec.When == nil {
+				return true
+			}
+			var ok bool
+			callModelGuard(t, "stateful:model_panic:Liveness:"+spec.Name, fmt.Sprintf("Liveness(%s).When(%s)", spec.Name, where), func() {
+				ok = spec.When(sut, model)
+			})
+			return ok
+		}
+		evalLivenessHold := func(spec LivenessSpec[S, M], where string) bool {
+			var ok bool
+			callModelGuard(t, "stateful:model_panic:Liveness:"+spec.Name, fmt.Sprintf("Liveness(%s).Hold(%s)", spec.Name, where), func() {
+				ok = spec.Hold(sut, model)
+			})
+			return ok
+		}
+		evalLivenessStep := func(step int, where string) {
+			for i, spec := range cfg.Liveness {
+				st := &liveness[i]
+				if st.armed {
+					if spec.ResetOnCancel && spec.When != nil && !evalLivenessWhen(spec, where) {
+						st.armed = false
+						continue
+					}
+					if evalLivenessHold(spec, where) {
+						st.armed = false
+						continue
+					}
+					if spec.WithinSteps > 0 && step-st.startExecCount >= spec.WithinSteps {
+						t.FailureID("stateful:liveness:" + spec.Name)
+						t.Fatalf("stateful liveness violation %q at step %d (%s): condition did not hold within %d executed steps (armed at step %d)",
+							spec.Name, step, where, spec.WithinSteps, st.startExecCount)
+					}
+					continue
+				}
+				if !evalLivenessWhen(spec, where) {
+					continue
+				}
+				if evalLivenessHold(spec, where) {
+					continue
+				}
+				st.armed = true
+				st.startExecCount = step
+			}
+		}
+
 		if cfg.CheckInvariant != nil {
 			checkInvariant(t, 0, "init", cfg.CheckInvariant, sut, model)
+		}
+		if len(cfg.Liveness) > 0 {
+			evalLivenessStep(0, "init")
 		}
 		if cfg.AfterStep != nil {
 			callModelGuard(t, "stateful:model_panic:AfterStep", "Config.AfterStep(init)", func() {
@@ -387,6 +497,9 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			if cfg.CheckInvariant != nil {
 				checkInvariant(t, execCount, stepDesc, cfg.CheckInvariant, sut, model)
 			}
+			if len(cfg.Liveness) > 0 {
+				evalLivenessStep(execCount, fmt.Sprintf("step %d: %s", execCount, stepDesc))
+			}
 			if cfg.AfterStep != nil {
 				callModelGuard(t, "stateful:model_panic:AfterStep", fmt.Sprintf("Config.AfterStep(step %d: %s)", execCount, stepDesc), func() {
 					cfg.AfterStep(t, sut, model)
@@ -399,6 +512,32 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			callModelGuard(t, "stateful:model_panic:Final", "Config.Final", func() {
 				cfg.Final(t, sut, model)
 			})
+		}
+
+		if len(cfg.Liveness) > 0 {
+			for i, spec := range cfg.Liveness {
+				st := &liveness[i]
+				if spec.WithinSteps == 0 {
+					if st.armed {
+						if spec.ResetOnCancel && spec.When != nil && !evalLivenessWhen(spec, "Final") {
+							st.armed = false
+							continue
+						}
+						if evalLivenessHold(spec, "Final") {
+							st.armed = false
+							continue
+						}
+						t.FailureID("stateful:liveness:" + spec.Name)
+						t.Fatalf("stateful liveness violation %q after Config.Final: condition did not hold (armed at step %d)",
+							spec.Name, st.startExecCount)
+					} else if evalLivenessWhen(spec, "Final") && !evalLivenessHold(spec, "Final") {
+						t.FailureID("stateful:liveness:" + spec.Name)
+						t.Fatalf("stateful liveness violation %q after Config.Final: condition did not hold", spec.Name)
+					}
+				} else if st.armed {
+					t.Label("liveness:inconclusive:" + spec.Name)
+				}
+			}
 		}
 
 		for i, ran := range executed {

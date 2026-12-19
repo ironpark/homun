@@ -14,6 +14,8 @@ type runPayload struct {
 	labels       map[string]int
 	covers       map[string]coverEntry
 	targets      map[string]float64
+	always       map[string]int
+	sometimes    map[string]bool
 	failMsgs     []string
 	panicVal     any
 	panicStack   string
@@ -65,7 +67,7 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		res.synctestDeadlocked = h.synctestDeadlocked
 		h.mu.Unlock()
 		snap := h.takeSnapshot()
-		labels, covers, targets := h.snapshotStats()
+		labels, covers, targets, always, sometimes := h.snapshotStats()
 
 		res.choices = src.Choices()
 		res.canonical = src.RawValues()
@@ -77,6 +79,8 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 		res.payload.labels = labels
 		res.payload.covers = covers
 		res.payload.targets = targets
+		res.payload.always = always
+		res.payload.sometimes = sometimes
 		res.payload.htmlTimeline = snap.htmlTimeline
 		res.payload.traceJSON = snap.traceJSON
 		if overrunReason != "" {
@@ -302,20 +306,23 @@ type collectedFailure struct {
 }
 
 type checkExecution struct {
-	passed      bool
-	gaveUp      bool
-	goexited    bool
-	coverFailed bool
-	coverReport string
-	statsReport string
-	labelCounts map[string]int
-	coverCounts map[string]int
-	coverChecks int
-	targetBest  map[string]float64
-	seed        uint64
-	checks      int
-	discards    int
-	origOut     runOutcome
-	shrinkRes   tape.ShrinkResult
-	failures    []collectedFailure
+	passed          bool
+	gaveUp          bool
+	goexited        bool
+	coverFailed     bool
+	coverSig        string
+	coverReport     string
+	statsReport     string
+	labelCounts     map[string]int
+	coverCounts     map[string]int
+	coverChecks     int
+	alwaysCounts    map[string]int
+	sometimesCounts map[string]int
+	targetBest      map[string]float64
+	seed            uint64
+	checks          int
+	discards        int
+	origOut         runOutcome
+	shrinkRes       tape.ShrinkResult
+	failures        []collectedFailure
 }

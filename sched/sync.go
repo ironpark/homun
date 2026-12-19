@@ -768,7 +768,8 @@ func (wg *WaitGroup) Wait() {
 	}
 }
 
-// Go calls f in a new tracked goroutine and adds/removes it from wg (matching Go 1.25+ sync.WaitGroup.Go).
+// Go calls f in a new tracked goroutine (inheriting any active sim.NodeEnv) and
+// adds/removes it from wg (matching Go 1.25+ sync.WaitGroup.Go).
 func (wg *WaitGroup) Go(f func()) {
 	wg.Add(1)
 	Go(func() {

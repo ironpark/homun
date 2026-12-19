@@ -449,6 +449,122 @@ func (tr *Transport) dialNodes(ctx context.Context, src *transportNode, to NodeI
 	}
 }
 
+// NodeTransport is a per-node handle to a simulated Transport, implementing stdlib-shaped
+// Listen and DialContext semantics for NodeEnv and `homun test -inject=net` shims.
+type NodeTransport struct {
+	tr *Transport
+	id NodeID
+}
+
+// Node returns a NodeTransport handle bound to node id. Panics if id is not in tr's node set.
+func (tr *Transport) Node(id NodeID) *NodeTransport {
+	_ = tr.mustNode("Node", id)
+	return &NodeTransport{tr: tr, id: id}
+}
+
+// ID returns the local NodeID bound to this NodeTransport handle.
+func (nt *NodeTransport) ID() NodeID {
+	return nt.id
+}
+
+// Transport returns the underlying cluster Transport.
+func (nt *NodeTransport) Transport() *Transport {
+	return nt.tr
+}
+
+func isSimTCPNetwork(network string) bool {
+	return network == "tcp" || network == "tcp4" || network == "tcp6"
+}
+
+func isSimLocalHost(host string) bool {
+	switch host {
+	case "", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// Listen binds a simulated TCP listener on nt's node using stdlib net.Listen address rules.
+//
+// Only "tcp", "tcp4", and "tcp6" networks are supported; other networks return a *net.OpError
+// wrapping net.UnknownNetworkError. Empty address defaults to ":0". The host component must
+// be empty, a loopback/wildcard address ("0.0.0.0", "::", "localhost", "127.0.0.1", "::1"),
+// or string(nt.ID()); cross-node hosts are rejected with *net.OpError.
+func (nt *NodeTransport) Listen(network, address string) (net.Listener, error) {
+	if nt == nil || nt.tr == nil {
+		panic("sim.NodeTransport.Listen: nil transport")
+	}
+	if !isSimTCPNetwork(network) {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: net.UnknownNetworkError(network)}
+	}
+	if address == "" {
+		address = ":0"
+	}
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: err}
+	}
+	if !isSimLocalHost(host) && host != string(nt.id) {
+		return nil, &net.OpError{
+			Op:  "listen",
+			Net: network,
+			Err: fmt.Errorf("sim: cannot listen on host %q from node %q", host, nt.id),
+		}
+	}
+	portNum := 0
+	if portStr != "" {
+		portNum, err = strconv.Atoi(portStr)
+		if err != nil || portNum < 0 || portNum > 65535 {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: fmt.Errorf("sim: invalid port %q", portStr)}
+		}
+	}
+	ln, err := nt.tr.Listen(nt.id, uint16(portNum))
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
+}
+
+// DialContext dials a simulated TCP connection from nt's node using stdlib net.Dialer address
+// rules. Only "tcp", "tcp4", and "tcp6" networks are supported. Empty or loopback hosts
+// ("", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1") dial nt.ID(); any other host is
+// resolved as NodeID(host). Unknown target nodes return *net.OpError rather than panicking.
+func (nt *NodeTransport) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if nt == nil || nt.tr == nil {
+		panic("sim.NodeTransport.DialContext: nil transport")
+	}
+	if !isSimTCPNetwork(network) {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+	}
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: fmt.Errorf("sim: invalid port %q", portStr)}
+	}
+	target := NodeID(host)
+	if isSimLocalHost(host) {
+		target = nt.id
+	}
+	if _, ok := nt.tr.nodes[target]; !ok {
+		return nil, &net.OpError{
+			Op:   "dial",
+			Net:  network,
+			Addr: Addr{Node: target, Port: uint16(portNum)},
+			Err:  fmt.Errorf("sim: unknown host %q", host),
+		}
+	}
+	src := nt.tr.nodes[nt.id]
+	c, err := nt.tr.dialNodes(ctx, src, target, uint16(portNum))
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // Dialer returns a drop-in net.Dialer / http.Transport.DialContext function bound to node `from`.
 // The target addr must be in "<node>:<port>" format (for example, "api:80"). Unknown target
 // hosts return a *net.OpError rather than panicking so net/http clients handle bad hosts cleanly.

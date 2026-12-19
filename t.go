@@ -48,6 +48,8 @@ type T struct {
 	labels               map[string]int
 	covers               map[string]coverEntry
 	targets              map[string]float64
+	alwaysReached        map[string]int
+	sometimes            map[string]bool
 	cleanups             []func()
 	cleanupsStarted      bool
 	failed               bool
@@ -200,6 +202,113 @@ func (t *T) FailureID(id string) {
 		t.failureID = id
 	}
 	t.mu.Unlock()
+}
+
+func (t *T) setFailureIDIfNotFailed(id string) {
+	t.mu.Lock()
+	if !t.failed && t.failureID == "" {
+		t.failureID = id
+	}
+	t.mu.Unlock()
+}
+
+func formatAssertionFailure(kind, name string, msgAndArgs ...any) string {
+	var prefix string
+	if kind == "Unreachable" {
+		prefix = fmt.Sprintf("homun: Unreachable(%q) reached", name)
+	} else {
+		prefix = fmt.Sprintf("homun: %s(%q) failed", kind, name)
+	}
+	if len(msgAndArgs) == 0 {
+		return prefix
+	}
+	var detail string
+	if len(msgAndArgs) == 1 {
+		detail = fmt.Sprint(msgAndArgs[0])
+	} else if fmtStr, ok := msgAndArgs[0].(string); ok {
+		detail = fmt.Sprintf(fmtStr, msgAndArgs[1:]...)
+	} else {
+		var sb strings.Builder
+		for i, a := range msgAndArgs {
+			if i > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(fmt.Sprint(a))
+		}
+		detail = sb.String()
+	}
+	if detail == "" {
+		return prefix
+	}
+	return prefix + ": " + detail
+}
+
+// Always asserts that cond holds whenever this point is reached and records that name was
+// reached during the iteration (for Result.AlwaysCounts, HOMUN_STATS=1, and WithExpectReached).
+// Panics if name is empty. Draws zero Choice-Tape values.
+func (t *T) Always(name string, cond bool, msgAndArgs ...any) {
+	if name == "" {
+		panic("homun: T.Always name must not be empty")
+	}
+	t.mu.Lock()
+	if t.alwaysReached == nil {
+		t.alwaysReached = make(map[string]int)
+	}
+	t.alwaysReached[name]++
+	t.mu.Unlock()
+	if !cond {
+		t.setFailureIDIfNotFailed("always:" + name)
+		t.Fatalf("%s", formatAssertionFailure("Always", name, msgAndArgs...))
+	}
+}
+
+// AlwaysOrUnreachable asserts that cond holds whenever this point is reached, explicitly
+// documenting that reaching this branch is optional (unless listed in WithExpectReached).
+// Records reach counts in AlwaysCounts for HOMUN_STATS=1 and WithExpectReached.
+// Panics if name is empty. Draws zero Choice-Tape values.
+func (t *T) AlwaysOrUnreachable(name string, cond bool, msgAndArgs ...any) {
+	if name == "" {
+		panic("homun: T.AlwaysOrUnreachable name must not be empty")
+	}
+	t.mu.Lock()
+	if t.alwaysReached == nil {
+		t.alwaysReached = make(map[string]int)
+	}
+	t.alwaysReached[name]++
+	t.mu.Unlock()
+	if !cond {
+		t.setFailureIDIfNotFailed("always:" + name)
+		t.Fatalf("%s", formatAssertionFailure("AlwaysOrUnreachable", name, msgAndArgs...))
+	}
+}
+
+// Sometimes asserts that cond holds in at least one passing Check/Run iteration across the
+// run. If Sometimes(name, ...) is observed during passing iterations but cond never evaluates
+// to true, Check/Run fails after exploration completes.
+//
+// Sometimes is aggregated across all passing runs (including guided/targeted runs), rewards
+// newly hit conditions in WithCoverageGuided(), and is not enforced during Replay or Fuzz.
+// Panics if name is empty. Draws zero Choice-Tape values.
+func (t *T) Sometimes(name string, cond bool) {
+	if name == "" {
+		panic("homun: T.Sometimes name must not be empty")
+	}
+	t.mu.Lock()
+	if t.sometimes == nil {
+		t.sometimes = make(map[string]bool)
+	}
+	t.sometimes[name] = t.sometimes[name] || cond
+	t.mu.Unlock()
+}
+
+// Unreachable fails the current iteration immediately if reached.
+// Panics if name is empty. Draws zero Choice-Tape values.
+func (t *T) Unreachable(name string, msgAndArgs ...any) {
+	if name == "" {
+		panic("homun: T.Unreachable name must not be empty")
+	}
+	t.setFailureIDIfNotFailed("unreachable:" + name)
+	t.Fatalf("%s", formatAssertionFailure("Unreachable", name, msgAndArgs...))
 }
 
 // AttachHTMLTimeline registers a lazy HTML timeline renderer for this iteration.
@@ -617,7 +726,7 @@ func (t *T) takeSnapshot() tSnapshot {
 	return snap
 }
 
-func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry, targets map[string]float64) {
+func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry, targets map[string]float64, always map[string]int, sometimes map[string]bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.labels) > 0 {
@@ -632,7 +741,15 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 		targets = make(map[string]float64, len(t.targets))
 		maps.Copy(targets, t.targets)
 	}
-	return labels, covers, targets
+	if len(t.alwaysReached) > 0 {
+		always = make(map[string]int, len(t.alwaysReached))
+		maps.Copy(always, t.alwaysReached)
+	}
+	if len(t.sometimes) > 0 {
+		sometimes = make(map[string]bool, len(t.sometimes))
+		maps.Copy(sometimes, t.sometimes)
+	}
+	return labels, covers, targets, always, sometimes
 }
 
 // captureUserLocation finds the first non-homun, non-helper logical stack frame file:line.

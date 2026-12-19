@@ -50,13 +50,22 @@ func TestParseTestArgs(t *testing.T) {
 		t.Fatalf("extractPackageArgs = %v, want [./...]", gotPkgs)
 	}
 
-	// Verify -inject=all enables os, time, and sched together.
+	// Verify -inject=net,rand enables only net and rand.
+	optsNR, err := parseTestArgs([]string{"-inject=net,rand", "./..."})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-inject=net,rand): %v", err)
+	}
+	if !optsNR.injectNet || !optsNR.injectRand || optsNR.injectOS || optsNR.injectTime || optsNR.injectSched {
+		t.Fatalf("expected -inject=net,rand to enable net and rand only; got %+v", optsNR)
+	}
+
+	// Verify -inject=all enables os, time, sched, net, and rand together.
 	optsAll, err := parseTestArgs([]string{"-inject=all", "./..."})
 	if err != nil {
 		t.Fatalf("parseTestArgs(-inject=all): %v", err)
 	}
-	if !optsAll.injectOS || !optsAll.injectTime || !optsAll.injectSched {
-		t.Fatalf("expected -inject=all to enable os, time, and sched; got %+v", optsAll)
+	if !optsAll.injectOS || !optsAll.injectTime || !optsAll.injectSched || !optsAll.injectNet || !optsAll.injectRand {
+		t.Fatalf("expected -inject=all to enable os, time, sched, net, and rand; got %+v", optsAll)
 	}
 
 	// Also verify `-- ./... -args -tags=ignored` stops mirroring at -args even after `--`.
@@ -71,7 +80,7 @@ func TestParseTestArgs(t *testing.T) {
 
 func TestParseTestArgsErrors(t *testing.T) {
 	cases := [][]string{
-		{"-inject=net"},
+		{"-inject=bogus"},
 		{"-inject=os", "-overlay=/tmp/x.json"},
 		{"-inject=os", "--", "-overlay=/tmp/x.json"},
 		{"-inject=os", "-C", "sub"},

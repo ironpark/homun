@@ -41,6 +41,11 @@ type clockBinding struct {
 	clock *NodeClock
 }
 
+type transportBinding struct {
+	id        uint64
+	transport *NodeTransport
+}
+
 var (
 	injectMu       sync.RWMutex
 	nextBindingID  uint64
@@ -49,8 +54,9 @@ var (
 	strictScopes   map[uint64]bool
 	strictDiskMode atomic.Bool
 
-	activeDisk  atomic.Pointer[diskBinding]
-	activeClock atomic.Pointer[clockBinding]
+	activeDisk      atomic.Pointer[diskBinding]
+	activeClock     atomic.Pointer[clockBinding]
+	activeTransport atomic.Pointer[transportBinding]
 )
 
 func init() {
@@ -60,11 +66,38 @@ func init() {
 	})
 	injectrt.RegisterClockHooks(&injectrt.ClockHooks{
 		CurrentClock: func() any {
+			if env := CurrentNode(); env != nil && env.Clock != nil {
+				return env.Clock
+			}
 			nc := BoundClock()
 			if nc == nil {
 				return nil
 			}
 			return nc
+		},
+	})
+	injectrt.RegisterRandHooks(&injectrt.RandHooks{
+		CurrentRand: func() any {
+			if env := CurrentNode(); env != nil && env.Rand != nil {
+				return env.Rand
+			}
+			r := BoundRand()
+			if r == nil {
+				return nil
+			}
+			return r
+		},
+	})
+	injectrt.RegisterNetHooks(&injectrt.NetHooks{
+		CurrentNet: func() any {
+			if env := CurrentNode(); env != nil && env.Transport != nil {
+				return env.Transport
+			}
+			nt := BoundTransport()
+			if nt == nil {
+				return nil
+			}
+			return nt
 		},
 	})
 }
@@ -224,6 +257,41 @@ func BoundClock() *NodeClock {
 	return nil
 }
 
+// BindTransport binds nt as the process-wide fallback simulated network transport for code
+// instrumented by `homun test -inject=net` (used when the calling goroutine has no
+// NodeEnv.Transport bound) and returns an idempotent unbind function (intended for `defer`).
+//
+// Panics if nt is nil (or uninitialized) or if another *NodeTransport is already bound
+// (use sim.WithNode for multi-node or parallel tests).
+func BindTransport(nt *NodeTransport) (unbind func()) {
+	if nt == nil || nt.tr == nil {
+		panic("sim.BindTransport: transport must not be nil")
+	}
+	injectMu.Lock()
+	nextBindingID++
+	b := &transportBinding{id: nextBindingID, transport: nt}
+	if !activeTransport.CompareAndSwap(nil, b) {
+		injectMu.Unlock()
+		panic("sim.BindTransport: a NodeTransport is already bound (unbind first or use sim.WithNode for multi-node/parallel tests)")
+	}
+	injectMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			activeTransport.CompareAndSwap(b, nil)
+		})
+	}
+}
+
+// BoundTransport returns the currently bound fallback *NodeTransport, or nil if unbound.
+func BoundTransport() *NodeTransport {
+	if b := activeTransport.Load(); b != nil {
+		return b.transport
+	}
+	return nil
+}
+
 func mountsOverlap(a, b string) bool {
 	return pathWithinPrefix(a, b) || pathWithinPrefix(b, a)
 }
@@ -334,6 +402,9 @@ func resolveInjectDiskPath(rawPath string) (any, string, string, error) {
 			return d, diskPath, prefix, nil
 		}
 	}
+	if env := CurrentNode(); env != nil && env.Disk != nil {
+		return env.Disk, filepath.ToSlash(rawPath), "", nil
+	}
 	if d := BoundDisk(); d != nil {
 		return d, filepath.ToSlash(rawPath), "", nil
 	}
@@ -361,6 +432,9 @@ func resolveInjectDiskRename(oldpath, newpath string) (any, string, string, erro
 			}
 			return dOld, pOld, pNew, nil
 		}
+	}
+	if env := CurrentNode(); env != nil && env.Disk != nil {
+		return env.Disk, filepath.ToSlash(oldpath), filepath.ToSlash(newpath), nil
 	}
 	if d := BoundDisk(); d != nil {
 		return d, filepath.ToSlash(oldpath), filepath.ToSlash(newpath), nil

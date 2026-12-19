@@ -125,7 +125,9 @@ type worker struct {
 	state      workerState
 	resumeCh   chan resumeAction
 	lastPC     uintptr
+	gid        uint64
 	unbind     func()
+	unbindNode func()
 
 	waitingLock any // *Mutex, *RWMutex, *WaitGroup, or *Once
 	waitingRead bool
@@ -370,6 +372,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 
 	cfg = normalizeConfig(cfg)
 	plan := t.Draw("sched:plan", GenSchedule(cfg.PCTDepth))
+	rootNode, _ := goregistry.LookupNode()
 
 	// Progress-based real-time watchdog started OUTSIDE the synctest bubble.
 	// IMPORTANT: never read time.Now() inside the synctest bubble for watchdog comparison
@@ -466,7 +469,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 		s.mu.Lock()
 		root := s.spawnWorkerLocked([]int{0}, func() {
 			fn(runCtx)
-		}, nil)
+		}, nil, rootNode)
 		s.rootWorker = root
 		s.mu.Unlock()
 
@@ -683,7 +686,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 	return rep
 }
 
-func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func()) *worker {
+func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func(), parentNode any) *worker {
 	pCopy := slices.Clone(path)
 	prio := s.plan.Priorities[hashSpawnPath(pCopy)]
 	w := &worker{
@@ -701,9 +704,15 @@ func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func()) *wor
 	s.recordTraceLocked(w.pathStr, "spawn", captureUserPC())
 
 	go func() {
-		_, unbind := goregistry.Bind(w)
+		info, unbind := goregistry.Bind(w)
+		var unbindNode func()
+		if parentNode != nil {
+			_, unbindNode = goregistry.PushNode(parentNode)
+		}
 		s.mu.Lock()
+		w.gid = info.GID
 		w.unbind = unbind
+		w.unbindNode = unbindNode
 		s.mu.Unlock()
 
 		defer func() {
@@ -718,6 +727,10 @@ func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func()) *wor
 			if r != nil || aborted {
 				w.releaseAllHeldLocks()
 			}
+			if unbindNode != nil {
+				unbindNode()
+			}
+			goregistry.DeleteNodeByGID(info.GID)
 			unbind()
 			if onExit != nil {
 				onExit()
@@ -814,19 +827,32 @@ func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
 	}
 
 	// Cleanly sweep any locks still held by unabortable raw-blocked workers and unbind
-	// their goregistry entries so outer/package-level locks and activeCount never leak.
+	// their goregistry entries (both sched and node maps) so outer/package-level locks
+	// and active counts never leak.
 	s.mu.Lock()
 	s.finished = true
 	s.sweepResidualLocksLocked()
 	var unbinds []func()
+	var leakedGIDs []uint64
 	for _, w := range s.workers {
-		if w.state != stateExited && w.unbind != nil {
-			unbinds = append(unbinds, w.unbind)
+		if w.state != stateExited {
+			if w.unbindNode != nil {
+				unbinds = append(unbinds, w.unbindNode)
+			}
+			if w.gid != 0 {
+				leakedGIDs = append(leakedGIDs, w.gid)
+			}
+			if w.unbind != nil {
+				unbinds = append(unbinds, w.unbind)
+			}
 		}
 	}
 	s.mu.Unlock()
 	for _, ub := range unbinds {
 		ub()
+	}
+	for _, gid := range leakedGIDs {
+		goregistry.DeleteNodeByGID(gid)
 	}
 }
 

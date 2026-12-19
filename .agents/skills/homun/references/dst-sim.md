@@ -128,4 +128,11 @@ Simulate clock skew, drift rates, and NTP step jumps across cluster nodes inside
 - Driver faults (sequential on the bubble root goroutine): `clk.SetRate(id, rate)` (`[0.1, 10.0]`, re-arms active timers), `clk.JumpWall(id, delta)` (forward/backward NTP jump), `clk.JumpMono(id, delta)` (forward jump firing newly due timers), `clk.ResetNode(id)`, `clk.ResetAll()`, and `sim.ClockActions(getClock, sim.DefaultClockFaultConfig(nodes, jumpStep))`.
 - Always call `clk.Close()` in `CloseSUT`. See `examples/e2e/dst_clock_lease_e2e_test.go`.
 
-> For zero-leak stdlib overlay injection (`homun test -inject=os,time,sched`) and deterministic controlled concurrency (`github.com/ironpark/homun/sched`), see [sched-inject.md](sched-inject.md).
+## 8. Backend HTTP & SQL Chaos Adapters (`github.com/ironpark/homun/chaos`)
+
+100%-stdlib deterministic fault-injection wrappers for everyday Go web/DB services (mutex-guarded pre-drawn fault schedules — never holds `*homun.Source`, safe under concurrent requests and `WithWorkers(n > 1)`, zero-tape minimal = `FaultNone`):
+
+- **HTTP (`chaos.HTTPController`)**: `ctrl := chaos.NewHTTPController(schedule...)` + `client := &http.Client{Transport: ctrl.Wrap(base)}` (or stateful `chaos.HTTPFaultAction`). Faults (`chaos.GenHTTPFault`): `HTTPFaultNone`, `HTTPFaultStatus` (429/500/502/503/504 + `Retry-After`), `HTTPFaultConnReset`, `HTTPFaultTimeout`, `HTTPFaultTruncatedBody` (`io.ErrUnexpectedEOF`), `HTTPFaultAmbiguousCommit` (executes real upstream request, drains & closes `resp.Body`, then returns `ErrHTTPAmbiguousCommit` to test idempotency keys). Always closes `req.Body` on synthetic faults.
+- **SQL (`chaos.SQLController`)**: `ctrl := chaos.NewSQLController(cfg, schedule...)` + `db := sql.OpenDB(ctrl.WrapConnector(conn))` or `ctrl.WrapDriver(drv, dsn)` (zero global `sql.Register` pollution; or stateful `chaos.SQLFaultAction`). Faults (`chaos.GenSQLFault`): `SQLFaultNone`, `SQLFaultBadConn` (`driver.ErrBadConn` + pool eviction), `SQLFaultSerialization` (default `SQLSTATE 40001`), `SQLFaultQueryTimeout`, `SQLFaultAmbiguousCommit` (commits underlying `driver.Tx`, then poisons conn and returns `driver.ErrBadConn`).
+
+> For zero-leak stdlib overlay injection (`homun test -inject=os,time,net,rand,sched`), goroutine-heritable multi-node `sim.WithNode`, and deterministic controlled concurrency (`github.com/ironpark/homun/sched`), see [sched-inject.md](sched-inject.md).

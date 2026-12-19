@@ -62,10 +62,11 @@ type coverageEngine struct {
 	discoveredBkts int // new AFL hit-count buckets (WriteCounters atomic mode)
 
 	// Always-on structural & label novelty tracking (active even without -cover).
-	seenLabels      map[string]bool
-	seenLabelCombos map[uint64]bool
-	seenSchemas     map[uint64]bool
-	seenCoverHits   map[string]bool
+	seenLabels        map[string]bool
+	seenLabelCombos   map[uint64]bool
+	seenSchemas       map[uint64]bool
+	seenCoverHits     map[string]bool
+	seenSometimesHits map[string]bool
 
 	corpus       []covSeed
 	nextBorn     int
@@ -80,16 +81,17 @@ func newCoverageEngine(seed uint64, checks, maxDraws int) *coverageEngine {
 	warmup := min(checks, max(6, checks/12))
 	mode := testing.CoverMode()
 	ce := &coverageEngine{
-		rng:             rand.New(rand.NewPCG(seed^0xa0761d6478bd642f, seed^0xe7037ed1a0b428db)),
-		maxDraws:        maxDraws,
-		warmupChecks:    warmup,
-		maxMutDiscards:  max(checks*4, 400),
-		coverMode:       mode,
-		seenLabels:      make(map[string]bool),
-		seenLabelCombos: make(map[uint64]bool),
-		seenSchemas:     make(map[uint64]bool),
-		seenCoverHits:   make(map[string]bool),
-		hotIdx:          -1,
+		rng:               rand.New(rand.NewPCG(seed^0xa0761d6478bd642f, seed^0xe7037ed1a0b428db)),
+		maxDraws:          maxDraws,
+		warmupChecks:      warmup,
+		maxMutDiscards:    max(checks*4, 400),
+		coverMode:         mode,
+		seenLabels:        make(map[string]bool),
+		seenLabelCombos:   make(map[uint64]bool),
+		seenSchemas:       make(map[uint64]bool),
+		seenCoverHits:     make(map[string]bool),
+		seenSometimesHits: make(map[string]bool),
+		hotIdx:            -1,
 	}
 	if mode != "" {
 		// Inside `go test -cover`, testing.Coverage() directly scans live counter slabs
@@ -325,6 +327,14 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		}
 	}
 
+	newSometimesHits := 0
+	for k, hit := range out.payload.sometimes {
+		if hit && !ce.seenSometimesHits[k] {
+			ce.seenSometimesHits[k] = true
+			newSometimesHits++
+		}
+	}
+
 	newSchema := 0
 	if len(out.choices) > 0 {
 		sh := tape.SchemaHash(out.choices, out.spans)
@@ -334,7 +344,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		}
 	}
 
-	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newBuckets*2 + newLabelCombo*2 + newSchema
+	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + newBuckets*2 + newLabelCombo*2 + newSchema
 	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
 		return
 	}
@@ -349,7 +359,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		novelty: novelty,
 		born:    born,
 	}
-	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0
+	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0
 	var insertedIdx int
 	if len(ce.corpus) < covMaxCorpusSize {
 		insertedIdx = len(ce.corpus)

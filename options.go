@@ -2,6 +2,7 @@ package homun
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ type config struct {
 	maxFailures     int
 	swarm           bool
 	coverageGuided  bool
+	expectReached   []string
 }
 
 func resolveConfig(opts []Option, applyEnv bool) config {
@@ -376,5 +378,21 @@ func WithSwarm() Option {
 func WithCoverageGuided() Option {
 	return func(c *config) {
 		c.coverageGuided = true
+	}
+}
+
+// WithExpectReached registers assertion names that must be reached at least once across
+// passing Check/Run iterations via t.Always, t.AlwaysOrUnreachable, or hit via t.Sometimes.
+// Calling WithExpectReached multiple times accumulates all registered names.
+// Panics if any name is empty. Ignored during single-tape Replay and Fuzz.
+func WithExpectReached(names ...string) Option {
+	for _, name := range names {
+		if name == "" {
+			panic("homun: WithExpectReached name must not be empty")
+		}
+	}
+	copied := slices.Clone(names)
+	return func(c *config) {
+		c.expectReached = append(c.expectReached, copied...)
 	}
 }

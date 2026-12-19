@@ -10,10 +10,14 @@ const (
 )
 
 const (
-	injectOSImportPath   = "github.com/ironpark/homun/inject/os"
-	injectTimeImportPath = "github.com/ironpark/homun/inject/time"
-	injectSyncImportPath = "github.com/ironpark/homun/inject/sync"
-	schedImportPath      = "github.com/ironpark/homun/sched"
+	injectOSImportPath     = "github.com/ironpark/homun/inject/os"
+	injectTimeImportPath   = "github.com/ironpark/homun/inject/time"
+	injectSyncImportPath   = "github.com/ironpark/homun/inject/sync"
+	injectNetImportPath    = "github.com/ironpark/homun/inject/net"
+	injectRandV1ImportPath = "github.com/ironpark/homun/inject/math/rand"
+	injectRandV2ImportPath = "github.com/ironpark/homun/inject/math/rand/v2"
+	schedImportPath        = "github.com/ironpark/homun/sched"
+	simImportPath          = "github.com/ironpark/homun/sim"
 )
 
 // osSymbolPolicy classifies every exported symbol in Go 1.27's stdlib os package.
@@ -264,4 +268,194 @@ var syncSymbolPolicy = map[string]symbolAction{
 	"Map":     symPassthrough,
 	"NewCond": symPassthrough,
 	"Pool":    symPassthrough,
+}
+
+// randV2SymbolPolicy classifies every exported symbol in Go 1.27's stdlib math/rand/v2 package.
+// Verified exhaustively by TestClosedWorldStdlibClassification.
+var randV2SymbolPolicy = map[string]symbolAction{
+	// Rewritten to github.com/ironpark/homun/inject/math/rand/v2 (19 top-level funcs).
+	"ExpFloat64":  symRewrite,
+	"Float32":     symRewrite,
+	"Float64":     symRewrite,
+	"Int":         symRewrite,
+	"Int32":       symRewrite,
+	"Int32N":      symRewrite,
+	"Int64":       symRewrite,
+	"Int64N":      symRewrite,
+	"IntN":        symRewrite,
+	"N":           symRewrite,
+	"NormFloat64": symRewrite,
+	"Perm":        symRewrite,
+	"Shuffle":     symRewrite,
+	"Uint":        symRewrite,
+	"Uint32":      symRewrite,
+	"Uint32N":     symRewrite,
+	"Uint64":      symRewrite,
+	"Uint64N":     symRewrite,
+	"UintN":       symRewrite,
+
+	// Safe passthrough: explicitly seeded PRNG types & constructors (9 symbols).
+	"ChaCha8":    symPassthrough,
+	"New":        symPassthrough,
+	"NewChaCha8": symPassthrough,
+	"NewPCG":     symPassthrough,
+	"NewZipf":    symPassthrough,
+	"PCG":        symPassthrough,
+	"Rand":       symPassthrough,
+	"Source":     symPassthrough,
+	"Zipf":       symPassthrough,
+}
+
+// randV1SymbolPolicy classifies every exported symbol in Go 1.27's stdlib math/rand package.
+// Verified exhaustively by TestClosedWorldStdlibClassification.
+var randV1SymbolPolicy = map[string]symbolAction{
+	// Rewritten to github.com/ironpark/homun/inject/math/rand (16 top-level funcs).
+	"ExpFloat64":  symRewrite,
+	"Float32":     symRewrite,
+	"Float64":     symRewrite,
+	"Int":         symRewrite,
+	"Int31":       symRewrite,
+	"Int31n":      symRewrite,
+	"Int63":       symRewrite,
+	"Int63n":      symRewrite,
+	"Intn":        symRewrite,
+	"NormFloat64": symRewrite,
+	"Perm":        symRewrite,
+	"Read":        symRewrite,
+	"Seed":        symRewrite,
+	"Shuffle":     symRewrite,
+	"Uint32":      symRewrite,
+	"Uint64":      symRewrite,
+
+	// Safe passthrough: explicitly seeded PRNG types & constructors (7 symbols).
+	"New":       symPassthrough,
+	"NewSource": symPassthrough,
+	"NewZipf":   symPassthrough,
+	"Rand":      symPassthrough,
+	"Source":    symPassthrough,
+	"Source64":  symPassthrough,
+	"Zipf":      symPassthrough,
+}
+
+// netSymbolPolicy classifies every exported symbol in Go 1.27's stdlib net package.
+// Verified exhaustively by TestClosedWorldStdlibClassification.
+var netSymbolPolicy = map[string]symbolAction{
+	// Rewritten to github.com/ironpark/homun/inject/net (5 symbols).
+	"Dial":         symRewrite,
+	"DialTimeout":  symRewrite,
+	"Dialer":       symRewrite,
+	"Listen":       symRewrite,
+	"ListenConfig": symRewrite,
+
+	// Unsupported host socket constructors, concrete socket types, DNS resolvers, and NIC queries.
+	"DefaultResolver":    symUnsupported,
+	"DialIP":             symUnsupported,
+	"DialTCP":            symUnsupported,
+	"DialUDP":            symUnsupported,
+	"DialUnix":           symUnsupported,
+	"FileConn":           symUnsupported,
+	"FileListener":       symUnsupported,
+	"FilePacketConn":     symUnsupported,
+	"IPConn":             symUnsupported,
+	"InterfaceAddrs":     symUnsupported,
+	"InterfaceByIndex":   symUnsupported,
+	"InterfaceByName":    symUnsupported,
+	"Interfaces":         symUnsupported,
+	"ListenIP":           symUnsupported,
+	"ListenMulticastUDP": symUnsupported,
+	"ListenPacket":       symUnsupported,
+	"ListenTCP":          symUnsupported,
+	"ListenUDP":          symUnsupported,
+	"ListenUnix":         symUnsupported,
+	"ListenUnixgram":     symUnsupported,
+	"LookupAddr":         symUnsupported,
+	"LookupCNAME":        symUnsupported,
+	"LookupHost":         symUnsupported,
+	"LookupIP":           symUnsupported,
+	"LookupMX":           symUnsupported,
+	"LookupNS":           symUnsupported,
+	"LookupPort":         symUnsupported,
+	"LookupSRV":          symUnsupported,
+	"LookupTXT":          symUnsupported,
+	"ResolveIPAddr":      symUnsupported,
+	"ResolveTCPAddr":     symUnsupported,
+	"ResolveUDPAddr":     symUnsupported,
+	"ResolveUnixAddr":    symUnsupported,
+	"Resolver":           symUnsupported,
+	"TCPConn":            symUnsupported,
+	"TCPListener":        symUnsupported,
+	"UDPConn":            symUnsupported,
+	"UnixConn":           symUnsupported,
+	"UnixListener":       symUnsupported,
+
+	// Safe passthrough: interfaces, pure value types, constants, sentinels, and pure helpers.
+	"Addr":                       symPassthrough,
+	"AddrError":                  symPassthrough,
+	"Buffers":                    symPassthrough,
+	"CIDRMask":                   symPassthrough,
+	"Conn":                       symPassthrough,
+	"DNSConfigError":             symPassthrough,
+	"DNSError":                   symPassthrough,
+	"ErrClosed":                  symPassthrough,
+	"ErrWriteToConnected":        symPassthrough,
+	"Error":                      symPassthrough,
+	"FlagBroadcast":              symPassthrough,
+	"FlagLoopback":               symPassthrough,
+	"FlagMulticast":              symPassthrough,
+	"FlagPointToPoint":           symPassthrough,
+	"FlagRunning":                symPassthrough,
+	"FlagUp":                     symPassthrough,
+	"Flags":                      symPassthrough,
+	"HardwareAddr":               symPassthrough,
+	"IP":                         symPassthrough,
+	"IPAddr":                     symPassthrough,
+	"IPMask":                     symPassthrough,
+	"IPNet":                      symPassthrough,
+	"IPv4":                       symPassthrough,
+	"IPv4Mask":                   symPassthrough,
+	"IPv4allrouter":              symPassthrough,
+	"IPv4allsys":                 symPassthrough,
+	"IPv4bcast":                  symPassthrough,
+	"IPv4len":                    symPassthrough,
+	"IPv4zero":                   symPassthrough,
+	"IPv6interfacelocalallnodes": symPassthrough,
+	"IPv6len":                    symPassthrough,
+	"IPv6linklocalallnodes":      symPassthrough,
+	"IPv6linklocalallrouters":    symPassthrough,
+	"IPv6loopback":               symPassthrough,
+	"IPv6unspecified":            symPassthrough,
+	"IPv6zero":                   symPassthrough,
+	"Interface":                  symPassthrough,
+	"InvalidAddrError":           symPassthrough,
+	"JoinHostPort":               symPassthrough,
+	"KeepAliveConfig":            symPassthrough,
+	"Listener":                   symPassthrough,
+	"MX":                         symPassthrough,
+	"NS":                         symPassthrough,
+	"OpError":                    symPassthrough,
+	"PacketConn":                 symPassthrough,
+	"ParseCIDR":                  symPassthrough,
+	"ParseError":                 symPassthrough,
+	"ParseIP":                    symPassthrough,
+	"ParseMAC":                   symPassthrough,
+	"Pipe":                       symPassthrough,
+	"SRV":                        symPassthrough,
+	"SplitHostPort":              symPassthrough,
+	"TCPAddr":                    symPassthrough,
+	"TCPAddrFromAddrPort":        symPassthrough,
+	"UDPAddr":                    symPassthrough,
+	"UDPAddrFromAddrPort":        symPassthrough,
+	"UnixAddr":                   symPassthrough,
+	"UnknownNetworkError":        symPassthrough,
+}
+
+// netBypassPackages lists non-net stdlib network helpers that silently dial or listen on
+// real host sockets and bypass sim.Transport when InjectNet is active.
+var netBypassPackages = map[string]map[string]bool{
+	"crypto/tls": {
+		"Dial":           true,
+		"DialWithDialer": true,
+		"Dialer":         true,
+		"Listen":         true,
+	},
 }

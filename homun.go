@@ -13,6 +13,7 @@ package homun
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"runtime"
@@ -94,9 +95,49 @@ type checkStats struct {
 	coverHits          map[string]int
 	unbiasedCoverReqs  map[string]float64
 	unbiasedCoverHits  map[string]int
+	alwaysCounts       map[string]int
+	sometimesCounts    map[string]int
 	passiveTargetBest  map[string]float64
 	preTargetingPassed int
 	unbiasedPostWarmup int
+}
+
+func cloneIntMap(m map[string]int) map[string]int {
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
+}
+
+func (s *checkStats) recordAlways(always map[string]int) {
+	if len(always) == 0 {
+		return
+	}
+	if s.alwaysCounts == nil {
+		s.alwaysCounts = make(map[string]int)
+	}
+	for k, cnt := range always {
+		if cnt > 0 {
+			s.alwaysCounts[k]++
+		}
+	}
+}
+
+func (s *checkStats) recordSometimes(sometimes map[string]bool) {
+	if len(sometimes) == 0 {
+		return
+	}
+	if s.sometimesCounts == nil {
+		s.sometimesCounts = make(map[string]int)
+	}
+	for k, hit := range sometimes {
+		if _, exists := s.sometimesCounts[k]; !exists {
+			s.sometimesCounts[k] = 0
+		}
+		if hit {
+			s.sometimesCounts[k]++
+		}
+	}
 }
 
 func (s *checkStats) recordLabels(labels map[string]int) {
@@ -191,7 +232,7 @@ func (s *checkStats) snapshotTargetBest(te *targetEngine) map[string]float64 {
 	return out
 }
 
-func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine, ce *coverageEngine) string {
+func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine, ce *coverageEngine, expectReached []string) string {
 	if !enabled {
 		return ""
 	}
@@ -228,6 +269,9 @@ func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine
 			parts = append(parts, rep)
 		}
 	}
+	if ar, _ := formatAssertionsReport("homun: property assertions", passed, s.alwaysCounts, s.sometimesCounts, expectReached); ar != "" {
+		parts = append(parts, ar)
+	}
 	best := s.passiveTargetBest
 	targetedRuns := 0
 	skipped := 0
@@ -245,7 +289,7 @@ func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine
 	return strings.Join(parts, "\n")
 }
 
-func (s *checkStats) evaluateCoverThresholds(passed int, seed uint64, te *targetEngine, ce *coverageEngine) (coverReport string, failed bool) {
+func (s *checkStats) evaluateCoverThresholds(passed int, te *targetEngine, ce *coverageEngine) (coverReport string, failed bool) {
 	cReqs, cHits, cDenom, targetedActive := s.effectiveCoverStats(passed, te, ce)
 	if len(cReqs) == 0 {
 		return "", false
@@ -265,7 +309,15 @@ func (s *checkStats) evaluateCoverThresholds(passed int, seed uint64, te *target
 	if !failed {
 		return "", false
 	}
-	return fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", rep, seed), true
+	return rep, true
+}
+
+func (s *checkStats) evaluateAssertions(passed int, expectReached []string) (assertReport string, failed bool) {
+	rep, failed := formatAssertionsReport("homun: property assertions not met", passed, s.alwaysCounts, s.sometimesCounts, expectReached)
+	if !failed {
+		return "", false
+	}
+	return rep, true
 }
 
 type checkRunner struct {
@@ -327,14 +379,16 @@ func (r *checkRunner) goexitCheckHint() string {
 func (r *checkRunner) baseExec() checkExecution {
 	_, cHits, cDenom, _ := r.stats.effectiveCoverStats(r.passed, r.te, r.ce)
 	return checkExecution{
-		seed:        r.cfg.seed,
-		checks:      r.passed,
-		discards:    r.discards,
-		labelCounts: r.stats.labelHits,
-		coverCounts: cHits,
-		coverChecks: cDenom,
-		targetBest:  r.stats.snapshotTargetBest(r.te),
-		statsReport: r.stats.buildStatsReport(r.cfg.stats, r.passed, r.te, r.ce),
+		seed:            r.cfg.seed,
+		checks:          r.passed,
+		discards:        r.discards,
+		labelCounts:     cloneIntMap(r.stats.labelHits),
+		coverCounts:     cloneIntMap(cHits),
+		coverChecks:     cDenom,
+		alwaysCounts:    cloneIntMap(r.stats.alwaysCounts),
+		sometimesCounts: cloneIntMap(r.stats.sometimesCounts),
+		targetBest:      r.stats.snapshotTargetBest(r.te),
+		statsReport:     r.stats.buildStatsReport(r.cfg.stats, r.passed, r.te, r.ce, r.cfg.expectReached),
 	}
 }
 
@@ -401,6 +455,8 @@ func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitSt
 		r.stats.preTargetingPassed++
 		r.stats.recordLabels(out.payload.labels)
 		r.stats.recordCovers(out.payload.covers, false)
+		r.stats.recordAlways(out.payload.always)
+		r.stats.recordSometimes(out.payload.sometimes)
 		if len(out.payload.targets) > 0 {
 			if r.cfg.noTarget {
 				r.stats.recordPassiveTargets(out.payload.targets)
@@ -696,6 +752,8 @@ func (r *checkRunner) recordSequentialPass(plan seqAttemptPlan, out runOutcome) 
 	if !plan.isMutated {
 		r.stats.recordCovers(out.payload.covers, plan.isUnbiasedPostWarmup)
 	}
+	r.stats.recordAlways(out.payload.always)
+	r.stats.recordSometimes(out.payload.sometimes)
 	if r.ce != nil {
 		r.ce.observePass(out, plan.isCovMut, plan.covParentIdx)
 	}
@@ -790,10 +848,27 @@ func (r *checkRunner) finalize() checkExecution {
 
 	exec := r.baseExec()
 	exec.passed = true
-	if coverReport, failed := r.stats.evaluateCoverThresholds(r.passed, r.cfg.seed, r.te, r.ce); failed {
+	coverReport, coverFailed := r.stats.evaluateCoverThresholds(r.passed, r.te, r.ce)
+	assertReport, assertFailed := r.stats.evaluateAssertions(r.passed, r.cfg.expectReached)
+	if coverFailed || assertFailed {
 		exec.passed = false
 		exec.coverFailed = true
-		exec.coverReport = coverReport
+		var parts []string
+		if coverFailed {
+			parts = append(parts, coverReport)
+		}
+		if assertFailed {
+			parts = append(parts, assertReport)
+		}
+		switch {
+		case coverFailed && assertFailed:
+			exec.coverSig = "coverage+assertions"
+		case coverFailed:
+			exec.coverSig = "coverage"
+		default:
+			exec.coverSig = "assertions"
+		}
+		exec.coverReport = fmt.Sprintf("%s\n  seed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", strings.Join(parts, "\n"), r.cfg.seed)
 	}
 	return exec
 }
@@ -843,6 +918,8 @@ type Result struct {
 	LabelCounts     map[string]int     // Passing iterations in which each Label/Classify was hit at least once.
 	CoverCounts     map[string]int     // Passing iterations in which each Cover condition held true (over CoverChecks).
 	CoverChecks     int                // Denominator for CoverCounts (Checks normally; unbiased post-warmup sample size when targeting is active).
+	AlwaysCounts    map[string]int     // Passing iterations in which each Always/AlwaysOrUnreachable was reached at least once.
+	SometimesCounts map[string]int     // Passing iterations in which each observed Sometimes condition held true.
 	TargetBest      map[string]float64 // Best score reached per target label across passing runs (nil if t.Target was never called).
 	StatsReport     string             // Formatted distribution/target table when WithStats() is enabled.
 	Replay          string
@@ -862,59 +939,71 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 	execRes := executeCheck(nil, propID, propName, cfg, prop)
 	if execRes.passed {
 		return Result{
-			Passed:      true,
-			Seed:        execRes.seed,
-			Checks:      execRes.checks,
-			Discards:    execRes.discards,
-			LabelCounts: execRes.labelCounts,
-			CoverCounts: execRes.coverCounts,
-			CoverChecks: execRes.coverChecks,
-			TargetBest:  execRes.targetBest,
-			StatsReport: execRes.statsReport,
+			Passed:          true,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			LabelCounts:     execRes.labelCounts,
+			CoverCounts:     execRes.coverCounts,
+			CoverChecks:     execRes.coverChecks,
+			AlwaysCounts:    execRes.alwaysCounts,
+			SometimesCounts: execRes.sometimesCounts,
+			TargetBest:      execRes.targetBest,
+			StatsReport:     execRes.statsReport,
 		}
 	}
 	if execRes.coverFailed {
+		sig := execRes.coverSig
+		if sig == "" {
+			sig = "coverage"
+		}
 		return Result{
-			Passed:        false,
-			Seed:          execRes.seed,
-			Checks:        execRes.checks,
-			Discards:      execRes.discards,
-			FailureSig:    "coverage",
-			FailureReport: execRes.coverReport,
-			LabelCounts:   execRes.labelCounts,
-			CoverCounts:   execRes.coverCounts,
-			CoverChecks:   execRes.coverChecks,
-			TargetBest:    execRes.targetBest,
-			StatsReport:   execRes.statsReport,
+			Passed:          false,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			FailureSig:      sig,
+			FailureReport:   execRes.coverReport,
+			LabelCounts:     execRes.labelCounts,
+			CoverCounts:     execRes.coverCounts,
+			CoverChecks:     execRes.coverChecks,
+			AlwaysCounts:    execRes.alwaysCounts,
+			SometimesCounts: execRes.sometimesCounts,
+			TargetBest:      execRes.targetBest,
+			StatsReport:     execRes.statsReport,
 		}
 	}
 	if execRes.goexited {
 		return Result{
-			Passed:        false,
-			Seed:          execRes.seed,
-			Checks:        execRes.checks,
-			Discards:      execRes.discards,
-			FailureSig:    "goexit",
-			FailureReport: "homun: property exited via runtime.Goexit (likely called outer *testing.T.Fatal instead of *homun.T.Fatal; shrinking cannot resume after Goexit)",
-			LabelCounts:   execRes.labelCounts,
-			CoverCounts:   execRes.coverCounts,
-			CoverChecks:   execRes.coverChecks,
-			TargetBest:    execRes.targetBest,
-			StatsReport:   execRes.statsReport,
+			Passed:          false,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			FailureSig:      "goexit",
+			FailureReport:   "homun: property exited via runtime.Goexit (likely called outer *testing.T.Fatal instead of *homun.T.Fatal; shrinking cannot resume after Goexit)",
+			LabelCounts:     execRes.labelCounts,
+			CoverCounts:     execRes.coverCounts,
+			CoverChecks:     execRes.coverChecks,
+			AlwaysCounts:    execRes.alwaysCounts,
+			SometimesCounts: execRes.sometimesCounts,
+			TargetBest:      execRes.targetBest,
+			StatsReport:     execRes.statsReport,
 		}
 	}
 	if execRes.gaveUp {
 		return Result{
-			Passed:        false,
-			Seed:          execRes.seed,
-			Checks:        execRes.checks,
-			Discards:      execRes.discards,
-			FailureReport: fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
-			LabelCounts:   execRes.labelCounts,
-			CoverCounts:   execRes.coverCounts,
-			CoverChecks:   execRes.coverChecks,
-			TargetBest:    execRes.targetBest,
-			StatsReport:   execRes.statsReport,
+			Passed:          false,
+			Seed:            execRes.seed,
+			Checks:          execRes.checks,
+			Discards:        execRes.discards,
+			FailureReport:   fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
+			LabelCounts:     execRes.labelCounts,
+			CoverCounts:     execRes.coverCounts,
+			CoverChecks:     execRes.coverChecks,
+			AlwaysCounts:    execRes.alwaysCounts,
+			SometimesCounts: execRes.sometimesCounts,
+			TargetBest:      execRes.targetBest,
+			StatsReport:     execRes.statsReport,
 		}
 	}
 	failures := execRes.failures
@@ -957,6 +1046,8 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 		LabelCounts:     execRes.labelCounts,
 		CoverCounts:     execRes.coverCounts,
 		CoverChecks:     execRes.coverChecks,
+		AlwaysCounts:    execRes.alwaysCounts,
+		SometimesCounts: execRes.sometimesCounts,
 		TargetBest:      execRes.targetBest,
 		StatsReport:     execRes.statsReport,
 		Replay:          first.Replay,

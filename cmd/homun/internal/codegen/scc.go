@@ -29,15 +29,22 @@ func canonicalSCCKey(t types.Type) string {
 }
 
 func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
-	adj := make(map[*structTarget][]*structTarget, len(targets))
-	canonicalKey := make(map[*structTarget]string, len(targets))
-	var keyOrder []string
-	seenKey := make(map[string]bool, len(targets))
-
+	// Exclude non-sibling named variants from Tarjan's SCC vertex set so
+	// named variants never corrupt mutual SCC graphs.
+	sccTargets := make([]*structTarget, 0, len(targets))
 	for _, tgt := range targets {
-		if tgt == nil || tgt.obj == nil {
+		if tgt == nil || tgt.obj == nil || !g.siblingSet[tgt] {
 			continue
 		}
+		sccTargets = append(sccTargets, tgt)
+	}
+
+	adj := make(map[*structTarget][]*structTarget, len(sccTargets))
+	canonicalKey := make(map[*structTarget]string, len(sccTargets))
+	var keyOrder []string
+	seenKey := make(map[string]bool, len(sccTargets))
+
+	for _, tgt := range sccTargets {
 		ck := canonicalSCCKey(tgt.typ)
 		canonicalKey[tgt] = ck
 		if !seenKey[ck] {
@@ -71,7 +78,7 @@ func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
 	// Build directed graph over canonical keys (ignoring self-loops).
 	keyAdj := make(map[string][]string, len(keyOrder))
 	keyEdgeSeen := make(map[string]map[string]bool, len(keyOrder))
-	for _, u := range targets {
+	for _, u := range sccTargets {
 		uk := canonicalKey[u]
 		if uk == "" {
 			continue
@@ -165,7 +172,7 @@ func (g *generator) analyzeSiblingSCCs(targets []*structTarget) error {
 		// Collect members in deterministic target order.
 		var members []*structTarget
 		var memberNames []string
-		for _, tgt := range targets {
+		for _, tgt := range sccTargets {
 			if keySet[canonicalKey[tgt]] {
 				members = append(members, tgt)
 				memberNames = append(memberNames, tgt.stem)
@@ -207,9 +214,11 @@ func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, e
 		}
 		if sib := g.lookupSiblingObj(alias.Obj()); sib != nil {
 			emit(sib)
-			if targs := alias.TypeArgs(); targs != nil {
-				for ta := range targs.Types() {
-					g.collectSiblingRefs(ta, seen, emit)
+			if sibTPs := typeParamsOf(sib.typ); sibTPs != nil && sibTPs.Len() > 0 {
+				if targs := alias.TypeArgs(); targs != nil {
+					for ta := range targs.Types() {
+						g.collectSiblingRefs(ta, seen, emit)
+					}
 				}
 			}
 			return
@@ -224,9 +233,11 @@ func (g *generator) collectSiblingRefs(t types.Type, seen map[types.Type]bool, e
 		orig := named.Origin()
 		if sib := g.lookupSiblingNamed(named); sib != nil {
 			emit(sib)
-			if targs := named.TypeArgs(); targs != nil {
-				for ta := range targs.Types() {
-					g.collectSiblingRefs(ta, seen, emit)
+			if sibTPs := typeParamsOf(sib.typ); sibTPs != nil && sibTPs.Len() > 0 {
+				if targs := named.TypeArgs(); targs != nil {
+					for ta := range targs.Types() {
+						g.collectSiblingRefs(ta, seen, emit)
+					}
 				}
 			}
 			return

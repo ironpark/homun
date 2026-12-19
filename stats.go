@@ -76,3 +76,65 @@ func formatDistributionReport(header string, total int, labelHits map[string]int
 	}
 	return strings.TrimRight(sb.String(), "\n"), failed
 }
+
+func formatAssertionsReport(header string, total int, alwaysCounts, sometimesCounts map[string]int, expectReached []string) (report string, failed bool) {
+	alwaysNames := make([]string, 0, len(alwaysCounts))
+	for k := range alwaysCounts {
+		alwaysNames = append(alwaysNames, k)
+	}
+	slices.Sort(alwaysNames)
+
+	sometimesNames := make([]string, 0, len(sometimesCounts))
+	for k := range sometimesCounts {
+		sometimesNames = append(sometimesNames, k)
+	}
+	slices.Sort(sometimesNames)
+
+	var unreached []string
+	if len(expectReached) > 0 {
+		seen := make(map[string]struct{}, len(expectReached))
+		for _, name := range expectReached {
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			if alwaysCounts[name] == 0 && sometimesCounts[name] == 0 {
+				unreached = append(unreached, name)
+			}
+		}
+		slices.Sort(unreached)
+	}
+
+	if len(alwaysNames) == 0 && len(sometimesNames) == 0 && len(unreached) == 0 {
+		return "", false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s (%d passing checks):\n", header, total)
+	for _, name := range alwaysNames {
+		hits := alwaysCounts[name]
+		pct := 0.0
+		if total > 0 {
+			pct = float64(hits) * 100.0 / float64(total)
+		}
+		fmt.Fprintf(&sb, "  [ALWAYS]    %-24s %5d/%-5d (%6.2f%%)\n", name, hits, total, pct)
+	}
+	for _, name := range sometimesNames {
+		hits := sometimesCounts[name]
+		pct := 0.0
+		if total > 0 {
+			pct = float64(hits) * 100.0 / float64(total)
+		}
+		status := "PASS"
+		if hits == 0 {
+			status = "FAIL"
+			failed = true
+		}
+		fmt.Fprintf(&sb, "  [SOMETIMES] %-24s %5d/%-5d (%6.2f%%, %s)\n", name, hits, total, pct, status)
+	}
+	for _, name := range unreached {
+		failed = true
+		fmt.Fprintf(&sb, "  [EXPECT]    %-24s %5d/%-5d (%6.2f%%, FAIL - never reached)\n", name, 0, total, 0.0)
+	}
+	return strings.TrimRight(sb.String(), "\n"), failed
+}

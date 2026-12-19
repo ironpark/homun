@@ -1,8 +1,12 @@
 // Package goregistry provides a 100%-stdlib, zero-unsafe goroutine-ID and synctest-bubble-ID
-// registry shared internally by github.com/ironpark/homun/sched (and future per-goroutine
-// sim bindings).
+// registry shared internally by github.com/ironpark/homun/sched and per-goroutine sim.NodeEnv
+// bindings.
 //
-// Runtime goroutine IDs are used strictly as internal lookup keys inside a sync.Map and must
+// The scheduler map (schedEntries) and the node-environment map (nodeEntries) are completely
+// independent with separate atomic active counters so sched's hot unbound path and sim's
+// per-node routing never contend or cross-interfere.
+//
+// Runtime goroutine IDs are used strictly as internal lookup keys inside sync.Maps and must
 // NEVER be exposed, sorted, hashed into Choice-Tapes, or used to determine scheduling order.
 package goregistry
 
@@ -20,15 +24,29 @@ type Info struct {
 	BubbleID uint64
 }
 
+type nodeSlot struct {
+	val any
+}
+
 var (
-	entries     sync.Map // map[uint64]any
-	activeCount atomic.Int64
+	schedEntries     sync.Map // map[uint64]any
+	schedActiveCount atomic.Int64
+
+	nodeEntries     sync.Map // map[uint64]*nodeSlot
+	nodeActiveCount atomic.Int64
 )
 
-// Active reports whether at least one goroutine binding is currently registered.
+// Active reports whether at least one scheduler goroutine binding is currently registered.
 // Callers on hot unbound paths can use this single atomic load (~1ns) to skip stack inspection.
 func Active() bool {
-	return activeCount.Load() > 0
+	return schedActiveCount.Load() > 0
+}
+
+// NodeActive reports whether at least one goroutine node-environment binding is currently
+// registered. Callers on hot unbound paths can use this single atomic load (~1ns) to skip
+// stack inspection.
+func NodeActive() bool {
+	return nodeActiveCount.Load() > 0
 }
 
 // CurrentInfo parses the calling goroutine's runtime ID and optional synctest bubble ID
@@ -103,29 +121,30 @@ func parseUintPrefix(b []byte) (uint64, int) {
 	return v, i
 }
 
-// Bind associates val with the calling goroutine's runtime ID and returns its Info and an
-// idempotent unbind function (intended for defer). Panics if the calling goroutine is
-// already bound.
+// Bind associates val with the calling goroutine's runtime ID in the scheduler map and
+// returns its Info and an idempotent unbind function (intended for defer). Panics if the
+// calling goroutine is already bound.
 func Bind(val any) (Info, func()) {
 	info := CurrentInfo()
 	if info.GID == 0 {
 		panic("goregistry.Bind: failed to parse current goroutine ID")
 	}
-	if _, loaded := entries.LoadOrStore(info.GID, val); loaded {
+	if _, loaded := schedEntries.LoadOrStore(info.GID, val); loaded {
 		panic("goregistry.Bind: goroutine is already bound")
 	}
-	activeCount.Add(1)
+	schedActiveCount.Add(1)
 
 	var once sync.Once
 	return info, func() {
 		once.Do(func() {
-			entries.Delete(info.GID)
-			activeCount.Add(-1)
+			if _, loaded := schedEntries.LoadAndDelete(info.GID); loaded {
+				schedActiveCount.Add(-1)
+			}
 		})
 	}
 }
 
-// Lookup returns the value bound to the calling goroutine, if any.
+// Lookup returns the scheduler value bound to the calling goroutine, if any.
 // Always parses CurrentInfo so callers that need BubbleID even when unbound (e.g., to detect
 // untracked goroutines inside a controlled bubble) receive accurate Info.
 func Lookup() (any, Info, bool) {
@@ -133,6 +152,75 @@ func Lookup() (any, Info, bool) {
 	if info.GID == 0 {
 		return nil, info, false
 	}
-	v, ok := entries.Load(info.GID)
+	v, ok := schedEntries.Load(info.GID)
 	return v, info, ok
+}
+
+// LookupByGID returns the scheduler value bound to gid, if any.
+func LookupByGID(gid uint64) (any, bool) {
+	if gid == 0 {
+		return nil, false
+	}
+	return schedEntries.Load(gid)
+}
+
+// PushNode binds val to the calling goroutine in the independent node-environment map using
+// LIFO swap semantics (supporting nested sim.WithNode scopes on the same goroutine).
+// Returns the goroutine's ID and an idempotent pop function (intended for defer) that
+// restores the previous binding or deletes the entry and decrements nodeActiveCount.
+func PushNode(val any) (uint64, func()) {
+	info := CurrentInfo()
+	if info.GID == 0 {
+		panic("goregistry.PushNode: failed to parse current goroutine ID")
+	}
+	slot := &nodeSlot{val: val}
+	prev, hadPrev := nodeEntries.Swap(info.GID, slot)
+	if !hadPrev {
+		nodeActiveCount.Add(1)
+	}
+
+	var once sync.Once
+	gid := info.GID
+	return gid, func() {
+		once.Do(func() {
+			if hadPrev {
+				// Restore previous frame only if our slot is still active (if DeleteNodeByGID
+				// already swept this goroutine during abort teardown, do not re-insert prev).
+				nodeEntries.CompareAndSwap(gid, slot, prev)
+				return
+			}
+			if _, loaded := nodeEntries.LoadAndDelete(gid); loaded {
+				nodeActiveCount.Add(-1)
+			}
+		})
+	}
+}
+
+// LookupNode returns the node-environment value bound to the calling goroutine, if any.
+// Fast-paths to (nil, false) via a single atomic load when no node bindings are active.
+func LookupNode() (any, bool) {
+	if !NodeActive() {
+		return nil, false
+	}
+	info := CurrentInfo()
+	if info.GID == 0 {
+		return nil, false
+	}
+	v, ok := nodeEntries.Load(info.GID)
+	if !ok {
+		return nil, false
+	}
+	return v.(*nodeSlot).val, true
+}
+
+// DeleteNodeByGID removes any node-environment binding associated with gid and decrements
+// nodeActiveCount only if an entry was actually deleted. Safe to call from another goroutine
+// during scheduler abort teardown to prevent nodeActiveCount leaks from stuck workers.
+func DeleteNodeByGID(gid uint64) {
+	if gid == 0 {
+		return
+	}
+	if _, loaded := nodeEntries.LoadAndDelete(gid); loaded {
+		nodeActiveCount.Add(-1)
+	}
 }

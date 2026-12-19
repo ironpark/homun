@@ -110,8 +110,8 @@ func TestParseStackHeaderRoundtripAndFuzzPBT(t *testing.T) {
 }
 
 func TestRegistryBindLookupUnbindConcurrencyPBT(t *testing.T) {
-	if Active() || activeCount.Load() != 0 {
-		t.Fatalf("expected clean initial registry, got Active=%v count=%d", Active(), activeCount.Load())
+	if Active() || schedActiveCount.Load() != 0 {
+		t.Fatalf("expected clean initial registry, got Active=%v count=%d", Active(), schedActiveCount.Load())
 	}
 
 	// Pin sequential workers because goregistry tracks package-global activeCount.
@@ -199,8 +199,94 @@ func TestRegistryBindLookupUnbindConcurrencyPBT(t *testing.T) {
 			}
 		}
 
-		if Active() || activeCount.Load() != 0 {
-			t.Fatalf("leaked binding after all goroutines unbound: Active=%v count=%d", Active(), activeCount.Load())
+		if Active() || schedActiveCount.Load() != 0 {
+			t.Fatalf("leaked binding after all goroutines unbound: Active=%v count=%d", Active(), schedActiveCount.Load())
+		}
+	}, homun.WithChecks(80), homun.WithWorkers(1), homun.WithNoCache())
+}
+
+func TestNodePushPopConcurrencyPBT(t *testing.T) {
+	if NodeActive() || nodeActiveCount.Load() != 0 {
+		t.Fatalf("expected clean initial node registry, got NodeActive=%v count=%d", NodeActive(), nodeActiveCount.Load())
+	}
+
+	homun.Check(t, func(t *homun.T) {
+		nWorkers := t.Draw("nWorkers", gen.IntRange(1, 12))
+		depths := t.Draw("depths", gen.SliceOf(gen.IntRange(1, 4), nWorkers, nWorkers))
+		sweepMask := t.Draw("sweepMask", gen.SliceOf(gen.Bool(), nWorkers, nWorkers))
+
+		var (
+			wg   sync.WaitGroup
+			errs = make([]string, nWorkers)
+		)
+		wg.Add(nWorkers)
+		for i := range nWorkers {
+			go func(idx int) {
+				defer wg.Done()
+				if v, ok := LookupNode(); ok || v != nil {
+					errs[idx] = fmt.Sprintf("worker %d: unexpectedly bound before PushNode: %v", idx, v)
+					return
+				}
+				d := depths[idx]
+				pops := make([]func(), 0, d)
+				var gid uint64
+				for level := range d {
+					tok := fmt.Sprintf("node-%d-lvl-%d", idx, level)
+					var pop func()
+					gid, pop = PushNode(tok)
+					pops = append(pops, pop)
+					if !NodeActive() {
+						errs[idx] = fmt.Sprintf("worker %d lvl %d: NodeActive()==false", idx, level)
+						break
+					}
+					if got, ok := LookupNode(); !ok || got != tok {
+						errs[idx] = fmt.Sprintf("worker %d lvl %d: LookupNode()=(%v, %v), want (%q, true)", idx, level, got, ok, tok)
+						break
+					}
+				}
+				if sweepMask[idx] {
+					// Simulate abort teardown sweeping the goroutine before pops unwind.
+					DeleteNodeByGID(gid)
+					DeleteNodeByGID(gid) // idempotent
+					if got, ok := LookupNode(); ok || got != nil {
+						errs[idx] = fmt.Sprintf("worker %d: LookupNode() after DeleteNodeByGID = (%v, %v)", idx, got, ok)
+					}
+					for k := len(pops) - 1; k >= 0; k-- {
+						pops[k]()
+						pops[k]()
+					}
+					if got, ok := LookupNode(); ok || got != nil {
+						errs[idx] = fmt.Sprintf("worker %d: LookupNode() resurrected after pop: (%v, %v)", idx, got, ok)
+					}
+					return
+				}
+				for k := len(pops) - 1; k >= 0; k-- {
+					pops[k]()
+					pops[k]() // idempotent
+					if errs[idx] != "" {
+						continue
+					}
+					if k > 0 {
+						want := fmt.Sprintf("node-%d-lvl-%d", idx, k-1)
+						if got, ok := LookupNode(); !ok || got != want {
+							errs[idx] = fmt.Sprintf("worker %d after pop %d: LookupNode()=(%v, %v), want (%q, true)", idx, k, got, ok, want)
+						}
+					} else {
+						if got, ok := LookupNode(); ok || got != nil {
+							errs[idx] = fmt.Sprintf("worker %d after root pop: LookupNode()=(%v, %v)", idx, got, ok)
+						}
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		for _, msg := range errs {
+			if msg != "" {
+				t.Fatalf("%s", msg)
+			}
+		}
+		if NodeActive() || nodeActiveCount.Load() != 0 {
+			t.Fatalf("leaked node binding: NodeActive=%v count=%d", NodeActive(), nodeActiveCount.Load())
 		}
 	}, homun.WithChecks(80), homun.WithWorkers(1), homun.WithNoCache())
 }

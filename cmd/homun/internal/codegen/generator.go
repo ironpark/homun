@@ -41,6 +41,9 @@ type generator struct {
 	imports                        *importSet
 	siblingsByObj                  map[*types.TypeName]*structTarget
 	siblingsByOrigin               map[*types.TypeName]*structTarget
+	siblingsByConcrete             map[string]*structTarget
+	ambiguousSiblings              map[string][]string
+	siblingSet                     map[*structTarget]bool
 	declared                       map[string]bool
 	mutualSCC                      map[*structTarget]map[*structTarget]bool
 	mutualHelper                   map[*structTarget]string
@@ -55,8 +58,59 @@ func (g *generator) isInOutPkg(pkg *types.Package) bool {
 	return pkg != nil && g.outPkgPath != "" && pkg.Path() == g.outPkgPath
 }
 
-func (g *generator) registerStructTarget(tgt *structTarget) {
+// registerStructTargets resolves sibling registration per canonical type key ck:
+//   - If an unnamed default spec exists for ck -> register ONLY that default as the sibling.
+//   - Else if exactly 1 named spec exists for ck -> register that single spec as the sibling.
+//   - Else (no default, 2+ named specs) -> register none and record ck as ambiguous.
+func (g *generator) registerStructTargets(targets []*structTarget) {
+	byKey := make(map[string][]*structTarget, len(targets))
+	var keyOrder []string
+	for _, tgt := range targets {
+		if tgt == nil || tgt.obj == nil {
+			continue
+		}
+		ck := canonicalSCCKey(tgt.typ)
+		if _, exists := byKey[ck]; !exists {
+			keyOrder = append(keyOrder, ck)
+		}
+		byKey[ck] = append(byKey[ck], tgt)
+	}
+
+	for _, ck := range keyOrder {
+		group := byKey[ck]
+		var chosen *structTarget
+		for _, tgt := range group {
+			if !tgt.hasExplicitName {
+				chosen = tgt
+				break
+			}
+		}
+		if chosen == nil {
+			if len(group) == 1 {
+				chosen = group[0]
+			} else {
+				stems := make([]string, len(group))
+				for i, tgt := range group {
+					stems[i] = tgt.stem
+				}
+				g.ambiguousSiblings[ck] = stems
+				continue
+			}
+		}
+		g.registerSibling(chosen, ck)
+	}
+}
+
+func (g *generator) registerSibling(tgt *structTarget, ck string) {
 	if tgt == nil || tgt.obj == nil {
+		return
+	}
+	g.siblingSet[tgt] = true
+	if tgt.isConcreteInst {
+		// Concrete generic instantiations (e.g. Page[int]) must never be registered in
+		// siblingsByOrigin or siblingsByObj so Page[int] never collides with Page[string]
+		// or open generic Page[T].
+		g.siblingsByConcrete[ck] = tgt
 		return
 	}
 	g.siblingsByObj[tgt.obj] = tgt
@@ -74,14 +128,32 @@ func (g *generator) lookupSiblingObj(obj *types.TypeName) *structTarget {
 	return g.siblingsByObj[obj]
 }
 
-func (g *generator) lookupSiblingNamed(named *types.Named) *structTarget {
+func (g *generator) lookupSiblingNamedWithAmbiguity(named *types.Named) (*structTarget, []string) {
 	if named == nil {
-		return nil
+		return nil, nil
+	}
+	if named.TypeArgs() != nil && named.TypeArgs().Len() > 0 {
+		ck := canonicalSCCKey(named)
+		if stems, ambig := g.ambiguousSiblings[ck]; ambig {
+			return nil, stems
+		}
+		if sib, ok := g.siblingsByConcrete[ck]; ok {
+			return sib, nil
+		}
+	}
+	origKey := canonicalSCCKey(named.Origin())
+	if stems, ambig := g.ambiguousSiblings[origKey]; ambig {
+		return nil, stems
 	}
 	if sib, ok := g.siblingsByOrigin[named.Origin().Obj()]; ok {
-		return sib
+		return sib, nil
 	}
-	return g.siblingsByObj[named.Obj()]
+	return g.siblingsByObj[named.Obj()], nil
+}
+
+func (g *generator) lookupSiblingNamed(named *types.Named) *structTarget {
+	sib, _ := g.lookupSiblingNamedWithAmbiguity(named)
+	return sib
 }
 
 type typeParamIR struct {
@@ -91,14 +163,14 @@ type typeParamIR struct {
 
 func typeParamsOf(t types.Type) *types.TypeParamList {
 	if alias, ok := t.(*types.Alias); ok {
-		if alias.TypeParams() != nil && alias.TypeParams().Len() > 0 {
+		if (alias.TypeArgs() == nil || alias.TypeArgs().Len() == 0) && alias.TypeParams() != nil && alias.TypeParams().Len() > 0 {
 			return alias.TypeParams()
 		}
 		// Non-generic alias to an instantiated generic type (e.g. `type Concrete = Pair[int, string]`)
-		// has zero type parameters of its own and must NOT inherit the underlying generic's params.
+		// or concrete generic alias instantiation (e.g. `BoxAlias[int]`) has zero open type parameters.
 		return nil
 	}
-	if named, ok := t.(*types.Named); ok && named.TypeArgs() == nil && named.TypeParams() != nil && named.TypeParams().Len() > 0 {
+	if named, ok := t.(*types.Named); ok && (named.TypeArgs() == nil || named.TypeArgs().Len() == 0) && named.TypeParams() != nil && named.TypeParams().Len() > 0 {
 		return named.TypeParams()
 	}
 	return nil
@@ -129,6 +201,21 @@ func (g *generator) targetTypeExpr(obj *types.TypeName, tps []typeParamIR) strin
 		base = g.imports.add(pkg.Path(), pkg.Name()) + "." + obj.Name()
 	}
 	return base + formatTypeParamArgs(tps)
+}
+
+func (g *generator) structTypeExpr(tgt *structTarget, tps []typeParamIR) string {
+	if tgt.isConcreteInst {
+		return g.typeString(tgt.typ)
+	}
+	return g.targetTypeExpr(tgt.obj, tps)
+}
+
+func (g *generator) structGenTypeExpr(tgt *structTarget, tps []typeParamIR) string {
+	expr := g.structTypeExpr(tgt, tps)
+	if tgt.isPtr {
+		return "*" + expr
+	}
+	return expr
 }
 
 func formatTypeParamDecl(tps []typeParamIR) string {

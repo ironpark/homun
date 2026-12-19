@@ -100,8 +100,13 @@ Every failure class assigns a distinct `t.FailureID(...)` so Choice-Tape shrinki
 
 ---
 
-## 5. Binding `sim.Disk` and `sim.Clock` with `-inject=os,time`
+## 5. Multi-Node `sim.WithNode` & Binding `os`, `time`, `net`, `rand`
 
-- **Multi-node / parallel disk mounts**: `defer sim.MountDisk(absDir, disk)()` routes paths under disjoint clean absolute prefixes to `disk` (longest-prefix match; `..` escape returns `sim.ErrMountEscape`; cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`). Call `sim.SetStrictDiskMount(true)` to reject unmounted paths with `sim.ErrUnmountedPath`.
-- **Single-node disk/clock binds**: `defer sim.BindDisk(disk)()` (panics on nested bind) and `defer sim.BindClock(clk.Node("n0"))()` mutate process-wide bindings — always pin `homun.WithWorkers(1)` on tests using `BindDisk`, `BindClock`, `MountDisk`, or `SetStrictDiskMount`.
-- **Closed-world guard**: Silent bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, dot imports) and cross-package `*os.File` / `*time.Timer` / `*sync.*` escapes fail upfront during overlay re-typecheck.
+- **Goroutine-heritable multi-node context (`sim.NodeEnv` + `sim.WithNode`)**:
+  - Bind per-node `Disk`, `Clock`, `Transport` (`tr.Node(id)`), and `Rand` (`sim.NewRand(seed)`) on a `&sim.NodeEnv{...}` and execute node code inside `sim.WithNode(env, fn)` (parallel-safe under `homun.WithWorkers`).
+  - Under `homun test -inject=os,time,net,rand` (even **without** `-inject=sched`), the overlay automatically rewrites `go ...` → `sim.Go(...)`, `wg.Go(fn)` → `wg.Go(sim.BindFunc(fn))`, and `context.AfterFunc` → `sim.AfterFunc` so spawned goroutines inherit `sim.CurrentNode()`.
+  - Because Go's stdlib `net/http` spawns uninstrumented connection/dial goroutines internally, wrap servers with `sim.WrapHTTPHandler(env, handler)` and construct clients with `sim.NewHTTPClient(env)` / `sim.NewHTTPTransport(env)`.
+- **Resolution precedence**: `MountDisk` (disk only, longest-prefix match) → `sim.CurrentNode().*` → process-global `Bind*()` → host stdlib.
+- **Multi-node / parallel disk mounts**: `defer sim.MountDisk(absDir, disk)()` routes paths under disjoint clean absolute prefixes to `disk` (`..` escape returns `sim.ErrMountEscape`; cross-mount rename returns `*os.LinkError` wrapping `sim.ErrCrossDevice`). Call `sim.SetStrictDiskMount(true)` to reject unmounted paths with `sim.ErrUnmountedPath`.
+- **Single-node global fallbacks**: `sim.BindDisk(disk)`, `sim.BindClock(clk.Node("n0"))`, `sim.BindRand(sim.NewRand(seed))`, and `sim.BindTransport(tr.Node("n0"))` mutate process-wide bindings (panicking on nested bind) — always pin `homun.WithWorkers(1)` when using global `MountDisk`/`Bind*`.
+- **Closed-world guard**: Silent bypasses (`os.DirFS`, `os.OpenRoot`, `os.SameFile`, `filepath.Walk`/`WalkDir`/`Glob`, `time.NewTicker`, `time.AfterFunc`, `net.LookupHost`/`DialTCP`/`ListenUDP`/`Interfaces`, `crypto/tls.Dial`/`Listen`, dot imports) and cross-package `*os.File` / `*time.Timer` / `*net.Dialer` / `*net.ListenConfig` / `*sync.*` escapes fail upfront during overlay re-typecheck. (`net.Conn`/`net.Listener`/`net.Addr` and `*rand.Rand` remain passthroughs.)

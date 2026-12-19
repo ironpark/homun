@@ -57,6 +57,7 @@ chargeRule := stateful.BundleRule("Charge", 5,
 - Use `gen.Const(struct{}{})` for 0-argument `StaticRule` / `Rule` (formats cleanly as `Fsync()` and `ok`).
 - `BundleRule` with `genArgs == nil` consumes exactly 1 choice (ordinal handle index).
 - `CloneArgs` panics are automatically attributed to `stateful:model_panic:*`, not SUT panics.
+- **Sequential Liveness (`Config.Liveness []stateful.LivenessSpec[S, M]`)**: Specify `{Name, WithinSteps, ResetOnCancel, When, Hold}` (sequential `stateful.Run` / DST only; panics in `ParallelConfig`). When `WithinSteps > 0`, counts executed (non-skipped) steps after `When` triggers and fails with `stateful:liveness:<name>` only when `elapsed >= WithinSteps` without `Hold` (shorter runs emit `liveness:inconclusive:<name>` so shrinking cannot cheat by truncating steps). When `WithinSteps == 0`, requires `Config.Final != nil` and evaluates strictly after `Config.Final`.
 
 ## 2. Concurrent Linearizability (`stateful.RunParallel`)
 

@@ -18,22 +18,27 @@ func parseStructSpec(
 	paramObj *types.Var,
 	funcTPs []*types.TypeParam,
 	markerCall *ast.CallExpr,
+	isPtr bool,
 	specAliases map[string]bool,
 	dotImported bool,
 ) (*structTarget, error) {
 	pos := pkg.Fset.Position(fnDecl.Pos())
+	markerLabel := "spec.Struct"
+	if isPtr {
+		markerLabel = "spec.PtrStruct"
+	}
 	ptr, ok := types.Unalias(paramObj.Type()).(*types.Pointer)
 	if !ok {
-		return nil, fmt.Errorf("homun gen: %s: spec.Struct parameter must be a pointer to a struct (e.g. `func _(o *Order)`)", pos)
+		return nil, fmt.Errorf("homun gen: %s: %s parameter must be a pointer to a struct (e.g. `func _(o *Order)`)", pos, markerLabel)
 	}
-	tn, declTyp, err := extractTargetTypeName(pkg, fnDecl.Pos(), ptr.Elem(), funcTPs)
+	tn, declTyp, isConcreteInst, err := extractTargetTypeName(pkg, fnDecl.Pos(), ptr.Elem(), funcTPs, true)
 	if err != nil {
 		return nil, err
 	}
 	unaliased := types.Unalias(declTyp)
 	st, ok := unaliased.Underlying().(*types.Struct)
 	if !ok {
-		return nil, fmt.Errorf("homun gen: %s: spec.Struct target %s is not a struct type", pos, tn.Name())
+		return nil, fmt.Errorf("homun gen: %s: %s target %s is not a struct type", pos, markerLabel, tn.Name())
 	}
 
 	// Positive validation: ensure no struct field has Typ[Invalid] (e.g. test-only struct
@@ -47,20 +52,22 @@ func parseStructSpec(
 	tpMap := buildFuncToDeclTPMap(funcTPs, declTyp)
 
 	tgt := &structTarget{
-		stem:        tn.Name(),
-		nodeLabel:   tn.Name(),
-		obj:         tn,
-		typ:         declTyp,
-		constraints: make(map[int]FieldConstraint),
+		stem:           tn.Name(),
+		nodeLabel:      tn.Name(),
+		obj:            tn,
+		typ:            declTyp,
+		constraints:    make(map[int]FieldConstraint),
+		isPtr:          isPtr,
+		isConcreteInst: isConcreteInst,
 	}
 
-	// Parse StructOption arguments on spec.Struct(o, opts...).
+	// Parse StructOption arguments on spec.Struct(o, opts...) / spec.PtrStruct(o, opts...).
 	seenName := false
 	seenSkipUnexp := false
 	for _, optExpr := range markerCall.Args[1:] {
 		optCall, ok := optExpr.(*ast.CallExpr)
 		if !ok {
-			return nil, fmt.Errorf("homun gen: %s: spec.Struct option must be a direct call (e.g. spec.Name(...) or spec.SkipUnexported())", pkg.Fset.Position(optExpr.Pos()))
+			return nil, fmt.Errorf("homun gen: %s: %s option must be a direct call (e.g. spec.Name(...) or spec.SkipUnexported())", pkg.Fset.Position(optExpr.Pos()), markerLabel)
 		}
 		optName, err := resolveSpecFunc(pkg, optCall, specAliases, dotImported)
 		if err != nil {
@@ -87,8 +94,12 @@ func parseStructSpec(
 			tgt.skipUnexported = true
 			seenSkipUnexp = true
 		default:
-			return nil, fmt.Errorf("homun gen: %s: spec.%s is not a valid spec.Struct option", pkg.Fset.Position(optCall.Pos()), optName)
+			return nil, fmt.Errorf("homun gen: %s: spec.%s is not a valid %s option", pkg.Fset.Position(optCall.Pos()), optName, markerLabel)
 		}
+	}
+	tgt.hasExplicitName = seenName
+	if isConcreteInst && !seenName {
+		return nil, fmt.Errorf("homun gen: %s: concrete generic instantiation %s requires an explicit spec.Name(...) option", pos, types.TypeString(declTyp, types.RelativeTo(pkg.Types)))
 	}
 
 	// Track per-field rule applications and source positions for conflict diagnostics.
@@ -120,24 +131,24 @@ func parseStructSpec(
 		stmtPos := pkg.Fset.Position(stmt.Pos())
 		exprStmt, ok := stmt.(*ast.ExprStmt)
 		if !ok {
-			return nil, fmt.Errorf("homun gen: %s: only direct spec.* rule calls are allowed in spec.Struct body", stmtPos)
+			return nil, fmt.Errorf("homun gen: %s: only direct spec.* rule calls are allowed in %s body", stmtPos, markerLabel)
 		}
 		call, ok := exprStmt.X.(*ast.CallExpr)
 		if !ok {
-			return nil, fmt.Errorf("homun gen: %s: only direct spec.* rule calls are allowed in spec.Struct body", stmtPos)
+			return nil, fmt.Errorf("homun gen: %s: only direct spec.* rule calls are allowed in %s body", stmtPos, markerLabel)
 		}
 		ruleName, err := resolveSpecFunc(pkg, call, specAliases, dotImported)
 		if err != nil {
 			return nil, err
 		}
-		if ruleName == "Struct" || ruleName == "Stateful" {
+		if ruleName == "Struct" || ruleName == "PtrStruct" || ruleName == "Stateful" {
 			return nil, fmt.Errorf("homun gen: %s: duplicate marker spec.%s inside spec body (declare one spec per `func _`)", stmtPos, ruleName)
 		}
 		if ruleName == "Skip" || ruleName == "CustomArgs" || ruleName == "Bundle" {
 			return nil, fmt.Errorf("homun gen: %s: spec.%s is only valid inside spec.Stateful", stmtPos, ruleName)
 		}
 		if ruleName == "Name" || ruleName == "SkipUnexported" {
-			return nil, fmt.Errorf("homun gen: %s: pass spec.%s as an option to spec.Struct(%s, spec.%s(...))", stmtPos, ruleName, paramObj.Name(), ruleName)
+			return nil, fmt.Errorf("homun gen: %s: pass spec.%s as an option to %s(%s, spec.%s(...))", stmtPos, ruleName, markerLabel, paramObj.Name(), ruleName)
 		}
 		if ruleName == "Elem" || ruleName == "NullElem" {
 			return nil, fmt.Errorf("homun gen: %s: spec.%s must be passed as the first argument to a field constraint (e.g. spec.Range(spec.%s(&%s.<Field>), ...))", stmtPos, ruleName, ruleName, paramObj.Name())

@@ -9,9 +9,11 @@ import (
 )
 
 // TestClosedWorldStdlibClassification verifies both directions of the closed-world policy:
-//  1. Every exported symbol in Go's stdlib os and time packages is classified in the policy table.
-//  2. Every symRewrite entry in the policy table actually exists in github.com/ironpark/homun/inject/{os,time},
-//     and no stale/non-existent stdlib symbol keys linger in the tables.
+//  1. Every exported symbol in Go's stdlib os, time, sync, math/rand, math/rand/v2, and net
+//     packages is classified in the policy table.
+//  2. Every symRewrite entry in the policy table actually exists in the corresponding
+//     github.com/ironpark/homun/inject/* shim, and no stale/non-existent stdlib symbol keys
+//     linger in the tables.
 func TestClosedWorldStdlibClassification(t *testing.T) {
 	imp := importer.Default()
 
@@ -41,8 +43,11 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 	checkStdlib("os", osSymbolPolicy)
 	checkStdlib("time", timeSymbolPolicy)
 	checkStdlib("sync", syncSymbolPolicy)
+	checkStdlib("math/rand", randV1SymbolPolicy)
+	checkStdlib("math/rand/v2", randV2SymbolPolicy)
+	checkStdlib("net", netSymbolPolicy)
 
-	// Verify reverse direction against local root module inject/{os,time} shims.
+	// Verify reverse direction against local root module inject/* shims.
 	rootDir, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
@@ -70,4 +75,7 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 	checkShim("inject/os", osSymbolPolicy)
 	checkShim("inject/time", timeSymbolPolicy)
 	checkShim("inject/sync", syncSymbolPolicy)
+	checkShim("inject/math/rand", randV1SymbolPolicy)
+	checkShim("inject/math/rand/v2", randV2SymbolPolicy)
+	checkShim("inject/net", netSymbolPolicy)
 }

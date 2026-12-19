@@ -14,6 +14,7 @@ import (
 
 var knownSpecFuncs = map[string]bool{
 	"Struct":         true,
+	"PtrStruct":      true,
 	"Stateful":       true,
 	"Name":           true,
 	"SkipUnexported": true,
@@ -64,7 +65,7 @@ func discoverSpecUnit(pkg *packages.Package, dir, absDir, outRelName string, isE
 		isExtTest:  isExtTest,
 	}
 
-	seenCanonicalStruct := make(map[string]string) // canonical key -> first file:line
+	seenDefaultStruct := make(map[string]string) // canonical key -> first unnamed default file:line
 	seenCanonicalIface := make(map[string]string)
 	seenStructStem := make(map[string]string)
 	seenIfaceStem := make(map[string]string)
@@ -119,23 +120,25 @@ func discoverSpecUnit(pkg *packages.Package, dir, absDir, outRelName string, isE
 				return nil, err
 			}
 
-			// First statement MUST be `spec.Struct(param, opts...)` or `spec.Stateful(param, opts...)`.
+			// First statement MUST be `spec.Struct(param, opts...)`, `spec.PtrStruct(param, opts...)`, or `spec.Stateful(param, opts...)`.
 			markerCall, markerName, err := parseLeadingMarker(pkg, fnDecl.Body.List[0], paramIdent, paramObj, specAliases, dotImported)
 			if err != nil {
 				return nil, err
 			}
 
 			switch markerName {
-			case "Struct":
-				tgt, err := parseStructSpec(pkg, fnDecl, paramObj, funcTPs, markerCall, specAliases, dotImported)
+			case "Struct", "PtrStruct":
+				tgt, err := parseStructSpec(pkg, fnDecl, paramObj, funcTPs, markerCall, markerName == "PtrStruct", specAliases, dotImported)
 				if err != nil {
 					return nil, err
 				}
 				ck := canonicalTargetKey(tgt.typ)
-				if prev, dup := seenCanonicalStruct[ck]; dup {
-					return nil, fmt.Errorf("homun gen: %s: duplicate spec.Struct for %s (already declared at %s)", pos, tgt.obj.Name(), prev)
+				if !tgt.hasExplicitName {
+					if prev, dup := seenDefaultStruct[ck]; dup {
+						return nil, fmt.Errorf("homun gen: %s: duplicate default spec for %s (already declared at %s; add spec.Name(...) to declare a named variant)", pos, tgt.obj.Name(), prev)
+					}
+					seenDefaultStruct[ck] = pos.String()
 				}
-				seenCanonicalStruct[ck] = pos.String()
 				if prev, dup := seenStructStem[tgt.stem]; dup {
 					return nil, fmt.Errorf("homun gen: %s: duplicate generated stem %q (already declared at %s; disambiguate with spec.Name(...))", pos, tgt.stem, prev)
 				}
@@ -159,7 +162,7 @@ func discoverSpecUnit(pkg *packages.Package, dir, absDir, outRelName string, isE
 				unit.statefulTargets = append(unit.statefulTargets, tgt)
 
 			default:
-				return nil, fmt.Errorf("homun gen: %s: spec declaration must begin with spec.Struct or spec.Stateful, got spec.%s", pos, markerName)
+				return nil, fmt.Errorf("homun gen: %s: spec declaration must begin with spec.Struct, spec.PtrStruct, or spec.Stateful, got spec.%s", pos, markerName)
 			}
 		}
 	}
@@ -538,18 +541,18 @@ func parseLeadingMarker(pkg *packages.Package, stmt ast.Stmt, paramIdent *ast.Id
 	pos := pkg.Fset.Position(stmt.Pos())
 	exprStmt, ok := stmt.(*ast.ExprStmt)
 	if !ok {
-		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)` or `spec.Stateful(%s, ...)`", pos, paramIdent.Name, paramIdent.Name)
+		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)`, `spec.PtrStruct(%s, ...)`, or `spec.Stateful(%s, ...)`", pos, paramIdent.Name, paramIdent.Name, paramIdent.Name)
 	}
 	call, ok := exprStmt.X.(*ast.CallExpr)
 	if !ok {
-		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)` or `spec.Stateful(%s, ...)`", pos, paramIdent.Name, paramIdent.Name)
+		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)`, `spec.PtrStruct(%s, ...)`, or `spec.Stateful(%s, ...)`", pos, paramIdent.Name, paramIdent.Name, paramIdent.Name)
 	}
 	name, err := resolveSpecFunc(pkg, call, specAliases, dotImported)
 	if err != nil {
 		return nil, "", err
 	}
-	if name != "Struct" && name != "Stateful" {
-		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)` or `spec.Stateful(%s, ...)`, got `spec.%s`", pos, paramIdent.Name, paramIdent.Name, name)
+	if name != "Struct" && name != "PtrStruct" && name != "Stateful" {
+		return nil, "", fmt.Errorf("homun gen: %s: first statement in spec `func _` must be `spec.Struct(%s, ...)`, `spec.PtrStruct(%s, ...)`, or `spec.Stateful(%s, ...)`, got `spec.%s`", pos, paramIdent.Name, paramIdent.Name, paramIdent.Name, name)
 	}
 	if len(call.Args) == 0 {
 		return nil, "", fmt.Errorf("homun gen: %s: spec.%s requires target parameter %q as first argument", pos, name, paramIdent.Name)
@@ -561,44 +564,56 @@ func parseLeadingMarker(pkg *packages.Package, stmt ast.Stmt, paramIdent *ast.Id
 	return call, name, nil
 }
 
-// extractTargetTypeName resolves the target *types.TypeName and its canonical uninstantiated
-// type from targetTyp, enforcing 1-to-1 ordered type parameter matching for generic specs.
-func extractTargetTypeName(pkg *packages.Package, pos token.Pos, targetTyp types.Type, funcTPs []*types.TypeParam) (*types.TypeName, types.Type, error) {
+// extractTargetTypeName resolves the target *types.TypeName and its canonical type from
+// targetTyp, enforcing 1-to-1 ordered type parameter matching for open generic specs and
+// preserving concrete generic instantiations (e.g. Page[int]) when allowConcreteInst is true.
+func extractTargetTypeName(pkg *packages.Package, pos token.Pos, targetTyp types.Type, funcTPs []*types.TypeParam, allowConcreteInst bool) (*types.TypeName, types.Type, bool, error) {
 	p := pkg.Fset.Position(pos)
 	switch x := targetTyp.(type) {
 	case *types.Alias:
 		targs := x.TypeArgs()
-		if err := verifyTypeParamMatch(p, x.Obj().Name(), targs, funcTPs); err != nil {
-			return nil, nil, err
+		isConcrete, err := verifyTypeParamMatch(p, x.Obj().Name(), targs, funcTPs, allowConcreteInst)
+		if err != nil {
+			return nil, nil, false, err
 		}
-		return x.Obj(), x.Obj().Type(), nil
+		if isConcrete {
+			return x.Obj(), x, true, nil
+		}
+		return x.Obj(), x.Obj().Type(), false, nil
 	case *types.Named:
 		targs := x.TypeArgs()
-		if err := verifyTypeParamMatch(p, x.Obj().Name(), targs, funcTPs); err != nil {
-			return nil, nil, err
+		isConcrete, err := verifyTypeParamMatch(p, x.Obj().Name(), targs, funcTPs, allowConcreteInst)
+		if err != nil {
+			return nil, nil, false, err
 		}
-		return x.Obj(), x.Origin(), nil
+		if isConcrete {
+			return x.Obj(), x, true, nil
+		}
+		return x.Obj(), x.Origin(), false, nil
 	default:
-		return nil, nil, fmt.Errorf("homun gen: %s: spec target must be a named struct or interface type, got %s", p, targetTyp)
+		return nil, nil, false, fmt.Errorf("homun gen: %s: spec target must be a named struct or interface type, got %s", p, targetTyp)
 	}
 }
 
-func verifyTypeParamMatch(pos token.Position, name string, targs *types.TypeList, funcTPs []*types.TypeParam) error {
+func verifyTypeParamMatch(pos token.Position, name string, targs *types.TypeList, funcTPs []*types.TypeParam, allowConcreteInst bool) (bool, error) {
 	if len(funcTPs) == 0 {
 		if targs != nil && targs.Len() > 0 {
-			return fmt.Errorf("homun gen: %s: concrete generic instantiation %s[...] is not supported yet; write a generic spec `func _[T ...](x *%s[T])` or declare a type alias", pos, name, name)
+			if !allowConcreteInst {
+				return false, fmt.Errorf("homun gen: %s: concrete generic instantiation %s[...] is not supported for spec.Stateful; write a generic spec `func _[T ...](x %s[T])` or declare a type alias", pos, name, name)
+			}
+			return true, nil
 		}
-		return nil
+		return false, nil
 	}
 	if targs == nil || targs.Len() != len(funcTPs) {
-		return fmt.Errorf("homun gen: %s: generic spec type arguments on %s must match `func _` type parameters 1-to-1 in declaration order", pos, name)
+		return false, fmt.Errorf("homun gen: %s: generic spec type arguments on %s must match `func _` type parameters 1-to-1 in declaration order", pos, name)
 	}
 	for i, tp := range funcTPs {
 		if !types.Identical(targs.At(i), tp) {
-			return fmt.Errorf("homun gen: %s: generic spec type argument %d on %s must be %s (in declaration order; partial, reordered, or repeated instantiations are not supported)", pos, i+1, name, tp.Obj().Name())
+			return false, fmt.Errorf("homun gen: %s: generic spec type argument %d on %s must be %s (in declaration order; partial, reordered, or repeated instantiations are not supported)", pos, i+1, name, tp.Obj().Name())
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func canonicalTargetKey(t types.Type) string {

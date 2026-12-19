@@ -40,10 +40,12 @@ func collectSchedRewrites(
 	osAlias string,
 	timeAlias string,
 	syncAlias string,
+	netAlias string,
 	schedAlias string,
 	goVarPrefix string,
 	usedOS *bool,
 	usedTime *bool,
+	usedNet *bool,
 	basePatches []bytePatch,
 ) (mergedPatches []bytePatch, usedSync bool, usedSched bool, rewrittenIdents map[*ast.Ident]bool, extraFileAliases map[string]string, err error) {
 	rewrittenIdents = make(map[*ast.Ident]bool)
@@ -58,9 +60,11 @@ func collectSchedRewrites(
 		osAlias:          osAlias,
 		timeAlias:        timeAlias,
 		syncAlias:        syncAlias,
+		netAlias:         netAlias,
 		usedOS:           usedOS,
 		usedTime:         usedTime,
 		usedSync:         &usedSync,
+		usedNet:          usedNet,
 		pkgUsedNames:     pkgUsedNames,
 		extraFileAliases: extraFileAliases,
 	}
@@ -347,6 +351,184 @@ func collectSchedRewrites(
 	}
 
 	return patches, usedSync, usedSched, rewrittenIdents, extraFileAliases, nil
+}
+
+// collectNodeEnvRewrites collects lightweight, line-preserving AST byte patches that propagate
+// sim.NodeEnv across child goroutines when one of os/time/net/rand is injected WITHOUT
+// -inject=sched:
+//   - `go ...` -> `__homun_sim.Go(...)` (reusing go_hoist.go parent-evaluated `:=` hoisting)
+//   - `wg.Go(fn)` (on `sync.WaitGroup` / `*sync.WaitGroup`) -> `wg.Go(__homun_sim.BindFunc(fn))`
+//   - `context.AfterFunc` -> `__homun_sim.AfterFunc`
+//
+// Assumes os/time/net/rand qualifier patches are already present in basePatches so hoisted
+// `go` statement arguments inherit them seamlessly with zero overlap.
+func collectNodeEnvRewrites(
+	fset *token.FileSet,
+	file *ast.File,
+	typesPkg *types.Package,
+	info *types.Info,
+	src []byte,
+	tf *token.File,
+	origPath string,
+	pkgUsedNames map[string]bool,
+	opts Options,
+	osAlias string,
+	timeAlias string,
+	netAlias string,
+	simAlias string,
+	goVarPrefix string,
+	usedOS *bool,
+	usedTime *bool,
+	usedNet *bool,
+	basePatches []bytePatch,
+) (mergedPatches []bytePatch, usedSim bool, rewrittenIdents map[*ast.Ident]bool, extraFileAliases map[string]string, err error) {
+	rewrittenIdents = make(map[*ast.Ident]bool)
+	extraFileAliases = make(map[string]string)
+	patches := slices.Clone(basePatches)
+	cls := newExprClassifier(info)
+	tnCtx := &typeNameCtx{
+		file:             file,
+		typesPkg:         typesPkg,
+		info:             info,
+		opts:             opts,
+		osAlias:          osAlias,
+		timeAlias:        timeAlias,
+		netAlias:         netAlias,
+		usedOS:           usedOS,
+		usedTime:         usedTime,
+		usedNet:          usedNet,
+		pkgUsedNames:     pkgUsedNames,
+		extraFileAliases: extraFileAliases,
+	}
+
+	excludedFuncs := collectExcludedFuncNodes(file)
+	var goStmts []*ast.GoStmt
+
+	var walk func(n ast.Node)
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		if fd, ok := n.(*ast.FuncDecl); ok && excludedFuncs[fd] {
+			return
+		}
+
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := node.X.(*ast.Ident); ok {
+				if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil {
+					if pkgName.Imported().Path() == "context" && node.Sel.Name == "AfterFunc" {
+						start := tf.Offset(node.Pos())
+						end := tf.Offset(node.End())
+						if start >= 0 && end <= len(src) && start < end {
+							nlCount := bytes.Count(src[start:end], []byte("\n"))
+							repl := simAlias + ".AfterFunc"
+							if nlCount > 0 {
+								repl = simAlias + "./*" + strings.Repeat("\n", nlCount) + "*/AfterFunc"
+							}
+							patches = append(patches, bytePatch{
+								start: start,
+								end:   end,
+								order: patchOrderDefault,
+								repl:  repl,
+							})
+							rewrittenIdents[id] = true
+							usedSim = true
+						}
+						return
+					}
+				}
+			}
+
+		case *ast.CallExpr:
+			if argIdx, ok := syncWaitGroupGoArgIndex(node, info); ok {
+				arg := node.Args[argIdx]
+				argStart := tf.Offset(arg.Pos())
+				argEnd := tf.Offset(arg.End())
+				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
+					patches = append(patches,
+						bytePatch{start: argStart, end: argStart, order: patchOrderExprOpen, repl: simAlias + ".BindFunc("},
+						bytePatch{start: argEnd, end: argEnd, order: patchOrderExprClose, repl: ")"},
+					)
+					usedSim = true
+				}
+			}
+		}
+
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == n {
+				return true
+			}
+			if child == nil {
+				return false
+			}
+			walk(child)
+			return false
+		})
+
+		if gs, ok := n.(*ast.GoStmt); ok {
+			goStmts = append(goStmts, gs)
+		}
+	}
+	walk(file)
+
+	// Process GoStmts in post-order (innermost first) so nested `go` statements compose
+	// cleanly without overlapping byte patches.
+	for _, gs := range goStmts {
+		if err := rewriteGoStmt(fset, gs, tnCtx, cls, src, tf, origPath, simAlias, goVarPrefix, &patches); err != nil {
+			return nil, false, nil, nil, err
+		}
+		usedSim = true
+	}
+
+	return patches, usedSim, rewrittenIdents, extraFileAliases, nil
+}
+
+// syncWaitGroupGoArgIndex reports whether call invokes (*sync.WaitGroup).Go (as either a
+// method value `wg.Go(fn)` / `embedded.Go(fn)` or method expression `(*sync.WaitGroup).Go(&wg, fn)`),
+// returning the index of the `fn` argument and true if matched.
+func syncWaitGroupGoArgIndex(call *ast.CallExpr, info *types.Info) (int, bool) {
+	if call == nil || call.Ellipsis.IsValid() {
+		return 0, false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Go" {
+		return 0, false
+	}
+	selection := info.Selections[sel]
+	if selection == nil {
+		return 0, false
+	}
+	fnObj, ok := selection.Obj().(*types.Func)
+	if !ok || fnObj == nil || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "sync" {
+		return 0, false
+	}
+	sig, ok := fnObj.Type().(*types.Signature)
+	if !ok || sig == nil || sig.Recv() == nil {
+		return 0, false
+	}
+	recvType := types.Unalias(sig.Recv().Type())
+	if ptr, ok := recvType.(*types.Pointer); ok {
+		recvType = types.Unalias(ptr.Elem())
+	}
+	named, ok := recvType.(*types.Named)
+	if !ok || named == nil || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return 0, false
+	}
+	if named.Obj().Pkg().Path() != "sync" || named.Obj().Name() != "WaitGroup" {
+		return 0, false
+	}
+	switch selection.Kind() {
+	case types.MethodVal:
+		if len(call.Args) == 1 {
+			return 0, true
+		}
+	case types.MethodExpr:
+		if len(call.Args) == 2 {
+			return 1, true
+		}
+	}
+	return 0, false
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {

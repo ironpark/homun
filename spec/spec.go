@@ -49,7 +49,7 @@ type OneOfValue interface {
 		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr
 }
 
-// StructOption configures a Struct declaration.
+// StructOption configures a Struct or PtrStruct declaration.
 type StructOption interface{ structOption() }
 
 // StatefulOption configures a Stateful declaration.
@@ -68,6 +68,14 @@ type BundleSpec struct{}
 // as a struct generator specification for `homun gen`. It must be the first statement
 // in the function body.
 func Struct[T any](target *T, opts ...StructOption) {}
+
+// PtrStruct marks a top-level blank function `func _(x *T)` or `func _[P any](x *T[P])`
+// as a pointer-typed struct generator specification (`Gen() homun.Gen[*T]`) for `homun gen`.
+// Unlike Struct, PtrStruct allocates via `new(T)` and assigns fields in place without
+// copying T by value, allowing structs that embed no-copy locks or protobuf MessageState
+// (provided lock fields are ignored or skipped via SkipUnexported). It must be the first
+// statement in the function body.
+func PtrStruct[T any](target *T, opts ...StructOption) {}
 
 // Stateful marks a top-level blank function `func _(x I)` or `func _[P any](x I[P])`
 // as a stateful suite specification for `homun gen`. It must be the first statement

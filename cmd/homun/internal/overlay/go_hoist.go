@@ -40,9 +40,11 @@ type typeNameCtx struct {
 	osAlias          string
 	timeAlias        string
 	syncAlias        string
+	netAlias         string
 	usedOS           *bool
 	usedTime         *bool
 	usedSync         *bool
+	usedNet          *bool
 	pkgUsedNames     map[string]bool
 	extraFileAliases map[string]string
 }
@@ -660,9 +662,9 @@ func nameTypeObjInScope(
 		}
 		argsSuffix = "[" + strings.Join(parts, ", ") + "]"
 	}
-	// Redirect rewritten stdlib types (`sync.Mutex`, `os.File`, `time.Timer`) to their injected
-	// shim aliases so generated witnesses & conversions match rewritten declarations even after
-	// original stdlib imports are blanked.
+	// Redirect rewritten stdlib types (`sync.Mutex`, `os.File`, `time.Timer`, `net.Dialer`,
+	// `net.ListenConfig`) to their injected shim aliases so generated witnesses & conversions
+	// match rewritten declarations even after original stdlib imports are blanked.
 	if obj.Pkg() != nil {
 		switch obj.Pkg().Path() {
 		case "sync":
@@ -685,6 +687,13 @@ func nameTypeObjInScope(
 					*tnCtx.usedTime = true
 				}
 				return tnCtx.timeAlias + "." + obj.Name() + argsSuffix, true
+			}
+		case "net":
+			if tnCtx.opts.InjectNet && netSymbolPolicy[obj.Name()] == symRewrite {
+				if tnCtx.usedNet != nil {
+					*tnCtx.usedNet = true
+				}
+				return tnCtx.netAlias + "." + obj.Name() + argsSuffix, true
 			}
 		}
 	}

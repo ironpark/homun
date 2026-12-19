@@ -183,7 +183,7 @@ func TestSkillIntegrity(t *testing.T) {
 	for _, m := range testFlagCaseRe.FindAllStringSubmatch(string(testGo), -1) {
 		flagName := m[1]
 		switch flagName {
-		case "os", "time", "sched", "all":
+		case "os", "time", "sched", "net", "rand", "all":
 			continue // -inject target values, not CLI flags
 		}
 		if !strings.Contains(allSkillText, "-"+flagName) {

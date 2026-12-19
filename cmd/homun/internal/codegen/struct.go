@@ -20,10 +20,15 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 	if !tn.Exported() && !g.isInOutPkg(tn.Pkg()) {
 		return fmt.Errorf("homun gen: type %q is unexported and cannot be generated into package %s", tn.Name(), g.outPkg)
 	}
+	if err := g.checkVisibleFromOutPkg(tgt.typ, map[types.Type]bool{}); err != nil {
+		return fmt.Errorf("homun gen: %s: %w", stem, err)
+	}
 
-	if reason, bad := hasNoCopyLock(unaliased, map[string]bool{}); bad {
-		return fmt.Errorf("homun gen: %s contains no-copy lock type (%s); value-typed homun.Gen[%s] would violate copylocks",
-			stem, reason, g.formatTypeForError(tgt.typ))
+	if !tgt.isPtr {
+		if reason, bad := hasNoCopyLock(unaliased, map[string]bool{}); bad {
+			return fmt.Errorf("homun gen: %s contains no-copy lock type (%s); value-typed homun.Gen[%s] would violate copylocks (use spec.PtrStruct for pointer-typed generation)",
+				stem, reason, g.formatTypeForError(tgt.typ))
+		}
 	}
 
 	tps, err := g.extractTypeParamsFromType(tgt.typ, stem)
@@ -55,7 +60,8 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		srcName += "s"
 	}
 
-	typeExpr := g.targetTypeExpr(tn, tps)
+	typeExpr := g.structTypeExpr(tgt, tps)
+	genTypeExpr := g.structGenTypeExpr(tgt, tps)
 	gensName := stem + "Gens"
 	if err := g.declareTopLevel(gensName); err != nil {
 		return err
@@ -134,6 +140,12 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		if err := g.checkVisibleFromOutPkg(f.Type(), map[types.Type]bool{}); err != nil {
 			return fmt.Errorf("homun gen: %s.%s: %w", stem, f.Name(), err)
 		}
+		if tgt.isPtr {
+			if reason, bad := hasNoCopyLock(f.Type(), map[string]bool{}); bad {
+				return fmt.Errorf("homun gen: %s.%s contains no-copy lock type (%s) and cannot be assigned by value; exclude with spec.Ignore(&x.%s)",
+					stem, f.Name(), reason, f.Name())
+			}
+		}
 
 		var tracker *mutualTracker
 		if mutualSCC != nil {
@@ -203,11 +215,11 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		if mutualSCC != nil && len(f.mutualTargets) > 0 {
 			var paramTypes []string
 			for _, mt := range f.mutualTargets {
-				paramTypes = append(paramTypes, fmt.Sprintf("%s.Gen[%s]", g.homunAlias, g.targetTypeExpr(mt.obj, nil)))
+				paramTypes = append(paramTypes, fmt.Sprintf("%s.Gen[%s]", g.homunAlias, g.structGenTypeExpr(mt, nil)))
 			}
 			fmt.Fprintf(b, "\t%s func(%s) %s.Gen[%s]\n", f.name, strings.Join(paramTypes, ", "), g.homunAlias, f.typeExpr)
 		} else if f.recursive {
-			fmt.Fprintf(b, "\t%s func(%s.Gen[%s]) %s.Gen[%s]\n", f.name, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
+			fmt.Fprintf(b, "\t%s func(%s.Gen[%s]) %s.Gen[%s]\n", f.name, g.homunAlias, genTypeExpr, g.homunAlias, f.typeExpr)
 		} else {
 			fmt.Fprintf(b, "\t%s %s.Gen[%s]\n", f.name, g.homunAlias, f.typeExpr)
 		}
@@ -224,13 +236,13 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		if mutualSCC != nil && len(f.mutualTargets) > 0 {
 			var paramDecls []string
 			for _, mt := range f.mutualTargets {
-				paramDecls = append(paramDecls, fmt.Sprintf("%s %s.Gen[%s]", f.mutualVarBy[mt], g.homunAlias, g.targetTypeExpr(mt.obj, nil)))
+				paramDecls = append(paramDecls, fmt.Sprintf("%s %s.Gen[%s]", f.mutualVarBy[mt], g.homunAlias, g.structGenTypeExpr(mt, nil)))
 			}
 			fmt.Fprintf(b, "\t\t%s: func(%s) %s.Gen[%s] {\n", f.name, strings.Join(paramDecls, ", "), g.homunAlias, f.typeExpr)
 			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
 			fmt.Fprintf(b, "\t\t},\n")
 		} else if f.recursive {
-			fmt.Fprintf(b, "\t\t%s: func(%s %s.Gen[%s]) %s.Gen[%s] {\n", f.name, subName, g.homunAlias, typeExpr, g.homunAlias, f.typeExpr)
+			fmt.Fprintf(b, "\t\t%s: func(%s %s.Gen[%s]) %s.Gen[%s] {\n", f.name, subName, g.homunAlias, genTypeExpr, g.homunAlias, f.typeExpr)
 			fmt.Fprintf(b, "\t\t\treturn %s\n", f.genExpr)
 			fmt.Fprintf(b, "\t\t},\n")
 		} else {
@@ -242,8 +254,8 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
 
-	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, typeExpr)
-	fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", recvName, gensName, tpArgs, g.homunAlias, typeExpr)
+	fmt.Fprintf(b, "// Gen combines the field generators into a %s.Gen[%s].\n", g.homunAlias, genTypeExpr)
+	fmt.Fprintf(b, "func (%s %s%s) Gen() %s.Gen[%s] {\n", recvName, gensName, tpArgs, g.homunAlias, genTypeExpr)
 	if mutualSCC != nil {
 		for _, f := range fields {
 			if len(f.mutualTargets) > 0 {
@@ -262,45 +274,94 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 		}
 		depthVar := uniqueIdent("_depth", usedLocals)
 		outVar := uniqueIdent("_out", usedLocals)
-		fmt.Fprintf(b, "func %s(%s %s, %s int) %s.Gen[%s] {\n", helperName, recvName, gensName, depthVar, g.homunAlias, typeExpr)
+		fmt.Fprintf(b, "func %s(%s %s, %s int) %s.Gen[%s] {\n", helperName, recvName, gensName, depthVar, g.homunAlias, genTypeExpr)
 		fmt.Fprintf(b, "\tif %s <= 0 {\n", depthVar)
-		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
-		fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
-		for _, f := range fields {
-			if len(f.mutualTargets) > 0 {
-				continue
-			}
-			fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
-		}
-		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t}\n")
-		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
-		fmt.Fprintf(b, "\t\tvar %s %s\n", outVar, typeExpr)
-		fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, tgt.nodeLabel)
-		fmt.Fprintf(b, "\t\t\t%s = %s{\n", outVar, typeExpr)
-		for _, f := range fields {
-			if len(f.mutualTargets) > 0 {
-				var callArgs []string
-				for _, mt := range f.mutualTargets {
-					if mt == tgt {
-						callArgs = append(callArgs, fmt.Sprintf("%s(%s, %s-1)", helperName, recvName, depthVar))
-					} else {
-						callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[mt], mt.stem, depthVar))
-					}
+		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, genTypeExpr)
+		if tgt.isPtr {
+			fmt.Fprintf(b, "\t\t\t%s := new(%s)\n", outVar, typeExpr)
+			for _, f := range fields {
+				if len(f.mutualTargets) > 0 {
+					continue
 				}
-				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s(%s)),\n", f.name, srcName, recvName, f.name, strings.Join(callArgs, ", "))
-			} else {
+				fmt.Fprintf(b, "\t\t\t%s.%s = %s.Draw(%s.%s)\n", outVar, f.name, srcName, recvName, f.name)
+			}
+			fmt.Fprintf(b, "\t\t\treturn %s\n\t\t})\n\t}\n", outVar)
+		} else {
+			fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
+			for _, f := range fields {
+				if len(f.mutualTargets) > 0 {
+					continue
+				}
 				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
 			}
+			fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t}\n")
 		}
-		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n")
-		fmt.Fprintf(b, "\t\treturn %s\n\t})\n}\n\n", outVar)
+		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, genTypeExpr)
+		if tgt.isPtr {
+			fmt.Fprintf(b, "\t\t%s := new(%s)\n", outVar, typeExpr)
+			fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, tgt.nodeLabel)
+			for _, f := range fields {
+				if len(f.mutualTargets) > 0 {
+					var callArgs []string
+					for _, mt := range f.mutualTargets {
+						if mt == tgt {
+							callArgs = append(callArgs, fmt.Sprintf("%s(%s, %s-1)", helperName, recvName, depthVar))
+						} else {
+							callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[mt], mt.stem, depthVar))
+						}
+					}
+					fmt.Fprintf(b, "\t\t\t%s.%s = %s.Draw(%s.%s(%s))\n", outVar, f.name, srcName, recvName, f.name, strings.Join(callArgs, ", "))
+				} else {
+					fmt.Fprintf(b, "\t\t\t%s.%s = %s.Draw(%s.%s)\n", outVar, f.name, srcName, recvName, f.name)
+				}
+			}
+			fmt.Fprintf(b, "\t\t})\n")
+			fmt.Fprintf(b, "\t\treturn %s\n\t})\n}\n\n", outVar)
+		} else {
+			fmt.Fprintf(b, "\t\tvar %s %s\n", outVar, typeExpr)
+			fmt.Fprintf(b, "\t\t%s.Node(%q, func() {\n", srcName, tgt.nodeLabel)
+			fmt.Fprintf(b, "\t\t\t%s = %s{\n", outVar, typeExpr)
+			for _, f := range fields {
+				if len(f.mutualTargets) > 0 {
+					var callArgs []string
+					for _, mt := range f.mutualTargets {
+						if mt == tgt {
+							callArgs = append(callArgs, fmt.Sprintf("%s(%s, %s-1)", helperName, recvName, depthVar))
+						} else {
+							callArgs = append(callArgs, fmt.Sprintf("%s(Default%sGens(), %s-1)", g.mutualHelper[mt], mt.stem, depthVar))
+						}
+					}
+					fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s(%s)),\n", f.name, srcName, recvName, f.name, strings.Join(callArgs, ", "))
+				} else {
+					fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+				}
+			}
+			fmt.Fprintf(b, "\t\t\t}\n\t\t})\n")
+			fmt.Fprintf(b, "\t\treturn %s\n\t})\n}\n\n", outVar)
+		}
 	} else if !hasRecursiveField {
-		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
-		fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
-		for _, f := range fields {
-			fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+		fmt.Fprintf(b, "\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, genTypeExpr)
+		if tgt.isPtr {
+			usedLocals := make(map[string]bool, len(pkgReserved)+len(g.imports.byAlias)+4)
+			for k := range pkgReserved {
+				usedLocals[k] = true
+			}
+			for alias := range g.imports.byAlias {
+				usedLocals[alias] = true
+			}
+			outVar := uniqueIdent("_out", usedLocals)
+			fmt.Fprintf(b, "\t\t%s := new(%s)\n", outVar, typeExpr)
+			for _, f := range fields {
+				fmt.Fprintf(b, "\t\t%s.%s = %s.Draw(%s.%s)\n", outVar, f.name, srcName, recvName, f.name)
+			}
+			fmt.Fprintf(b, "\t\treturn %s\n\t})\n}\n\n", outVar)
+		} else {
+			fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
+			for _, f := range fields {
+				fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+			}
+			fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
 		}
-		fmt.Fprintf(b, "\t\t}\n\t})\n}\n\n")
 	} else {
 		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
 		usedLocals := make(map[string]bool, len(pkgReserved)+len(g.imports.byAlias)+4)
@@ -317,17 +378,29 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 			}
 		}
 		baseVar := uniqueIdent("_base", usedLocals)
-		fmt.Fprintf(b, "\t%s := %s.Custom(func(%s *%s.Source) %s {\n", baseVar, g.homunAlias, srcName, g.homunAlias, typeExpr)
-		fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
-		for _, f := range fields {
-			if f.recursive {
-				continue
+		outVar := uniqueIdent("_out", usedLocals)
+		fmt.Fprintf(b, "\t%s := %s.Custom(func(%s *%s.Source) %s {\n", baseVar, g.homunAlias, srcName, g.homunAlias, genTypeExpr)
+		if tgt.isPtr {
+			fmt.Fprintf(b, "\t\t%s := new(%s)\n", outVar, typeExpr)
+			for _, f := range fields {
+				if f.recursive {
+					continue
+				}
+				fmt.Fprintf(b, "\t\t%s.%s = %s.Draw(%s.%s)\n", outVar, f.name, srcName, recvName, f.name)
 			}
-			fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+			fmt.Fprintf(b, "\t\treturn %s\n\t})\n", outVar)
+		} else {
+			fmt.Fprintf(b, "\t\treturn %s{\n", typeExpr)
+			for _, f := range fields {
+				if f.recursive {
+					continue
+				}
+				fmt.Fprintf(b, "\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+			}
+			fmt.Fprintf(b, "\t\t}\n\t})\n")
 		}
-		fmt.Fprintf(b, "\t\t}\n\t})\n")
 		fmt.Fprintf(b, "\treturn %s.Recursive(%s.%s, %s, func(%s %s.Gen[%s]) %s.Gen[%s] {\n",
-			genAlias, recvName, depthField, baseVar, subName, g.homunAlias, typeExpr, g.homunAlias, typeExpr)
+			genAlias, recvName, depthField, baseVar, subName, g.homunAlias, genTypeExpr, g.homunAlias, genTypeExpr)
 		recVars := make(map[string]string)
 		for _, f := range fields {
 			if f.recursive {
@@ -336,16 +409,28 @@ func (g *generator) emitStruct(b *bytes.Buffer, tgt *structTarget) error {
 				fmt.Fprintf(b, "\t\t%s := %s.%s(%s)\n", v, recvName, f.name, subName)
 			}
 		}
-		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, typeExpr)
-		fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
-		for _, f := range fields {
-			if f.recursive {
-				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s),\n", f.name, srcName, recVars[f.name])
-			} else {
-				fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+		fmt.Fprintf(b, "\t\treturn %s.Custom(func(%s *%s.Source) %s {\n", g.homunAlias, srcName, g.homunAlias, genTypeExpr)
+		if tgt.isPtr {
+			fmt.Fprintf(b, "\t\t\t%s := new(%s)\n", outVar, typeExpr)
+			for _, f := range fields {
+				if f.recursive {
+					fmt.Fprintf(b, "\t\t\t%s.%s = %s.Draw(%s)\n", outVar, f.name, srcName, recVars[f.name])
+				} else {
+					fmt.Fprintf(b, "\t\t\t%s.%s = %s.Draw(%s.%s)\n", outVar, f.name, srcName, recvName, f.name)
+				}
 			}
+			fmt.Fprintf(b, "\t\t\treturn %s\n\t\t})\n\t})\n}\n\n", outVar)
+		} else {
+			fmt.Fprintf(b, "\t\t\treturn %s{\n", typeExpr)
+			for _, f := range fields {
+				if f.recursive {
+					fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s),\n", f.name, srcName, recVars[f.name])
+				} else {
+					fmt.Fprintf(b, "\t\t\t\t%s: %s.Draw(%s.%s),\n", f.name, srcName, recvName, f.name)
+				}
+			}
+			fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t})\n}\n\n")
 		}
-		fmt.Fprintf(b, "\t\t\t}\n\t\t})\n\t})\n}\n\n")
 	}
 
 	return nil

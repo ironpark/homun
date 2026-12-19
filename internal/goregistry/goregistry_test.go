@@ -61,3 +61,110 @@ func TestCurrentInfoAndBindInsideBubble(t *testing.T) {
 		t.Fatalf("expected Active() == false after unbind")
 	}
 }
+
+func TestDualMapIsolationAndNestedPushNode(t *testing.T) {
+	if Active() || NodeActive() {
+		t.Fatalf("expected clean state: Active=%v NodeActive=%v", Active(), NodeActive())
+	}
+
+	// Binding node map must NOT flip Active().
+	gid, pop1 := PushNode("node-A")
+	if gid == 0 {
+		t.Fatalf("PushNode returned gid=0")
+	}
+	if Active() {
+		t.Fatalf("Active() unexpectedly true when only node map is bound")
+	}
+	if !NodeActive() || nodeActiveCount.Load() != 1 {
+		t.Fatalf("expected NodeActive=true count=1, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+	if v, ok := LookupNode(); !ok || v != "node-A" {
+		t.Fatalf("LookupNode() = (%v, %v), want (node-A, true)", v, ok)
+	}
+
+	// Nested PushNode must NOT increment nodeActiveCount beyond 1 for same GID.
+	_, pop2 := PushNode([]string{"uncomparable-value"})
+	if nodeActiveCount.Load() != 1 {
+		t.Fatalf("nested PushNode incremented count to %d, want 1", nodeActiveCount.Load())
+	}
+	if v, ok := LookupNode(); !ok || v.([]string)[0] != "uncomparable-value" {
+		t.Fatalf("nested LookupNode() = (%v, %v)", v, ok)
+	}
+
+	// Binding sched map independently must NOT disturb node map.
+	info, unbind := Bind("sched-worker")
+	if !Active() || !NodeActive() {
+		t.Fatalf("expected both Active and NodeActive true")
+	}
+	if v, ok := LookupByGID(info.GID); !ok || v != "sched-worker" {
+		t.Fatalf("LookupByGID(%d) = (%v, %v), want (sched-worker, true)", info.GID, v, ok)
+	}
+	if v, ok := LookupByGID(0); ok || v != nil {
+		t.Fatalf("LookupByGID(0) = (%v, %v), want (nil, false)", v, ok)
+	}
+
+	// Unbinding sched map must NOT disturb node map.
+	unbind()
+	if Active() {
+		t.Fatalf("expected Active() == false after unbind")
+	}
+	if !NodeActive() || nodeActiveCount.Load() != 1 {
+		t.Fatalf("node map disturbed by sched unbind: NodeActive=%v count=%d", NodeActive(), nodeActiveCount.Load())
+	}
+
+	// Pop inner restores outer.
+	pop2()
+	pop2() // idempotent
+	if v, ok := LookupNode(); !ok || v != "node-A" {
+		t.Fatalf("LookupNode() after pop2 = (%v, %v), want (node-A, true)", v, ok)
+	}
+	if nodeActiveCount.Load() != 1 {
+		t.Fatalf("count after pop2 = %d, want 1", nodeActiveCount.Load())
+	}
+
+	// Pop outer clears entry and decrements count to 0.
+	pop1()
+	pop1() // idempotent
+	if NodeActive() || nodeActiveCount.Load() != 0 {
+		t.Fatalf("expected NodeActive=false count=0 after pop1, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+	if v, ok := LookupNode(); ok || v != nil {
+		t.Fatalf("LookupNode() after pop1 = (%v, %v), want (nil, false)", v, ok)
+	}
+}
+
+func TestDeleteNodeByGIDFromAnotherGoroutine(t *testing.T) {
+	ready := make(chan uint64, 1)
+	release := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		gid, pop1 := PushNode("outer")
+		defer pop1()
+		_, pop2 := PushNode("inner")
+		defer pop2()
+		ready <- gid
+		<-release
+	}()
+
+	gid := <-ready
+	if !NodeActive() || nodeActiveCount.Load() != 1 {
+		t.Fatalf("expected NodeActive=true count=1, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+
+	// Delete from coordinator goroutine while worker is still parked.
+	DeleteNodeByGID(gid)
+	DeleteNodeByGID(gid) // idempotent
+	DeleteNodeByGID(0)   // safe no-op
+	if NodeActive() || nodeActiveCount.Load() != 0 {
+		t.Fatalf("expected NodeActive=false count=0 after DeleteNodeByGID, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+
+	// Let worker unwind its defers; count must remain 0 and no zombie entry restored.
+	close(release)
+	<-done
+	if NodeActive() || nodeActiveCount.Load() != 0 {
+		t.Fatalf("expected NodeActive=false count=0 after worker unwind, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+}
