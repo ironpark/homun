@@ -47,10 +47,13 @@ func TestInjectOS_TruncateSameFileOpenRootOpenInRoot(t *testing.T) {
 				t.Fatalf("after Truncate(5): got %q err=%v", got, err)
 			}
 
-			// SameFile across rename.
+			// SameFile across rename (warm Windows lazy file-ID lookup before rename).
 			fi1, err := injectos.Stat(fPath)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !injectos.SameFile(fi1, fi1) {
+				t.Fatal("expected SameFile(fi1, fi1) == true")
 			}
 			moved := filepath.Join(sub, "moved.txt")
 			if err := injectos.Rename(fPath, moved); err != nil {
@@ -147,7 +150,7 @@ func TestInjectOS_DirFSAndMountRootNameRemap(t *testing.T) {
 		r.Close()
 		t.Fatal(err)
 	}
-	if want := filepath.Join(mount, "dir/a.txt"); rf.Name() != want {
+	if want := mount + string(filepath.Separator) + "dir/a.txt"; rf.Name() != want {
 		rf.Close()
 		r.Close()
 		t.Fatalf("Root.Open().Name() = %q, want %q", rf.Name(), want)
