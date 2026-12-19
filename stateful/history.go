@@ -10,6 +10,7 @@ import (
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/internal/linearize"
 	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/tracesite"
 )
 
 const defaultHistoryMaxNodes = 200_000
@@ -89,6 +90,7 @@ type historyEntry[M any] struct {
 //     Action.Invoke (which discards the iteration); instead record ambiguous outcomes in
 //     History via Call/Return/Record and return a normal Observe to the sequential driver.
 type History[M any] struct {
+	traceSites tracesite.Recorder
 	initModel  M
 	cloneModel func(M) M
 	equalModel func(a, b M) bool
@@ -128,6 +130,7 @@ func NewHistory[M any](cfg HistoryConfig[M]) *History[M] {
 		maxNodes = defaultHistoryMaxNodes
 	}
 	return &History[M]{
+		traceSites: tracesite.New(),
 		initModel:  cfg.CloneModel(cfg.InitModel),
 		cloneModel: cfg.CloneModel,
 		equalModel: cfg.EqualModel,
@@ -186,6 +189,7 @@ func (h *History[M]) Call(client int, desc string, ifLost func(*M) error) OpID {
 	id := OpID(h.idBase + len(h.ops))
 	h.ops = append(h.ops, historyEntry[M]{
 		op: linearize.Op[M]{
+			Location:   h.traceSites.Location(),
 			ID:         int(id),
 			Worker:     client,
 			CallSeq:    callSeq,
@@ -275,6 +279,7 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 	id := OpID(h.idBase + len(h.ops))
 	h.ops = append(h.ops, historyEntry[M]{
 		op: linearize.Op[M]{
+			Location:   h.traceSites.Location(),
 			ID:         int(id),
 			Worker:     client,
 			CallSeq:    callSeq,

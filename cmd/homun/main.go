@@ -134,7 +134,9 @@ replay Flags:
   -limit=<n>                 Max choice values to preview (default: 16)
 
 ui Flags:
-  -demo                      Launch with built-in DST, linearizability, and corpus demo data
+  -demo                      Launch with built-in demo traces for all five tabs
+  -lang=<auto|en|ko|ja>       Interface language (default: system, fallback: en)
+  -source-root=<dir>         Show Go source at recorded file:line locations
   -corpus=<dir>              Corpus directory to scan for *.replay files (default: "testdata/homun")
   -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit
 

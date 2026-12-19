@@ -250,6 +250,8 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 通过 go test �
 homun corpus list [-dir=testdata/homun]                       # 查看已提交的 .replay 语料库
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 安全清理损坏或重复条目
 homun ui [-corpus=testdata/homun] [trace.json]                # 启动 GPU 轨迹可视化分析器
+homun ui -demo -lang=ko                                       # 默认跟随系统语言，可指定 en、ko 或 ja。未匹配时使用英语。
+homun ui -source-root=. trace.json                            # 按 K 播放或暂停，并查看记录位置对应的 Go 源码
 ```
 
 ---

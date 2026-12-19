@@ -31,14 +31,15 @@ const (
 
 // TraceEvent records one chronologically ordered simulation event.
 type TraceEvent struct {
-	At      time.Duration
-	Kind    TraceKind
-	ID      uint64
-	DupOf   uint64
-	From    NodeID
-	To      NodeID
-	LinkSeq uint64
-	Detail  string
+	At       time.Duration
+	Kind     TraceKind
+	ID       uint64
+	DupOf    uint64
+	From     NodeID
+	To       NodeID
+	LinkSeq  uint64
+	Detail   string
+	Location string `json:"location,omitempty"` // Go call site when HOMUN_TRACE_JSON was enabled at construction.
 }
 
 type unsealedDropRing struct {
@@ -47,6 +48,9 @@ type unsealedDropRing struct {
 }
 
 func (n *Network[M]) appendTraceLocked(ev TraceEvent) {
+	if ev.Location == "" {
+		ev.Location = n.traceSites.Location()
+	}
 	if n.traceRing.Push(ev, n.maxTraceEvents) {
 		n.droppedTrace++
 	}

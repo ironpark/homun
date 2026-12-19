@@ -2,11 +2,14 @@ package sim_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ironpark/homun"
@@ -166,5 +169,61 @@ func TestBundleTraceSectionsAndLateNetAttachNeverClobbers(t *testing.T) {
 	htmlRaw, _ := os.ReadFile(htmlFiles[0])
 	if !strings.Contains(string(htmlRaw), "Non-Linearizable") {
 		t.Fatalf("expected linearize HTML timeline to take priority over dst HTML")
+	}
+}
+
+func TestTraceLocations(t *testing.T) {
+	for _, setting := range []string{"0", "false", "1"} {
+		t.Run(setting, func(t *testing.T) {
+			t.Setenv("HOMUN_TRACE_JSON", setting)
+			check := func(t *testing.T, got string, line int) {
+				t.Helper()
+				want := ""
+				if setting == "1" {
+					want = fmt.Sprintf("sim/bundle_trace_test.go:%d", line)
+				}
+				if got != want {
+					t.Fatalf("location %q, want %q", got, want)
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				net := sim.New(sim.Config[string]{Nodes: []sim.NodeID{"a", "b"}, Deliver: func(sim.Envelope[string]) {}})
+				_, _, line, _ := runtime.Caller(0)
+				net.Send("a", "b", "ok")
+				net.Settle()
+				net.Cut("a", "b")
+				net.Send("a", "b", "drop")
+				net.Settle()
+				events := net.Trace()
+				if len(events) != 3 {
+					t.Fatalf("events: %v", events)
+				}
+				check(t, events[0].Location, line+1)
+				check(t, events[1].Location, line+3)
+				check(t, events[2].Location, line+4)
+			})
+			d := sim.NewDisk(sim.DiskConfig{})
+			_, _, line, _ := runtime.Caller(0)
+			err := d.WriteFile("wal", []byte("ok"), 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, d.TraceSnapshot("n").Events[0].Location, line+1)
+			h := stateful.NewHistory(stateful.HistoryConfig[int]{CloneModel: func(m int) int { return m }})
+			_, _, line, _ = runtime.Caller(0)
+			id := h.Call(0, "read", nil)
+			h.Return(id, stateful.Observe[int]("ok", nil))
+			h.Record(0, stateful.Observe[int]("read", nil))
+			data, err := h.MarshalTraceJSON("history", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var trace struct{ Operations []struct{ Location string } }
+			if err := json.Unmarshal(data, &trace); err != nil {
+				t.Fatal(err)
+			}
+			check(t, trace.Operations[0].Location, line+1)
+			check(t, trace.Operations[1].Location, line+3)
+		})
 	}
 }

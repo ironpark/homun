@@ -100,6 +100,8 @@ homun corpus list [-dir=testdata/homun]                       # Inspect committe
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
 homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk / Concurrency inspector
+homun ui -demo -lang=ko                                       # -lang=auto matches system preferences to en, ko, or ja with English fallback.
+homun ui -source-root=. trace.json                            # K plays/pauses the trace. Show Go source at recorded locations.
 ```
 
 | Env Var / Option | Effect |
@@ -113,7 +115,7 @@ homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU inter
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune or preview confirmed stale entries (ignored in `CI=true`) |
 | `HOMUN_STATS=1` / `WithStats()` | Log `Label`/`Classify`/`Cover`/`Target` table (incl. `action:<name>`) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export HTML timeline once on final shrunk parallel or DST (`sim.Network.AttachTrace`) failure |
-| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export `homun.trace.v1` JSON trace once on final shrunk parallel or DST failure (open in `homun ui`) |
+| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export `homun.trace.v1` on final shrunk failure. Enable before constructing Network, Disk or History to record optional `location` fields (`TraceEvent.Location`, `DiskTraceEvent.Location`, History Call/Record sites) for `homun ui -source-root=.`. |
 | `HOMUN_NO_CACHE=1` / `WithNoCache()` | Bypass local failure cache (`os.UserCacheDir()/homun/`) |
 | `HOMUN_NO_TARGET=1` / `WithNoTargeting()` | Disable targeted hill-climbing while keeping score validation |
 | `HOMUN_SWARM=1` / `WithSwarm()` | Deterministic per-attempt Swarm Testing (varied weighted branch subsets, sequence lengths, edge bias; zero schema drift; may lower multi-branch `t.Cover` rates unless paired with guided mode) |

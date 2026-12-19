@@ -73,12 +73,13 @@ func (n *Network[M]) sealLocked() {
 					linkSeq: ev.linkSeq,
 					dropOrd: ev.dropOrd,
 					ev: TraceEvent{
-						At:      ev.at.Sub(n.startAt),
-						Kind:    ev.kind,
-						From:    n.nodes[ev.fromIdx],
-						To:      n.nodes[ev.toIdx],
-						LinkSeq: ev.linkSeq,
-						Detail:  ev.detail,
+						Location: ev.location,
+						At:       ev.at.Sub(n.startAt),
+						Kind:     ev.kind,
+						From:     n.nodes[ev.fromIdx],
+						To:       n.nodes[ev.toIdx],
+						LinkSeq:  ev.linkSeq,
+						Detail:   ev.detail,
 					},
 				})
 			}
@@ -111,12 +112,13 @@ func (n *Network[M]) sealLocked() {
 					toIdx:   u.toIdx,
 					linkSeq: u.linkSeq,
 					ev: TraceEvent{
-						At:      u.sentAt.Sub(n.startAt),
-						Kind:    EventDropCrashed,
-						From:    n.nodes[u.fromIdx],
-						To:      n.nodes[u.toIdx],
-						LinkSeq: u.linkSeq,
-						Detail:  u.detail,
+						Location: u.location,
+						At:       u.sentAt.Sub(n.startAt),
+						Kind:     EventDropCrashed,
+						From:     n.nodes[u.fromIdx],
+						To:       n.nodes[u.toIdx],
+						LinkSeq:  u.linkSeq,
+						Detail:   u.detail,
 					},
 				})
 				continue
@@ -131,13 +133,14 @@ func (n *Network[M]) sealLocked() {
 					toIdx:   u.toIdx,
 					linkSeq: u.linkSeq,
 					ev: TraceEvent{
-						At:      u.sentAt.Sub(n.startAt),
-						Kind:    EventDropFull,
-						ID:      id,
-						From:    n.nodes[u.fromIdx],
-						To:      n.nodes[u.toIdx],
-						LinkSeq: u.linkSeq,
-						Detail:  u.detail,
+						Location: u.location,
+						At:       u.sentAt.Sub(n.startAt),
+						Kind:     EventDropFull,
+						ID:       id,
+						From:     n.nodes[u.fromIdx],
+						To:       n.nodes[u.toIdx],
+						LinkSeq:  u.linkSeq,
+						Detail:   u.detail,
 					},
 				})
 				continue
@@ -160,13 +163,14 @@ func (n *Network[M]) sealLocked() {
 				toIdx:   u.toIdx,
 				linkSeq: u.linkSeq,
 				ev: TraceEvent{
-					At:      u.sentAt.Sub(n.startAt),
-					Kind:    EventSend,
-					ID:      id,
-					From:    n.nodes[u.fromIdx],
-					To:      n.nodes[u.toIdx],
-					LinkSeq: u.linkSeq,
-					Detail:  u.detail,
+					Location: u.location,
+					At:       u.sentAt.Sub(n.startAt),
+					Kind:     EventSend,
+					ID:       id,
+					From:     n.nodes[u.fromIdx],
+					To:       n.nodes[u.toIdx],
+					LinkSeq:  u.linkSeq,
+					Detail:   u.detail,
 				},
 			})
 		}

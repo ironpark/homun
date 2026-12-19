@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui/theme"
@@ -15,13 +16,11 @@ import (
 )
 
 const (
-	schedLegendH   = 32.0
-	schedHeaderH   = 42.0
-	schedTopH      = schedLegendH + schedHeaderH
-	schedRowH      = 36.0
+	schedTopH      = 48.0
+	schedRowH      = 32.0
 	schedStepW     = 108.0
 	schedPadX      = 20.0
-	schedMinLaneW  = 104.0
+	schedMinLaneW  = 146.0
 	schedDeadlockH = 74.0
 )
 
@@ -130,25 +129,40 @@ func isSchedBlockKind(kind string) bool {
 	return strings.HasPrefix(k, "block_") || k == "wait" || k == "blocked"
 }
 
-// computeSchedBlockedAt derives per-event blocked worker maps BEFORE filtering so
-// filtered views still preserve accurate wait-interval context.
+func lockRequest(kind string) bool {
+	switch kind {
+	case "lock_pre", "rwlock_pre", "rlock_pre", "trylock_pre", "rwtrylock_pre", "rtrylock_pre", "tryrlock_pre":
+		return true
+	}
+	return false
+}
+
+// Track requests before filtering. A switch back to a waiting worker does
+// not imply acquisition. Keep its marker through the switch until the result.
 func computeSchedBlockedAt(events []SchedEvent) []map[string]string {
 	out := make([]map[string]string, len(events))
 	blocked := map[string]string{}
 	for i, ev := range events {
-		kind := strings.ToLower(ev.Kind)
-		if ev.Worker != "" {
-			if isSchedBlockKind(kind) {
-				blocked = maps.Clone(blocked)
-				waitTarget := ev.LockID
-				if waitTarget == "" {
-					waitTarget = ev.Kind
+		k := strings.ToLower(ev.Kind)
+		worker := ev.Worker
+		if worker != "" {
+			target := blocked[worker]
+			switch {
+			case lockRequest(k) || isSchedBlockKind(k):
+				target = ev.LockID
+				if target == "" {
+					target = ev.Kind
 				}
-				blocked[ev.Worker] = waitTarget
-			} else if kind != "deadlock" {
-				if _, wasBlocked := blocked[ev.Worker]; wasBlocked {
-					blocked = maps.Clone(blocked)
-					delete(blocked, ev.Worker)
+			case k == "switch" || strings.HasPrefix(k, "deadlock"):
+			default:
+				target = ""
+			}
+			if target != blocked[worker] {
+				blocked = maps.Clone(blocked)
+				if target == "" {
+					delete(blocked, worker)
+				} else {
+					blocked[worker] = target
 				}
 			}
 		}
@@ -157,44 +171,101 @@ func computeSchedBlockedAt(events []SchedEvent) []map[string]string {
 	return out
 }
 
+type lockSpan struct {
+	worker     string
+	start, end int // original event indices, end excluded
+}
+
+// TryLock emits a result event only on success. Unlock can run on another
+// worker. Match RUnlock as sched does, preferring this worker, then the
+// smallest spawn path among the remaining readers.
+func heldLocks(events []SchedEvent) []lockSpan {
+	var spans []lockSpan
+	owners := make(map[string][]int)
+	for i, ev := range events {
+		if ev.LockID == "" || ev.Worker == "" {
+			continue
+		}
+		active := owners[ev.LockID]
+		switch strings.ToLower(ev.Kind) {
+		case "lock", "rwlock", "rlock", "trylock", "rwtrylock", "rtrylock", "tryrlock":
+			owners[ev.LockID] = append(active, len(spans))
+			spans = append(spans, lockSpan{ev.Worker, i, len(events)})
+		case "unlock", "rwunlock", "runlock":
+			if len(active) == 0 {
+				continue // the acquisition may precede the retained history
+			}
+			pos := 0
+			for j, idx := range active {
+				w := spans[idx].worker
+				if w == ev.Worker {
+					pos = j
+					break
+				}
+				if compareSpawnPath(w, spans[active[pos]].worker) < 0 {
+					pos = j
+				}
+			}
+			spans[active[pos]].end = i
+			owners[ev.LockID] = slices.Delete(active, pos, pos+1)
+		}
+	}
+	return spans
+}
+
+func waitSpinner(c *ggui.Canvas, x, y, phase float64, ink color.Color) {
+	for i := range 10 {
+		angle := 2 * math.Pi * (phase + float64(i)/10)
+		dy, dx := math.Sincos(angle)
+		c.StrokeLine(ggui.Pt(x+4*dx, y+4*dy), ggui.Pt(x+7*dx, y+7*dy), 2, withAlpha(ink, uint8(35+22*i)))
+	}
+}
+
 // schedCanvas renders a GPU-accelerated concurrency schedule swimlane diagram for sched.Run traces.
 type schedCanvas struct {
 	ggui.Interactive
-	model       *model
-	sched       *SchedTrace
-	indices     ggui.Source[[]int]
-	selected    *ggui.StateValue[int]
-	hovered     int
-	env         ggui.Env
-	theme       theme.Theme
-	rect        ggui.Rect
-	rows        []int
-	lanes       []schedLane
-	laneIdxMap  map[string]int
-	blockedAt   []map[string]string
-	changeSteps map[int]bool
+	anim *reveal
+
+	headerBottom float64
+	model        *model
+	sched        *SchedTrace
+	indices      ggui.Source[[]int]
+	selected     *ggui.StateValue[int]
+	hovered      int
+	env          ggui.Env
+	theme        theme.Theme
+	rect         ggui.Rect
+	rows         []int
+	lanes        []schedLane
+	laneIdxMap   map[string]int
+	blockedAt    []map[string]string
+	held         []lockSpan
+	changeSteps  map[int]bool
 }
 
-func newSchedCanvas(model *model) ggui.Widget {
-	tr, visibleIndices, selected := model.doc.Sched, model.VisibleSchedIndices, model.SelectedSchedEvent
+func newSchedCanvas(model *model, anim *reveal) ggui.Widget {
+	tr, visibleIndices, selected := model.doc.Sched, anim.rows(model.VisibleSchedIndices), model.SelectedSchedEvent
+	blocked := computeSchedBlockedAt(tr.Events)
 	return ggui.Custom(func(m *ggui.Mount) *schedCanvas {
 		lanes, laneIdxMap := deriveSchedLanes(tr)
 		changeSteps := make(map[int]bool, len(tr.ChangeSteps))
 		for _, cs := range tr.ChangeSteps {
 			changeSteps[cs] = true
 		}
-		sc := &schedCanvas{
-			model:       model,
-			sched:       tr,
-			indices:     visibleIndices,
-			selected:    selected,
-			hovered:     -1,
-			lanes:       lanes,
-			laneIdxMap:  laneIdxMap,
-			blockedAt:   computeSchedBlockedAt(tr.Events),
+		sc := &schedCanvas{anim: anim,
+			model:      model,
+			sched:      tr,
+			indices:    visibleIndices,
+			selected:   selected,
+			hovered:    -1,
+			lanes:      lanes,
+			laneIdxMap: laneIdxMap,
+			blockedAt:  blocked,
+			held:       heldLocks(tr.Events),
+
 			changeSteps: changeSteps,
 		}
-		sc.SetName("Concurrency Schedule Diagram")
+		sc.SetName(model.tr("Concurrency Schedule Diagram"))
 		m.Handle(ggui.Handlers{
 			Pointer:  sc.pointer,
 			Key:      sc.key,
@@ -224,7 +295,7 @@ func (s *schedCanvas) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 	}
 
 	deadlockH := 0.0
-	if s.sched.Deadlock {
+	if s.sched.Deadlock && lc.Get(s.anim.cursor) < 0 {
 		deadlockH = schedDeadlockH
 	}
 	h := schedTopH + float64(max(len(s.rows), 1))*schedRowH + deadlockH + 12
@@ -254,7 +325,7 @@ func (s *schedCanvas) laneIndex(path string) int {
 
 func (s *schedCanvas) rowAtY(y float64) int {
 	rel := y - (s.rect.Origin.Y + schedTopH)
-	if rel < 0 {
+	if rel < 0 || y < s.headerBottom {
 		return -1
 	}
 	idx := int(rel / schedRowH)
@@ -312,6 +383,8 @@ func schedEventAccent(ev SchedEvent, t *theme.Theme) color.Color {
 	colEmerald, colSky, colAmber, colCrimson, colViolet, colSlate := palette(t)
 	kind := strings.ToLower(ev.Kind)
 	switch {
+	case lockRequest(kind):
+		return colAmber
 	case kind == "deadlock" || strings.HasPrefix(kind, "deadlock"):
 		return colCrimson
 	case kind == "block_lock" || kind == "block_rwlock" || kind == "block_rlock":
@@ -369,9 +442,9 @@ func drawSchedMarker(c *ggui.Canvas, t *theme.Theme, cx, cy, maxW float64, ev Sc
 		tw := c.TextWidth(lbl, t.Mono.Font, 11)
 		pillW := tw + 14
 		pr := ggui.Rct(ggui.Pt(cx-pillW/2, cy-10), ggui.Sz(pillW, 20))
-		c.FillRoundRect(pr, 5, t.Bg)
-		c.FillRoundRect(pr, 5, withAlpha(accent, 26))
-		c.StrokeRoundRect(pr, 5, 1, withAlpha(accent, 110))
+		c.FillRect(pr, t.Bg)
+		c.FillRect(pr, withAlpha(accent, 26))
+		c.StrokeRoundRect(pr, 0, 1, withAlpha(accent, 110))
 		c.DrawText(lbl, t.Mono.Font, 11, ggui.Pt(cx-tw/2, cy-5.5), accent)
 		return
 	}
@@ -386,9 +459,9 @@ func drawSchedMarker(c *ggui.Canvas, t *theme.Theme, cx, cy, maxW float64, ev Sc
 	}
 	pillW := min(maxW, kindW+lockW+12)
 	pr := ggui.Rct(ggui.Pt(cx-pillW/2, cy-10.5), ggui.Sz(pillW, 21))
-	c.FillRoundRect(pr, 5, t.Bg)
-	c.FillRoundRect(pr, 5, withAlpha(accent, 22))
-	c.StrokeRoundRect(pr, 5, 1, withAlpha(accent, 115))
+	c.FillRect(pr, t.Bg)
+	c.FillRect(pr, withAlpha(accent, 22))
+	c.StrokeRoundRect(pr, 0, 1, withAlpha(accent, 115))
 
 	tx := pr.Origin.X + 6
 	if lbl != "" {
@@ -397,10 +470,16 @@ func drawSchedMarker(c *ggui.Canvas, t *theme.Theme, cx, cy, maxW float64, ev Sc
 	}
 	badgeW := max(18.0, min(lockW, pr.Origin.X+pr.Size.W-tx-4))
 	br := ggui.Rct(ggui.Pt(tx, cy-8), ggui.Sz(badgeW, 16))
-	c.FillRoundRect(br, 4, accent)
+	c.FillRect(br, accent)
 	lockFit := fit(c, t, 10, ev.LockID, badgeW-4)
 	ltw := c.TextWidth(lockFit, t.Mono.Font, 10)
 	c.DrawText(lockFit, t.Mono.Font, 10, ggui.Pt(br.Origin.X+(badgeW-ltw)/2, cy-5), t.Bg)
+}
+
+func schedEntrance(bounds ggui.Rect, center ggui.Point, phase float64) ggui.LayerOptions {
+	// Settle during the first half of the step, leaving time to read the label.
+	p := ggui.EaseInOut(min(1, phase*2))
+	return ggui.LayerOptions{Bounds: bounds, About: center, Fade: 1 - p, Scale: .8 + .2*p}
 }
 
 func (s *schedCanvas) Paint(pc *ggui.Paint) {
@@ -409,86 +488,96 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 	t := &s.theme
 	rows := pc.Get(s.indices)
 	selectedOrig := pc.Get(s.selected)
+	cursor := pc.Get(s.anim.cursor)
+	drawing := cursor >= 0
 
-	colEmerald, colSky, colAmber, colCrimson, colViolet, colSlate := palette(t)
+	colGreen, colSky, colAmber, colCrimson, colViolet, _ := palette(t)
 	dst.FillRect(r, t.Card)
 	clipped := dst.Clip(r)
 
-	// 1. Summary legend strip.
-	summary := fmt.Sprintf("EVENTS  %d      STEPS  %d      PREEMPTIONS  %d      WORKERS  %d      PCT  d=%d",
-		len(rows), s.sched.Steps, s.sched.Preemptions, len(s.lanes), s.sched.PCTDepth)
-	if s.sched.OmittedEvents > 0 {
-		summary += fmt.Sprintf("      OMITTED  %d", s.sched.OmittedEvents)
+	// Pin the worker header inside the vertical scroll clip. The selected
+	// event, not the final worker snapshot, determines which lanes are waiting.
+	headY := r.Origin.Y
+	if bounds, ok := clipped.ClipBounds(); ok {
+		headY = max(headY, bounds.Origin.Y)
 	}
-	if s.sched.Deadlock {
-		summary += "      DEADLOCK"
-	}
-	clipped.FillRect(ggui.Rct(r.Origin, ggui.Sz(r.Size.W, schedLegendH)), withAlpha(t.Muted, 175))
-	clipped.DrawText(summary, t.Mono.Font, 11, ggui.Pt(r.Origin.X+16, r.Origin.Y+10), t.MutedFg)
-
-	// 2. Worker swimlane header strip.
-	headY := r.Origin.Y + schedLegendH
-	clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, headY), ggui.Sz(r.Size.W, schedHeaderH)), withAlpha(t.Muted, 95))
-	clipped.StrokeLine(
-		ggui.Pt(r.Origin.X, r.Origin.Y+schedTopH),
-		ggui.Pt(r.Origin.X+r.Size.W, r.Origin.Y+schedTopH),
-		1, t.Border,
-	)
-	clipped.DrawText("STEP / EV", t.Mono.Font, 11, ggui.Pt(r.Origin.X+14, headY+15), t.MutedFg)
-
-	rowsBottomY := r.Origin.Y + schedTopH + float64(max(len(rows), 1))*schedRowH
+	s.headerBottom = headY + schedTopH
 	spacing := s.laneSpacing(r)
-
-	// Worker lane pills + vertical lifelines.
+	rowsBottomY := r.Origin.Y + schedTopH + float64(max(len(rows), 1))*schedRowH
+	clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, headY), ggui.Sz(r.Size.W, schedTopH)), t.Muted)
+	clipped.DrawText(s.model.tr("Step / ID"), t.Text.Font, 12, ggui.Pt(r.Origin.X+14, headY+18), t.MutedFg)
+	var waiting map[string]string
+	var current SchedEvent
+	if selectedOrig >= 0 && selectedOrig < len(s.blockedAt) {
+		waiting = s.blockedAt[selectedOrig]
+		current = s.sched.Events[selectedOrig]
+	}
+	// A real scheduler snapshot can end at block_lock, with the cycle
+	// recorded only in the trace header.
+	deadlocked := strings.HasPrefix(strings.ToLower(current.Kind), "deadlock") ||
+		(s.sched.Deadlock && selectedOrig >= 0 && selectedOrig == len(s.sched.Events)-1)
+	phase := 0.0
+	if len(waiting) > 0 && !deadlocked && !s.env.ReducedMotion() {
+		if drawing {
+			// Follow the playback clock so Pause also freezes the wait indicator.
+			phase = pc.Get(s.anim.phase)
+		} else {
+			phase = float64(ggui.Paced(time.Second/30).UnixMilli()%1000) / 1000
+		}
+	}
 	for i, lane := range s.lanes {
 		x := s.laneX(r, i)
-		lineCol := withAlpha(t.MutedFg, 85)
-		if lane.InCycle && s.sched.Deadlock {
-			lineCol = withAlpha(colCrimson, 140)
+		laneR := ggui.Rct(ggui.Pt(x-spacing/2, headY), ggui.Sz(spacing, schedTopH))
+		if i%2 == 0 {
+			clipped.FillRect(ggui.Rct(laneR.Origin, ggui.Sz(spacing, rowsBottomY-headY)), withAlpha(t.MutedFg, 8))
 		}
-		clipped.StrokeLine(
-			ggui.Pt(x, r.Origin.Y+schedTopH),
-			ggui.Pt(x, rowsBottomY),
-			1.5, lineCol,
-		)
-
-		label := fit(clipped, t, 12, lane.Path, spacing-34)
-		tw := clipped.TextWidth(label, t.Mono.Font, 12)
-		pillW := max(52.0, min(spacing-10, tw+30))
-		pillR := ggui.Rct(ggui.Pt(x-pillW/2, headY+8), ggui.Sz(pillW, 26))
-
-		var pillBorder color.Color = withAlpha(t.MutedFg, 75)
-		pillFill := t.Card
-		dotCol := colEmerald
-		stLower := strings.ToLower(lane.Info.State)
-		switch {
-		case lane.InCycle:
-			pillBorder = colCrimson
-			pillFill = withAlpha(colCrimson, 26)
-			dotCol = colCrimson
-		case strings.HasPrefix(stLower, "block") || stLower == "wait":
-			if s.sched.Deadlock {
-				pillBorder = withAlpha(colCrimson, 175)
-				dotCol = colCrimson
-			} else {
-				pillBorder = withAlpha(colAmber, 175)
-				dotCol = colAmber
-			}
-		case stLower == "exited" || stLower == "done":
-			dotCol = colSlate
+		ink := t.MutedFg
+		label := s.model.tr("Worker") + " " + lane.Path
+		target := waiting[lane.Path]
+		if lane.Path == current.Worker {
+			ink = colViolet
 		}
-		clipped.FillRoundRect(pillR, 7, t.Card)
-		if lane.InCycle {
-			clipped.FillRoundRect(pillR, 7, pillFill)
+		if target != "" {
+			label += "  ·  " + target
+			ink = colAmber
 		}
-		clipped.StrokeRoundRect(pillR, 7, 1.3, pillBorder)
-		clipped.FillCircle(ggui.Pt(pillR.Origin.X+11, headY+21), 3.5, dotCol)
-		clipped.DrawText(label, t.Mono.Font, 12, ggui.Pt(pillR.Origin.X+20, headY+14), t.Fg)
+		if deadlocked && lane.InCycle {
+			ink = colCrimson
+		}
+		if target != "" || lane.Path == current.Worker || (deadlocked && lane.InCycle) {
+			clipped.FillRect(laneR, withAlpha(ink, 20))
+			clipped.FillRect(ggui.Rct(ggui.Pt(laneR.Origin.X, s.headerBottom-2), ggui.Sz(spacing, 2)), ink)
+		}
+		label = fit(clipped, t, 12, label, spacing-40)
+		left := x - clipped.TextWidth(label, t.Mono.Font, 12)/2
+		if target != "" && !deadlocked {
+			left += 9
+			waitSpinner(clipped, left-15, headY+24, phase, ink)
+		}
+		clipped.DrawText(label, t.Mono.Font, 12, ggui.Pt(left, headY+18), ink)
+		clipped.StrokeLine(ggui.Pt(x, s.headerBottom), ggui.Pt(x, rowsBottomY), 1.3, withAlpha(t.MutedFg, 74))
+	}
+	clipped = clipped.Clip(ggui.Rct(ggui.Pt(r.Origin.X, s.headerBottom), ggui.Sz(r.Size.W, max(0, r.Origin.Y+r.Size.H-s.headerBottom))))
+	// Project the original intervals onto the filtered, revealed rows.
+	// A worker can hold one lock while waiting for another.
+	edge := func(idx int) float64 {
+		pos, found := slices.BinarySearch(rows, idx)
+		y := r.Origin.Y + schedTopH + float64(pos)*schedRowH
+		if found {
+			y += schedRowH / 2
+		}
+		return y
+	}
+	for _, span := range s.held {
+		y1, y2 := edge(span.start), edge(span.end)
+		if y2 > y1 {
+			x := s.laneX(r, s.laneIndex(span.worker)) - 10
+			clipped.StrokeLine(ggui.Pt(x, y1), ggui.Pt(x, y2), 4, withAlpha(colGreen, 175))
+		}
 	}
 
-	// 3. Event rows (with offscreen culling).
 	if len(rows) == 0 {
-		clipped.DrawText("No schedule events match this filter.", t.Text.Font, 13, ggui.Pt(r.Origin.X+20, r.Origin.Y+schedTopH+12), t.MutedFg)
+		clipped.DrawText(s.model.tr("No schedule events match this filter."), t.Text.Font, 13, ggui.Pt(r.Origin.X+20, r.Origin.Y+schedTopH+12), t.MutedFg)
 	} else {
 		bounds, bounded := clipped.ClipBounds()
 		for rowIdx, origIdx := range rows {
@@ -528,10 +617,10 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 					if blocked[lane.Path] != "" {
 						lx := s.laneX(r, li)
 						shadeCol := colAmber
-						if lane.InCycle && s.sched.Deadlock {
+						if deadlocked && lane.InCycle {
 							shadeCol = colCrimson
 						}
-						clipped.FillRect(ggui.Rct(ggui.Pt(lx-6, y0), ggui.Sz(12, schedRowH)), withAlpha(shadeCol, 40))
+						clipped.FillRect(ggui.Rct(ggui.Pt(lx-5, y0), ggui.Sz(10, schedRowH)), withAlpha(shadeCol, 45))
 					}
 				}
 			}
@@ -550,71 +639,94 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 			curIdx := s.laneIndex(ev.Worker)
 			prevIdx := s.laneIndex(ev.PrevWorker)
 			accent := schedEventAccent(ev, t)
-
-			switch {
-			case strings.EqualFold(ev.Kind, "switch"):
-				var switchCol color.Color = withAlpha(t.MutedFg, 185)
-				strokeW := 1.5
-				lbl := "switch"
-				if ev.Preempted {
-					switchCol = colAmber
-					strokeW = 2.1
-					lbl = "PREEMPT"
-				}
-				if prevIdx >= 0 && curIdx >= 0 && prevIdx != curIdx {
-					x1, x2 := s.laneX(r, prevIdx), s.laneX(r, curIdx)
-					clipped.FillCircle(ggui.Pt(x1, cy), 3.2, switchCol)
-					clipped.StrokeLine(ggui.Pt(x1, cy), ggui.Pt(x2, cy), strokeW, switchCol)
-					drawArrowhead(clipped, x1, x2, cy, switchCol)
-					midLbl := fit(clipped, t, 11, lbl, math.Abs(x2-x1)-26)
-					if midLbl != "" {
-						eventPill(clipped, t, (x1+x2)/2, cy, midLbl, switchCol)
-					}
-				} else if prevIdx >= 0 && curIdx >= 0 && prevIdx == curIdx {
-					// Clean self-loop switch badge (avoid zero-length arrow).
-					cx := s.laneX(r, curIdx)
-					selfLbl := lbl + " (self)"
-					clipped.StrokeRoundRect(ggui.Rct(ggui.Pt(cx-12, cy-11), ggui.Sz(24, 22)), 11, 1.4, switchCol)
-					eventPill(clipped, t, cx, cy, fit(clipped, t, 11, selfLbl, spacing-10), switchCol)
-				} else if curIdx >= 0 {
-					cx := s.laneX(r, curIdx)
-					dispLbl := "dispatch"
+			paint := func(glyph *ggui.Canvas) {
+				switch {
+				case strings.EqualFold(ev.Kind, "switch"):
+					var switchCol color.Color = withAlpha(t.MutedFg, 185)
+					strokeW := 1.5
+					lbl := s.model.tr("switch")
 					if ev.Preempted {
-						dispLbl = "PREEMPT"
+						switchCol = colAmber
+						strokeW = 2.1
+						lbl = s.model.tr("PREEMPT")
 					}
-					eventPill(clipped, t, cx, cy, fit(clipped, t, 11, dispLbl, spacing-10), switchCol)
-				} else {
-					clipped.DrawText(lbl, t.Mono.Font, 11, ggui.Pt(r.Origin.X+schedStepW+12, cy-5.5), switchCol)
-				}
+					if prevIdx >= 0 && curIdx >= 0 && prevIdx != curIdx {
+						x1, x2 := s.laneX(r, prevIdx), s.laneX(r, curIdx)
+						drawLink(glyph, x1, x2, cy, strokeW, 1, switchCol, false)
+						midLbl := fit(glyph, t, 11, lbl, math.Abs(x2-x1)-26)
+						if midLbl != "" {
+							eventPill(glyph, t, (x1+x2)/2, cy, midLbl, switchCol)
+						}
+					} else if prevIdx >= 0 && curIdx >= 0 && prevIdx == curIdx {
+						// Clean self-loop switch badge (avoid zero-length arrow).
+						cx := s.laneX(r, curIdx)
+						selfLbl := lbl + s.model.tr(" (self)")
+						glyph.StrokeRoundRect(ggui.Rct(ggui.Pt(cx-12, cy-11), ggui.Sz(24, 22)), 0, 1.4, switchCol)
+						eventPill(glyph, t, cx, cy, fit(glyph, t, 11, selfLbl, spacing-10), switchCol)
+					} else if curIdx >= 0 {
+						cx := s.laneX(r, curIdx)
+						dispLbl := s.model.tr("dispatch")
+						if ev.Preempted {
+							dispLbl = s.model.tr("PREEMPT")
+						}
+						eventPill(glyph, t, cx, cy, fit(glyph, t, 11, dispLbl, spacing-10), switchCol)
+					} else {
+						glyph.DrawText(lbl, t.Mono.Font, 11, ggui.Pt(r.Origin.X+schedStepW+12, cy-5.5), switchCol)
+					}
 
-			case strings.EqualFold(ev.Kind, "deadlock") && curIdx < 0:
-				clipped.StrokeLine(ggui.Pt(r.Origin.X+schedStepW, cy), ggui.Pt(r.Origin.X+r.Size.W-14, cy), 1.4, withAlpha(colCrimson, 160))
-				lbl := "DEADLOCK"
-				if ev.Detail != "" {
-					lbl += "  " + ev.Detail
-				}
-				lbl = fit(clipped, t, 11, lbl, r.Size.W-schedStepW-44)
-				eventPill(clipped, t, r.Origin.X+schedStepW+(r.Size.W-schedStepW)/2, cy, lbl, colCrimson)
+				case strings.EqualFold(ev.Kind, "deadlock") && curIdx < 0:
+					glyph.StrokeLine(ggui.Pt(r.Origin.X+schedStepW, cy), ggui.Pt(r.Origin.X+schedStepW+r.Size.W-schedStepW-14, cy), 1.4, withAlpha(colCrimson, 160))
+					lbl := s.model.tr("DEADLOCK")
+					if ev.Detail != "" {
+						lbl += "  " + ev.Detail
+					}
+					lbl = fit(glyph, t, 11, lbl, r.Size.W-schedStepW-44)
+					eventPill(glyph, t, r.Origin.X+schedStepW+(r.Size.W-schedStepW)/2, cy, lbl, colCrimson)
 
-			case curIdx >= 0:
-				cx := s.laneX(r, curIdx)
-				drawSchedMarker(clipped, t, cx, cy, spacing-8, ev, accent)
+				case curIdx >= 0:
+					cx := s.laneX(r, curIdx)
+					markerW := spacing - 12
+					if origIdx == selectedOrig && waiting[ev.Worker] != "" && !deadlocked {
+						waitSpinner(glyph, cx+min(74, spacing/2-10), cy, phase, colAmber)
+						markerW = min(120, spacing-40)
+					}
+					drawSchedMarker(glyph, t, cx, cy, markerW, ev, accent)
 
-			default:
-				lbl := ev.Kind
-				if ev.LockID != "" {
-					lbl += " " + ev.LockID
+				default:
+					lbl := ev.Kind
+					if ev.LockID != "" {
+						lbl += " " + ev.LockID
+					}
+					if ev.Detail != "" {
+						lbl += "  " + ev.Detail
+					}
+					glyph.DrawText(fit(glyph, t, 11, lbl, r.Size.W-schedStepW-24), t.Mono.Font, 11, ggui.Pt(r.Origin.X+schedStepW+12, cy-5.5), colSky)
 				}
-				if ev.Detail != "" {
-					lbl += "  " + ev.Detail
+			}
+			if rowIdx != cursor || s.env.ReducedMotion() {
+				paint(clipped)
+				continue
+			}
+			// Composite each event once. Arrow, label and arrowhead share a
+			// midpoint, while a single marker stays centered on its worker.
+			center := r.Origin.X + (r.Size.W+schedStepW)/2
+			if curIdx >= 0 {
+				center = s.laneX(r, curIdx)
+				if strings.EqualFold(ev.Kind, "switch") && prevIdx >= 0 {
+					center = (center + s.laneX(r, prevIdx)) / 2
 				}
-				clipped.DrawText(fit(clipped, t, 11, lbl, r.Size.W-schedStepW-24), t.Mono.Font, 11, ggui.Pt(r.Origin.X+schedStepW+12, cy-5.5), colSky)
+			}
+			opts := schedEntrance(rowR, ggui.Pt(center, cy), pc.Get(s.anim.phase))
+			if opts.Fade == 0 {
+				paint(clipped)
+			} else {
+				clipped.Layer(opts, paint)
 			}
 		}
 	}
 
 	// 4. Deadlock wait-for cycle visualization row at bottom.
-	if s.sched.Deadlock {
+	if s.sched.Deadlock && !drawing {
 		dy := rowsBottomY + 4
 		bounds, bounded := clipped.ClipBounds()
 		if !bounded || (dy+schedDeadlockH >= bounds.Origin.Y && dy <= bounds.Origin.Y+bounds.Size.H) {
@@ -623,7 +735,7 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 			clipped.StrokeLine(ggui.Pt(r.Origin.X, dy), ggui.Pt(r.Origin.X+r.Size.W, dy), 1.5, colCrimson)
 
 			if len(s.sched.DeadlockCycle) >= 2 {
-				title := "DEADLOCK WAIT-FOR CYCLE:  " + strings.Join(s.sched.DeadlockCycle, " → ")
+				title := s.model.tr("DEADLOCK WAIT-FOR CYCLE:  ") + strings.Join(s.sched.DeadlockCycle, " → ")
 				clipped.DrawText(fit(clipped, t, 11, title, r.Size.W-32), t.Mono.Font, 11, ggui.Pt(r.Origin.X+16, dy+9), colCrimson)
 
 				// Draw directed cycle edges between worker lanes.
@@ -638,7 +750,7 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 					x1, x2 := s.laneX(r, i1), s.laneX(r, i2)
 					if i1 == i2 {
 						ey := dy + 44
-						clipped.StrokeRoundRect(ggui.Rct(ggui.Pt(x1-14, ey-10), ggui.Sz(28, 20)), 10, 2, colCrimson)
+						clipped.StrokeRoundRect(ggui.Rct(ggui.Pt(x1-14, ey-10), ggui.Sz(28, 20)), 0, 2, colCrimson)
 						drawnNodes[i1] = true
 						continue
 					}
@@ -655,8 +767,8 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 							tw := clipped.TextWidth(lbl, t.Mono.Font, 10)
 							mid := (x1 + x2) / 2
 							lr := ggui.Rct(ggui.Pt(mid-tw/2-5, ey-8), ggui.Sz(tw+10, 16))
-							clipped.FillRoundRect(lr, 4, t.Bg)
-							clipped.StrokeRoundRect(lr, 4, 1, colCrimson)
+							clipped.FillRect(lr, t.Bg)
+							clipped.StrokeRoundRect(lr, 0, 1, colCrimson)
 							clipped.DrawText(lbl, t.Mono.Font, 10, ggui.Pt(mid-tw/2, ey-5), colCrimson)
 						}
 					}
@@ -670,7 +782,7 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 				}
 			} else {
 				// Deadlock == true with empty/incomplete cycle -> clear blocked-workers banner.
-				clipped.DrawText("DEADLOCK DETECTED  ·  No lock wait-for cycle captured", t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, dy+14), colCrimson)
+				clipped.DrawText(s.model.tr("DEADLOCK DETECTED  ·  No lock wait-for cycle captured"), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, dy+14), colCrimson)
 				var blockedSummary []string
 				for _, lane := range s.lanes {
 					st := strings.ToLower(lane.Info.State)
@@ -684,9 +796,9 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 						blockedSummary = append(blockedSummary, item)
 					}
 				}
-				sub := "All goroutines blocked / asleep"
+				sub := s.model.tr("All goroutines blocked / asleep")
 				if len(blockedSummary) > 0 {
-					sub = "Blocked workers: " + strings.Join(blockedSummary, ", ")
+					sub = s.model.tr("Blocked workers: ") + strings.Join(blockedSummary, ", ")
 				}
 				clipped.DrawText(fit(clipped, t, 11, sub, r.Size.W-32), t.Mono.Font, 11, ggui.Pt(r.Origin.X+16, dy+40), t.Fg)
 			}

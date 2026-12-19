@@ -18,7 +18,6 @@ const (
 	linLegendH  = 32.0
 	linHeaderH  = 40.0
 	linTopH     = linLegendH + linHeaderH
-	linLaneH    = 126.0
 	linLabelW   = 80.0
 	linPadRight = 16.0
 )
@@ -31,20 +30,22 @@ type barHit struct {
 // linCanvas renders a GPU-accelerated worker interval timeline for stateful.RunParallel histories.
 type linCanvas struct {
 	ggui.Interactive
-	model      *model
-	lin        *LinearizeTrace
-	selectedOp *ggui.StateValue[int]
-	prefixStep *ggui.StateValue[int]
-	hoveredOp  int
-	env        ggui.Env
-	theme      theme.Theme
-	rect       ggui.Rect
-	hits       []barHit
-	prefixPos  map[int]int
-	blockedSet map[int]bool
+	clock        *linearClock
+	model        *model
+	lin          *LinearizeTrace
+	selectedOp   *ggui.StateValue[int]
+	prefixStep   *ggui.StateValue[int]
+	hoveredOp    int
+	env          ggui.Env
+	theme        theme.Theme
+	rect         ggui.Rect
+	hits         []barHit
+	headerBottom float64
+	prefixPos    map[int]int
+	blockedSet   map[int]bool
 }
 
-func newLinCanvas(model *model) ggui.Widget {
+func newLinCanvas(model *model, clock *linearClock) ggui.Widget {
 	lin, selectedOp, prefixStep := model.doc.Linearize, model.SelectedOp, model.PrefixStep
 	return ggui.Custom(func(m *ggui.Mount) *linCanvas {
 		prefixPos := make(map[int]int, len(lin.BestPrefix))
@@ -55,7 +56,7 @@ func newLinCanvas(model *model) ggui.Widget {
 		for _, b := range lin.Blocked {
 			blockedSet[b.OpIdx] = true
 		}
-		l := &linCanvas{model: model,
+		l := &linCanvas{clock: clock, model: model,
 			lin:        lin,
 			selectedOp: selectedOp,
 			prefixStep: prefixStep,
@@ -63,7 +64,7 @@ func newLinCanvas(model *model) ggui.Widget {
 			prefixPos:  prefixPos,
 			blockedSet: blockedSet,
 		}
-		l.SetName("Linearizability Timeline")
+		l.SetName(model.tr("Linearizability Timeline"))
 		m.Handle(ggui.Handlers{
 			Pointer:  l.pointer,
 			Key:      l.key,
@@ -79,8 +80,7 @@ func (l *linCanvas) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 	l.Sync()
 	l.env = lc.Env()
 	l.theme = theme.Of(l.env)
-	workers := max(l.lin.Workers, 1)
-	h := linTopH + float64(workers)*linLaneH + linSummaryH
+	h := linTopH + l.clock.workerY(l.clock.workers(), linTrackH) + linSummaryH
 	if vp, ok := widget.ScrollViewportOf(l.env); ok && !vp.Horizontal {
 		h = max(h, vp.Extent)
 	}
@@ -92,6 +92,9 @@ func (l *linCanvas) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 }
 
 func (l *linCanvas) hitAt(p ggui.Point) int {
+	if p.Y < l.headerBottom {
+		return -1
+	}
 	for _, v := range slices.Backward(l.hits) {
 		if v.rect.Contains(p) {
 			return v.opIdx
@@ -111,6 +114,7 @@ func (l *linCanvas) pointer(u ggui.UI, ev ggui.PointerEvent) bool {
 		ggui.Invalidate(l.env)
 	}
 	if ev.Kind == ggui.PointerDown && op >= 0 {
+		l.clock.pauseAt(u.Peek(l.clock.head))
 		u.Set(l.selectedOp, op)
 		return true
 	}
@@ -121,27 +125,19 @@ func (l *linCanvas) key(u ggui.UI, ev ggui.KeyEvent) bool {
 	if ev.Kind != ggui.KeyPress {
 		return false
 	}
-	step := u.Peek(l.prefixStep)
-	maxStep := len(l.lin.BestPrefix)
 	switch ev.Key {
 	case ggui.KeyHome:
-		l.model.setPrefixStep(u, 0)
-		return true
+		l.clock.seek(u, 0)
 	case ggui.KeyEnd:
-		l.model.setPrefixStep(u, maxStep)
-		return true
+		l.clock.seek(u, 1)
 	case ggui.KeyArrowLeft:
-		if step > 0 {
-			l.model.setPrefixStep(u, step-1)
-		}
-		return true
+		l.clock.step(u, -1)
 	case ggui.KeyArrowRight:
-		if step < maxStep {
-			l.model.setPrefixStep(u, step+1)
-		}
-		return true
+		l.clock.step(u, 1)
+	default:
+		return false
 	}
-	return false
+	return true
 }
 
 func (l *linCanvas) Describe() ggui.SemanticsNode {
@@ -158,65 +154,73 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 	t := &l.theme
 	selOp := pc.Get(l.selectedOp)
 	stepLimit := pc.Get(l.prefixStep)
+	head := pc.Get(l.clock.head)
+	playing := pc.Get(l.clock.head.RunningSource())
+	visible := func(op LinearizeOp) bool { return l.clock.fraction(op.Call) <= head }
 
 	colEmerald, _, colAmber, colCrimson, colViolet, colSlate := palette(t)
 	dst.FillRect(r, t.Card)
 	clipped := dst.Clip(r)
 
+	// Keep the time axis visible when overlapping calls require scrolling.
+	origin := r.Origin
+	if bounds, ok := clipped.ClipBounds(); ok {
+		origin.Y = max(origin.Y, bounds.Origin.Y)
+	}
+	l.headerBottom = origin.Y + linTopH
 	// 1. Color legend strip.
-	clipped.FillRect(ggui.Rct(r.Origin, ggui.Sz(r.Size.W, linLegendH)), withAlpha(t.Muted, 175))
+	clipped.FillRect(ggui.Rct(origin, ggui.Sz(r.Size.W, linLegendH)), withAlpha(t.Muted, 175))
 	clipped.StrokeLine(
-		ggui.Pt(r.Origin.X, r.Origin.Y+linLegendH),
-		ggui.Pt(r.Origin.X+r.Size.W, r.Origin.Y+linLegendH),
+		ggui.Pt(origin.X, origin.Y+linLegendH),
+		ggui.Pt(origin.X+r.Size.W, origin.Y+linLegendH),
 		1, withAlpha(t.Border, 160),
 	)
 	legend := []struct {
 		label string
 		col   color.Color
 	}{
-		{"BEST PREFIX [ok]", colEmerald},
-		{"BLOCKED [!]", colCrimson},
-		{"INCOMPLETE [?]", colAmber},
-		{"UNEXECUTED", colSlate},
+		{l.model.tr("BEST PREFIX [ok]"), colEmerald},
+		{l.model.tr("BLOCKED [!]"), colCrimson},
+		{l.model.tr("INCOMPLETE [?]"), colAmber},
+		{l.model.tr("UNEXECUTED"), colSlate},
 	}
-	lx := r.Origin.X + 16
+	lx := origin.X + 16
 	for _, it := range legend {
-		clipped.FillRoundRect(ggui.Rct(ggui.Pt(lx, r.Origin.Y+10), ggui.Sz(10, 10)), 3, it.col)
-		clipped.DrawText(it.label, t.Mono.Font, 11, ggui.Pt(lx+15, r.Origin.Y+10), t.MutedFg)
+		clipped.FillRect(ggui.Rct(ggui.Pt(lx, origin.Y+10), ggui.Sz(10, 10)), it.col)
+		clipped.DrawText(it.label, t.Mono.Font, 11, ggui.Pt(lx+15, origin.Y+10), t.MutedFg)
 		lx += clipped.TextWidth(it.label, t.Mono.Font, 11) + 28
 	}
 
-	// Time range calculation.
-	var maxT time.Duration
-	for _, op := range l.lin.Operations {
-		if op.Return > maxT {
-			maxT = op.Return
+	maxT := l.clock.end
+	// Reserve a fixed right edge for the current time, clear of the legend.
+	if r.Size.W-(lx-origin.X) >= 130 {
+		at := time.Duration(head * float64(maxT))
+		if maxT >= time.Millisecond {
+			at = at.Round(time.Microsecond)
 		}
-		if op.Call > maxT {
-			maxT = op.Call
+		label := "+" + at.String()
+		w := clipped.TextWidth(label, t.Mono.Font, 12)
+		if x := origin.X + r.Size.W - w - 16; x >= lx {
+			clipped.DrawText(label, t.Mono.Font, 12, ggui.Pt(x, origin.Y+9), colEmerald)
 		}
 	}
-	if maxT <= 0 {
-		maxT = time.Millisecond
-	}
-
-	plotX := r.Origin.X + linLabelW
-	plotW := max(r.Size.W-linLabelW-linPadRight, 100)
+	plotX := origin.X + linLabelW
+	plotW := max(r.Size.W-linLabelW-linPadRight, linMinPlotW)
 	timeToX := func(d time.Duration) float64 {
-		return plotX + (float64(d)/float64(maxT))*plotW
+		return plotX + l.clock.fraction(d)*plotW
 	}
 
 	// 2. Time axis header + vertical grid ticks.
-	headY := r.Origin.Y + linLegendH
-	clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, headY), ggui.Sz(r.Size.W, linHeaderH)), withAlpha(t.Muted, 95))
-	clipped.StrokeLine(ggui.Pt(r.Origin.X, r.Origin.Y+linTopH), ggui.Pt(r.Origin.X+r.Size.W, r.Origin.Y+linTopH), 1, t.Border)
-	clipped.DrawText("WORKER", t.Mono.Font, 11, ggui.Pt(r.Origin.X+16, headY+14), t.MutedFg)
+	headY := origin.Y + linLegendH
+	clipped.FillRect(ggui.Rct(ggui.Pt(origin.X, headY), ggui.Sz(r.Size.W, linHeaderH)), withAlpha(t.Muted, 95))
+	clipped.StrokeLine(ggui.Pt(origin.X, origin.Y+linTopH), ggui.Pt(origin.X+r.Size.W, origin.Y+linTopH), 1, t.Border)
+	clipped.DrawText(l.model.tr("WORKER"), t.Mono.Font, 11, ggui.Pt(origin.X+16, headY+14), t.MutedFg)
 
 	ticks := max(2, min(5, int(plotW/118)))
 	for i := 0; i <= ticks; i++ {
 		frac := float64(i) / float64(ticks)
 		tx := plotX + frac*plotW
-		clipped.StrokeLine(ggui.Pt(tx, r.Origin.Y+linTopH), ggui.Pt(tx, r.Origin.Y+r.Size.H-linSummaryH), 1, withAlpha(t.MutedFg, 48))
+		clipped.StrokeLine(ggui.Pt(tx, origin.Y+linTopH), ggui.Pt(tx, r.Origin.Y+r.Size.H-linSummaryH), 1, withAlpha(t.MutedFg, 48))
 		td := time.Duration(frac * float64(maxT))
 		lbl := fit(clipped, t, 11, "+"+td.String(), plotW/float64(ticks)*0.65)
 		tw := clipped.TextWidth(lbl, t.Mono.Font, 11)
@@ -229,8 +233,9 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 		clipped.DrawText(lbl, t.Mono.Font, 11, ggui.Pt(lxTick, headY+14), t.MutedFg)
 	}
 
+	clipped = clipped.Clip(ggui.Rct(ggui.Pt(r.Origin.X, l.headerBottom), ggui.Sz(r.Size.W, max(0, r.Origin.Y+r.Size.H-l.headerBottom))))
 	focus := selOp
-	if l.hoveredOp >= 0 {
+	if l.hoveredOp >= 0 && !playing {
 		focus = l.hoveredOp
 	}
 	var (
@@ -238,25 +243,29 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 		hasActive bool
 	)
 	for _, o := range l.lin.Operations {
-		if o.Idx == focus {
+		if o.Idx == focus && visible(o) {
 			active = o
 			hasActive = true
-			clipped.FillRect(ggui.Rct(ggui.Pt(timeToX(o.Call), r.Origin.Y+linTopH), ggui.Sz(max(1, timeToX(o.Return)-timeToX(o.Call)), r.Size.H-linTopH-linSummaryH)), withAlpha(colViolet, 24))
+			if !playing {
+				clipped.FillRect(ggui.Rct(ggui.Pt(timeToX(o.Call), r.Origin.Y+linTopH), ggui.Sz(max(1, timeToX(o.Return)-timeToX(o.Call)), r.Size.H-linTopH-linSummaryH)), withAlpha(colViolet, 24))
+			}
 			break
 		}
 	}
 	// 3. Worker lanes.
-	workers := max(l.lin.Workers, 1)
-	laneH := (r.Size.H - linTopH - linSummaryH) / float64(workers)
+	workers := l.clock.workers()
+	pitch := l.clock.pitch(r.Size.H - linTopH - linSummaryH)
+	barH := min(40, pitch-6)
 	for w := range workers {
-		ly := r.Origin.Y + linTopH + float64(w)*laneH
+		ly := r.Origin.Y + linTopH + l.clock.workerY(w, pitch)
+		laneH := l.clock.workerY(w+1, pitch) - l.clock.workerY(w, pitch)
 		if w%2 == 1 {
 			clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X+1, ly), ggui.Sz(r.Size.W-2, laneH)), withAlpha(t.Muted, 48))
 		}
 		clipped.StrokeLine(ggui.Pt(r.Origin.X+1, ly+laneH), ggui.Pt(r.Origin.X+r.Size.W-1, ly+laneH), 1, withAlpha(t.MutedFg, 48))
 		pillR := ggui.Rct(ggui.Pt(r.Origin.X+16, ly+laneH/2-12), ggui.Sz(42, 24))
-		clipped.FillRoundRect(pillR, 6, t.Muted)
-		clipped.StrokeRoundRect(pillR, 6, 1, t.Border)
+		clipped.FillRect(pillR, t.Muted)
+		clipped.StrokeRoundRect(pillR, 0, 1, t.Border)
 		wLbl := fmt.Sprintf("W%d", w)
 		tw := clipped.TextWidth(wLbl, t.Mono.Font, 11)
 		clipped.DrawText(wLbl, t.Mono.Font, 11, ggui.Pt(pillR.Origin.X+(pillR.Size.W-tw)/2, pillR.Origin.Y+6), t.Fg)
@@ -265,43 +274,27 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 	prefixPos := l.prefixPos
 	blockedSet := l.blockedSet
 
-	// Draw vertical playback sweep line at the current BestPrefix step's return time.
-	if stepLimit > 0 && stepLimit <= len(l.lin.BestPrefix) {
-		activeOpIdx := l.lin.BestPrefix[stepLimit-1]
-		for _, op := range l.lin.Operations {
-			if op.Idx == activeOpIdx {
-				px := timeToX(op.Return)
-				clipped.StrokeLine(
-					ggui.Pt(px, r.Origin.Y+linTopH),
-					ggui.Pt(px, r.Origin.Y+r.Size.H-linSummaryH),
-					1.8, withAlpha(colEmerald, 190),
-				)
-				clipped.FillCircle(ggui.Pt(px, r.Origin.Y+linTopH), 3.5, colEmerald)
-				break
-			}
-		}
-	}
-
 	// 4. Operation interval bars.
 	l.hits = l.hits[:0]
+	bounds, bounded := clipped.ClipBounds()
 	for _, op := range l.lin.Operations {
-		if op.Worker < 0 || op.Worker >= workers {
+		if !visible(op) || op.Worker < 0 || op.Worker >= workers {
 			continue
 		}
 		x1 := timeToX(op.Call)
-		x2 := timeToX(op.Return)
-		if x2-x1 < 4 {
-			x2 = x1 + 4
+		x2 := max(x1+linMinBarW, timeToX(op.Return))
+		cy := r.Origin.Y + linTopH + l.clock.center(op, pitch)
+		barR := ggui.Rct(ggui.Pt(x1, cy-barH/2), ggui.Sz(x2-x1, barH))
+		if bounded && (cy+barH/2 < bounds.Origin.Y || cy-barH/2-20 > bounds.Origin.Y+bounds.Size.H) {
+			continue
 		}
-		ly := r.Origin.Y + linTopH + float64(op.Worker)*laneH
-		barR := ggui.Rct(ggui.Pt(x1, ly+laneH/2-20), ggui.Sz(x2-x1, 40))
 		l.hits = append(l.hits, barHit{opIdx: op.Idx, rect: barR})
 
 		var fill, stroke, pillFill, textCol color.Color
 		badge := ""
 		if step, inPrefix := prefixPos[op.Idx]; inPrefix {
 			badge = fmt.Sprintf("#%d", step)
-			if step < stepLimit {
+			if step < stepLimit || head < 1 {
 				fill = withAlpha(colEmerald, 46)
 				stroke = colEmerald
 				pillFill = colEmerald
@@ -330,24 +323,32 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 			textCol = t.MutedFg
 		}
 
-		clipped.FillRoundRect(barR, 8, fill)
+		clipped.FillRect(barR, fill)
 		borderW := 1.4
-		if hasActive && op.Idx == focus {
+		if playing {
+			if head <= l.clock.fraction(op.Return) {
+				borderW = 2.5
+			}
+		} else if hasActive && op.Idx == focus {
 			borderW = 2.5
 		} else if hasActive && overlaps(active, op) {
 			borderW = 2
 		}
-		clipped.StrokeRoundRect(barR, 8, borderW, stroke)
+		clipped.StrokeRoundRect(barR, 0, borderW, stroke)
 
 		textStartX := barR.Origin.X + 8
-		if badge != "" && barR.Size.W >= max(40, clipped.TextWidth(badge, t.Mono.Font, 11)+22) {
-			bw := max(20.0, clipped.TextWidth(badge, t.Mono.Font, 11)+10)
-			bR := ggui.Rct(ggui.Pt(barR.Origin.X+8, barR.Origin.Y+10), ggui.Sz(bw, 20))
-			clipped.FillRoundRect(bR, 5, pillFill)
-			pillFg := t.Bg
-			btw := clipped.TextWidth(badge, t.Mono.Font, 11)
-			clipped.DrawText(badge, t.Mono.Font, 11, ggui.Pt(bR.Origin.X+(bw-btw)/2, bR.Origin.Y+5), pillFg)
-			textStartX = bR.Origin.X + bw + 8
+		if badge != "" {
+			tw := clipped.TextWidth(badge, t.Mono.Font, 11)
+			bw := max(20, tw+10)
+			if bw+16 <= barR.Size.W {
+				bR := ggui.Rct(ggui.Pt(x1+8, cy-8), ggui.Sz(bw, 16))
+				clipped.FillRect(bR, pillFill)
+				clipped.DrawText(badge, t.Mono.Font, 11, ggui.Pt(bR.Origin.X+(bw-tw)/2, cy-5.5), t.Bg)
+				textStartX = bR.Origin.X + bw + 8
+			} else if tw+4 <= barR.Size.W {
+				clipped.DrawText(badge, t.Mono.Font, 11, ggui.Pt(x1+(barR.Size.W-tw)/2, cy-5.5), stroke)
+				textStartX = x2
+			}
 		}
 
 		availW := max(barR.Origin.X+barR.Size.W-textStartX-8, 0)
@@ -361,11 +362,11 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 			}
 		}
 		label = fit(clipped, t, 11, label, availW)
-		clipped.DrawText(label, t.Mono.Font, 11, ggui.Pt(textStartX, barR.Origin.Y+13), textCol)
-		if hasActive && op.Idx != focus && !overlaps(active, op) {
-			clipped.FillRoundRect(barR, 8, withAlpha(t.Card, 36))
+		clipped.DrawText(label, t.Mono.Font, 11, ggui.Pt(textStartX, cy-5.5), textCol)
+		if !playing && hasActive && op.Idx != focus && !overlaps(active, op) {
+			clipped.FillRect(barR, withAlpha(t.Card, 36))
 		}
-		if hasActive && (op.Idx == focus || overlaps(active, op)) {
+		if pitch >= 82 && !playing && hasActive && (op.Idx == focus || overlaps(active, op)) {
 			desc := fmt.Sprintf("#%d  ·  %s", op.Idx, op.Return-op.Call)
 			if op.Idx == focus {
 				desc = "▶ " + desc
@@ -373,18 +374,23 @@ func (l *linCanvas) Paint(pc *ggui.Paint) {
 			clipped.DrawText(fit(clipped, t, 11, desc, barR.Size.W), t.Mono.Font, 11, ggui.Pt(x1, barR.Origin.Y-20), colViolet)
 		}
 	}
+	// Paint above all lanes so the playhead remains visible through overlaps.
+	px := plotX + head*plotW
+	top := l.headerBottom
+	clipped.StrokeLine(ggui.Pt(px, top), ggui.Pt(px, r.Origin.Y+r.Size.H-linSummaryH), 1.8, withAlpha(colEmerald, 200))
+	clipped.FillCircle(ggui.Pt(px, top), 3.5, colEmerald)
 	if hasActive {
 		y := r.Origin.Y + r.Size.H - linSummaryH
 		clipped.FillRect(ggui.Rct(ggui.Pt(r.Origin.X, y), ggui.Sz(r.Size.W, linSummaryH)), withAlpha(t.Muted, 118))
 		desc := fmt.Sprintf("W%d   /   OP #%d    ·    %s — %s", active.Worker, active.Idx, active.Call, active.Return)
 		var peers strings.Builder
 		for _, op := range l.lin.Operations {
-			if op.Idx != focus && overlaps(active, op) {
+			if visible(op) && op.Idx != focus && overlaps(active, op) {
 				peers.WriteString(fmt.Sprintf("  #%d", op.Idx))
 			}
 		}
 		if peers.String() != "" {
-			desc += "       OVERLAPS" + peers.String()
+			desc += l.model.tr("       OVERLAPS") + peers.String()
 		}
 		clipped.DrawText(fit(clipped, t, 12, desc, r.Size.W-32), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, y+22), colViolet)
 		clipped.DrawText(fit(clipped, t, 14, active.Label, r.Size.W-32), t.Mono.Font, 14, ggui.Pt(r.Origin.X+16, y+50), t.Fg)

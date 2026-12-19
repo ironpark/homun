@@ -23,23 +23,26 @@ const (
 // dstCanvas renders a GPU-accelerated swimlane sequence diagram for sim.Network traces.
 type dstCanvas struct {
 	ggui.Interactive
-	model      *model
-	dst        *DSTTrace
-	indices    ggui.Source[[]int]
-	selected   *ggui.StateValue[int]
-	hovered    int
-	env        ggui.Env
-	theme      theme.Theme
-	rect       ggui.Rect
-	rows       []int
-	crashedAt  []map[string]bool
-	nodeIdxMap map[string]int
+	anim        *reveal
+	model       *model
+	dst         *DSTTrace
+	indices     ggui.Source[[]int]
+	selected    *ggui.StateValue[int]
+	hovered     int
+	env         ggui.Env
+	theme       theme.Theme
+	rect        ggui.Rect
+	rows        []int
+	crashedAt   []map[string]bool
+	nodeIdxMap  map[string]int
+	familyFocus int
+	family      map[uint64]bool
 }
 
-func newDSTCanvas(model *model) ggui.Widget {
-	dst, visibleIndices, selected := model.doc.DST, model.VisibleDSTIndices, model.SelectedEvent
+func newDSTCanvas(model *model, anim *reveal) ggui.Widget {
+	dst, visibleIndices, selected := model.doc.DST, anim.rows(model.VisibleDSTIndices), model.SelectedEvent
 	return ggui.Custom(func(m *ggui.Mount) *dstCanvas {
-		d := &dstCanvas{model: model,
+		d := &dstCanvas{anim: anim, model: model,
 			dst:        dst,
 			indices:    visibleIndices,
 			selected:   selected,
@@ -62,7 +65,7 @@ func newDSTCanvas(model *model) ggui.Widget {
 			}
 			d.crashedAt = append(d.crashedAt, down)
 		}
-		d.SetName("DST Sequence Diagram")
+		d.SetName(model.tr("DST Sequence Diagram"))
 		m.Handle(ggui.Handlers{
 			Pointer:  d.pointer,
 			Key:      d.key,
@@ -142,9 +145,9 @@ func (d *dstCanvas) key(u ggui.UI, ev ggui.KeyEvent) bool {
 	}
 	switch ev.Key {
 	case ggui.KeyHome:
-		d.model.moveEvent(u, -len(d.rows))
+		d.model.moveEvent(u, -len(d.dst.Events))
 	case ggui.KeyEnd:
-		d.model.moveEvent(u, len(d.rows))
+		d.model.moveEvent(u, len(d.dst.Events))
 	case ggui.KeyArrowUp:
 		d.model.moveEvent(u, -1)
 	case ggui.KeyArrowDown:
@@ -174,7 +177,10 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 	dst.FillRect(r, t.Card)
 	clipped := dst.Clip(r)
 	st := d.dst.Stats
-	summary := fmt.Sprintf("EVENTS  %d      SENT  %d      DELIVERED  %d      DROPPED  %d      CUTS  %d      CRASHES  %d", len(rows), st.Sent, st.Delivered, st.Dropped+st.DroppedCut+st.DroppedCrashed+st.DroppedFull, st.Cuts, st.Crashes)
+	summary := fmt.Sprintf(d.model.tr("EVENTS  %d      SENT  %d      DELIVERED  %d      DROPPED  %d      CUTS  %d      CRASHES  %d"), len(rows), st.Sent, st.Delivered, st.Dropped+st.DroppedCut+st.DroppedCrashed+st.DroppedFull, st.Cuts, st.Crashes)
+	if pc.Get(d.anim.cursor) >= 0 {
+		summary = fmt.Sprintf(d.model.tr("EVENTS  %d / %d"), len(rows), len(pc.Get(d.model.VisibleDSTIndices)))
+	}
 	clipped.FillRect(ggui.Rct(r.Origin, ggui.Sz(r.Size.W, dstLegendH)), withAlpha(t.Muted, 175))
 	clipped.DrawText(summary, t.Mono.Font, 11, ggui.Pt(r.Origin.X+16, r.Origin.Y+10), t.MutedFg)
 	// 2. Node swimlane header strip.
@@ -185,7 +191,7 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		ggui.Pt(r.Origin.X+r.Size.W, r.Origin.Y+dstTopH),
 		1, t.Border,
 	)
-	clipped.DrawText("STEP / TIME", t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, headY+14), t.MutedFg)
+	clipped.DrawText(d.model.tr("STEP / TIME"), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, headY+14), t.MutedFg)
 
 	crashedAt := d.crashedAt
 	selectedCrashed := map[string]bool{}
@@ -198,7 +204,7 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		x := d.nodeX(r, i)
 		clipped.StrokeLine(
 			ggui.Pt(x, r.Origin.Y+dstTopH),
-			ggui.Pt(x, r.Origin.Y+r.Size.H-8),
+			ggui.Pt(x, r.Origin.Y+dstTopH+float64(len(rows))*dstRowH),
 			1.5, withAlpha(t.MutedFg, 90),
 		)
 		label := fit(clipped, t, 12, node, min(76, (r.Size.W-dstTimeW)/float64(len(d.dst.Nodes))-36))
@@ -212,14 +218,14 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 			pillBorder = colCrimson
 			dotCol = colCrimson
 		}
-		clipped.FillRoundRect(pillR, 7, t.Card)
-		clipped.StrokeRoundRect(pillR, 7, 1.2, pillBorder)
+		clipped.FillRect(pillR, t.Card)
+		clipped.StrokeRoundRect(pillR, 0, 1.2, pillBorder)
 		clipped.FillCircle(ggui.Pt(pillR.Origin.X+11, headY+20), 3.5, dotCol)
 		clipped.DrawText(label, t.Mono.Font, 12, ggui.Pt(pillR.Origin.X+20, headY+13), t.Fg)
 	}
 
 	if len(rows) == 0 {
-		clipped.DrawText("No events match this filter.", t.Text.Font, 13, ggui.Pt(r.Origin.X+20, r.Origin.Y+dstTopH+24), t.MutedFg)
+		clipped.DrawText(d.model.tr("No events match this filter."), t.Text.Font, 13, ggui.Pt(r.Origin.X+20, r.Origin.Y+dstTopH+24), t.MutedFg)
 		return
 	}
 
@@ -227,7 +233,11 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 	if d.hovered >= 0 && d.hovered < len(rows) {
 		focus = rows[d.hovered]
 	}
-	family := messageFamily(d.dst.Events, focus)
+	if d.family == nil || d.familyFocus != focus {
+		d.family = messageFamily(d.dst.Events, focus)
+		d.familyFocus = focus
+	}
+	family := d.family
 	var previous float64
 	bounds, bounded := clipped.ClipBounds()
 	// 3. Event rows.
@@ -289,13 +299,17 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		clipped.DrawText(fmt.Sprintf("#%02d", origIdx), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, cy-6), stepCol)
 		clipped.DrawText(fit(clipped, t, 12, "+"+ev.At.String(), 60), t.Mono.Font, 12, ggui.Pt(r.Origin.X+52, cy-6), t.MutedFg)
 
+		progress := d.anim.stroke(pc, rowIdx)
 		accent := eventAccentColor(ev.Kind, t)
 		fromIdx := d.nodeIndex(ev.From)
 		toIdx := d.nodeIndex(ev.To)
 
 		switch {
 		case ev.Kind == "ADVANCE" || ev.Kind == "DELAY" && fromIdx < 0:
-			clipped.StrokeLine(ggui.Pt(r.Origin.X+dstTimeW, cy), ggui.Pt(r.Origin.X+r.Size.W-14, cy), 1.2, withAlpha(accent, 140))
+			clipped.StrokeLine(ggui.Pt(r.Origin.X+dstTimeW, cy), ggui.Pt(r.Origin.X+dstTimeW+(r.Size.W-14-dstTimeW)*progress, cy), 1.2, withAlpha(accent, 140))
+			if progress < 0.6 {
+				continue
+			}
 			lbl := fit(clipped, t, 12, ev.Kind+" "+ev.Detail, r.Size.W-dstTimeW-44)
 			eventPill(clipped, t, r.Origin.X+dstTimeW+(r.Size.W-dstTimeW)/2, cy, lbl, accent)
 
@@ -303,15 +317,16 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 			if fromIdx >= 0 {
 				nx := d.nodeX(r, fromIdx)
 				lbl := ev.Kind + " " + ev.From
-				eventPill(clipped, t, nx, cy, lbl, accent)
+				eventPill(revealBadge(clipped, nx, cy, clipped.TextWidth(lbl, t.Mono.Font, 12)+18, progress), t, nx, cy, lbl, accent)
 			}
 
 		case ev.Kind == "CUT" || ev.Kind == "HEAL" || ev.Kind == "DELAY":
 			if fromIdx >= 0 && toIdx >= 0 {
 				x1, x2 := d.nodeX(r, fromIdx), d.nodeX(r, toIdx)
-				clipped.FillCircle(ggui.Pt(x1, cy), 3, accent)
-				drawArrowhead(clipped, x1, x2, cy, accent)
-				clipped.StrokeLine(ggui.Pt(x1, cy), ggui.Pt(x2, cy), 1.6, withAlpha(accent, 175))
+				drawLink(clipped, x1, x2, cy, 1.6, progress, withAlpha(accent, 175), false)
+				if progress < 0.60 {
+					continue
+				}
 				mid := (x1 + x2) / 2
 				lbl := ev.Kind + " " + ev.From + "→" + ev.To
 				if ev.Detail != "" {
@@ -328,14 +343,9 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 				if drop {
 					x2 = x1 + (x2-x1)*0.85
 				}
-				clipped.FillCircle(ggui.Pt(x1, cy), 3, accent)
-				clipped.StrokeLine(ggui.Pt(x1, cy), ggui.Pt(x2, cy), 1.6, accent)
-				if drop {
-					for _, dy := range []float64{-4, 4} {
-						clipped.StrokeLine(ggui.Pt(x2-4, cy-dy), ggui.Pt(x2+4, cy+dy), 2, accent)
-					}
-				} else {
-					drawArrowhead(clipped, x1, x2, cy, accent)
+				drawLink(clipped, x1, x2, cy, 1.6, progress, accent, drop)
+				if progress < 0.60 {
+					continue
 				}
 				label := fit(clipped, t, 12, compactEventLabel(ev), math.Abs(x1-x2)-44)
 				eventPill(clipped, t, (x1+x2)/2, cy, label, accent)

@@ -18,6 +18,9 @@ type timeWindow struct {
 }
 
 type model struct {
+	locale
+	linear                                                              *linearLayout
+	Language                                                            *ggui.StateValue[locale]
 	doc                                                                 *Document
 	Split, EventOffset, OpOffset, DiskOffset, SchedOffset, SchedHOffset *ggui.StateValue[float64]
 
@@ -28,7 +31,6 @@ type model struct {
 	HighlightRange     *ggui.StateValue[timeWindow]
 	SelectedOp         *ggui.StateValue[int]
 	PrefixStep         *ggui.StateValue[int]
-	PrefixSlider       *ggui.StateValue[float64]
 	CorpusQuery        *ggui.StateValue[string]
 	SelectedCorpus     *ggui.StateValue[int]
 	SelectedDisk       *ggui.StateValue[int]
@@ -84,7 +86,12 @@ func newModel(doc *Document) *model {
 		initSchedOffset = max(0, float64(initSchedEvent-5)*schedRowH)
 	}
 
+	lang := locale(doc.Language)
+	if lang == "" {
+		lang = "en"
+	}
 	m := &model{
+		Language:           ggui.State(lang),
 		doc:                doc,
 		Split:              ggui.State(0.68),
 		EventOffset:        ggui.State(float64(initEvent) * dstRowH),
@@ -99,7 +106,6 @@ func newModel(doc *Document) *model {
 		HighlightRange:     ggui.State(timeWindow{}),
 		SelectedOp:         ggui.State(initOp),
 		PrefixStep:         ggui.State(initPrefix),
-		PrefixSlider:       ggui.State(float64(initPrefix)),
 		CorpusQuery:        ggui.State(""),
 		SelectedCorpus:     ggui.State(initCorpus),
 		SelectedDisk:       ggui.State(0),
@@ -109,6 +115,9 @@ func newModel(doc *Document) *model {
 		SelectedSchedEvent: ggui.State(initSchedEvent),
 	}
 
+	if doc.Linearize != nil {
+		m.linear = layoutLinear(doc.Linearize)
+	}
 	preset := theme.Preset{Base: theme.BaseZinc, Accent: theme.AccentIndigo}
 	m.Theme = ggui.Map(m.Dark, func(dark bool) *theme.Theme {
 		t := *preset.For(dark)
@@ -117,7 +126,9 @@ func newModel(doc *Document) *model {
 		} else {
 			t.Bg, t.Card, t.Muted, t.Border, t.MutedFg = rgb(0xffffff), rgb(0xf8f9fb), rgb(0xeff1f5), rgb(0xdde1e8), rgb(0x596375)
 		}
-		t.Secondary, t.Accent, t.Radius, t.IconSize = t.Muted, t.Muted, 6, 16
+		t.Secondary, t.Accent, t.IconSize = t.Muted, t.Muted, 16
+		t.Radius, t.RadiusXs, t.RadiusSm, t.RadiusLg, t.RadiusXl = 0, 0, 0, 0, 0
+		t.PrimaryFg = t.Bg
 		_, _, _, t.Destructive, t.Primary, _ = palette(&t)
 		return &t
 	})
@@ -216,7 +227,7 @@ func (m *model) jumpToLinearizeOp(u ggui.UI, opIdx int) {
 	for _, op := range m.doc.Linearize.Operations {
 		if op.Idx == opIdx {
 			u.Set(m.SelectedOp, opIdx)
-			u.Set(m.OpOffset, max(0, float64(op.Worker-1)*linLaneH))
+			u.Set(m.OpOffset, m.linear.offset(op))
 			u.Set(m.Tab, 1)
 			return
 		}
@@ -238,25 +249,6 @@ func matchesDiskFilter(kind, filter string) bool {
 	}
 }
 
-func (m *model) moveDiskEvent(u ggui.UI, delta int) {
-	rows := u.Peek(m.VisibleDiskIndices)
-	if len(rows) == 0 {
-		return
-	}
-	pos := slices.Index(rows, u.Peek(m.SelectedDiskEvent))
-	if pos < 0 {
-		if delta > 0 {
-			pos = min(len(rows)-1, delta)
-		} else {
-			pos = 0
-		}
-	} else {
-		pos = max(0, min(len(rows)-1, pos+delta))
-	}
-	u.Set(m.SelectedDiskEvent, rows[pos])
-	u.Set(m.DiskOffset, max(0, float64(pos-5)*diskRowH))
-}
-
 func (m *model) moveDiskEventToEdge(u ggui.UI, first bool) {
 	rows := u.Peek(m.VisibleDiskIndices)
 	if len(rows) == 0 {
@@ -276,7 +268,9 @@ func (m *model) setPrefixStep(u ggui.UI, step int) {
 	}
 	step = max(0, min(step, len(m.doc.Linearize.BestPrefix)))
 	u.Set(m.PrefixStep, step)
-	u.Set(m.PrefixSlider, float64(step))
+	if len(m.doc.Linearize.BestPrefix) > 0 {
+		m.jumpToLinearizeOp(u, m.doc.Linearize.BestPrefix[max(0, step-1)])
+	}
 }
 
 func matchesDSTFilter(kind, filter string) bool {
@@ -365,6 +359,8 @@ func (m *model) moveSchedEventToEdge(u ggui.UI, first bool) {
 func (m *model) moveEvent(u ggui.UI, delta int) {
 	rows := u.Peek(m.VisibleDSTIndices)
 	if len(rows) == 0 {
+		u.Set(m.SelectedEvent, -1)
+		u.Set(m.EventOffset, 0)
 		return
 	}
 	pos := slices.Index(rows, u.Peek(m.SelectedEvent))

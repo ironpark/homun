@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-19
+
+### Added
+- `homun ui` selects English, Korean, or Japanese from the system language preferences and falls back to English. Use `-lang` to override the selection. The inspector adds a navigable disk activity strip and pinned worker headers with animated wait indicators and lock ownership intervals.
+- `homun ui` draws filtered traces progressively during playback and supports stepping, seeking, and 0.5× to 4× speed controls. The inspector highlights Go syntax and replay commands, and loads recorded source lines with `-source-root`.
+- Enabling `HOMUN_TRACE_JSON` before constructing a network, disk, or history adds optional Go call sites to `sim.TraceEvent.Location`, `sim.DiskTraceEvent.Location`, and linearization JSON from `stateful.History`.
+
+### Changed
+- `homun ui` uses square corners across controls, diagrams, and inspector panels in both themes.
+
+### Fixed
+- Linearize Timeline places overlapping calls from the same worker on separate rows. Each call keeps its row during playback and resizing, and the time axis stays visible while scrolling.
+- Concurrency recognizes deadlocks when the final event is a blocking operation and the cycle is recorded in the trace header.
+
 ## [0.12.1] - 2026-12-19
 
 ### Fixed

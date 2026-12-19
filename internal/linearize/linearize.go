@@ -45,6 +45,7 @@ func (v Verdict) String() string {
 
 // Op represents a single concurrent operation execution in a recorded history.
 type Op[M any] struct {
+	Location   string // Optional diagnostic call site, ignored by the search.
 	ID         int
 	Worker     int
 	CallSeq    int64            // Monotonic logical call timestamp (shared atomic counter).

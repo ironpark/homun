@@ -10,17 +10,19 @@ import (
 
 type topology struct {
 	ggui.Interactive
-	model  *model
-	points []ggui.Point
-	hover  int
-	env    ggui.Env
-	theme  theme.Theme
+	model    *model
+	anim     *reveal
+	snapshot ggui.Source[TopologySnapshot]
+	points   []ggui.Point
+	hover    int
+	env      ggui.Env
+	theme    theme.Theme
 }
 
-func newTopology(model *model) ggui.Widget {
+func newTopology(model *model, anim *reveal, snapshot ggui.Source[TopologySnapshot]) ggui.Widget {
 	return ggui.Custom(func(m *ggui.Mount) *topology {
-		g := &topology{model: model, hover: -1}
-		g.SetName("Network topology map")
+		g := &topology{model: model, anim: anim, snapshot: snapshot, hover: -1}
+		g.SetName(model.tr("Network topology map"))
 		m.Handle(ggui.Handlers{Pointer: g.pointer, Describe: func() ggui.SemanticsNode { return ggui.SemanticsNode{Role: ggui.RoleList, Name: g.SemanticName()} }})
 		return g
 	})
@@ -38,7 +40,7 @@ func (g *topology) pointer(u ggui.UI, e ggui.PointerEvent) bool {
 	handled := g.Pointer(e, nil)
 	hit := -1
 	for i, p := range g.points {
-		if math.Hypot(p.X-e.Pos.X, p.Y-e.Pos.Y) < 22 && e.Kind != ggui.PointerExit {
+		if max(math.Abs(p.X-e.Pos.X), math.Abs(p.Y-e.Pos.Y)) < 22 && e.Kind != ggui.PointerExit {
 			hit = i
 			break
 		}
@@ -70,8 +72,12 @@ func (g *topology) Paint(pc *ggui.Paint) {
 	green, blue, amber, red, violet, slate := palette(t)
 	d := g.model.doc.DST
 	idx := pc.Get(g.model.SelectedEvent)
-	state := TopologyAt(d, idx)
-	c.FillRoundRect(r, 8, t.Card)
+	state := pc.Get(g.snapshot)
+	progress := 1.0
+	if cursor := pc.Get(g.anim.cursor); cursor >= 0 {
+		progress = g.anim.stroke(pc, cursor)
+	}
+	c.FillRect(r, t.Card)
 	for x := r.Origin.X + 8; x < r.Origin.X+r.Size.W; x += 14 {
 		for y := r.Origin.Y + 8; y < r.Origin.Y+r.Size.H; y += 14 {
 			c.FillCircle(ggui.Pt(x, y), 0.8, withAlpha(slate, 50))
@@ -93,7 +99,8 @@ func (g *topology) Paint(pc *ggui.Paint) {
 			link := d.Nodes[i] + "->" + d.Nodes[j]
 			col := withAlpha(slate, 130)
 			width := 1.2
-			if idx >= 0 && idx < len(d.Events) && d.Events[idx].From == d.Nodes[i] && d.Events[idx].To == d.Nodes[j] {
+			active := idx >= 0 && idx < len(d.Events) && d.Events[idx].From == d.Nodes[i] && d.Events[idx].To == d.Nodes[j]
+			if active {
 				col = withAlpha(blue, 255)
 				width = 2
 			}
@@ -116,9 +123,18 @@ func (g *topology) Paint(pc *ggui.Paint) {
 			}
 			dx, dy := (b.X-a.X)/dist, (b.Y-a.Y)/dist
 			pt := func(x, y float64) ggui.Point { return ggui.Pt(a.X+x*dx-y*dy, a.Y+x*dy+y*dx) }
-			c.StrokeLine(pt(24, 6), pt(dist-24, 6), width, col)
+			end := dist - 24
+			if active && progress < 1 {
+				c.StrokeLine(pt(24, 6), pt(end, 6), 1, withAlpha(slate, 90))
+				end = 24 + (end-24)*progress
+				c.FillCircle(pt(end, 6), 3, col)
+			}
+			c.StrokeLine(pt(24, 6), pt(end, 6), width, col)
+			if end < 32 {
+				continue
+			}
 			for _, y := range []float64{2, 10} {
-				c.StrokeLine(pt(dist-24, 6), pt(dist-32, y), width, col)
+				c.StrokeLine(pt(end, 6), pt(end-8, y), width, col)
 			}
 		}
 	}
@@ -129,10 +145,10 @@ func (g *topology) Paint(pc *ggui.Paint) {
 			col = red
 		}
 		if g.hover == i {
-			c.FillCircle(p, 25, withAlpha(violet, 80))
+			c.FillRect(ggui.Rct(p.Add(ggui.Pt(-24, -24)), ggui.Sz(48, 48)), withAlpha(violet, 80))
 		}
-		c.FillCircle(p, 20, t.Card)
-		c.FillCircle(p, 20, withAlpha(col, 35))
+		c.FillRect(ggui.Rct(p.Add(ggui.Pt(-20, -20)), ggui.Sz(40, 40)), t.Card)
+		c.FillRect(ggui.Rct(p.Add(ggui.Pt(-20, -20)), ggui.Sz(40, 40)), withAlpha(col, 35))
 		label := fit(c, t, 12, name, 36)
 		c.DrawText(label, t.Mono.Font, 12, ggui.Pt(p.X-c.TextWidth(label, t.Mono.Font, 12)/2, p.Y-6), col)
 		c.FillCircle(ggui.Pt(p.X+15, p.Y-14), 4, col)

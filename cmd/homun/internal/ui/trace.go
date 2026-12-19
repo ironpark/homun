@@ -18,14 +18,15 @@ const maxTraceFileBytes = 32 << 20
 
 // TraceEvent mirrors sim.TraceEvent in homun.trace.v1 JSON files.
 type TraceEvent struct {
-	At      time.Duration `json:"At"`
-	Kind    string        `json:"Kind"`
-	ID      uint64        `json:"ID"`
-	DupOf   uint64        `json:"DupOf"`
-	From    string        `json:"From"`
-	To      string        `json:"To"`
-	LinkSeq uint64        `json:"LinkSeq"`
-	Detail  string        `json:"Detail"`
+	Location string        `json:"location,omitempty"`
+	At       time.Duration `json:"At"`
+	Kind     string        `json:"Kind"`
+	ID       uint64        `json:"ID"`
+	DupOf    uint64        `json:"DupOf"`
+	From     string        `json:"From"`
+	To       string        `json:"To"`
+	LinkSeq  uint64        `json:"LinkSeq"`
+	Detail   string        `json:"Detail"`
 }
 
 // DSTStats mirrors sim.Stats in homun.trace.v1 JSON files.
@@ -58,6 +59,7 @@ type DSTTrace struct {
 
 // LinearizeOp represents a single concurrent operation interval.
 type LinearizeOp struct {
+	Location   string         `json:"location,omitempty"`
 	Idx        int            `json:"idx"`
 	Worker     int            `json:"worker"`
 	Call       time.Duration  `json:"call"`
@@ -105,12 +107,13 @@ type DiskStats struct {
 
 // DiskEvent mirrors sim.DiskTraceEvent in homun.trace.v1 bundle JSON files.
 type DiskEvent struct {
-	Seq    uint64        `json:"Seq"`
-	Boot   uint64        `json:"Boot"`
-	At     time.Duration `json:"At"`
-	Kind   string        `json:"Kind"`
-	Path   string        `json:"Path"`
-	Detail string        `json:"Detail"`
+	Location string        `json:"location,omitempty"`
+	Seq      uint64        `json:"Seq"`
+	Boot     uint64        `json:"Boot"`
+	At       time.Duration `json:"At"`
+	Kind     string        `json:"Kind"`
+	Path     string        `json:"Path"`
+	Detail   string        `json:"Detail"`
 }
 
 // DiskTrace mirrors sim.DiskTraceSnapshot in homun.trace.v1 bundle JSON files.
@@ -189,6 +192,9 @@ type CorpusEntry struct {
 
 // Document bundles all trace data rendered by `homun ui`.
 type Document struct {
+	Language  string
+	sources   map[string][]string
+	demo      bool
 	Source    string
 	DST       *DSTTrace
 	Linearize *LinearizeTrace
@@ -436,6 +442,7 @@ func DemoDocument() *Document {
 	ms := func(v int) time.Duration { return time.Duration(v) * time.Millisecond }
 	return &Document{
 		Source: "Built-in Demo",
+		demo:   true,
 		DST: &DSTTrace{
 			Title:       "Mini-Raft Leader-Lease KV — Ack-Time Lease Split-Brain",
 			Failure:     "split-brain dual active read leases: n0(term=1, leaseUntil=+500ms), n1(term=2, leaseUntil=+500ms)",

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui"
@@ -11,47 +10,18 @@ import (
 
 func buildLinearizeTab(m *model) ggui.Widget {
 	if m.doc.Linearize == nil {
-		return ui.Card(ui.EmptyState("No Linearize history loaded", "Pass a linearize JSON trace or run `homun ui -demo`.")).Pad(24)
+		return ui.Card(ui.EmptyState(m.tr("No Linearize history loaded"), m.tr("Pass a linearize JSON trace or run `homun ui -demo`."))).Pad(24)
 	}
 	lin := m.doc.Linearize
-	maxStep := len(lin.BestPrefix)
 
-	var status ggui.Widget = ui.Badge(lin.Verdict).Secondary()
+	var status ggui.Widget = ui.Badge(m.tr(lin.Verdict)).Radius(0).Secondary()
 	if lin.Verdict != "linearizable" {
-		status = ui.Badge(lin.Verdict).Destructive()
+		status = ui.Badge(m.tr(lin.Verdict)).Radius(0).Destructive()
 	}
-	stepLabel := ggui.Map(m.PrefixStep, func(step int) string {
-		return fmt.Sprintf("BestPrefix: %d / %d ops", step, maxStep)
-	})
-
-	btnGroup := ui.ButtonGroup(
-		ui.Button("Prev", func(u ggui.UI) {
-			m.setPrefixStep(u, u.Peek(m.PrefixStep)-1)
-		}).Outline().Shortcut("left"),
-		ui.Button("Next", func(u ggui.UI) {
-			m.setPrefixStep(u, u.Peek(m.PrefixStep)+1)
-		}).Outline().Shortcut("right"),
-		ui.Button("All", func(u ggui.UI) {
-			m.setPrefixStep(u, maxStep)
-		}).Outline(),
-	)
-
-	var scrubber ggui.Widget = widget.Spacer()
-	if maxStep > 0 {
-		scrubber = widget.Expanded(
-			ui.Slider(m.PrefixSlider, 0, float64(maxStep)).
-				Step(1).
-				Name("BestPrefix playback").
-				OnChange(func(v float64) {
-					ggui.RunAction(func(u ggui.UI) {
-						u.Set(m.PrefixStep, int(math.Round(v)))
-					})
-				}),
-		)
-	}
-
-	controls := widget.Column(widget.Row(status, ui.Heading(lin.Title)).Gap(12).Align(widget.AlignCenter), widget.Row(btnGroup, scrubber, ui.MonoOf(stepLabel)).Gap(16).Align(widget.AlignCenter)).Gap(8).Stretch()
-	canvas := widget.Scroll(newLinCanvas(m)).BindOffset(m.OpOffset)
+	clock := newLinearClock(m)
+	playback := clock.controls()
+	controls := widget.Row(status, ui.Heading(lin.Title)).Gap(12).Align(widget.AlignCenter)
+	canvas := widget.Scroll(newLinCanvas(m, clock)).BindOffset(m.OpOffset)
 	blockedByOp := make(map[int]string, len(lin.Blocked))
 	for _, b := range lin.Blocked {
 		blockedByOp[b.OpIdx] = b.Err
@@ -73,21 +43,21 @@ func buildLinearizeTab(m *model) ggui.Widget {
 			return "—"
 		})
 	}
-	opHeaderMeta := selectedField(func(op LinearizeOp) string { return fmt.Sprintf("Op #%d · W%d", op.Idx, op.Worker) })
+	opHeaderMeta := selectedField(func(op LinearizeOp) string { return fmt.Sprintf(m.tr("Op #%d · W%d"), op.Idx, op.Worker) })
 	opInterval := selectedField(func(op LinearizeOp) string {
 		return fmt.Sprintf("+%s .. +%s (%s)", op.Call, op.Return, op.Return-op.Call)
 	})
 	opStatus := selectedField(func(op LinearizeOp) string {
 		if step, ok := prefixStepByOp[op.Idx]; ok {
-			return fmt.Sprintf("BestPrefix step #%d [ok]", step)
+			return fmt.Sprintf(m.tr("BestPrefix step #%d [ok]"), step)
 		}
 		if _, ok := blockedByOp[op.Idx]; ok {
-			return "BLOCKED (model Step failed)"
+			return m.tr("BLOCKED (model Step failed)")
 		}
 		if op.Incomplete {
-			return "Incomplete (indeterminate)"
+			return m.tr("Incomplete (indeterminate)")
 		}
-		return "Unexecuted after prefix"
+		return m.tr("Unexecuted after prefix")
 	})
 	opLabelCode := selectedField(func(op LinearizeOp) string { return op.Label })
 	opBlockedErr := ggui.Map(m.SelectedOp, func(idx int) string {
@@ -98,25 +68,19 @@ func buildLinearizeTab(m *model) ggui.Widget {
 	})
 	jumps := []ggui.Widget{}
 	for _, b := range lin.Blocked {
-		jumps = append(jumps, ui.Button(fmt.Sprintf("Blocked #%d", b.OpIdx), func(u ggui.UI) {
-			for _, op := range lin.Operations {
-				if op.Idx == b.OpIdx {
-					u.Set(m.SelectedOp, b.OpIdx)
-					m.setPrefixStep(u, maxStep)
-					u.Set(m.OpOffset, max(0, float64(op.Worker-1)*linLaneH))
-					break
-				}
-			}
-		}).Pad(6, 12).Radius(6).BindVariant(ggui.Map(m.SelectedOp, func(id int) *ui.ButtonVariant {
+		jumps = append(jumps, ui.Button(fmt.Sprintf(m.tr("Blocked #%d"), b.OpIdx), func(u ggui.UI) {
+			clock.seek(u, 1)
+			m.jumpToLinearizeOp(u, b.OpIdx)
+		}).Pad(6, 12).BindVariant(ggui.Map(m.SelectedOp, func(id int) *ui.ButtonVariant {
 			if id == b.OpIdx {
 				return ui.ButtonDestructive
 			}
 			return ui.ButtonOutline
 		})))
 	}
-	frontier := fmt.Sprintf("Conflict frontier   ·   %d blocked", len(lin.Blocked))
+	frontier := fmt.Sprintf(m.tr("Conflict frontier   ·   %d blocked"), len(lin.Blocked))
 	if len(lin.Blocked) == 0 {
-		frontier = "Model diagnostic"
+		frontier = m.tr("Model diagnostic")
 	}
 	reproCmd := "go test ./..."
 	if lin.ReplayToken != "" {
@@ -146,16 +110,16 @@ func buildLinearizeTab(m *model) ggui.Widget {
 					matches++
 				}
 			}
-			note := fmt.Sprintf("Virtual time +%s .. +%s · %d retained DST event(s)", start, end, matches)
+			note := fmt.Sprintf(m.tr("Virtual time +%s .. +%s · %d retained DST event(s)"), start, end, matches)
 			if m.doc.DST.OmittedEvents > 0 {
-				note += fmt.Sprintf(" (%d earlier DST events omitted)", m.doc.DST.OmittedEvents)
+				note += fmt.Sprintf(m.tr(" (%d earlier DST events omitted)"), m.doc.DST.OmittedEvents)
 			}
 			selectedOp := op
 			return widget.Column(
 				ui.Divider(),
-				ui.Heading("DST Virtual-Time Window"),
+				ui.Heading(m.tr("DST Virtual-Time Window")),
 				ui.Caption(note),
-				ui.Button("Inspect DST Window", func(u ggui.UI) {
+				ui.Button(m.tr("Inspect DST Window"), func(u ggui.UI) {
 					m.jumpToDSTWindow(u, selectedOp)
 				}).Secondary(),
 			).Gap(8).Stretch()
@@ -164,21 +128,31 @@ func buildLinearizeTab(m *model) ggui.Widget {
 
 	inspectorBody := widget.Column(
 		widget.Row(
-			ui.Heading("Operation Inspector"),
+			ui.Heading(m.tr("Operation Inspector")),
 			widget.Spacer(),
 			ui.CaptionOf(opHeaderMeta),
 		).Align(widget.AlignCenter),
 		ui.Divider(),
-		kvRow("Interval", opInterval),
-		kvRow("Status", opStatus),
-		ui.Caption("Call & Observation"),
+		kvRow(m.tr("Interval"), opInterval),
+		kvRow(m.tr("Status"), opStatus),
+		ui.Caption(m.tr("Call & Observation")),
 		ui.CodeBlockOf(opLabelCode).Small().Wrap(true).Height(62),
+		m.goPanel(ggui.Map(m.SelectedOp, func(id int) snippet {
+			if op, ok := ops[id]; ok {
+				code := fmt.Sprintf("id := history.Call(%d, %q, nil)", op.Worker, op.Label)
+				if !op.Incomplete {
+					code += "\nhistory.Return(id, observation)"
+				}
+				return snippet{op.Location, code}
+			}
+			return snippet{}
+		})),
 		dstWindowSection,
 		ui.Divider(),
 		ui.Heading(frontier), widget.Wrap(jumps...).Gap(8).RunGap(8), ui.Caption(linSummary),
 		ggui.If(ggui.Map(opBlockedErr, func(s string) bool { return s != "" }), func() ggui.Widget { return ui.CodeBlockOf(opBlockedErr).Destructive().Small().Wrap(true).Height(114) }),
 		ui.Divider(),
-		ui.CodeBlock(reproCmd).Header("Reproduce").Language("sh").Small().Wrap(true).Height(108),
+		m.command(m.tr("Reproduce"), ggui.Const(reproCmd)),
 	).Gap(12).Stretch()
-	return endpoints(workspace(m, controls, canvas, inspectorBody), func(u ggui.UI) { m.setPrefixStep(u, 0) }, func(u ggui.UI) { m.setPrefixStep(u, maxStep) })
+	return endpoints(withPlayer(workspace(m, controls, canvas, inspectorBody), playback), func(u ggui.UI) { clock.seek(u, 0) }, func(u ggui.UI) { clock.seek(u, 1) })
 }

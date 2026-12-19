@@ -13,13 +13,13 @@ import (
 
 func buildSchedTab(m *model) ggui.Widget {
 	if m.doc.Sched == nil {
-		return ui.Card(ui.EmptyState("No Concurrency trace loaded", "Run a sched.Run test with HOMUN_TRACE_JSON or run `homun ui -demo`.")).Pad(24)
+		return ui.Card(ui.EmptyState(m.tr("No Concurrency trace loaded"), m.tr("Run a sched.Run test with HOMUN_TRACE_JSON or run `homun ui -demo`."))).Pad(24)
 	}
 	tr := m.doc.Sched
 
 	filters := ui.ToggleGroup(m.SchedFilter).
 		Options([]string{"All", "Preemptions", "Locks", "Blocked", "Deadlock"}).
-		Name("Schedule event filter").
+		Format(m.tr).Name(m.tr("Schedule event filter")).
 		OnChange(func(string) {
 			ggui.RunAction(func(u ggui.UI) {
 				rows := u.Peek(m.VisibleSchedIndices)
@@ -38,17 +38,16 @@ func buildSchedTab(m *model) ggui.Widget {
 			})
 		})
 
-	controls := widget.Row(
-		filters,
-		widget.Spacer(),
-		ui.Button("Prev", func(u ggui.UI) { m.moveSchedEvent(u, -1) }).Outline().Shortcut("up"),
-		ui.Button("Next", func(u ggui.UI) { m.moveSchedEvent(u, 1) }).Outline().Shortcut("down"),
-	).Gap(8).Align(widget.AlignCenter)
+	legend := ggui.View(m.Theme, func(t *theme.Theme) ggui.Widget {
+		green, _, amber, _, _, _ := palette(t)
+		return widget.Row(ui.Caption("▌"+m.tr("Waiting")).Color(amber), ui.Caption("▌"+m.tr("Held")).Color(green)).Gap(12)
+	})
+	controls := widget.Row(filters, widget.Spacer(), legend).Gap(8).Align(widget.AlignCenter)
 
 	if tr.Deadlock && len(tr.Events) > 0 {
 		controls = widget.Row(
 			widget.Expanded(controls),
-			ui.Button("Jump to Deadlock", func(u ggui.UI) {
+			ui.Button(m.tr("Jump to Deadlock"), func(u ggui.UI) {
 				u.Set(m.SchedFilter, "All")
 				target := len(tr.Events) - 1
 				for i, v := range slices.Backward(tr.Events) {
@@ -60,48 +59,47 @@ func buildSchedTab(m *model) ggui.Widget {
 				u.Set(m.SelectedSchedEvent, target)
 				u.Set(m.SchedOffset, max(0, float64(target-5)*schedRowH))
 			}).Secondary(),
-		).Gap(8)
+		).Gap(18).Align(widget.AlignCenter)
 	}
 
-	var status ggui.Widget = ui.Badge("Sched").Secondary()
+	var status ggui.Widget = ui.Badge(m.tr("Sched")).Radius(0).Secondary()
 	if tr.Deadlock {
-		status = ui.Badge("Deadlock").Destructive()
+		status = ui.Badge(m.tr("Deadlock")).Radius(0).Destructive()
 	} else if tr.Failure != "" {
-		status = ui.Badge("Failure").Destructive()
+		status = ui.Badge(m.tr("Failure")).Radius(0).Destructive()
 	}
 
 	pctLabel := fmt.Sprintf("PCT d=%d", tr.PCTDepth)
 	if tr.PCTDepth <= 0 {
-		pctLabel = "PCT off"
+		pctLabel = m.tr("PCT off")
 	}
 	metrics := []ggui.Widget{
-		ui.Badge(fmt.Sprintf("Steps %d", tr.Steps)).Secondary(),
-		ui.Badge(fmt.Sprintf("Preemptions %d", tr.Preemptions)).Secondary(),
-		ui.Badge(fmt.Sprintf("Goroutines %d", tr.Goroutines)).Secondary(),
-		ui.Badge(pctLabel).Secondary(),
-	}
-	if tr.Deadlock {
-		metrics = append(metrics, ui.Badge("Deadlock").Destructive())
+		ui.Badge(fmt.Sprintf(m.tr("Steps %d"), tr.Steps)).Radius(0).Secondary(),
+		ui.Badge(fmt.Sprintf(m.tr("Preemptions %d"), tr.Preemptions)).Radius(0).Secondary(),
+		ui.Badge(fmt.Sprintf(m.tr("Goroutines %d"), tr.Goroutines)).Radius(0).Secondary(),
+		ui.Badge(pctLabel).Radius(0).Secondary(),
 	}
 	if len(tr.LockOrderWarnings) > 0 {
-		metrics = append(metrics, ui.Badge(fmt.Sprintf("Warnings %d", len(tr.LockOrderWarnings))).Destructive())
+		metrics = append(metrics, ui.Badge(fmt.Sprintf(m.tr("Warnings %d"), len(tr.LockOrderWarnings))).Radius(0).Destructive())
 	}
 	if tr.OmittedEvents > 0 {
-		metrics = append(metrics, ui.Badge(fmt.Sprintf("Omitted %d", tr.OmittedEvents)).Secondary())
+		metrics = append(metrics, ui.Badge(fmt.Sprintf(m.tr("Omitted %d"), tr.OmittedEvents)).Radius(0).Secondary())
 	}
 
 	title := tr.Title
 	if title == "" {
-		title = "Concurrency Schedule"
+		title = m.tr("Concurrency Schedule")
 	}
+	heading := widget.Row(status, widget.Expanded(ui.Heading(title).MaxLines(1).Ellipsis())).Gap(12).Align(widget.AlignCenter)
+	stats := widget.Wrap(metrics...).Gap(6).RunGap(4)
 	toolbar := widget.Column(
-		widget.Row(status, ui.Heading(title)).Gap(12).Align(widget.AlignCenter),
-		widget.Wrap(metrics...).Gap(8).RunGap(6),
+		widget.Responsive(930, widget.Row(widget.Expanded(heading), stats).Gap(12).Align(widget.AlignCenter), widget.Column(heading, stats).Stretch().Gap(6)),
 		controls,
 	).Gap(8).Stretch()
 
+	anim := newReveal(m.locale)
 	canvas := widget.Scroll(
-		widget.Scroll(newSchedCanvas(m)).Horizontal().BindOffset(m.SchedHOffset),
+		widget.Scroll(newSchedCanvas(m, anim)).Horizontal().BindOffset(m.SchedHOffset),
 	).BindOffset(m.SchedOffset)
 
 	// Selected event reactive bindings.
@@ -115,50 +113,30 @@ func buildSchedTab(m *model) ggui.Widget {
 	}
 
 	stepBadge := eventField(func(idx int, ev SchedEvent) string {
-		return fmt.Sprintf("Step %d · Event #%02d", ev.Step, idx)
-	})
-	stepText := eventField(func(_ int, ev SchedEvent) string {
-		return fmt.Sprintf("%d", ev.Step)
+		return fmt.Sprintf(m.tr("Step %d · Event #%02d"), ev.Step, idx)
 	})
 	workerText := eventField(func(_ int, ev SchedEvent) string {
 		if ev.Worker == "" {
 			return "—"
 		}
+		if ev.PrevWorker != "" && ev.PrevWorker != ev.Worker {
+			return ev.PrevWorker + " → " + ev.Worker
+		}
 		return ev.Worker
 	})
-	prevWorkerText := eventField(func(_ int, ev SchedEvent) string {
-		if ev.PrevWorker == "" {
-			return "—"
-		}
-		return ev.PrevWorker
-	})
 	kindText := eventField(func(_ int, ev SchedEvent) string {
-		if ev.Kind == "" {
-			return "—"
+		s := ev.Kind
+		if ev.LockID != "" {
+			s += "   ·   " + ev.LockID
 		}
-		return ev.Kind
-	})
-	lockIDText := eventField(func(_ int, ev SchedEvent) string {
-		if ev.LockID == "" {
-			return "—"
-		}
-		return ev.LockID
-	})
-	preemptedText := eventField(func(_ int, ev SchedEvent) string {
 		if ev.Preempted {
-			return "yes"
+			s += "   ·   " + m.tr("Preempted")
 		}
-		return "no"
-	})
-	locationText := eventField(func(_ int, ev SchedEvent) string {
-		if ev.Location == "" {
-			return "—"
-		}
-		return ev.Location
+		return s
 	})
 	detailText := eventField(func(_ int, ev SchedEvent) string {
 		if ev.Detail == "" {
-			return "(no detail)"
+			return m.tr("(no detail)")
 		}
 		return ev.Detail
 	})
@@ -171,7 +149,7 @@ func buildSchedTab(m *model) ggui.Widget {
 	// Deadlock cycle panel (shown when Deadlock == true).
 	var deadlockSection ggui.Widget = ggui.Empty()
 	if tr.Deadlock {
-		cycleBody := "No lock wait-for cycle captured; check blocked worker states below."
+		cycleBody := m.tr("No lock wait-for cycle captured; check blocked worker states below.")
 		if len(tr.DeadlockCycle) > 0 {
 			cycleBody = strings.Join(tr.DeadlockCycle, " -> ")
 		} else {
@@ -186,12 +164,12 @@ func buildSchedTab(m *model) ggui.Widget {
 				}
 			}
 			if len(blocked) > 0 {
-				cycleBody = "Blocked workers (no lock cycle): " + strings.Join(blocked, ", ")
+				cycleBody = m.tr("Blocked workers (no lock cycle): ") + strings.Join(blocked, ", ")
 			}
 		}
 		deadlockSection = widget.Column(
 			ui.Divider(),
-			ui.Heading("Deadlock Cycle"),
+			ui.Heading(m.tr("Deadlock Cycle")),
 			ui.CodeBlock(cycleBody).Destructive().Small().Wrap(true).Height(68),
 		).Gap(8).Stretch()
 	}
@@ -210,12 +188,12 @@ func buildSchedTab(m *model) ggui.Widget {
 					ui.Mono(fmt.Sprintf("W %s @ %s", warn.Worker2, warn.Site2)),
 				).Gap(3).Stretch()
 				tint := widget.Box(body).Pad(8, 10).Fill(withAlpha(amber, 20))
-				return widget.Box(widget.Box(tint).Fill(t.Bg)).Pad(0, 0, 0, 3).Fill(amber).Radius(4).Clip()
+				return widget.Box(widget.Box(tint).Fill(t.Bg)).Pad(0, 0, 0, 3).Fill(amber).Clip()
 			}))
 		}
 		warningsSection = widget.Column(
 			ui.Divider(),
-			ui.Heading(fmt.Sprintf("Lock-Order Warnings (%d)", len(tr.LockOrderWarnings))),
+			ui.Heading(fmt.Sprintf(m.tr("Lock-Order Warnings (%d)"), len(tr.LockOrderWarnings))),
 			widget.Column(warnCards...).Gap(8).Stretch(),
 		).Gap(8).Stretch()
 	}
@@ -224,11 +202,11 @@ func buildSchedTab(m *model) ggui.Widget {
 	lanes, _ := deriveSchedLanes(tr)
 	workerRows := make([]ggui.Widget, 0, len(lanes)+1)
 	workerRows = append(workerRows, widget.Row(
-		widget.Box(ui.Caption("Path")).Width(48),
-		widget.Box(ui.Caption("State")).Width(88),
-		widget.Box(ui.Caption("Wait")).Width(48),
-		widget.Box(ui.Caption("Prio")).Width(36),
-		widget.Expanded(ui.Caption("Location")),
+		widget.Box(ui.Caption(m.tr("Path"))).Width(48),
+		widget.Box(ui.Caption(m.tr("State"))).Width(88),
+		widget.Box(ui.Caption(m.tr("Wait"))).Width(48),
+		widget.Box(ui.Caption(m.tr("Prio"))).Width(36),
+		widget.Expanded(ui.Caption(m.tr("Location"))),
 	).Gap(6).Align(widget.AlignCenter))
 	for _, lane := range lanes {
 		w := lane.Info
@@ -261,9 +239,9 @@ func buildSchedTab(m *model) ggui.Widget {
 		workerSection = widget.Column(
 			ui.Divider(),
 			widget.Row(
-				ui.Heading("Workers"),
+				ui.Heading(m.tr("Workers")),
 				widget.Spacer(),
-				ui.Caption(fmt.Sprintf("%d lanes", len(lanes))),
+				ui.Caption(fmt.Sprintf(m.tr("%d lanes"), len(lanes))),
 			).Align(widget.AlignCenter),
 			widget.Column(workerRows...).Gap(5).Stretch(),
 		).Gap(8).Stretch()
@@ -271,42 +249,47 @@ func buildSchedTab(m *model) ggui.Widget {
 
 	inspectorBody := widget.Column(
 		widget.Row(
-			ui.Heading("Schedule Inspector"),
+			ui.Heading(m.tr("Schedule Inspector")),
 			widget.Spacer(),
 			ui.CaptionOf(stepBadge),
 		).Align(widget.AlignCenter),
 		ui.Divider(),
-		kvRow("Step", stepText),
-		kvRow("Worker", workerText),
-		kvRow("PrevWorker", prevWorkerText),
-		kvRow("Kind", kindText),
-		kvRow("LockID", lockIDText),
-		kvRow("Preempted", preemptedText),
-		kvRow("Location", locationText),
-		ui.CodeBlockOf(detailText).Header("Detail").Small().Wrap(true).Height(74),
+		kvRow(m.tr("Worker"), workerText),
+		kvRow(m.tr("Event"), kindText),
+		m.goPanel(ggui.Map(m.SelectedSchedEvent, func(i int) snippet {
+			if i < 0 || i >= len(tr.Events) {
+				return snippet{}
+			}
+			s := snippet{location: tr.Events[i].Location}
+			if m.doc.demo {
+				s.example = transferExample(s.location)
+			}
+			return s
+		})),
+		ui.CodeBlockOf(detailText).Header(m.tr("Detail")).Small().Wrap(true).Height(74),
 		deadlockSection,
 		warningsSection,
 		workerSection,
 		ui.Divider(),
-		ui.CodeBlock(reproCmd).Header("Reproduce").Language("sh").Small().Wrap(true).CopyButton(true).Height(104),
+		m.command(m.tr("Reproduce"), ggui.Const(reproCmd)),
 	).Gap(10).Stretch()
 
 	var inspector ggui.Widget = inspectorBody
 	failureMsg := tr.Failure
 	if failureMsg == "" && tr.Deadlock {
-		failureMsg = "Deadlock detected in deterministic schedule."
+		failureMsg = m.tr("Deadlock detected in deterministic schedule.")
 	}
 	if failureMsg != "" {
 		inspector = widget.Column(ggui.View(appTheme(m), func(t *theme.Theme) ggui.Widget {
 			red := t.Destructive
-			body := widget.Column(ui.Heading("Failure").Size(13).Color(red), widget.Text(failureMsg).Size(13)).Gap(4).Stretch()
+			body := widget.Column(ui.Heading(m.tr("Failure")).Size(13).Color(red), widget.Text(failureMsg).Size(13)).Gap(4).Stretch()
 			tint := widget.Box(body).Pad(12).Fill(withAlpha(red, 22))
-			return widget.Box(widget.Box(tint).Fill(t.Bg)).Pad(0, 0, 0, 3).Fill(red).Radius(4).Clip()
+			return widget.Box(widget.Box(tint).Fill(t.Bg)).Pad(0, 0, 0, 3).Fill(red).Clip()
 		}), inspectorBody).Gap(14).Stretch()
 	}
 
 	return endpoints(
-		workspace(m, toolbar, canvas, inspector),
+		withPlayer(workspace(m, toolbar, canvas, inspector), anim.eventPlayer(m.VisibleSchedIndices, m.SelectedSchedEvent, m.SchedOffset, schedRowH)),
 		func(u ggui.UI) { m.moveSchedEventToEdge(u, true) },
 		func(u ggui.UI) { m.moveSchedEventToEdge(u, false) },
 	)

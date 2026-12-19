@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strings"
 
 	"github.com/ironpark/ggui"
@@ -15,9 +16,9 @@ func eventPill(c *ggui.Canvas, t *theme.Theme, x, y float64, label string, accen
 	}
 	w := c.TextWidth(label, t.Mono.Font, 12)
 	r := ggui.Rct(ggui.Pt(x-w/2-8, y-11), ggui.Sz(w+16, 22))
-	c.FillRoundRect(r, 6, t.Bg)
-	c.FillRoundRect(r, 6, withAlpha(accent, 22))
-	c.StrokeRoundRect(r, 6, 1, withAlpha(accent, 84))
+	c.FillRect(r, t.Bg)
+	c.FillRect(r, withAlpha(accent, 22))
+	c.StrokeRoundRect(r, 0, 1, withAlpha(accent, 84))
 	c.DrawText(label, t.Mono.Font, 12, ggui.Pt(x-w/2, y-6), accent)
 }
 
@@ -62,6 +63,29 @@ func messageFamily(events []TraceEvent, focus int) map[uint64]bool {
 		}
 	}
 	return ids
+}
+
+// Draw from the sender toward the receiver, including right-to-left links.
+func drawLink(c *ggui.Canvas, x1, x2, y, width, progress float64, col color.Color, drop bool) {
+	tip := x1 + (x2-x1)*progress
+	c.FillCircle(ggui.Pt(x1, y), 3, col)
+	c.StrokeLine(ggui.Pt(x1, y), ggui.Pt(tip, y), width, col)
+	if drop && progress >= 1 {
+		for _, dy := range []float64{-4, 4} {
+			c.StrokeLine(ggui.Pt(tip-4, y-dy), ggui.Pt(tip+4, y+dy), 2, col)
+		}
+	} else if math.Abs(tip-x1) > 11 {
+		drawArrowhead(c, x1, tip, y, col)
+	}
+}
+
+// Reveal a badge from its center without scaling or moving the text.
+func revealBadge(c *ggui.Canvas, x, y, width, progress float64) *ggui.Canvas {
+	if progress >= 1 {
+		return c
+	}
+	half := width * progress / 2
+	return c.Clip(ggui.Rct(ggui.Pt(x-half, y-14), ggui.Sz(2*half, 28)))
 }
 
 func drawArrowhead(dst *ggui.Canvas, x1, x2, y float64, col color.Color) {

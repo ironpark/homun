@@ -311,6 +311,8 @@ homun corpus list [-dir=testdata/homun]                       # Inspect committe
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
 homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk / Concurrency inspector
+homun ui -demo -lang=ko                                       # Override the system language with en, ko, or ja. English is the fallback.
+homun ui -source-root=. trace.json                            # Play or pause with K and highlight recorded Go locations
 homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # Run unmodified stdlib code against sim & sched via -overlay
 homun explore -duration=15m -out=artifacts -summary=github ./...        # Compile-once continuous exploration with dedup, replay verify & CI report
 ```

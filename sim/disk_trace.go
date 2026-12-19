@@ -47,12 +47,13 @@ type DiskStats struct {
 
 // DiskTraceEvent records a single deterministic logical disk operation or fault event.
 type DiskTraceEvent struct {
-	Seq    uint64
-	Boot   uint64
-	At     time.Duration
-	Kind   DiskTraceKind
-	Path   string
-	Detail string
+	Seq      uint64
+	Boot     uint64
+	At       time.Duration
+	Kind     DiskTraceKind
+	Path     string
+	Detail   string
+	Location string `json:"location,omitempty"` // Go call site when HOMUN_TRACE_JSON was enabled at construction.
 }
 
 // DiskTraceSnapshot is the JSON-serializable homun.trace.v1 disk section included in
@@ -72,12 +73,13 @@ func (d *Disk) recordTraceLocked(kind DiskTraceKind, p, detail string) {
 		at = d.clock()
 	}
 	ev := DiskTraceEvent{
-		Seq:    d.opSeq,
-		Boot:   d.bootGen,
-		At:     at,
-		Kind:   kind,
-		Path:   sanitizeTraceToken(p),
-		Detail: sanitizeTraceToken(detail),
+		Location: d.traceSites.Location(),
+		Seq:      d.opSeq,
+		Boot:     d.bootGen,
+		At:       at,
+		Kind:     kind,
+		Path:     sanitizeTraceToken(p),
+		Detail:   sanitizeTraceToken(detail),
 	}
 	if d.traceRing.Push(ev, d.maxTraceEvents) {
 		d.droppedTrace++

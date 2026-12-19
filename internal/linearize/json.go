@@ -7,6 +7,7 @@ import (
 )
 
 type jsonOp struct {
+	Location   string         `json:"location,omitempty"`
 	Idx        int            `json:"idx"`
 	Worker     int            `json:"worker"`
 	Call       time.Duration  `json:"call"`
@@ -81,6 +82,7 @@ func MarshalTraceJSONWithOptions[M any](title, replayToken, failure string, ops 
 			retTick = callTick + 1
 		}
 		jo := jsonOp{
+			Location:   op.Location,
 			Idx:        i,
 			Worker:     op.Worker,
 			Call:       time.Duration(callTick) * time.Millisecond,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
+	"github.com/ironpark/homun/internal/tracesite"
 )
 
 const (
@@ -193,6 +194,7 @@ type armedPowerLoss struct {
 type Disk struct {
 	sectorSize     int
 	maxFiles       int
+	traceSites     tracesite.Recorder
 	maxTraceEvents int
 	fsyncFailMode  FsyncFailMode
 	clock          func() time.Duration
@@ -248,6 +250,7 @@ func NewDisk(cfg DiskConfig) *Disk {
 	return &Disk{
 		sectorSize:     sec,
 		maxFiles:       cfg.MaxFiles,
+		traceSites:     tracesite.New(),
 		maxTraceEvents: maxTrace,
 		fsyncFailMode:  cfg.FsyncFailMode,
 		clock:          cfg.Clock,

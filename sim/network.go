@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ironpark/homun/internal/collections"
+	"github.com/ironpark/homun/internal/tracesite"
 	"github.com/ironpark/homun/internal/valfmt"
 )
 
@@ -110,23 +111,25 @@ type linkKey struct {
 }
 
 type unsealedEnv[M any] struct {
-	fromIdx int
-	toIdx   int
-	linkSeq uint64
-	payload M
-	detail  string
-	sentAt  time.Time
-	readyAt time.Time
+	location string
+	fromIdx  int
+	toIdx    int
+	linkSeq  uint64
+	payload  M
+	detail   string
+	sentAt   time.Time
+	readyAt  time.Time
 }
 
 type unsealedEvent struct {
-	at      time.Time
-	fromIdx int
-	toIdx   int
-	linkSeq uint64
-	dropOrd uint64
-	kind    TraceKind
-	detail  string
+	location string
+	at       time.Time
+	fromIdx  int
+	toIdx    int
+	linkSeq  uint64
+	dropOrd  uint64
+	kind     TraceKind
+	detail   string
 }
 
 type sealedEnv[M any] struct {
@@ -153,6 +156,7 @@ type Network[M any] struct {
 	onCrash        func(NodeID)
 	onRestart      func(NodeID)
 	maxPending     int
+	traceSites     tracesite.Recorder
 	maxTraceEvents int
 	startAt        time.Time
 
@@ -229,6 +233,7 @@ func New[M any](cfg Config[M]) *Network[M] {
 		onCrash:         cfg.OnCrash,
 		onRestart:       cfg.OnRestart,
 		maxPending:      maxPending,
+		traceSites:      tracesite.New(),
 		maxTraceEvents:  maxTrace,
 		startAt:         time.Now(),
 		nodeGen:         make([]uint64, len(nodes)),
@@ -336,13 +341,14 @@ func (n *Network[M]) recordUnsealedDropLocked(at time.Time, fromIdx, toIdx int, 
 	}
 	ring.seq++
 	ev := unsealedEvent{
-		at:      at,
-		fromIdx: fromIdx,
-		toIdx:   toIdx,
-		linkSeq: linkSeq,
-		dropOrd: ring.seq,
-		kind:    kind,
-		detail:  detail,
+		location: n.traceSites.Location(),
+		at:       at,
+		fromIdx:  fromIdx,
+		toIdx:    toIdx,
+		linkSeq:  linkSeq,
+		dropOrd:  ring.seq,
+		kind:     kind,
+		detail:   detail,
 	}
 	if ring.ring.Push(ev, n.maxTraceEvents) {
 		n.droppedTrace++
@@ -397,13 +403,14 @@ func (n *Network[M]) sendInternal(from, to NodeID, payload M, checkGen bool, gen
 	n.unsealedPerLink[lk]++
 	readyAt := now.Add(n.delay[lk])
 	n.unsealed = append(n.unsealed, unsealedEnv[M]{
-		fromIdx: fromIdx,
-		toIdx:   toIdx,
-		linkSeq: seq,
-		payload: cloned,
-		detail:  detail,
-		sentAt:  now,
-		readyAt: readyAt,
+		location: n.traceSites.Location(),
+		fromIdx:  fromIdx,
+		toIdx:    toIdx,
+		linkSeq:  seq,
+		payload:  cloned,
+		detail:   detail,
+		sentAt:   now,
+		readyAt:  readyAt,
 	})
 	return true
 }

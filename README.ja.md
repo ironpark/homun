@@ -250,6 +250,8 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # go test 経由�
 homun corpus list [-dir=testdata/homun]                       # .replay コーパス一覧表示
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 破損・重複エントリの安全な整理
 homun ui [-corpus=testdata/homun] [trace.json]                # GPU トレースインスペクタ起動
+homun ui -demo -lang=ja                                       # 既定はシステム言語。en、ko、ja に未対応の環境では英語で表示
+homun ui -source-root=. trace.json                            # K で再生・一時停止し、記録された位置の Go ソースを表示
 ```
 
 ---

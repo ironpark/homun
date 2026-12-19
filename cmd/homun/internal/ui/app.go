@@ -17,10 +17,26 @@ import (
 )
 
 var activeTab = ui.NewVariant("active-tab", func(t *theme.Theme) ui.ButtonStyle {
-	return ui.ButtonStyle{Fill: t.Muted, Hover: t.Muted, Border: t.Border, Label: t.Fg, HoverLabel: t.Fg}
+	return ui.ButtonStyle{Fill: withAlpha(t.Primary, 28), Hover: withAlpha(t.Primary, 45), Border: withAlpha(t.Primary, 125), Label: t.Primary, HoverLabel: t.Primary}
 })
 
 func buildView(m *model) ggui.Widget {
+	return ggui.View(m.Language, func(lang locale) ggui.Widget {
+		// Each language view shares the document, selection, filters and split state.
+		view := *m
+		view.locale = lang
+		root := buildLocalizedView(&view)
+		if lang == "ja" {
+			return ui.ProvideStrings(ui.Strings{Previous: "前へ", Next: "次へ", CopyCode: "コードをコピー", CodeCopied: "コピーしました", ResizablePanels: "パネルのサイズ変更", NoResults: "結果なし", Close: "閉じる", CodeScrollHelp: "矢印キーまたは Page Up、Page Down でスクロール"}, root)
+		}
+		if lang == "ko" {
+			return ui.ProvideStrings(ui.Strings{Previous: "이전", Next: "다음", CopyCode: "코드 복사", CodeCopied: "복사됨", ResizablePanels: "패널 크기 조절", NoResults: "결과 없음", Close: "닫기", CodeScrollHelp: "방향키 또는 Page Up, Page Down으로 스크롤"}, root)
+		}
+		return root
+	})
+}
+
+func buildLocalizedView(m *model) ggui.Widget {
 	header := []ggui.Widget{ui.Title("homun").Size(20)}
 	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace", "Concurrency"} {
 		variant := ggui.Map(m.Tab, func(tab int) *ui.ButtonVariant {
@@ -29,15 +45,24 @@ func buildView(m *model) ggui.Widget {
 			}
 			return ui.ButtonGhost
 		})
-		header = append(header, ui.Button(name, func(u ggui.UI) { u.Set(m.Tab, i) }).BindVariant(variant).Shortcut(fmt.Sprintf("ctrl+%d", i+1)))
+		header = append(header, ui.Button(m.tr(name), func(u ggui.UI) { u.Set(m.Tab, i) }).BindVariant(variant).Shortcut(fmt.Sprintf("ctrl+%d", i+1)))
 	}
-	header = append(header, widget.Spacer(), ggui.View(m.Dark, func(dark bool) ggui.Widget {
+	header = append(header, widget.Spacer())
+	for _, lang := range []struct {
+		code  locale
+		label string
+	}{{"en", "English"}, {"ko", "한국어"}, {"ja", "日本語"}} {
+		if lang.code != m.locale {
+			header = append(header, ui.Button(lang.label, func(u ggui.UI) { u.Set(m.Language, lang.code) }).Outline().Pad(6, 10))
+		}
+	}
+	header = append(header, ggui.View(m.Dark, func(dark bool) ggui.Widget {
 		role, hint := icons.Moon, "Switch to dark mode"
 		if dark {
 			role, hint = icons.Sun, "Switch to light mode"
 		}
-		button := ui.Button("", func(u ggui.UI) { u.Set(m.Dark, !dark) }).Icon(icons.RoleSpec(role).Size(16)).Size(ui.ButtonIcon).Outline().Name(hint)
-		return ui.Tooltip(button, hint)
+		button := ui.Button("", func(u ggui.UI) { u.Set(m.Dark, !dark) }).Icon(icons.RoleSpec(role).Size(16)).Size(ui.ButtonIcon).Outline().Name(m.tr(hint))
+		return ui.Tooltip(button, m.tr(hint))
 	}))
 	content := ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 0 }), func() ggui.Widget { return buildDSTTab(m) }).Else(func() ggui.Widget {
 		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget {
@@ -49,14 +74,18 @@ func buildView(m *model) ggui.Widget {
 		})
 	})
 	hint := func(key, action string) ggui.Widget {
-		return widget.Row(ui.Kbd(key), ui.Caption(action)).Gap(6).Align(widget.AlignCenter)
+		return widget.Row(ui.Kbd(key), ui.Caption(m.tr(action))).Gap(6).Align(widget.AlignCenter)
 	}
-	footer := widget.Row(ui.Caption(m.doc.Source), widget.Spacer(), hint("Ctrl 1..5", "Switch view"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
+	source := m.doc.Source
+	if m.doc.demo {
+		source = m.tr(source)
+	}
+	footer := widget.Row(widget.Expanded(ui.Caption(source).MaxLines(1).Ellipsis()), hint("Ctrl 1..5", "Switch view"), hint("K", "Play / pause"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
 	return widget.Column(widget.Padding(widget.Row(header...).Gap(8).Align(widget.AlignCenter), 8, 16), ui.Divider(), widget.Expanded(content), ui.Divider(), widget.Padding(footer, 8, 16)).Stretch()
 }
 
 func workspace(m *model, toolbar, canvas, inspector ggui.Widget) ggui.Widget {
-	split := ui.Resizable(m.Split, canvas, widget.Scroll(widget.Padding(inspector, 16))).WithHandle().MinSizes(450, 350).Responsive(820).Name("Inspector width")
+	split := ui.Resizable(m.Split, canvas, widget.Scroll(widget.Padding(inspector, 16))).WithHandle().MinSizes(450, 350).Responsive(820).Name(m.tr("Inspector width"))
 	return widget.Column(widget.Padding(toolbar, 12, 16), ui.Divider(), widget.Expanded(split)).Stretch()
 }
 
@@ -74,7 +103,7 @@ func kvRow(label string, value ggui.Readable[string]) ggui.Widget {
 // Run launches the interactive GPU-accelerated homun visual inspector window.
 func Run(doc *Document) error {
 	return ggui.Run(ggui.Config{
-		Title:     "homun ui — Visual Trace Inspector",
+		Title:     locale(doc.Language).tr("homun ui — Visual Trace Inspector"),
 		Width:     1280,
 		Height:    880,
 		Resizable: true,

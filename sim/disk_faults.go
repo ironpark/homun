@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"iter"
 	"slices"
+
+	"github.com/ironpark/homun/internal/tracesite"
 )
 
 // CrashPlan parameterizes a deterministic power-loss crash projection over the pending dirty journal.
@@ -672,6 +674,7 @@ func newIsolatedDiskClone(projected diskState, sec, maxFiles, maxTrace int, fsyn
 	return &Disk{
 		sectorSize:     sec,
 		maxFiles:       maxFiles,
+		traceSites:     tracesite.New(),
 		maxTraceEvents: maxTrace,
 		fsyncFailMode:  fsyncMode,
 		// Clones intentionally omit clock so oracle/recovery reads never invoke a live bubble clock.

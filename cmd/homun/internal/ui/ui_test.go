@@ -162,11 +162,20 @@ func TestWorkbenchNavigation(t *testing.T) {
 	if p.Read(m.SelectedEvent) != 17 {
 		t.Fatal("jump")
 	}
-	p.Click(ggui.Pt(952, 656))
+	topology, ok := p.Find("Network topology map")
+	if !ok {
+		t.Fatal("missing topology")
+	}
+	p.Click(ggui.Pt(topology.Rect.Origin.X+60, topology.Rect.Origin.Y+120))
 	if p.Read(m.SelectedEvent) != 15 {
 		t.Fatalf("topology n2 selected %d", p.Read(m.SelectedEvent))
 	}
-	p.Click(ggui.Pt(340, 372))
+	p.Key("home")
+	diagram, ok := p.Find("DST Sequence Diagram")
+	if !ok {
+		t.Fatal("missing diagram")
+	}
+	p.Click(ggui.Pt(340, diagram.Rect.Origin.Y+dstTopH+4.5*dstRowH))
 	if p.Read(m.SelectedEvent) != 4 {
 		t.Fatal("click SEND")
 	}
@@ -175,14 +184,18 @@ func TestWorkbenchNavigation(t *testing.T) {
 		t.Fatal("tab")
 	}
 	p.Key("left")
-	if p.Read(m.PrefixSlider) != 3 || p.Read(m.PrefixStep) != 3 {
-		t.Fatal("slider sync")
+	if p.Read(m.SelectedOp) != 2 || p.Read(m.PrefixStep) != 3 {
+		t.Fatal("prefix selection sync")
 	}
 	p.Tap("Blocked #6")
 	if p.Read(m.SelectedOp) != 6 || p.Read(m.PrefixStep) != 4 {
 		t.Fatal("blocked jump")
 	}
-	p.Click(ggui.Pt(460, 702))
+	timeline, ok := p.Find("Linearizability Timeline")
+	if !ok {
+		t.Fatal("missing timeline")
+	}
+	p.Click(ggui.Pt(460, timeline.Rect.Origin.Y+linTopH+3.5*(timeline.Rect.Size.H-linTopH-linSummaryH)/4))
 	if p.Read(m.SelectedOp) != 4 {
 		t.Fatal("bar")
 	}
