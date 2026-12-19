@@ -119,4 +119,4 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 - **Failure localization (`BestPrefix` & `Blocked`)**: On `NonLinearizable` verdicts, ASCII timelines annotate `[ok #k]` (longest valid linearization prefix maximizing completed ops) and `[BLOCKED]` (eligible next completed ops whose `Step` failed at that prefix, with exact per-op errors).
 - **Visual debugging**: Export self-contained HTML swimlanes with `HOMUN_HTML_TIMELINE=1` (or `<dir>`) and `homun.trace.v1` JSON with `HOMUN_TRACE_JSON=1` (or `<file.json>`), then open the JSON in `homun ui <trace.json>` for synchronized `BestPrefix` playback and clickable `Blocked` quick-jumps. Use `HOMUN_STATS=1` to verify automatic `action:<name>` execution coverage.
 
-> For distributed protocols with simulated networks, partitions, delays, and virtual-time nodes (`homun/sim`), see [dst-sim.md](dst-sim.md).
+> For distributed protocols with simulated networks, partitions, delays, and virtual-time nodes (`homun/sim`), see [dst-network.md](dst-network.md).

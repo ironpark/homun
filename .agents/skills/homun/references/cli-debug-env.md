@@ -1,0 +1,54 @@
+# homun CLI (`replay`, `corpus`, `ui`, `explore`) & Environment Variables
+
+## 1. Replay, Corpus & Visual Trace CLI
+
+```bash
+homun replay <token-or-file>                                  # Inspect metadata & decoded choices
+homun replay -snippet=TestSortRegression <token-or-file>      # Emit copy-pasteable homun.Replay test
+homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated strict replay via go test
+homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay entries
+homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
+homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU inspector (Ctrl+1..5: DST, Linearize, Corpus, Disk, Concurrency)
+homun ui -demo -lang=ko                                       # -lang=auto matches system preferences to en, ko, or ja (en fallback)
+homun ui -source-root=. trace.json                            # K plays/pauses the trace; load Go source snippets at recorded locations
+homun ui -demo -render-png=/tmp/shots                         # Render all 5 tabs offscreen to PNG files and exit (CI/visual verification)
+```
+
+## 2. Continuous Simulation & Exploration (`homun explore`)
+
+Compile-once, multi-round continuous exploration runner for CI nightlies and soak runs:
+
+```bash
+homun explore -duration=15m -mode=mixed -out=artifacts -summary=github ./...
+homun explore -rounds=20 -inject=sched -inject-granularity=atomic -fail-fast ./pkg/...
+homun explore -rounds=10 -save-corpus -fail-on=new ./...
+```
+
+- **Budget & strategy flags**: `-duration=<dur>`, `-rounds=<n>` (default `10` when `-duration=0`), `-checks=<n>`, `-workers=<n>`, `-max-failures=<n>` (default `5`), `-max-findings=<n>` (default `100`), `-mode=mixed|default|swarm|coverage`, `-seed=<u64>`, `-round-timeout=<dur>` (default `2m`; never clamped to `-duration`), `-fail-fast`, `-fail-on=any|new`.
+- **Filtering & build flags**: `-run=<regex>`, `-skip=<regex>`, `-tags=<tags>`, `-race`, `-cover` (auto-enabled for `mixed`/`coverage` unless `-inject` is set; explicit `-cover=true` or `-coverpkg` with `-inject` is rejected because Go's cover tool bypasses `-overlay`), `-coverpkg=<patterns>`, `-inject=<targets>`, `-inject-pkg=<patterns>`, `-inject-deps`, `-inject-granularity=sync|atomic`, `-v`.
+- **Artifacts & CI flags**: `-out=<dir>` (writes `report.json`, `report.md`, `findings/<slug>.replay`, `findings/<slug>.trace.json`), `-summary=github|<path>` (appends Markdown to `$GITHUB_STEP_SUMMARY` or writes file), `-save-corpus` (promotes only final verified primary non-flaky `v1:` tokens into `testdata/homun/`).
+- **Guarantees & exit codes**: Forces `HOMUN_NO_CACHE=1` and `HOMUN_SAVE_CORPUS=0` every round; deduplicates by `(package, prop_id, failure_sig)` keeping the shortlex-minimal verified token + per-failure trace JSON (compatible with `WithMaxFailures`); captures non-homun `t.Fatalf`, `DATA RACE`, panics, `TestMain` non-zero exits, and genuine `-round-timeout` hangs; exits `0` (clean), `1` (findings matching `-fail-on`), `2` (usage/build/no-matching-tests error), or `130`/`143` (SIGINT/SIGTERM with flushed partial reports).
+
+## 3. Environment Variables & `homun.Option` Reference
+
+| Env Var / Option | Effect |
+| --- | --- |
+| `HOMUN_CHECKS=<n>` / `WithChecks(n)` | Passing checks per property (default `100`) |
+| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` workers (identical across parallel `n >= 2`; pin `WithWorkers(1)` for shared state) |
+| `HOMUN_SEED=<u64>` / `WithSeed(s)` | Pin PRNG seed |
+| `HOMUN_REPLAY=<token>` | Strictly replay one `v1:` token |
+| `HOMUN_SAVE_CORPUS=1` / `WithSaveCorpus(true)` | Save shrunk tapes under `testdata/homun/` (ignored in `CI=true`) |
+| `HOMUN_CORPUS_STRICT=1` / `WithStrictCorpus()` | Fail on corrupt, mismatched, or stale corpus entries (CI recommended) |
+| `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune or preview confirmed stale entries (ignored in `CI=true`) |
+| `HOMUN_STATS=1` / `WithStats()` | Log `Label`/`Classify`/`Cover`/`Target` table (incl. `action:<name>`) |
+| `HOMUN_HTML_TIMELINE=1\|<dir>` | Export HTML timeline once on final shrunk parallel or DST (`sim.Network.AttachTrace`) failure |
+| `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export `homun.trace.v1` on final shrunk failure; enable before constructing Network, Disk, or History to record `location` fields for `homun ui -source-root=.` |
+| `HOMUN_NO_CACHE=1` / `WithNoCache()` | Bypass local failure cache (`os.UserCacheDir()/homun/`) |
+| `HOMUN_NO_TARGET=1` / `WithNoTargeting()` | Disable targeted hill-climbing while keeping score validation |
+| `HOMUN_SWARM=1` / `WithSwarm()` | Deterministic per-attempt Swarm Testing (varied branch subsets, sequence lengths, edge bias; zero schema drift) |
+| `HOMUN_COVERAGE_GUIDED=1` / `WithCoverageGuided()` | Coverage-guided Choice-Tape exploration (`testing.Coverage()` + structural/label novelty + `SpliceTape`; forces sequential execution overriding `WithWorkers`) |
+| `HOMUN_MAX_SHRINKS=<n>` / `WithMaxShrinks(n)` | Max shrink evaluations (default `1000`) |
+| `HOMUN_MAX_DRAWS=<n>` / `WithMaxDraws(n)` | Max choices per iteration (default `100000`) |
+| `HOMUN_MAX_FAILURES=<n>` / `WithMaxFailures(n)` | Collect & independently shrink up to `n` distinct failure signatures per run (default `1`) |
+| `HOMUN_SHRINK=any` / `WithShrinkAnyFailure()` | Allow shrinking across different failure signatures |

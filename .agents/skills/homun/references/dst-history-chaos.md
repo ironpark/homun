@@ -1,0 +1,23 @@
+# homun Async DST Linearizability & Backend Chaos (`stateful.History`, `homun/chaos`)
+
+## 1. Async DST Linearizability (`stateful.History[M]` & `homun ui` Bundles)
+
+Verify overlapping async client RPCs and indeterminate outcomes inside sequential DST (without `stateful.RunParallel`):
+
+- Create `h := stateful.NewHistory(stateful.HistoryConfig[M]{InitModel, CloneModel, EqualModel, HashModel, MaxNodes, Now: net.Elapsed})`.
+- Record strictly on the single DST driver goroutine (CAS-guarded):
+  - `id := h.Call(client, desc, ifLost)` (`ifLost == nil` for read-only calls whose lost replies are omitted from DFS with remapped indices).
+  - `h.Return(id, stateful.Observe(desc, step))` (pass `Observe[M](desc, nil)` for proven no-op rejections; `ObserveIndeterminate` keeps it open).
+  - `h.Record(client, obs)` for synchronous calls (including `ObserveIndeterminate` on `ErrPowerLoss`).
+  - Never return `ObserveIndeterminate` directly from sequential `Action.Invoke` (it discards the iteration); route ambiguity through `History` and return a plain `Observe`.
+- Verify once at quiescence in `stateful.Config.Final = func(t *homun.T, sut S, m M) { sut.net.Settle(); sut.h.Check(t, nil) }` (draws zero choices; rejected in `ParallelConfig`).
+- Keyed trace sections (`net.AttachTrace`, `disk.AttachTrace`, `h.Check`/`h.AttachTrace`, `sched.Run`) compose automatically into a single `homun.trace.v1` `kind: "bundle"` JSON viewable across all 5 `homun ui` tabs (`Ctrl+1..5`: DST, Linearize, Corpus, Disk, Concurrency) with bidirectional virtual-time cross-linking when `Now: net.Elapsed` is set. See `examples/e2e/dst_linearize_bundle_e2e_test.go`.
+
+## 2. Backend HTTP & SQL Chaos Adapters (`github.com/ironpark/homun/chaos`)
+
+100%-stdlib deterministic fault-injection wrappers for everyday Go web/DB services (mutex-guarded pre-drawn fault schedules — never holds `*homun.Source`, safe under concurrent requests and `WithWorkers(n > 1)`, zero-tape minimal = `FaultNone`):
+
+- **HTTP (`chaos.HTTPController`)**: `ctrl := chaos.NewHTTPController(schedule...)` + `client := &http.Client{Transport: ctrl.Wrap(base)}` (forwards `CloseIdleConnections`; or stateful `chaos.HTTPFaultAction`).
+  - Faults (`chaos.GenHTTPFault`): `HTTPFaultNone`, `HTTPFaultStatus` (429/500/502/503/504 + `Retry-After`; empty body on `HEAD`/1xx/204/304), `HTTPFaultConnReset`, `HTTPFaultTimeout`, `HTTPFaultTruncatedBody` (`io.ErrUnexpectedEOF`, bounded drain on `Close`), `HTTPFaultAmbiguousCommit` (executes real upstream request, bounded-drains & closes `resp.Body`, then returns `ErrHTTPAmbiguousCommit` to test idempotency keys). Always closes `req.Body` on synthetic faults.
+- **SQL (`chaos.SQLController`)**: `ctrl := chaos.NewSQLController(cfg, schedule...)` + `db := sql.OpenDB(ctrl.WrapConnector(conn))` or `ctrl.WrapDriver(drv, dsn)` (zero global `sql.Register` pollution; preserves `NamedValueChecker` delegation; or stateful `chaos.SQLFaultAction`).
+  - Faults (`chaos.GenSQLFault`): `SQLFaultNone`, `SQLFaultBadConn` (`driver.ErrBadConn` + pool eviction), `SQLFaultSerialization` (default `SQLSTATE 40001`), `SQLFaultQueryTimeout`, `SQLFaultAmbiguousCommit` (commits underlying `driver.Tx` returning `driver.ErrBadConn`, or executes autocommit `Exec` returning `chaos.ErrSQLAmbiguousCommit` with connection poisoning so `database/sql` does not silently retry; never head-of-line blocks `Query` faults).

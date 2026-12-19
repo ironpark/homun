@@ -1,6 +1,15 @@
-# homun Failure Triage & Migration Guide
+# homun Failure Triage, Tool Selection & Migration Guide
 
-## 1. Failure Triage Playbook (Symptom → Cause → Fix)
+## 1. Which Concurrency / Simulation Tool Should I Pick?
+
+| Scenario | Recommended Tool | Why |
+| --- | --- | --- |
+| Thread-safe API / cache / DB under OS goroutine races | `stateful.RunParallel` (+ `UseSyncTest: true` if timers) | Backtracking linearizer DFS with `BestPrefix`/`Blocked` |
+| Distributed nodes, partitions, delays, packet drops, crash/restart | `homun.SyncTest` + `sim.Network` / `sim.Transport` / `sim.Disk` / `sim.Clock` + `stateful.History` | Deterministic single-driver DST with strict replay & bundle UI |
+| Bug inside goroutine/channel/mutex/select interleaving | `sched.Run` (+ `homun test -inject=sched` for unmodified stdlib) | PCT priority scheduling, deadlock cycle & Goodlock warnings |
+| Unmodified production code using `os`/`time`/`net`/`rand` | `homun test -inject=os,time,net,rand` + `sim.WithNode` | Zero-leak overlay routing to per-node `sim.NodeEnv` |
+
+## 2. Failure Triage Playbook (Symptom → Cause → Fix)
 
 | Symptom / Error | Likely Root Cause | Fix |
 | --- | --- | --- |
@@ -15,9 +24,14 @@
 | `homun gen`: `contains no-copy lock type` / `unexported field` / `orphaned` / platform suffix error | Target struct embeds `sync.Mutex` (`copylocks`), external struct has inaccessible fields, last spec was deleted leaving `gen_homun_test.go`, or spec lives in `*_darwin_test.go` | Do not generate value `Gen[T]` for lock-bearing structs; pass `spec.SkipUnexported()` for external plain-data structs; delete orphaned `gen_homun_test.go`; move specs out of OS/arch-suffixed files |
 | `sched:untracked` / `sched:shared_lock` / `sched:stuck` | Untracked goroutine inside `sched.Run`, parallel `WithWorkers` sharing a package-level lock, or uninstrumented lock-across-callback stalling `synctest.Wait` | Spawn via `sched.Go` / `wg.Go` / `sched.Tracked(fn)` or add `-inject-deps`; pin `homun.WithWorkers(1)` for package-level locks; remove raw lock-across-callback |
 | `sched:deadlock` / `sched:leak` / `sched:max_steps` | Wait-for lock/channel/`WaitGroup` cycle, background goroutine outliving root `fn`, or polling spin loop without yield | Inspect symbolized worker dump; cancel & join workers before return; call `runtime.Gosched()` (`sched.Yield()`) in spin loops |
-| `homun test -inject` closed-world error or `sim.ErrMountEscape` / `ErrUnmountedPath` / `ErrCrossDevice` | Unsupported stdlib bypass (`os.DirFS`, `time.NewTicker`), `*os.File`/`*sync.*` escaping across uninstrumented boundary, `..` escaping mount, or cross-mount `Rename` | Include callers via `-inject-pkg` / `-inject-deps`; keep paths within mounted roots; avoid cross-mount renames or handle `*os.LinkError` |
+| `homun test -inject` closed-world error or `sim.ErrMountEscape` / `ErrUnmountedPath` / `ErrCrossDevice` | Unsupported stdlib bypass (`os.Chown`, `filepath.Glob`, `io/ioutil`), `*os.File`/`*os.Root`/`*sync.*` escaping across uninstrumented boundary, `..` escaping mount, or cross-mount `Rename` | Include callers via `-inject-pkg` / `-inject-deps`; keep paths within mounted roots; avoid cross-mount renames or handle `*os.LinkError` |
+| `-cover` / `-coverpkg` rejected with `-inject` | Go's cover tool compiles original un-overlaid paths and silently bypasses `-overlay` | Run coverage without `-inject`, or drop `-cover` when running `-inject` (in `homun explore`, coverage mode still uses label/schema novelty) |
+| `wait already in progress` creating `sim.NewClock`/`New` inside `sched.Run` | Older `homun` version calling `synctest.Wait()` inside `verifyInBubble`, or user code calling `synctest.Wait()` directly inside `sched.Run` | Upgrade `homun` (uses `BubbleID` check) and let `sched.Run` own `synctest.Wait()` |
+| Node clock `Sleep(100ms)` elapsed `50ms` in bubble (at `rate = 2.0`) | `NodeClock.Sleep(d)` sleeps **node** time (`d / rate` true bubble time) | Compare `nc.Now()` deltas against `d`, or compare true bubble elapsed time against `d / rate` |
+| Unread `sim.Ticker` triggers `deadlock: all goroutines in bubble are blocked` | `sim.Ticker.C()` is unbuffered to preserve `synctest` deadlock detection | Call `tk.Stop()` or `clk.Close()` before bubble exit |
+| `sched.Cond` panics on deferred raw `sync.Mutex.Unlock` after abort | Aborted `Wait` returns without re-locking `L` | Use `sched.Mutex`/`sched.RWMutex` (or `-inject=sched`) instead of raw stdlib `sync.Mutex` |
 
-## 2. Migrating from `pgregory.net/rapid` & `testing/quick`
+## 3. Migrating from `pgregory.net/rapid` & `testing/quick`
 
 | `pgregory.net/rapid` / `testing/quick` | `homun` Equivalent | Notes |
 | --- | --- | --- |
