@@ -88,6 +88,8 @@ func reconcilePackageRound(
 	}
 
 	sum := res.summary
+	recordedLeafRace := false
+	recordedLeafPanic := false
 	// Always reconcile completed failed tests (even if a later test was truncated by -duration/SIGINT).
 	for _, ts := range sum.failedLeafTests() {
 		if ts.HasRace {
@@ -97,6 +99,7 @@ func reconcilePackageRound(
 			}
 			added := store.AddSynthesized(pkg, round, mode, roundSeed, "race", ts.Name, sig, "WARNING: DATA RACE detected")
 			record(added, false)
+			recordedLeafRace = true
 			continue
 		}
 		if explainedTests[ts.Name] && !ts.HasOwnError && !ts.HasPanic {
@@ -109,6 +112,7 @@ func reconcilePackageRound(
 			}
 			added := store.AddSynthesized(pkg, round, mode, roundSeed, "crash", ts.Name, sig, ts.PanicLine)
 			record(added, false)
+			recordedLeafPanic = true
 			continue
 		}
 		sig := "test_failure"
@@ -128,10 +132,12 @@ func reconcilePackageRound(
 		return out
 	}
 
-	// Package-level non-zero exit (or hard round timeout) with no captured finding -> timeout, race, or crash.
-	if (res.exitCode != 0 || res.signaled || res.roundTimedOut) && !recordedAnyInRun {
-		switch {
-		case sum.HasTimeout || res.roundTimedOut:
+	// Package-level non-zero exit (or hard round timeout): capture package-level timeout, race,
+	// or panic even when another test already failed in the same round, and fall back to generic
+	// crash only when nothing else was recorded.
+	if res.exitCode != 0 || res.signaled || res.roundTimedOut {
+		recordedPkgEvent := false
+		if sum.HasTimeout || res.roundTimedOut {
 			running := slices.Clone(sum.RunningTests)
 			slices.Sort(running)
 			running = slices.Compact(running)
@@ -149,10 +155,27 @@ func reconcilePackageRound(
 			}
 			added := store.AddSynthesized(pkg, round, mode, roundSeed, "timeout", testName, sig, msg)
 			record(added, false)
-		case sum.HasRace:
+			recordedPkgEvent = true
+		}
+		if sum.HasRace && !recordedLeafRace {
 			added := store.AddSynthesized(pkg, round, mode, roundSeed, "race", "", "race", "WARNING: DATA RACE detected")
 			record(added, false)
-		default:
+			recordedPkgEvent = true
+		}
+		if sum.HasPanic && !recordedLeafPanic {
+			sig := fmt.Sprintf("crash(exit=%d)", res.exitCode)
+			if sum.PanicFrame != "" {
+				sig = "crash(@" + sum.PanicFrame + ")"
+			}
+			msg := sum.PanicLine
+			if msg == "" {
+				msg = fmt.Sprintf("test binary exited abnormally (exit=%d, signaled=%t)", res.exitCode, res.signaled)
+			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "crash", "", sig, msg)
+			record(added, false)
+			recordedPkgEvent = true
+		}
+		if !recordedPkgEvent && !recordedAnyInRun {
 			sig := fmt.Sprintf("crash(exit=%d)", res.exitCode)
 			if sum.PanicFrame != "" {
 				sig = "crash(@" + sum.PanicFrame + ")"

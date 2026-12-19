@@ -566,6 +566,8 @@ func executePackageRound(
 	})
 
 	binDone := make(chan struct{})
+	var procMu sync.Mutex
+	var reaped bool
 	var truncated atomic.Bool
 	var roundTimedOut atomic.Bool
 
@@ -581,20 +583,19 @@ func executePackageRound(
 		select {
 		case <-ctx.Done():
 			truncated.Store(true)
-			terminateCmdGroup(binCmd, binDone, 2*time.Second)
+			terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped)
 		case <-hardTimer.C:
 			roundTimedOut.Store(true)
-			terminateCmdGroup(binCmd, binDone, 2*time.Second)
+			terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped)
 		case <-binDone:
 		}
 	}()
 
 	waitErr := binCmd.Wait()
+	procMu.Lock()
+	reaped = true
+	procMu.Unlock()
 	close(binDone)
-
-	// Reap any leaked child processes in the test's process group that inherited stdout/stderr
-	// so parseWG.Wait() can never hang waiting for EOF from an orphaned grandchild.
-	killProcessGroupImmediate(launchedPID)
 
 	parseDone := make(chan struct{})
 	go func() {
@@ -603,11 +604,18 @@ func executePackageRound(
 	}()
 	select {
 	case <-parseDone:
-	case <-time.After(3 * time.Second):
-		if t2jCmd.Process != nil {
-			_ = t2jCmd.Process.Kill()
+	case <-time.After(50 * time.Millisecond):
+		// A live descendant in launchedPID's process group is still holding the pipe open,
+		// so the PGID cannot be recycled yet. Reap the group so parseWG.Wait() cannot hang.
+		killProcessGroupImmediate(launchedPID)
+		select {
+		case <-parseDone:
+		case <-time.After(3 * time.Second):
+			if t2jCmd.Process != nil {
+				_ = t2jCmd.Process.Kill()
+			}
+			<-parseDone
 		}
-		<-parseDone
 	}
 	_ = t2jCmd.Wait()
 

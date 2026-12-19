@@ -14,8 +14,8 @@ import (
 const (
 	schedulePrioritySlots = 16
 	scheduleMaxPriority   = 63
-	scheduleMaxBucket     = 13   // octaves [2^0 .. 2^13] -> steps [1 .. 16383]
-	scheduleMaxFrac       = 1023 // full single-step resolution for all steps in [1 .. 2047]
+	scheduleMaxBucket     = 13   // octaves [2^0 .. 2^13]: single-step in [1, 2047], quantized coverage through 16376
+	scheduleMaxFrac       = 1023 // single-step resolution across [1, 2047]; quantized octave steps above 2047 up to 16376
 )
 
 // ChangePoint encodes a single 1-based PCT priority-drop trigger step.
@@ -57,7 +57,8 @@ func (sc Schedule) String() string {
 }
 
 // GenSchedule constructs a Choice-Tape generator for Schedule with up to maxDepth deletable
-// PCT priority-change points spanning every step in [1, 16384] via log-uniform biased draws.
+// PCT priority-change points with single-step resolution across [1, 2047] and quantized octave
+// coverage through 16376 via log-uniform biased draws.
 // All draws use constant Choice.Max bounds and satisfy zero-tape minimality.
 func GenSchedule(maxDepth int) homun.Gen[Schedule] {
 	if maxDepth < 0 {

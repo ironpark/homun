@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -1059,4 +1060,64 @@ func TestDiskReviewRegressions(t *testing.T) {
 			t.Fatalf("expected CrashStates on dead disk to yield 1 state, got %d", csCount)
 		}
 	})
+}
+
+func TestDiskRemoveAllNonDirAndMissing(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{SectorSize: 16})
+	if err := d.WriteFile("f", []byte("file"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	for _, p := range []string{"f/child", "f/a/b"} {
+		err := d.RemoveAll(p)
+		if !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("RemoveAll(%q) err = %v, want syscall.ENOTDIR", p, err)
+		}
+	}
+	if err := d.RemoveAll("missing/child"); err != nil {
+		t.Fatalf("RemoveAll(\"missing/child\") err = %v, want nil", err)
+	}
+	if got, err := d.ReadFile("f"); err != nil || string(got) != "file" {
+		t.Fatalf("file f altered: got %q err=%v", got, err)
+	}
+}
+
+func TestDiskFailNextWriteWithENOSPCStats(t *testing.T) {
+	// CapacityBytes (8) < SectorSize (16) so allocating the first sector fails with ErrNoSpace (0 bytes written).
+	d := sim.NewDisk(sim.DiskConfig{SectorSize: 16, CapacityBytes: 8})
+	f, err := d.OpenFile("w", os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer f.Close()
+
+	d.FailNextWrite(0, 4, sim.ErrIO)
+	n, err := f.Write([]byte("abcdefgh"))
+	if n != 0 || !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("Write = (%d, %v), want (0, ErrNoSpace)", n, err)
+	}
+	st := d.Stats()
+	if st.InjectedErrors != 1 {
+		t.Fatalf("InjectedErrors = %d, want 1 (no double-count)", st.InjectedErrors)
+	}
+	if st.TornWrites != 0 {
+		t.Fatalf("TornWrites = %d, want 0 when ErrNoSpace rejects all bytes", st.TornWrites)
+	}
+
+	// With sufficient capacity, FailNextWrite torn write still counts TornWrites == 1.
+	d2 := sim.NewDisk(sim.DiskConfig{SectorSize: 16, CapacityBytes: 64})
+	f2, err := d2.OpenFile("w", os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile d2: %v", err)
+	}
+	defer f2.Close()
+
+	d2.FailNextWrite(0, 4, sim.ErrIO)
+	n, err = f2.Write([]byte("abcdefgh"))
+	if n != 4 || !errors.Is(err, sim.ErrIO) {
+		t.Fatalf("d2 Write = (%d, %v), want (4, ErrIO)", n, err)
+	}
+	st2 := d2.Stats()
+	if st2.InjectedErrors != 1 || st2.TornWrites != 1 {
+		t.Fatalf("d2 stats = %+v, want InjectedErrors=1 TornWrites=1", st2)
+	}
 }

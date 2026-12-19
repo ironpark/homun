@@ -665,6 +665,10 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 
 				if probeFired {
 					s.mu.Lock()
+					if s.untrackedMsg != "" || s.workerPanic {
+						s.mu.Unlock()
+						continue
+					}
 					if s.countLiveWorkersLocked() > 0 && len(s.collectRunnableSortedLocked()) == 0 {
 						reason, cycle := s.detectWaitForDeadlockLocked()
 						if reason == "" {

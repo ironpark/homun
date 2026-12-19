@@ -5,6 +5,7 @@ package explore
 import (
 	"errors"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -15,15 +16,27 @@ func configureCmdProcGroup(cmd *exec.Cmd) {
 }
 
 // terminateCmdGroup sends SIGTERM to the child's process group and escalates to SIGKILL
-// if done is not closed within grace.
-func terminateCmdGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+// if done is not closed within grace. Signaling is guarded by mu and reaped so we never
+// signal a recycled PGID after Wait() returns.
+func terminateCmdGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration, mu *sync.Mutex, reaped *bool) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	pgid := cmd.Process.Pid
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	signalIfAlive := func(sig syscall.Signal) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if *reaped {
+			return false
+		}
+		_ = syscall.Kill(-pgid, sig)
+		return true
+	}
+	if !signalIfAlive(syscall.SIGTERM) {
+		return
+	}
 	if grace <= 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		signalIfAlive(syscall.SIGKILL)
 		return
 	}
 	timer := time.NewTimer(grace)
@@ -32,7 +45,7 @@ func terminateCmdGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration)
 	case <-done:
 		return
 	case <-timer.C:
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		signalIfAlive(syscall.SIGKILL)
 	}
 }
 

@@ -296,3 +296,51 @@ func TestBindTransportFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDialContextDeadlinePreservedWithCancelAndSimClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nodes := []sim.NodeID{"client", "server"}
+		tr := sim.NewTransport(sim.TransportConfig{Nodes: nodes})
+		defer tr.Close()
+
+		clk := sim.NewClock(sim.ClockConfig{
+			Nodes:    nodes,
+			BaseTime: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+		})
+		defer clk.Close()
+
+		clientEnv := &sim.NodeEnv{
+			ID:        "client",
+			Clock:     clk.Node("client"),
+			Transport: tr.Node("client"),
+		}
+
+		// Cut client->server so SYN is dropped and dial blocks until context deadline expires.
+		tr.Network().Cut("client", "server")
+
+		errCh := make(chan error, 1)
+		sim.WithNode(clientEnv, func() {
+			sim.Go(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				d := &injectnet.Dialer{
+					Timeout: time.Second,
+					Cancel:  make(chan struct{}),
+				}
+				_, err := d.DialContext(ctx, "tcp", "server:80")
+				errCh <- err
+			})
+		})
+		synctest.Wait()
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+
+		err := <-errCh
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("DialContext err = %v, must not report context.Canceled", err)
+		}
+	})
+}

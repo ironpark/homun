@@ -630,6 +630,14 @@ func (c *Conn) deliver(seg Segment) {
 				removeNow = true
 			}
 		case SegFIN:
+			if seg.Seq > c.readSeq {
+				sendReply = true
+				replySeg, ep, peer = c.buildRstLocked()
+				c.unacked = nil
+				c.stopRetransmitLocked()
+				removeNow = true
+				break
+			}
 			if !c.finReceived || seg.Seq < c.finSeq {
 				c.finReceived = true
 				c.finSeq = seg.Seq

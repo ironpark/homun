@@ -14,7 +14,17 @@ import (
 	"github.com/ironpark/homun/cmd/homun/internal/replaytoken"
 )
 
-const maxTraceFileBytes = 32 << 20
+const (
+	maxTraceFileBytes   = 32 << 20
+	maxLinearizeWorkers = 4096
+)
+
+func validateLinearizeTrace(lin *LinearizeTrace, source string) error {
+	if lin.Workers < 0 || lin.Workers > maxLinearizeWorkers {
+		return fmt.Errorf("homun ui: invalid linearize workers %d in %s (must be 0..%d)", lin.Workers, source, maxLinearizeWorkers)
+	}
+	return nil
+}
 
 // TraceEvent mirrors sim.TraceEvent in homun.trace.v1 JSON files.
 type TraceEvent struct {
@@ -314,6 +324,9 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 		if err := json.Unmarshal(data, &lin); err != nil {
 			return nil, fmt.Errorf("homun ui: parse linearize trace %s: %w", source, err)
 		}
+		if err := validateLinearizeTrace(&lin, source); err != nil {
+			return nil, err
+		}
 		if lin.Title == "" {
 			lin.Title = source
 		}
@@ -354,6 +367,9 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 			}
 		}
 		if doc.Linearize != nil {
+			if err := validateLinearizeTrace(doc.Linearize, source); err != nil {
+				return nil, err
+			}
 			if doc.Linearize.Title == "" {
 				doc.Linearize.Title = fallbackTitle
 			}

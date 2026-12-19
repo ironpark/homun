@@ -75,7 +75,7 @@ func parseTest2JSONStream(r io.Reader) *pkgRunSummary {
 	}
 	br := bufio.NewReaderSize(r, 64*1024)
 	for {
-		line, err := br.ReadBytes('\n')
+		line, err := readLineBounded(br, maxEventLineBytes)
 		if len(line) > 0 {
 			trimmed := strings.TrimSpace(string(line))
 			if strings.HasPrefix(trimmed, "{") {
@@ -149,6 +149,7 @@ func (s *pkgRunSummary) scanPkgOutput(raw string) {
 			if s.TimeoutLine == "" {
 				s.TimeoutLine = trim
 			}
+			continue
 		}
 		if strings.HasPrefix(trim, "running tests:") {
 			s.inRunningTests = true
@@ -194,6 +195,7 @@ func (s *pkgRunSummary) scanTestOutput(ts *testState, raw, outputType string) {
 			if s.TimeoutLine == "" {
 				s.TimeoutLine = trim
 			}
+			continue
 		}
 		if strings.HasPrefix(trim, "running tests:") {
 			s.inRunningTests = true

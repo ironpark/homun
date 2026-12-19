@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -103,11 +104,14 @@ func Parse(raw string, opts ParseOptions) Token {
 	if err != nil {
 		return Token{Status: StatusCorruptV1, Reason: fmt.Sprintf("invalid schema hash: %v", err)}
 	}
-	maxHexLen := int64(count) * binary.MaxVarintLen64 * 2
-	if int64(len(parts[4])) > maxHexLen {
-		return Token{
-			Status: StatusCorruptV1,
-			Reason: fmt.Sprintf("payload hex length %d exceeds max %d for %d choices", len(parts[4]), maxHexLen, count),
+	const maxChoicesBeforeHexOverflow = math.MaxInt64 / (binary.MaxVarintLen64 * 2)
+	if int64(count) <= maxChoicesBeforeHexOverflow {
+		maxHexLen := int64(count) * binary.MaxVarintLen64 * 2
+		if int64(len(parts[4])) > maxHexLen {
+			return Token{
+				Status: StatusCorruptV1,
+				Reason: fmt.Sprintf("payload hex length %d exceeds max %d for %d choices", len(parts[4]), maxHexLen, count),
+			}
 		}
 	}
 	payload, err := hex.DecodeString(parts[4])

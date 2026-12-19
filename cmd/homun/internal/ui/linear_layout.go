@@ -31,7 +31,7 @@ type trackEnd struct {
 }
 
 func layoutLinear(lin *LinearizeTrace) *linearLayout {
-	workers := max(lin.Workers, 1)
+	workers := min(max(lin.Workers, 1), maxLinearizeWorkers)
 	l := &linearLayout{first: make([]int, workers+1), track: make(map[int]int, len(lin.Operations))}
 	order := make([]int, 0, len(lin.Operations))
 	for i, op := range lin.Operations {

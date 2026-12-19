@@ -5,6 +5,7 @@ package explore
 import (
 	"errors"
 	"os/exec"
+	"sync"
 	"time"
 )
 
@@ -12,8 +13,13 @@ func configureCmdProcGroup(cmd *exec.Cmd) {
 	cmd.WaitDelay = 3 * time.Second
 }
 
-func terminateCmdGroup(cmd *exec.Cmd, _ <-chan struct{}, _ time.Duration) {
+func terminateCmdGroup(cmd *exec.Cmd, _ <-chan struct{}, _ time.Duration, mu *sync.Mutex, reaped *bool) {
 	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if *reaped {
 		return
 	}
 	_ = cmd.Process.Kill()

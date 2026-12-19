@@ -814,3 +814,91 @@ func TestTransport_ListenerQueueWrapGrowFIFOAndCloseDrain(t *testing.T) {
 		}
 	})
 }
+
+func TestTransport_PostCloseOutOfOrderFINReturnsRST(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{
+			Nodes:              []sim.NodeID{"client", "server"},
+			RetransmitInterval: 50 * time.Millisecond,
+			MaxRetransmits:     4,
+		})
+		defer tr.Close()
+		netw := tr.Network()
+
+		ln, err := tr.Listen("server", 7600)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer ln.Close()
+
+		srvConnCh := make(chan *sim.Conn, 1)
+		go func() {
+			c, err := ln.AcceptConn()
+			if err == nil {
+				srvConnCh <- c
+			}
+		}()
+		cliConnCh := make(chan *sim.Conn, 1)
+		go func() {
+			c, err := tr.Dial("client", "server", 7600)
+			if err == nil {
+				cliConnCh <- c
+			}
+		}()
+		netw.DeliverDue(4)
+		cli := <-cliConnCh
+		srv := <-srvConnCh
+
+		// Client closes first and lingers in FIN_WAIT_1.
+		if err := cli.Close(); err != nil {
+			t.Fatalf("cli.Close: %v", err)
+		}
+		// Server sends DATA(seq=0..5) and FIN(seq=5) before receiving client's FIN.
+		if _, err := srv.Write([]byte("hello")); err != nil {
+			t.Fatalf("srv.Write: %v", err)
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		netw.Settle()
+
+		// Drop server->client SegData and deliver server->client SegFIN(seq=5).
+		var finID uint64
+		var finFound bool
+		for _, env := range netw.Pending() {
+			if env.From == "server" && env.To == "client" {
+				switch env.Payload.Kind {
+				case sim.SegData:
+					netw.Drop(env.ID)
+				case sim.SegFIN:
+					finID = env.ID
+					finFound = true
+				}
+			}
+		}
+		if !finFound {
+			t.Fatalf("expected pending server->client SegFIN")
+		}
+		netw.Deliver(finID)
+		netw.Settle()
+
+		var sawRST bool
+		var sawFinACK bool
+		for _, env := range netw.Pending() {
+			if env.From == "client" && env.To == "server" {
+				if env.Payload.Kind == sim.SegRST {
+					sawRST = true
+				}
+				if env.Payload.Kind == sim.SegACK && env.Payload.AckFIN && env.Payload.AckSeq == 5 {
+					sawFinACK = true
+				}
+			}
+		}
+		if sawFinACK {
+			t.Fatalf("out-of-order post-close FIN(seq=5) must not be ACKed with SegACK(AckSeq=5, AckFIN=true)")
+		}
+		if !sawRST {
+			t.Fatalf("expected SegRST in response to out-of-order post-close FIN(seq=5)")
+		}
+	})
+}

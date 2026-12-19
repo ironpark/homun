@@ -823,16 +823,34 @@ func (d *Disk) RemoveAll(name string) error {
 	if err := d.checkWritableLocked("removeall", name); err != nil {
 		return err
 	}
-	parentPath, base := splitParentBase(cleaned)
-	parentID, parentIn, err := d.volatile.lookup(parentPath)
-	if err != nil || !parentIn.isDir {
+	parts := strings.Split(cleaned, "/")
+	curID := rootInodeID
+	cur := d.volatile.inodes[curID]
+	for _, part := range parts[:len(parts)-1] {
+		if cur == nil {
+			return nil
+		}
+		if !cur.isDir {
+			return &fs.PathError{Op: "removeall", Path: name, Err: errNotDirectory}
+		}
+		childID, ok := cur.entries[part]
+		if !ok {
+			return nil
+		}
+		curID, cur = childID, d.volatile.inodes[childID]
+	}
+	if cur == nil {
 		return nil
 	}
-	targetID, ok := parentIn.entries[base]
+	if !cur.isDir {
+		return &fs.PathError{Op: "removeall", Path: name, Err: errNotDirectory}
+	}
+	base := parts[len(parts)-1]
+	targetID, ok := cur.entries[base]
 	if !ok {
 		return nil
 	}
-	return d.removeSubtreeLocked(parentID, parentIn, base, targetID, cleaned, map[uint64]bool{})
+	return d.removeSubtreeLocked(curID, cur, base, targetID, cleaned, map[uint64]bool{})
 }
 
 func (d *Disk) removeSubtreeLocked(parentID uint64, parentIn *diskInode, base string, targetID uint64, fullPath string, visited map[uint64]bool) error {

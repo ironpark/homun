@@ -260,3 +260,32 @@ func TestInjectOSBoundDiskCrashDurability(t *testing.T) {
 		t.Fatalf("expected ephemeral to vanish on PowerLoss, got %v", err)
 	}
 }
+
+func TestInjectOSTempInvalidPatternPreservesPath(t *testing.T) {
+	d := sim.NewDisk(sim.DiskConfig{})
+	mount := filepath.Join(t.TempDir(), "vfs")
+	defer sim.MountDisk(mount, d)()
+
+	mountSub := filepath.Join(mount, "sub")
+	if err := injectos.MkdirAll(mountSub, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	if _, err := injectos.CreateTemp(mountSub, "a/b"); err == nil {
+		t.Fatal("CreateTemp(mountSub, \"a/b\") succeeded, want error")
+	} else {
+		var pe *fs.PathError
+		if !errors.As(err, &pe) || pe.Path != "a/b" {
+			t.Fatalf("CreateTemp err = %T %v, want *fs.PathError with Path=\"a/b\"", err, err)
+		}
+	}
+
+	if _, err := injectos.MkdirTemp(mountSub, "a/b"); err == nil {
+		t.Fatal("MkdirTemp(mountSub, \"a/b\") succeeded, want error")
+	} else {
+		var pe *fs.PathError
+		if !errors.As(err, &pe) || pe.Path != "a/b" {
+			t.Fatalf("MkdirTemp err = %T %v, want *fs.PathError with Path=\"a/b\"", err, err)
+		}
+	}
+}

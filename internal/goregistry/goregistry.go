@@ -135,10 +135,11 @@ func Bind(val any) (Info, func()) {
 	if info.GID == 0 {
 		panic("goregistry.Bind: failed to parse current goroutine ID")
 	}
+	schedActiveCount.Add(1)
 	if _, loaded := schedEntries.LoadOrStore(info.GID, val); loaded {
+		schedActiveCount.Add(-1)
 		panic("goregistry.Bind: goroutine is already bound")
 	}
-	schedActiveCount.Add(1)
 
 	var once sync.Once
 	return info, func() {
@@ -180,9 +181,10 @@ func PushNode(val any) (uint64, func()) {
 		panic("goregistry.PushNode: failed to parse current goroutine ID")
 	}
 	slot := &nodeSlot{val: val}
+	nodeActiveCount.Add(1)
 	prev, hadPrev := nodeEntries.Swap(info.GID, slot)
-	if !hadPrev {
-		nodeActiveCount.Add(1)
+	if hadPrev {
+		nodeActiveCount.Add(-1)
 	}
 
 	var once sync.Once

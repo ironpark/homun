@@ -1,6 +1,8 @@
 package goregistry
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 )
@@ -166,5 +168,66 @@ func TestDeleteNodeByGIDFromAnotherGoroutine(t *testing.T) {
 	<-done
 	if NodeActive() || nodeActiveCount.Load() != 0 {
 		t.Fatalf("expected NodeActive=false count=0 after worker unwind, got %v %d", NodeActive(), nodeActiveCount.Load())
+	}
+}
+
+func TestPushNodeConcurrentWithDeleteNeverFalseNegative(t *testing.T) {
+	const (
+		churnWorkers = 4
+		iters        = 2000
+	)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+
+	// Observer goroutine keeps its own node binding live and asserts LookupNode never
+	// transiently returns false due to counter underflow/ordering races.
+	observerErr := make(chan string, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, pop := PushNode("live-observer")
+		defer pop()
+		for !stop.Load() {
+			v, ok := LookupNode()
+			if !ok || v != "live-observer" {
+				select {
+				case observerErr <- "LookupNode returned false or wrong value while live":
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	var churnWG sync.WaitGroup
+	for range churnWorkers {
+		churnWG.Add(1)
+		go func() {
+			defer churnWG.Done()
+			for range iters {
+				gid, pop := PushNode("churn")
+				// Race DeleteNodeByGID concurrently against PushNode/pop.
+				doneDel := make(chan struct{})
+				go func(id uint64) {
+					defer close(doneDel)
+					DeleteNodeByGID(id)
+				}(gid)
+				pop()
+				<-doneDel
+			}
+		}()
+	}
+
+	churnWG.Wait()
+	stop.Store(true)
+	wg.Wait()
+
+	select {
+	case msg := <-observerErr:
+		t.Fatal(msg)
+	default:
+	}
+	if NodeActive() || nodeActiveCount.Load() != 0 {
+		t.Fatalf("expected NodeActive=false count=0 after stress test, got %v %d", NodeActive(), nodeActiveCount.Load())
 	}
 }

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -821,5 +822,118 @@ func TestSchedStressLayout12Workers256Events(t *testing.T) {
 	p.Frame()
 	if p.Read(m.SelectedSchedEvent) != 0 {
 		t.Fatalf("expected Home to select event 0, got %d", p.Read(m.SelectedSchedEvent))
+	}
+}
+
+func TestLoadBytesLinearizeWorkersBounds(t *testing.T) {
+	cases := []struct {
+		name string
+		json string
+	}{
+		{"max_int64", `{"kind":"linearize","workers":9223372036854775807}`},
+		{"billion", `{"kind":"linearize","workers":1000000000}`},
+		{"negative", `{"kind":"linearize","workers":-1}`},
+		{"bundle_huge", `{"kind":"bundle","linearize":{"workers":9223372036854775807}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadBytes([]byte(tc.json), tc.name+".json"); err == nil {
+				t.Fatalf("expected error for %s payload, got nil", tc.name)
+			}
+		})
+	}
+	l := layoutLinear(&LinearizeTrace{Workers: math.MaxInt})
+	if got := l.workers(); got != maxLinearizeWorkers {
+		t.Fatalf("expected layoutLinear to clamp workers to %d, got %d", maxLinearizeWorkers, got)
+	}
+}
+
+func TestUIMoveEventTopologyAndDSTFamilyCache(t *testing.T) {
+	// 1. moveEvent when SelectedEvent == -1 with delta == -1 selects last row; delta == 1 selects first row.
+	var m *model
+	p := ggui.ProbeBuilder(func() ggui.Widget {
+		m = newModel(DemoDocument())
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(m), buildView(m)))
+	}, ggui.Sz(1280, 900))
+	defer p.Close()
+	p.Frame()
+
+	lastEvent := len(DemoDocument().DST.Events) - 1
+	// Focus the DST Sequence Diagram canvas so arrow keys route directly to m.moveEvent.
+	diagram, ok := p.Find("DST Sequence Diagram")
+	if !ok {
+		t.Fatal("missing diagram")
+	}
+	p.Click(ggui.Pt(diagram.Rect.Origin.X+200, diagram.Rect.Origin.Y+dstTopH+dstRowH*0.5))
+	p.Set(m.SelectedEvent, -1)
+	p.Frame()
+	p.Key("up")
+	p.Frame()
+	if got := p.Read(m.SelectedEvent); got != lastEvent {
+		t.Fatalf("expected Up with SelectedEvent=-1 to select last event %d, got %d", lastEvent, got)
+	}
+
+	p.Set(m.SelectedEvent, -1)
+	p.Frame()
+	p.Key("down")
+	p.Frame()
+	if got := p.Read(m.SelectedEvent); got != 0 {
+		t.Fatalf("expected Down with SelectedEvent=-1 to select first event 0, got %d", got)
+	}
+
+	// 2. Topology node click when SelectedEvent == -1 searches from len(d.Events)-1.
+	p.Set(m.SelectedEvent, -1)
+	p.Frame()
+	topo, ok := p.Find("Network topology map")
+	if !ok {
+		t.Fatal("missing topology")
+	}
+	p.Click(ggui.Pt(topo.Rect.Origin.X+60, topo.Rect.Origin.Y+120))
+	p.Frame()
+	if got := p.Read(m.SelectedEvent); got != 15 {
+		t.Fatalf("expected topology n2 click with SelectedEvent=-1 to select 15, got %d", got)
+	}
+
+	// 3. dstCanvas caches empty messageFamily when ev.ID == 0.
+	zeroIDDoc := &Document{
+		Source: "zero-id.json",
+		DST: &DSTTrace{
+			Title:  "Zero ID DST",
+			Nodes:  []string{"n0", "n1"},
+			Events: []TraceEvent{{Kind: "ADVANCE", ID: 0, Detail: "+1ms"}},
+		},
+	}
+	var zm *model
+	var dc *dstCanvas
+	zp := ggui.ProbeBuilder(func() ggui.Widget {
+		zm = newModel(zeroIDDoc)
+		anim := newReveal("en")
+		w := ggui.Custom(func(mt *ggui.Mount) *dstCanvas {
+			dc = &dstCanvas{
+				anim:       anim,
+				model:      zm,
+				dst:        zm.doc.DST,
+				indices:    anim.rows(zm.VisibleDSTIndices),
+				selected:   zm.SelectedEvent,
+				hovered:    -1,
+				nodeIdxMap: map[string]int{"n0": 0, "n1": 1},
+				crashedAt:  []map[string]bool{{}},
+			}
+			mt.Handle(ggui.Handlers{Pointer: dc.pointer, Key: dc.key, Describe: dc.Describe})
+			return dc
+		})
+		return ggui.Provide(ggui.ReducedMotionKey, true, theme.Provide(appTheme(zm), w))
+	}, ggui.Sz(800, 400))
+	defer zp.Close()
+	zp.Frame()
+	if dc == nil || !dc.familyValid || dc.familyFocus != 0 || len(dc.family) != 0 {
+		t.Fatalf("expected cached empty family (valid=true, focus=0, len=0), got valid=%v focus=%d family=%v", dc != nil && dc.familyValid, dc.familyFocus, dc.family)
+	}
+	// Replace sentinel map; a second Paint with the same focus=0 must NOT recompute because familyValid is true.
+	sentinel := map[uint64]bool{99: true}
+	dc.family = sentinel
+	zp.Frame()
+	if !dc.family[99] {
+		t.Fatal("expected dstCanvas to reuse cached family when ev.ID == 0 and focus is unchanged")
 	}
 }

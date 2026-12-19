@@ -469,7 +469,7 @@ func CreateTemp(dir, pattern string) (*File, error) {
 	if d != nil {
 		sf, err := d.CreateTemp(diskDir, pattern)
 		if err != nil {
-			return nil, remapTempErr(err, dir, mountPrefix)
+			return nil, remapTempErr(err, dir, mountPrefix, pattern)
 		}
 		rawName := sf.Name()
 		if mountPrefix != "" {
@@ -496,7 +496,7 @@ func MkdirTemp(dir, pattern string) (string, error) {
 	if d != nil {
 		created, err := d.MkdirTemp(diskDir, pattern)
 		if err != nil {
-			return "", remapTempErr(err, dir, mountPrefix)
+			return "", remapTempErr(err, dir, mountPrefix, pattern)
 		}
 		if mountPrefix != "" {
 			return filepath.Join(mountPrefix, filepath.FromSlash(created)), nil
@@ -509,9 +509,12 @@ func MkdirTemp(dir, pattern string) (string, error) {
 	return stdos.MkdirTemp(dir, pattern)
 }
 
-func remapTempErr(err error, dir, mountPrefix string) error {
+func remapTempErr(err error, dir, mountPrefix, pattern string) error {
 	var pe *fs.PathError
 	if !errors.As(err, &pe) {
+		return err
+	}
+	if pattern != "" && pe.Path == pattern {
 		return err
 	}
 	if mountPrefix != "" && pe.Path != "" {

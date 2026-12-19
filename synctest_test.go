@@ -312,6 +312,31 @@ func TestSyncTestCleanupContractAndTeardownIsolation(t *testing.T) {
 		}
 	})
 
+	t.Run("body_non_fatal_error_preserves_primary_error_over_cleanup_panic", func(t *testing.T) {
+		cfg := resolveConfig([]Option{WithChecks(1), WithSeed(1), WithMaxShrinks(1), WithNoCache()}, false)
+		res := executeCheck(t, "synctest_nonfatal_and_cleanup_panic", t.Name(), cfg, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				ht.Cleanup(func() {
+					panic("secondary cleanup boom")
+				})
+				ht.Error("primary bug")
+			})
+		})
+		if res.passed {
+			t.Fatal("expected failure")
+		}
+		if res.shrinkRes.BestSig.Kind == tape.FailurePanic {
+			t.Fatalf("expected primary assertion failure kind, got FailurePanic (sig=%s)", res.shrinkRes.BestSig)
+		}
+		report := formatFailureReport("synctest_nonfatal_and_cleanup_panic", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
+		if !strings.Contains(report, "primary bug") {
+			t.Fatalf("expected primary error in report:\n%s", report)
+		}
+		if !strings.Contains(report, "secondary cleanup boom") {
+			t.Fatalf("expected cleanup panic text attached in report:\n%s", report)
+		}
+	})
+
 	t.Run("winding_down_goroutine_sees_canceled_bubble_ctx_and_does_not_leak_cleanup", func(t *testing.T) {
 		outerCleanupRan := false
 		leakedLateCleanupRan := false

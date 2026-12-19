@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"sync"
@@ -365,6 +366,13 @@ func (c *chaosConnector) Driver() driver.Driver {
 	return &chaosDriver{base: c.base.Driver(), ctrl: c.ctrl}
 }
 
+func (c *chaosConnector) Close() error {
+	if closer, ok := c.base.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 type chaosDriverConnector struct {
 	ctrl *SQLController
 	base driver.Driver
@@ -408,6 +416,18 @@ func (c *chaosDriverConnector) Connect(ctx context.Context) (driver.Conn, error)
 
 func (c *chaosDriverConnector) Driver() driver.Driver {
 	return &chaosDriver{base: c.base, ctrl: c.ctrl}
+}
+
+func (c *chaosDriverConnector) Close() error {
+	c.mu.Lock()
+	inner := c.inner
+	c.mu.Unlock()
+	if inner != nil {
+		if closer, ok := inner.(io.Closer); ok {
+			return closer.Close()
+		}
+	}
+	return nil
 }
 
 type chaosDriver struct {
@@ -752,6 +772,7 @@ type chaosTx struct {
 func (tx *chaosTx) Commit() error {
 	defer tx.conn.inTx.Store(false)
 	if tx.conn.bad.Load() {
+		_ = tx.inner.Rollback()
 		return driver.ErrBadConn
 	}
 	fault, _ := tx.conn.ctrl.pop(true)

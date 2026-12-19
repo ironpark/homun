@@ -102,6 +102,9 @@ func kvRow(label string, value ggui.Readable[string]) ggui.Widget {
 
 // Run launches the interactive GPU-accelerated homun visual inspector window.
 func Run(doc *Document) error {
+	if doc == nil {
+		doc = DemoDocument()
+	}
 	return ggui.Run(ggui.Config{
 		Title:     locale(doc.Language).tr("homun ui — Visual Trace Inspector"),
 		Width:     1280,

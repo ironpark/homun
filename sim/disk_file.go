@@ -196,9 +196,6 @@ func (d *Disk) writeAt(fl *File, p []byte, off int64, isAppend bool) (int, int64
 			d.stats.InjectedErrors++
 			torn := min(max(f.tornBytes, 0), len(p))
 			writeSlice = p[:torn]
-			if torn > 0 && torn < len(p) {
-				d.stats.TornWrites++
-			}
 			d.recordTraceLocked(DiskEventError, fl.path, fmt.Sprintf("write(torn=%d/%d): %v", torn, len(p), injectedErr))
 		} else {
 			d.failWrite.remaining--
@@ -231,7 +228,9 @@ func (d *Disk) writeAt(fl *File, p []byte, off int64, isAppend bool) (int, int64
 				if used+secSize > d.capacityBytes {
 					allowedBytes = pos
 					capErr = ErrNoSpace
-					d.stats.InjectedErrors++
+					if injectedErr == nil {
+						d.stats.InjectedErrors++
+					}
 					d.recordTraceLocked(DiskEventError, fl.path, fmt.Sprintf("write(enospc at %d/%d)", pos, len(writeSlice)))
 					break
 				}
@@ -243,6 +242,9 @@ func (d *Disk) writeAt(fl *File, p []byte, off int64, isAppend bool) (int, int64
 	}
 
 	actual := writeSlice[:allowedBytes]
+	if injectedErr != nil && capErr == nil && len(actual) > 0 && len(actual) < len(p) {
+		d.stats.TornWrites++
+	}
 	if len(actual) > 0 {
 		dataCopy := slices.Clone(actual)
 		seq := d.nextSeqLocked()

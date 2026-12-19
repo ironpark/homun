@@ -36,6 +36,7 @@ type dstCanvas struct {
 	crashedAt   []map[string]bool
 	nodeIdxMap  map[string]int
 	familyFocus int
+	familyValid bool
 	family      map[uint64]bool
 }
 
@@ -233,9 +234,10 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 	if d.hovered >= 0 && d.hovered < len(rows) {
 		focus = rows[d.hovered]
 	}
-	if d.family == nil || d.familyFocus != focus {
+	if !d.familyValid || d.familyFocus != focus {
 		d.family = messageFamily(d.dst.Events, focus)
 		d.familyFocus = focus
+		d.familyValid = true
 	}
 	family := d.family
 	var previous float64

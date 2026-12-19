@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -572,6 +573,14 @@ func TestDiskStatefulPOSIXAndCrashConsistencyPBT(t *testing.T) {
 			return d.RemoveAll(p)
 		},
 		func(m *diskModel, p string, err error) error {
+			for anc := splitParent(p); anc != "."; anc = splitParent(anc) {
+				if _, isFile := m.files[anc]; isFile {
+					if !errors.Is(err, syscall.ENOTDIR) {
+						return fmt.Errorf("RemoveAll(%q) under file %q = %v, want syscall.ENOTDIR", p, anc, err)
+					}
+					return nil
+				}
+			}
 			if err != nil {
 				return fmt.Errorf("RemoveAll(%q): unexpected error %v", p, err)
 			}

@@ -128,7 +128,6 @@ func (tk *Ticker) Reset(d time.Duration) {
 	if tk == nil || tk.st == nil {
 		panic("time: Reset called on uninitialized Ticker")
 	}
-	nowTrue := time.Now()
 	st := tk.st
 	st.mu.Lock()
 	done := tk.cancelCurrentLocked()
@@ -138,6 +137,7 @@ func (tk *Ticker) Reset(d time.Duration) {
 		<-done
 	}
 
+	nowTrue := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if tk.gen != myGen {

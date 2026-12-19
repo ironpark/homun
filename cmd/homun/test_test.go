@@ -109,6 +109,8 @@ func TestParseTestArgsErrors(t *testing.T) {
 		{"-inject=bogus"},
 		{"-inject=os", "-overlay=/tmp/x.json"},
 		{"-inject=os", "--", "-overlay=/tmp/x.json"},
+		{"-inject=os", "-test.coverprofile=c.out"},
+		{"-inject=os", "--", "-test.coverprofile=c.out"},
 		{"-inject=os", "-C", "sub"},
 		{"-inject=os", "--", "-C", "sub"},
 		{"-inject"},
@@ -277,5 +279,45 @@ func TestCLISchedInjection(t *testing.T) {
 	}
 	if !strings.Contains(atomicDryOut.String(), "sched_demo.go") {
 		t.Fatalf("expected sched_demo.go in dry-run output:\n%s", atomicDryOut.String())
+	}
+}
+
+func TestTestFlagRegressions(t *testing.T) {
+	// Quoted GOFLAGS and -test.coverprofile must be rejected.
+	for _, gf := range []string{
+		`'-cover'`,
+		`"-overlay=x.json"`,
+		`'-test.coverprofile=c.out'`,
+		`-tags='a b' "-cover"`,
+	} {
+		t.Setenv("GOFLAGS", gf)
+		var stdout, stderr bytes.Buffer
+		err := runTestInDir([]string{"-inject=os", "-dry-run", "."}, t.TempDir(), &stdout, &stderr)
+		if err == nil {
+			t.Errorf("GOFLAGS=%s: expected error, got nil", gf)
+		}
+	}
+	t.Setenv("GOFLAGS", "")
+
+	// Unmatched quote falls back to strings.Fields.
+	if got := splitQuotedGOFLAGS(`'-cover`); !slices.Equal(got, []string{`'-cover`}) {
+		t.Fatalf("splitQuotedGOFLAGS unmatched quote = %v, want [\"'-cover\"]", got)
+	}
+	if got := splitQuotedGOFLAGS(`'-cover' "-tags=a b"`); !slices.Equal(got, []string{"-cover", "-tags=a b"}) {
+		t.Fatalf("splitQuotedGOFLAGS quoted = %v, want [-cover -tags=a b]", got)
+	}
+
+	// -test.<flag> value flags must consume their following argument in both mirrorGoTestFlag
+	// and extractPackageArgs.
+	opts, err := parseTestArgs([]string{"-inject=os", "-test.run", "TestFoo", "./pkg"})
+	if err != nil {
+		t.Fatalf("parseTestArgs(-test.run TestFoo ./pkg): %v", err)
+	}
+	wantGoArgs := []string{"-test.run", "TestFoo", "./pkg"}
+	if !slices.Equal(opts.goTestArgs, wantGoArgs) {
+		t.Fatalf("goTestArgs = %v, want %v", opts.goTestArgs, wantGoArgs)
+	}
+	if gotPkgs := extractPackageArgs(opts.goTestArgs); !slices.Equal(gotPkgs, []string{"./pkg"}) {
+		t.Fatalf("extractPackageArgs = %v, want [./pkg]", gotPkgs)
 	}
 }

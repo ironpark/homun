@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -877,5 +878,222 @@ func TestNeverReached(t *testing.T) {}
 	repro := FormatReproduceCmd(longF, Options{OutDir: "artifacts/nightly"}, nil, "")
 	if !strings.Contains(repro, `$(cat artifacts/nightly/findings/testlong.replay)`) {
 		t.Fatalf("M15: expected OutDir prefix in cat path, got:\n%s", repro)
+	}
+}
+
+func TestValidateGOFLAGSQuotedAndTestCoverprofile(t *testing.T) {
+	for _, gf := range []string{
+		`'-cover'`,
+		`"-overlay=x.json"`,
+		`'-test.coverprofile=c.out'`,
+		`-test.coverprofile=c.out`,
+	} {
+		t.Setenv("GOFLAGS", gf)
+		if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched"}); err == nil {
+			t.Errorf("GOFLAGS=%s: expected error with -inject=sched", gf)
+		}
+	}
+	t.Setenv("GOFLAGS", "")
+}
+
+func TestReconcilePackageRound_PkgEventAfterKnownFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		summary   pkgRunSummary
+		timedOut  bool
+		wantKind  string
+		wantCount int
+	}{
+		{
+			name: "package_timeout",
+			summary: pkgRunSummary{
+				Tests:        make(map[string]*testState),
+				HasTimeout:   true,
+				TimeoutLine:  "panic: test timed out after 1s",
+				RunningTests: []string{"TestB"},
+			},
+			wantKind:  "timeout",
+			wantCount: 2,
+		},
+		{
+			name: "package_race",
+			summary: pkgRunSummary{
+				Tests:   make(map[string]*testState),
+				HasRace: true,
+			},
+			wantKind:  "race",
+			wantCount: 2,
+		},
+		{
+			name: "package_panic",
+			summary: pkgRunSummary{
+				Tests:      make(map[string]*testState),
+				HasPanic:   true,
+				PanicFrame: "worker.go:42",
+				PanicLine:  "panic: boom",
+			},
+			wantKind:  "crash",
+			wantCount: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFindingStore(10, 1000, t.TempDir())
+			var checks, discards int64
+			res := pkgRoundResult{
+				events: []runtimeEvent{
+					{
+						Kind:       "failure",
+						PropID:     "TestA",
+						TestName:   "TestA",
+						FailureSig: "known_sig",
+						Known:      true,
+					},
+				},
+				summary:       &tc.summary,
+				exitCode:      2,
+				roundTimedOut: tc.timedOut,
+			}
+			rec := reconcilePackageRound(store, "example.com/p", 1, ModeDefault, 1, res, &checks, &discards)
+			if !rec.addedNewNonKnown {
+				t.Fatalf("expected addedNewNonKnown=true for %s when TestA was known", tc.name)
+			}
+			findings := store.SortedFindings()
+			if len(findings) != tc.wantCount {
+				t.Fatalf("got %d findings, want %d: %+v", len(findings), tc.wantCount, findings)
+			}
+			found := false
+			for _, f := range findings {
+				if f.Kind == tc.wantKind && !f.Known {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected new finding of kind %q, got %+v", tc.wantKind, findings)
+			}
+		})
+	}
+}
+
+func TestRenderMarkdown_CodeFenceInjection(t *testing.T) {
+	f := &Finding{
+		ID:           "fence_test",
+		Kind:         "test_failure",
+		Package:      "example.com/app",
+		PropID:       "TestFence",
+		TestName:     "TestA\n```\n<script>",
+		FailureSig:   "sig",
+		ReproduceCmd: "go test -run='^TestA\n```\n<script>$' example.com/app",
+		Occurrences:  1,
+		BestRound:    1,
+		BestMode:     "default",
+		BestSeed:     1,
+		BestSeedHex:  formatSeedHex(1),
+	}
+	rep := &Report{
+		Schema:           "homun.explore.v1",
+		MasterSeed:       1,
+		MasterSeedHex:    formatSeedHex(1),
+		Mode:             "default",
+		StopReason:       "rounds_completed",
+		UniqueFindings:   1,
+		NewFindings:      1,
+		TotalOccurrences: 1,
+		Findings:         []*Finding{f},
+	}
+	md := RenderMarkdown(rep, false)
+	if !strings.Contains(md, "\n````sh\n") || !strings.Contains(md, "\n````\n\n</details>") {
+		t.Fatalf("expected 4-backtick fence to protect embedded triple backticks:\n%s", md)
+	}
+	// Ensure the embedded ```<script> remains strictly between the opening and closing ```` fences.
+	start := strings.Index(md, "\n````sh\n")
+	end := strings.Index(md[start+8:], "\n````\n")
+	if start < 0 || end < 0 {
+		t.Fatalf("could not locate outer 4-backtick fence bounds:\n%s", md)
+	}
+	inner := md[start+8 : start+8+end]
+	if !strings.Contains(inner, "\n```\n<script>") {
+		t.Fatalf("expected payload to remain intact inside fenced block, got:\n%s", inner)
+	}
+}
+
+type oversizedThenTailReader struct {
+	remaining int
+	tail      []byte
+	tailPos   int
+}
+
+func (r *oversizedThenTailReader) Read(p []byte) (int, error) {
+	if r.remaining > 0 {
+		n := min(len(p), r.remaining)
+		for i := range n {
+			p[i] = 'a'
+		}
+		r.remaining -= n
+		return n, nil
+	}
+	if r.tailPos < len(r.tail) {
+		n := copy(p, r.tail[r.tailPos:])
+		r.tailPos += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestParseTest2JSONStream_BoundedLine(t *testing.T) {
+	r := &oversizedThenTailReader{
+		remaining: maxEventLineBytes + 1024,
+		tail: []byte("\n" +
+			`{"Action":"run","Package":"example.com/p","Test":"TestAfterHuge"}` + "\n" +
+			`{"Action":"fail","Package":"example.com/p","Test":"TestAfterHuge","Elapsed":0.01}` + "\n"),
+	}
+	sum := parseTest2JSONStream(r)
+	ts, ok := sum.Tests["TestAfterHuge"]
+	if !ok || !ts.Started || !ts.Failed {
+		t.Fatalf("expected TestAfterHuge to be parsed after oversized line, got %+v", sum.Tests)
+	}
+}
+
+func TestExploreE2E_LeakedGrandchildDoesNotHang(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh background child")
+	}
+	modDir := writeTempGoModule(t, map[string]string{
+		"child_test.go": `package exploree2e
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestLeakedGrandchild(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 30 &")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start grandchild: %v", err)
+	}
+}
+`,
+	})
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	_, err := Run(context.Background(), Options{
+		Dir:          modDir,
+		Packages:     []string{"./..."},
+		Rounds:       1,
+		Mode:         ModeDefault,
+		RoundTimeout: 5 * time.Second,
+		Stdout:       &stdout,
+		Stderr:       &stderr,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("expected leaked grandchild to be reaped promptly, took %s", elapsed)
 	}
 }

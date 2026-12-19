@@ -1502,15 +1502,18 @@ func homunIsMutableReflectType_Repository(rt reflect.Type, seen map[reflect.Type
 			return false
 		}
 	}
-	if rt.PkgPath() == "sync" || rt.PkgPath() == "sync/atomic" {
+	if rt.Kind() == reflect.Struct && (rt.PkgPath() == "sync" || rt.PkgPath() == "sync/atomic") {
 		return true
 	}
 	if rt.Kind() == reflect.Struct {
 		pt := reflect.PointerTo(rt)
-		if _, hasLock := pt.MethodByName("Lock"); hasLock {
-			if _, hasUnlock := pt.MethodByName("Unlock"); hasUnlock {
-				return true
-			}
+		hasLocker := func(t reflect.Type) bool {
+			lm, ok1 := t.MethodByName("Lock")
+			um, ok2 := t.MethodByName("Unlock")
+			return ok1 && ok2 && lm.Type.NumIn() == 1 && lm.Type.NumOut() == 0 && um.Type.NumIn() == 1 && um.Type.NumOut() == 0
+		}
+		if hasLocker(pt) && !hasLocker(rt) {
+			return true
 		}
 	}
 	switch rt.Kind() {

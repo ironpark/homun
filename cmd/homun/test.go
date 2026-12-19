@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ironpark/homun/cmd/homun/internal/overlay"
 )
@@ -98,6 +100,44 @@ var goTestValueFlags = map[string]bool{
 	"vet":                  true,
 }
 
+// goTestBinaryValueFlags lists `-test.<flag>` testing binary flags that consume the
+// following argument when written without `=`.
+var goTestBinaryValueFlags = map[string]bool{
+	"bench":                true,
+	"benchtime":            true,
+	"blockprofile":         true,
+	"blockprofilerate":     true,
+	"count":                true,
+	"coverprofile":         true,
+	"cpu":                  true,
+	"cpuprofile":           true,
+	"fuzz":                 true,
+	"fuzzcachedir":         true,
+	"fuzzminimizetime":     true,
+	"fuzztime":             true,
+	"gocoverdir":           true,
+	"list":                 true,
+	"memprofile":           true,
+	"memprofilerate":       true,
+	"mutexprofile":         true,
+	"mutexprofilefraction": true,
+	"outputdir":            true,
+	"parallel":             true,
+	"run":                  true,
+	"shuffle":              true,
+	"skip":                 true,
+	"timeout":              true,
+	"trace":                true,
+}
+
+func isGoTestValueFlag(name string) bool {
+	if goTestValueFlags[name] {
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, "test.")
+	return ok && goTestBinaryValueFlags[rest]
+}
+
 // mirroredBuildBoolFlags are `go test` boolean flags that change build constraints or
 // compiled file sets and must be mirrored into packages.Config.BuildFlags.
 var mirroredBuildBoolFlags = map[string]bool{
@@ -122,7 +162,7 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 	if goflagsHasFlag(os.Getenv("GOFLAGS"), "overlay") {
 		return errors.New("homun test: GOFLAGS contains -overlay, which conflicts with homun test -inject")
 	}
-	for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode"} {
+	for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode", "test.coverprofile"} {
 		if goflagsHasFlag(os.Getenv("GOFLAGS"), cf) {
 			return fmt.Errorf("homun test: GOFLAGS contains -%s, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files", cf)
 		}
@@ -211,13 +251,62 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 }
 
 func goflagsHasFlag(goflags, flagName string) bool {
-	for f := range strings.FieldsSeq(goflags) {
+	for _, f := range splitQuotedGOFLAGS(goflags) {
 		name, _, _, isFlag := splitFlag(f)
 		if isFlag && name == flagName {
 			return true
 		}
 	}
 	return false
+}
+
+// splitQuotedGOFLAGS splits s like cmd/go's internal/quoted.Split: on Unicode whitespace
+// outside '...' and "...", unquoting paired quotes. On unmatched quotes it falls back to strings.Fields.
+func splitQuotedGOFLAGS(s string) []string {
+	var args []string
+	i := 0
+	for {
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= len(s) {
+			break
+		}
+		var b strings.Builder
+		var quote byte
+		for i < len(s) {
+			if quote != 0 {
+				if s[i] == quote {
+					quote = 0
+					i++
+					continue
+				}
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			if s[i] == '\'' || s[i] == '"' {
+				quote = s[i]
+				i++
+				continue
+			}
+			b.WriteString(s[i : i+size])
+			i += size
+		}
+		if quote != 0 {
+			return strings.Fields(s)
+		}
+		args = append(args, b.String())
+	}
+	return args
 }
 
 func parseTestArgs(args []string) (testCLIOptions, error) {
@@ -248,7 +337,7 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		if name == "overlay" {
 			return opts, errors.New("homun test: cannot combine user -overlay flag with homun test -inject")
 		}
-		if name == "cover" || name == "coverpkg" || name == "coverprofile" || name == "covermode" {
+		if name == "cover" || name == "coverpkg" || name == "coverprofile" || name == "covermode" || name == "test.coverprofile" {
 			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject", name)
 		}
 		if name == "C" {
@@ -363,7 +452,7 @@ func mirrorGoTestFlag(opts *testCLIOptions, args []string, idx *int) {
 		}
 		return
 	}
-	if !hasEq && goTestValueFlags[name] && *idx+1 < len(args) {
+	if !hasEq && isGoTestValueFlag(name) && *idx+1 < len(args) {
 		*idx++
 		opts.goTestArgs = append(opts.goTestArgs, args[*idx])
 	}
@@ -403,7 +492,7 @@ func extractPackageArgs(goTestArgs []string) []string {
 		}
 		name, _, hasEq, isFlag := splitFlag(arg)
 		if isFlag {
-			if !hasEq && goTestValueFlags[name] && i+1 < len(goTestArgs) {
+			if !hasEq && isGoTestValueFlag(name) && i+1 < len(goTestArgs) {
 				i++
 			}
 			continue

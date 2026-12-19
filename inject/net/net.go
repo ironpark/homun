@@ -196,8 +196,6 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (stdn
 			defer close(watcherDone)
 			select {
 			case <-done:
-			case <-parentCtx.Done():
-				cancelSub()
 			case <-cancelCh:
 				cancelSub()
 			case <-tmrCh:

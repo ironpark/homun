@@ -28,10 +28,15 @@ func (g *generator) emitMutableReflectHelper(b *bytes.Buffer) {
 	fmt.Fprintf(b, "\tif (rt.PkgPath() == \"time\" && (rt.Name() == \"Time\" || rt.Name() == \"Location\")) || (rt.PkgPath() == \"net/url\" && rt.Name() == \"Userinfo\") || (rt.PkgPath() == \"net/netip\" && (rt.Name() == \"Addr\" || rt.Name() == \"Prefix\" || rt.Name() == \"AddrPort\")) {\n\t\treturn false\n\t}\n")
 	fmt.Fprintf(b, "\tif rt.Kind() == %s.Pointer {\n\t\te := rt.Elem()\n\t\tif (e.PkgPath() == \"time\" && e.Name() == \"Location\") || (e.PkgPath() == \"net/url\" && e.Name() == \"Userinfo\") {\n\t\t\treturn false\n\t\t}\n\t}\n", refAlias)
 	// Reject sync/sync/atomic and noCopy (Lock+Unlock) types so they are never treated as safely copyable.
-	fmt.Fprintf(b, "\tif rt.PkgPath() == \"sync\" || rt.PkgPath() == \"sync/atomic\" {\n\t\treturn true\n\t}\n")
+	fmt.Fprintf(b, "\tif rt.Kind() == %s.Struct && (rt.PkgPath() == \"sync\" || rt.PkgPath() == \"sync/atomic\") {\n\t\treturn true\n\t}\n", refAlias)
 	fmt.Fprintf(b, "\tif rt.Kind() == %s.Struct {\n", refAlias)
 	fmt.Fprintf(b, "\t\tpt := %s.PointerTo(rt)\n", refAlias)
-	fmt.Fprintf(b, "\t\tif _, hasLock := pt.MethodByName(\"Lock\"); hasLock {\n\t\t\tif _, hasUnlock := pt.MethodByName(\"Unlock\"); hasUnlock {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t}\n")
+	fmt.Fprintf(b, "\t\thasLocker := func(t %s.Type) bool {\n", refAlias)
+	fmt.Fprintf(b, "\t\t\tlm, ok1 := t.MethodByName(\"Lock\")\n")
+	fmt.Fprintf(b, "\t\t\tum, ok2 := t.MethodByName(\"Unlock\")\n")
+	fmt.Fprintf(b, "\t\t\treturn ok1 && ok2 && lm.Type.NumIn() == 1 && lm.Type.NumOut() == 0 && um.Type.NumIn() == 1 && um.Type.NumOut() == 0\n")
+	fmt.Fprintf(b, "\t\t}\n")
+	fmt.Fprintf(b, "\t\tif hasLocker(pt) && !hasLocker(rt) {\n\t\t\treturn true\n\t\t}\n\t}\n")
 	fmt.Fprintf(b, "\tswitch rt.Kind() {\n")
 	fmt.Fprintf(b, "\tcase %s.Slice, %s.Map, %s.Pointer, %s.Chan, %s.Func, %s.Interface, %s.UnsafePointer:\n\t\treturn true\n",
 		refAlias, refAlias, refAlias, refAlias, refAlias, refAlias, refAlias)
@@ -241,31 +246,22 @@ func isNoCopyType(t types.Type) bool {
 	if !ok {
 		return false
 	}
-	if pkg := named.Obj().Pkg(); pkg != nil {
-		p := pkg.Path()
-		n := named.Obj().Name()
-		if p == "sync" {
-			switch n {
-			case "Mutex", "RWMutex", "WaitGroup", "Once", "Cond", "Map", "Pool":
+	if _, isStruct := u.Underlying().(*types.Struct); isStruct {
+		if pkg := named.Obj().Pkg(); pkg != nil {
+			p := pkg.Path()
+			n := named.Obj().Name()
+			if p == "sync" {
+				switch n {
+				case "Mutex", "RWMutex", "WaitGroup", "Once", "Cond", "Map", "Pool":
+					return true
+				}
+			}
+			if p == "sync/atomic" {
 				return true
 			}
 		}
-		if p == "sync/atomic" {
-			return true
-		}
 	}
-	// Detect standard Go `noCopy` convention (type with Lock() and Unlock() methods).
-	hasLock, hasUnlock := false, false
-	mset := types.NewMethodSet(types.NewPointer(u))
-	for method := range mset.Methods() {
-		name := method.Obj().Name()
-		if name == "Lock" {
-			hasLock = true
-		} else if name == "Unlock" {
-			hasUnlock = true
-		}
-	}
-	return hasLock && hasUnlock
+	return hasPtrOnlyLockUnlock(u)
 }
 
 func isFuncType(t types.Type) bool {
@@ -300,6 +296,9 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 	if isNoCopyType(u) {
 		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.formatTypeForError(t))
 	}
+	if reason, bad := hasNoCopyLock(u, map[string]bool{}); bad {
+		return fmt.Errorf("type %s contains a non-copyable lock/sync value (%s) and cannot be safely snapshotted", g.formatTypeForError(t), reason)
+	}
 	visitKey := types.TypeString(u, nil)
 	if visiting[visitKey] {
 		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.formatTypeForError(t))
@@ -328,6 +327,9 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 			}
 			if isNoCopyType(f.Type()) {
 				return fmt.Errorf("field %s.%s (%s) is a non-copyable lock/sync value", g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()))
+			}
+			if reason, bad := hasNoCopyLock(f.Type(), map[string]bool{}); bad {
+				return fmt.Errorf("field %s.%s (%s) contains a non-copyable lock/sync value (%s)", g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()), reason)
 			}
 			if !g.isFieldAccessible(f) {
 				if g.hasAnyMutableField(f.Type(), map[types.Type]bool{}) {
@@ -454,7 +456,7 @@ func (g *generator) deepCloneExpr(expr string, t types.Type, depth int, actRecv 
 			src, typeExpr, typeExpr, src, dst, typeExpr, src, idx, src, dst, idx, elemClone, dst, expr)
 
 	case *types.Map:
-		keyMut := g.isMutableType(x.Key(), map[types.Type]bool{})
+		keyMut := g.isConcreteMutableType(x.Key(), map[types.Type]bool{})
 		valMut := g.isMutableType(x.Elem(), map[types.Type]bool{})
 		if !keyMut && !valMut {
 			mpAlias := g.imports.add("maps", "maps")

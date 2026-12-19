@@ -52,7 +52,11 @@ func (g *topology) pointer(u ggui.UI, e ggui.PointerEvent) bool {
 	if hit >= 0 && e.Kind == ggui.PointerDown {
 		d := g.model.doc.DST
 		node := d.Nodes[hit]
-		for i := min(len(d.Events)-1, u.Peek(g.model.SelectedEvent)); i >= 0; i-- {
+		sel := u.Peek(g.model.SelectedEvent)
+		if sel < 0 {
+			sel = len(d.Events) - 1
+		}
+		for i := min(len(d.Events)-1, sel); i >= 0; i-- {
 			ev := d.Events[i]
 			if ev.From == node || ev.To == node {
 				u.Set(g.model.DSTFilter, "All")

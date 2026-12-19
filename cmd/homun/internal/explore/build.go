@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, error) {
@@ -77,7 +79,7 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 		if goflagsHasFlag(goflags, "overlay") {
 			return parsedInject{}, false, opts, errors.New("homun explore: GOFLAGS contains -overlay, which conflicts with -inject")
 		}
-		for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode"} {
+		for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode", "test.coverprofile"} {
 			if goflagsHasFlag(goflags, cf) {
 				return parsedInject{}, false, opts, fmt.Errorf("homun explore: GOFLAGS contains -%s, which bypasses -inject overlays in Go", cf)
 			}
@@ -289,7 +291,7 @@ func compileTestBinary(ctx context.Context, opts Options, importPath, binPath, o
 }
 
 func goflagsHasFlag(goflags, flagName string) bool {
-	for field := range strings.FieldsSeq(goflags) {
+	for _, field := range splitQuotedGOFLAGS(goflags) {
 		trimmed := strings.TrimLeft(field, "-")
 		if trimmed == "" || trimmed == field {
 			continue
@@ -300,4 +302,53 @@ func goflagsHasFlag(goflags, flagName string) bool {
 		}
 	}
 	return false
+}
+
+// splitQuotedGOFLAGS splits s like cmd/go's internal/quoted.Split: on Unicode whitespace
+// outside '...' and "...", unquoting paired quotes. On unmatched quotes it falls back to strings.Fields.
+func splitQuotedGOFLAGS(s string) []string {
+	var args []string
+	i := 0
+	for {
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= len(s) {
+			break
+		}
+		var b strings.Builder
+		var quote byte
+		for i < len(s) {
+			if quote != 0 {
+				if s[i] == quote {
+					quote = 0
+					i++
+					continue
+				}
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			if s[i] == '\'' || s[i] == '"' {
+				quote = s[i]
+				i++
+				continue
+			}
+			b.WriteString(s[i : i+size])
+			i += size
+		}
+		if quote != 0 {
+			return strings.Fields(s)
+		}
+		args = append(args, b.String())
+	}
+	return args
 }

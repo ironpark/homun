@@ -185,7 +185,7 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			}
 			for c := uint32(r16.Lo); c <= uint32(r16.Hi); {
 				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(c), rune(c))
-				if c > uint32(r16.Hi)-uint32(r16.Stride) {
+				if uint32(r16.Stride) > uint32(r16.Hi)-c {
 					break
 				}
 				c += uint32(r16.Stride)
@@ -205,7 +205,7 @@ func RuneFrom(runes []rune, tables ...*unicode.RangeTable) homun.Gen[rune] {
 			}
 			for c := r32.Lo; c <= hi; {
 				rawTableSpans = runeset.AppendValidRange(rawTableSpans, rune(c), rune(c))
-				if c > hi-r32.Stride {
+				if r32.Stride > hi-c {
 					break
 				}
 				c += r32.Stride

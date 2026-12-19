@@ -291,14 +291,14 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 		if f.ValidToken && f.ReplayToken != "" && len(f.ReplayToken) > maxInlineReplayChars {
 			fmt.Fprintf(&b, "- **Replay Token**: omitted inline (%d bytes; see replay file)\n", len(f.ReplayToken))
 		}
-		b.WriteString("\n```sh\n")
-		b.WriteString(f.ReproduceCmd)
-		b.WriteString("\n")
+		cmdBlock := f.ReproduceCmd
 		if f.InspectCmd != "" {
-			b.WriteString(f.InspectCmd)
-			b.WriteString("\n")
+			cmdBlock += "\n" + f.InspectCmd
 		}
-		b.WriteString("```\n\n</details>\n\n")
+		fence := markdownCodeFence(cmdBlock)
+		b.WriteString("\n" + fence + "sh\n")
+		b.WriteString(cmdBlock)
+		b.WriteString("\n" + fence + "\n\n</details>\n\n")
 	}
 
 	return b.String()
@@ -393,6 +393,22 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func markdownCodeFence(body string) string {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
 }
 
 func escapeMDText(s string) string {

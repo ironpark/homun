@@ -364,7 +364,15 @@ func (m *model) moveEvent(u ggui.UI, delta int) {
 		return
 	}
 	pos := slices.Index(rows, u.Peek(m.SelectedEvent))
-	pos = max(0, min(len(rows)-1, pos+delta))
+	if pos < 0 {
+		if delta < 0 {
+			pos = len(rows) - 1
+		} else {
+			pos = 0
+		}
+	} else {
+		pos = max(0, min(len(rows)-1, pos+delta))
+	}
 	u.Set(m.SelectedEvent, rows[pos])
 	u.Set(m.EventOffset, max(0, float64(pos-5)*dstRowH))
 }

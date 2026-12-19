@@ -244,7 +244,7 @@ func SyncTest(t *T, fn func(t *T)) {
 	if hasPanic {
 		panic(capturedPanic)
 	}
-	if cleanupOut.panicked {
+	if cleanupOut.panicked && !bodyFailedBeforeCleanup {
 		panic(syncTestBubbledPanic{
 			val:       cleanupOut.panicVal,
 			panicType: cleanupOut.panicType,
