@@ -81,7 +81,7 @@ func newModel(doc *Document) *model {
 	initSchedOffset := 0.0
 	if doc.Sched != nil && len(doc.Sched.Events) > 0 {
 		initSchedEvent = len(doc.Sched.Events) - 1
-		initSchedOffset = max(0, float64(initSchedEvent-6)*schedRowH)
+		initSchedOffset = max(0, float64(initSchedEvent-5)*schedRowH)
 	}
 
 	m := &model{
@@ -336,8 +336,8 @@ func (m *model) moveSchedEvent(u ggui.UI, delta int) {
 	}
 	pos := slices.Index(rows, u.Peek(m.SelectedSchedEvent))
 	if pos < 0 {
-		if delta > 0 {
-			pos = min(len(rows)-1, delta)
+		if delta < 0 {
+			pos = len(rows) - 1
 		} else {
 			pos = 0
 		}

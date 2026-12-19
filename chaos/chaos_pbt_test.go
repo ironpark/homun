@@ -219,6 +219,7 @@ func TestSQLController_PBT_ExactFaultSemantics(t *testing.T) {
 
 		st := ctrl.Stats()
 		ht.Always("sql_commits_exact", base.commits.Load() == expectedCommits)
+		ht.Always("sql_stats_total", st.Total == len(faults))
 		sumByKind := 0
 		for _, n := range st.ByKind {
 			sumByKind += n
@@ -228,4 +229,78 @@ func TestSQLController_PBT_ExactFaultSemantics(t *testing.T) {
 	}, homun.WithChecks(60), homun.WithWorkers(4), homun.WithExpectReached(
 		"sql_hit_bad_conn", "sql_hit_serial", "sql_hit_timeout", "sql_hit_ambiguous",
 	))
+}
+
+func TestChaos_ReviewRegressions(t *testing.T) {
+	// H2: autocommit db.Exec with SQLFaultAmbiguousCommit must execute ONCE and return ErrSQLAmbiguousCommit
+	// (never silently retried twice by database/sql's ErrBadConn retry loop).
+	base := &pbtSQLConnector{}
+	ctrl := chaos.NewSQLController(chaos.DefaultSQLFaultConfig(), chaos.SQLFault{Kind: chaos.SQLFaultAmbiguousCommit})
+	db := sql.OpenDB(ctrl.WrapConnector(base))
+	defer db.Close()
+
+	_, err := db.ExecContext(context.Background(), "INSERT INTO t VALUES (1)")
+	if !errors.Is(err, chaos.ErrSQLAmbiguousCommit) {
+		t.Fatalf("H2: expected ErrSQLAmbiguousCommit on autocommit Exec, got %v", err)
+	}
+	if got := base.execs.Load(); got != 1 {
+		t.Fatalf("H2: expected exactly 1 backend Exec (no ErrBadConn silent retry), got %d", got)
+	}
+
+	// M6: queued AmbiguousCommit must not head-of-line block a subsequent Serialization fault on Query.
+	ctrl2 := chaos.NewSQLController(
+		chaos.DefaultSQLFaultConfig(),
+		chaos.SQLFault{Kind: chaos.SQLFaultAmbiguousCommit},
+		chaos.SQLFault{Kind: chaos.SQLFaultSerialization},
+	)
+	db2 := sql.OpenDB(ctrl2.WrapConnector(&pbtSQLConnector{}))
+	defer db2.Close()
+	if _, err := db2.QueryContext(context.Background(), "SELECT 1"); !errors.Is(err, chaos.ErrSQLSerialization) {
+		t.Fatalf("M6: expected Serialization fault on Query despite leading AmbiguousCommit, got %v", err)
+	}
+
+	// L4 + N2: CloseIdleConnections delegation and empty body on HEAD / 204.
+	var closedIdle atomic.Bool
+	httpCtrl := chaos.NewHTTPController(
+		chaos.HTTPFault{Kind: chaos.HTTPFaultStatus, StatusCode: http.StatusNoContent},
+		chaos.HTTPFault{Kind: chaos.HTTPFaultStatus, StatusCode: http.StatusServiceUnavailable},
+	)
+	rt := httpCtrl.Wrap(&idleClosingRT{closed: &closedIdle})
+	client := &http.Client{Transport: rt}
+	client.CloseIdleConnections()
+	if !closedIdle.Load() {
+		t.Fatalf("L4: expected CloseIdleConnections to delegate to base RoundTripper")
+	}
+	req204, _ := http.NewRequest(http.MethodGet, "http://example.test/204", nil)
+	resp204, err := rt.RoundTrip(req204)
+	if err != nil || resp204.StatusCode != http.StatusNoContent || resp204.ContentLength != 0 {
+		t.Fatalf("N2: unexpected 204 response: resp=%+v err=%v", resp204, err)
+	}
+	b204, _ := io.ReadAll(resp204.Body)
+	_ = resp204.Body.Close()
+	if len(b204) != 0 {
+		t.Fatalf("N2: expected empty 204 body, got %q", string(b204))
+	}
+	reqHead, _ := http.NewRequest(http.MethodHead, "http://example.test/head", nil)
+	respHead, err := rt.RoundTrip(reqHead)
+	if err != nil || respHead.ContentLength != 0 {
+		t.Fatalf("N2: unexpected HEAD response: resp=%+v err=%v", respHead, err)
+	}
+	bHead, _ := io.ReadAll(respHead.Body)
+	_ = respHead.Body.Close()
+	if len(bHead) != 0 {
+		t.Fatalf("N2: expected empty HEAD body, got %q", string(bHead))
+	}
+}
+
+type idleClosingRT struct {
+	closed *atomic.Bool
+}
+
+func (r *idleClosingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+}
+
+func (r *idleClosingRT) CloseIdleConnections() {
+	r.closed.Store(true)
 }

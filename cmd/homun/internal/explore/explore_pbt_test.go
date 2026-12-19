@@ -92,7 +92,7 @@ func TestExplore_PBT_SlugBasenameAndMarkdownSafety(t *testing.T) {
 
 		// Markdown cell escaping must never leave raw <, >, unescaped |, newlines, or backticks.
 		cell := escapeMDCell(prop + sig)
-		if strings.ContainsAny(cell, "<>\r\n`") {
+		if strings.ContainsAny(cell, "<>\r\n`") || strings.Contains(strings.ReplaceAll(cell, `\|`, ""), "|") {
 			t.Fatalf("trial %d: escapeMDCell leaked unsafe char in %q", trial, cell)
 		}
 
@@ -161,11 +161,12 @@ func TestExplore_PBT_Test2JSONStreamFuzzResilience(t *testing.T) {
 
 		sum := parseTest2JSONStream(strings.NewReader(sb.String()))
 		leaves := sum.failedLeafTests()
-		// Invariant: no leaf in failedLeafTests may be a strict prefix ancestor of another leaf.
+		// Invariant: an ancestor may only appear alongside a failed child if the ancestor
+		// emitted its own independent error, race, or panic.
 		for i, a := range leaves {
 			for j, b := range leaves {
-				if i != j && strings.HasPrefix(b.Name, a.Name+"/") {
-					t.Fatalf("ancestor %q appeared alongside child %q in failedLeafTests", a.Name, b.Name)
+				if i != j && strings.HasPrefix(b.Name, a.Name+"/") && !a.HasOwnError && !a.HasRace && !a.HasPanic {
+					t.Fatalf("ancestor %q (no own error/race/panic) appeared alongside child %q in failedLeafTests", a.Name, b.Name)
 				}
 			}
 		}

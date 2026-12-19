@@ -542,6 +542,17 @@ func collectNodeEnvRewrites(
 					)
 					usedSim = true
 				}
+			} else if !opts.InjectTime && isTimeAfterFuncCall(node, info) {
+				arg := node.Args[1]
+				argStart := tf.Offset(arg.Pos())
+				argEnd := tf.Offset(arg.End())
+				if argStart >= 0 && argEnd <= len(src) && argStart < argEnd {
+					patches = append(patches,
+						bytePatch{start: argStart, end: argStart, order: patchOrderExprOpen, repl: simAlias + ".BindFunc("},
+						bytePatch{start: argEnd, end: argEnd, order: patchOrderExprClose, repl: ")"},
+					)
+					usedSim = true
+				}
 			}
 		}
 
@@ -619,6 +630,18 @@ func syncWaitGroupGoArgIndex(call *ast.CallExpr, info *types.Info) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func isTimeAfterFuncCall(call *ast.CallExpr, info *types.Info) bool {
+	if call == nil || call.Ellipsis.IsValid() || len(call.Args) != 2 {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "AfterFunc" {
+		return false
+	}
+	fnObj, ok := info.Uses[sel.Sel].(*types.Func)
+	return ok && fnObj != nil && fnObj.Pkg() != nil && fnObj.Pkg().Path() == "time"
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {

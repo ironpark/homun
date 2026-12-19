@@ -98,8 +98,10 @@ func formatAssertionsReport(header string, total int, alwaysCounts, sometimesCou
 				continue
 			}
 			seen[name] = struct{}{}
-			if alwaysCounts[name] == 0 && sometimesCounts[name] == 0 {
-				unreached = append(unreached, name)
+			if alwaysCounts[name] == 0 {
+				if _, observedSometimes := sometimesCounts[name]; !observedSometimes {
+					unreached = append(unreached, name)
+				}
 			}
 		}
 		slices.Sort(unreached)

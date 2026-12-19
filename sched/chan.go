@@ -355,6 +355,22 @@ func ValFor[T any](chan<- T) func(T) T {
 	return func(v T) T { return v }
 }
 
+// Active reports whether the current goroutine is executing inside an active sched.Run bubble.
+// Used by AST select lowering so selects outside sched.Run execute a single native Go select
+// with zero polling overhead or nil-gap bias.
+func Active() bool {
+	_, _, active := lookupCurrent("Active")
+	return active
+}
+
+// AsRecv converts any receive-capable channel (including distinct defined channel types) to an
+// unnamed `<-chan T` so AST select lowering can compare same-direction aliased channels cleanly.
+func AsRecv[T any](ch <-chan T) <-chan T { return ch }
+
+// AsSend converts any send-capable channel (including distinct defined channel types) to an
+// unnamed `chan<- T` so AST select lowering can compare same-direction aliased channels cleanly.
+func AsSend[T any](ch chan<- T) chan<- T { return ch }
+
 func (w *worker) enterNativeBlock(pc uintptr) {
 	s := w.sched
 	s.mu.Lock()

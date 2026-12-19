@@ -29,6 +29,9 @@ func TestTrack2SchedShimAvailability(t *testing.T) {
 	scope := pkgs[0].Types.Scope()
 	want := []string{
 		"SelectStart",
+		"Active",
+		"AsRecv",
+		"AsSend",
 		"Zero",
 		"ValFor",
 		"AtomicPoint",

@@ -242,7 +242,8 @@ func _(c Cache) { spec.Stateful(c) }
 ```
 
 ```bash
-homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 無改変の stdlib os/time/sync/go を -overlay で sim・sched 実行
+homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # 無改変の stdlib を -overlay で sim・sched 実行
+homun explore -duration=15m -out=artifacts -summary=github ./...        # 1回コンパイル連続探索（重複排除・リプレイ検証・CIレポート）
 homun replay <token-or-file>                                  # リプレイメタデータと選択値の確認
 homun replay -snippet=TestSortRegression <token-or-file>      # homun.Replay 回帰テストコード出力
 homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # go test 経由で厳密リプレイ実行

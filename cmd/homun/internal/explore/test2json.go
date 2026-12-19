@@ -12,11 +12,12 @@ import (
 const maxTestOutputTailBytes = 16 * 1024
 
 type test2jsonEvent struct {
-	Action  string  `json:"Action"`
-	Package string  `json:"Package"`
-	Test    string  `json:"Test"`
-	Elapsed float64 `json:"Elapsed"`
-	Output  string  `json:"Output"`
+	Action     string  `json:"Action"`
+	Package    string  `json:"Package"`
+	Test       string  `json:"Test"`
+	Elapsed    float64 `json:"Elapsed"`
+	Output     string  `json:"Output"`
+	OutputType string  `json:"OutputType"`
 }
 
 type testState struct {
@@ -31,6 +32,7 @@ type testState struct {
 	HasPanic      bool
 	PanicLine     string
 	PanicFrame    string
+	HasOwnError   bool
 	FirstFailLoc  string
 	FirstFailLine string
 	OutputTail    []byte
@@ -39,6 +41,7 @@ type testState struct {
 	// Streaming helper state
 	capturingRace  bool
 	capturingPanic bool
+	hasErrorLoc    bool
 }
 
 type pkgRunSummary struct {
@@ -63,7 +66,7 @@ var (
 	reStackFrame   = regexp.MustCompile(`^\s*([^\s]+\.go:\d+)`)
 	reHexAddr      = regexp.MustCompile(`0x[0-9a-fA-F]+`)
 	reGoroutineID  = regexp.MustCompile(`goroutine \d+`)
-	reRunningTest  = regexp.MustCompile(`^\s*([A-Za-z0-9_./-]+)\s+\([^)]+\)\s*$`)
+	reRunningTest  = regexp.MustCompile(`^\s*(\S+)\s+\([^)]+\)\s*$`)
 )
 
 func parseTest2JSONStream(r io.Reader) *pkgRunSummary {
@@ -126,7 +129,7 @@ func (s *pkgRunSummary) apply(ev test2jsonEvent) {
 		ts.Skipped = true
 		ts.Elapsed = ev.Elapsed
 	case "output":
-		s.scanTestOutput(ts, ev.Output)
+		s.scanTestOutput(ts, ev.Output, ev.OutputType)
 		appendTail(&ts.OutputTail, &ts.OutputTrunc, ev.Output)
 	}
 }
@@ -178,7 +181,8 @@ func (s *pkgRunSummary) scanPkgOutput(raw string) {
 	}
 }
 
-func (s *pkgRunSummary) scanTestOutput(ts *testState, raw string) {
+func (s *pkgRunSummary) scanTestOutput(ts *testState, raw, outputType string) {
+	isErrorOutput := outputType == "error"
 	raw = strings.TrimSuffix(raw, "\n")
 	for line := range strings.SplitSeq(raw, "\n") {
 		trim := strings.TrimSpace(line)
@@ -234,12 +238,24 @@ func (s *pkgRunSummary) scanTestOutput(ts *testState, raw string) {
 				ts.capturingPanic = false
 			}
 		}
-		if ts.FirstFailLoc == "" {
-			if m := reTestFileLine.FindStringSubmatch(trim); len(m) == 3 {
-				if !strings.HasPrefix(m[2], "homun:") {
+		if m := reTestFileLine.FindStringSubmatch(trim); len(m) == 3 {
+			if !strings.HasPrefix(m[2], "homun:") {
+				if isErrorOutput {
+					ts.HasOwnError = true
+					if !ts.hasErrorLoc {
+						ts.FirstFailLoc = m[1]
+						ts.FirstFailLine = m[2]
+						ts.hasErrorLoc = true
+					}
+				} else if ts.FirstFailLoc == "" && !ts.hasErrorLoc {
 					ts.FirstFailLoc = m[1]
 					ts.FirstFailLine = m[2]
 				}
+			}
+		} else if isErrorOutput && !strings.HasPrefix(trim, "homun:") {
+			ts.HasOwnError = true
+			if !ts.hasErrorLoc && ts.FirstFailLine == "" {
+				ts.FirstFailLine = trim
 			}
 		}
 	}
@@ -255,7 +271,8 @@ func (s *pkgRunSummary) totalTestsStarted() int {
 	return n
 }
 
-// failedLeafTests returns deterministically sorted failed tests that do not have a failed subtest.
+// failedLeafTests returns deterministically sorted failed tests that do not have a failed subtest,
+// PLUS any failed parent test that emitted its own independent error/race/panic.
 func (s *pkgRunSummary) failedLeafTests() []*testState {
 	var failedNames []string
 	for name, ts := range s.Tests {
@@ -267,6 +284,7 @@ func (s *pkgRunSummary) failedLeafTests() []*testState {
 
 	var leaves []*testState
 	for _, name := range failedNames {
+		ts := s.Tests[name]
 		prefix := name + "/"
 		hasFailedChild := false
 		for _, other := range failedNames {
@@ -275,8 +293,8 @@ func (s *pkgRunSummary) failedLeafTests() []*testState {
 				break
 			}
 		}
-		if !hasFailedChild {
-			leaves = append(leaves, s.Tests[name])
+		if !hasFailedChild || ts.HasOwnError || ts.HasRace || ts.HasPanic {
+			leaves = append(leaves, ts)
 		}
 	}
 	return leaves

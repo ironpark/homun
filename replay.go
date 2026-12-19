@@ -76,6 +76,12 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 			t.Fatalf("homun: replay failed, but tape schema/consumption mismatched recorded trace (got %d choices, want %d; schema %016x != %016x)\n%s%s%s",
 				len(out.choices), rd.Count, gotHash, rd.SchemaHash, formatPayloadDetails(out.payload), htmlNote, jsonNote)
 		}
+		if fromEnv {
+			if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
+				sum := sha256.Sum256([]byte(strings.TrimSpace(encoded)))
+				appendPruneReport(evPath, fmt.Sprintf("REPLAY_FAIL\t%s\t%s\t%s", hex.EncodeToString(sum[:]), propID, out.sig.String()))
+			}
+		}
 		t.Fatalf("homun: replay reproduced failure (%s)\n%s%s%s", out.sig, formatPayloadDetails(out.payload), htmlNote, jsonNote)
 	}
 	if src.ValidateReplay(rd.Count, rd.SchemaHash) == tape.OutcomeSchemaMismatch {

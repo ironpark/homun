@@ -173,9 +173,10 @@ func TestClock_Stateful_MonotonicAndWallModel(t *testing.T) {
 					sut.cluster.JumpMono("n1", time.Duration(ms)*time.Millisecond)
 					return sut.node.Mono()
 				},
-				func(m *clockModel, _ int, got time.Duration) error {
-					if got < m.lastMono {
-						return fmt.Errorf("JumpMono regressed Mono(): prev=%v got=%v", m.lastMono, got)
+				func(m *clockModel, ms int, got time.Duration) error {
+					wantMin := m.lastMono + time.Duration(ms)*time.Millisecond
+					if got < wantMin {
+						return fmt.Errorf("JumpMono advanced less than requested: prev=%v jump=%dms got=%v", m.lastMono, ms, got)
 					}
 					m.lastMono = got
 					return nil

@@ -45,7 +45,7 @@ func compareSpawnPath(a, b string) int {
 		}
 		na, erra := strconv.Atoi(pa[i])
 		nb, errb := strconv.Atoi(pb[i])
-		if erra == nil && errb == nil {
+		if erra == nil && errb == nil && na != nb {
 			if na < nb {
 				return -1
 			}

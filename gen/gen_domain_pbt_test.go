@@ -60,7 +60,7 @@ func TestGen_PBT_DomainGeneratorsValidAndInBounds(t *testing.T) {
 		ht.Always("email_has_at", strings.Count(email, "@") == 1)
 
 		ip := ht.Draw("ip", gen.NetIP())
-		ht.Always("ip_non_empty", len(ip) == 4 || len(ip) == 16)
+		ht.Always("ip_v4_or_v6_len", len(ip) == 4 || len(ip) == 16)
 
 		ipnet := ht.Draw("ipnet", gen.NetIPNet())
 		ht.Always("ipnet_valid", ipnet != nil && len(ipnet.IP) > 0 && len(ipnet.Mask) > 0)

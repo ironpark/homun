@@ -13,6 +13,12 @@ import (
 
 const maxInlineReplayChars = 2048
 
+var reANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+func stripANSI(s string) string {
+	return reANSI.ReplaceAllString(s, "")
+}
+
 // FormatReproduceCmd builds a shell-safe, copy-pasteable reproduction command for f.
 func FormatReproduceCmd(f *Finding, opts Options, resolvedInjectPkgs []string, maxDraws string) string {
 	var envParts []string
@@ -24,8 +30,11 @@ func FormatReproduceCmd(f *Finding, opts Options, resolvedInjectPkgs []string, m
 	if hasToken {
 		tok := f.ReplayToken
 		if len(tok) > maxInlineReplayChars && f.ReplayFile != "" {
-			tok = "$(cat " + shellQuote(f.ReplayFile) + ")"
-			envParts = append(envParts, "HOMUN_REPLAY=\""+tok+"\"")
+			replayPath := f.ReplayFile
+			if opts.OutDir != "" && !filepath.IsAbs(replayPath) {
+				replayPath = filepath.Join(opts.OutDir, filepath.FromSlash(replayPath))
+			}
+			envParts = append(envParts, `HOMUN_REPLAY="$(cat `+shellQuote(replayPath)+`)"`)
 		} else {
 			envParts = append(envParts, "HOMUN_REPLAY="+shellQuote(tok))
 		}
@@ -53,6 +62,9 @@ func FormatReproduceCmd(f *Finding, opts Options, resolvedInjectPkgs []string, m
 
 	var goTestFlags []string
 	goTestFlags = append(goTestFlags, "-count=1")
+	if f.Kind == "timeout" && opts.RoundTimeout > 0 {
+		goTestFlags = append(goTestFlags, "-timeout="+shellQuote(opts.RoundTimeout.String()))
+	}
 	if opts.Tags != "" {
 		goTestFlags = append(goTestFlags, "-tags="+shellQuote(opts.Tags))
 	}
@@ -350,7 +362,7 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 		}
 		fmt.Fprintf(&b, "\n[%d] %s %s (%s) [%s, hits=%d]\n", i+1, f.Package, f.PropID, f.FailureSig, tag, f.Occurrences)
 		if f.Summary != "" {
-			fmt.Fprintf(&b, "  summary:   %s\n", f.Summary)
+			fmt.Fprintf(&b, "  summary:   %s\n", stripANSI(f.Summary))
 		}
 		if f.CorpusSavedFile != "" {
 			fmt.Fprintf(&b, "  corpus:    %s\n", f.CorpusSavedFile)
@@ -384,10 +396,14 @@ func shellQuote(s string) string {
 }
 
 func escapeMDText(s string) string {
+	s = stripANSI(s)
 	r := strings.NewReplacer(
 		"&", "&amp;",
 		"<", "&lt;",
 		">", "&gt;",
+		"!", "&#33;",
+		"[", "&#91;",
+		"]", "&#93;",
 		"\r", " ",
 		"\n", " ",
 	)
@@ -395,10 +411,14 @@ func escapeMDText(s string) string {
 }
 
 func escapeMDCell(s string) string {
+	s = stripANSI(s)
 	r := strings.NewReplacer(
 		"&", "&amp;",
 		"<", "&lt;",
 		">", "&gt;",
+		"!", "&#33;",
+		"[", "&#91;",
+		"]", "&#93;",
 		"|", `\|`,
 		"`", "'",
 		"\r", " ",

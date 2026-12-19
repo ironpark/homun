@@ -16,7 +16,10 @@ import (
 	"github.com/ironpark/homun/stateful"
 )
 
-const defaultHTTPMaxTruncateBytes = 64
+const (
+	defaultHTTPMaxTruncateBytes = 64
+	maxHTTPBodyDrainBytes       = 64 * 1024
+)
 
 var (
 	// ErrHTTPConnReset is returned by the HTTP chaos RoundTripper when HTTPFaultConnReset fires.
@@ -394,6 +397,12 @@ type chaosRoundTripper struct {
 	base http.RoundTripper
 }
 
+func (rt *chaosRoundTripper) CloseIdleConnections() {
+	if c, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 func closeReqBody(req *http.Request) {
 	if req != nil && req.Body != nil {
 		_ = req.Body.Close()
@@ -413,7 +422,6 @@ func (rt *chaosRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 			code = http.StatusServiceUnavailable
 		}
 		hdr := make(http.Header)
-		hdr.Set("Content-Type", "text/plain; charset=utf-8")
 		if fault.RetryAfter != "" {
 			hdr.Set("Retry-After", fault.RetryAfter)
 		}
@@ -422,6 +430,24 @@ func (rt *chaosRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		if statusText == "" {
 			status = fmt.Sprintf("%d", code)
 		}
+		noBody := (req != nil && req.Method == http.MethodHead) ||
+			(code >= 100 && code < 200) ||
+			code == http.StatusNoContent ||
+			code == http.StatusNotModified
+		if noBody {
+			return &http.Response{
+				Status:        status,
+				StatusCode:    code,
+				Proto:         "HTTP/1.1",
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Header:        hdr,
+				Body:          http.NoBody,
+				ContentLength: 0,
+				Request:       req,
+			}, nil
+		}
+		hdr.Set("Content-Type", "text/plain; charset=utf-8")
 		bodyText := status + "\n"
 		return &http.Response{
 			Status:        status,
@@ -468,7 +494,7 @@ func (rt *chaosRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, err
 		}
 		if resp != nil && resp.Body != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPBodyDrainBytes))
 			_ = resp.Body.Close()
 		}
 		rt.ctrl.recordAmbiguous()
@@ -507,7 +533,7 @@ func (t *truncatedReadCloser) Read(p []byte) (int, error) {
 
 func (t *truncatedReadCloser) Close() error {
 	t.closeOnce.Do(func() {
-		_, _ = io.Copy(io.Discard, t.rc)
+		_, _ = io.Copy(io.Discard, io.LimitReader(t.rc, maxHTTPBodyDrainBytes))
 		t.closeErr = t.rc.Close()
 	})
 	return t.closeErr

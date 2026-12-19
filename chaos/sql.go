@@ -21,6 +21,12 @@ import (
 // SQLSTATE error types (e.g. pgconn.PgError or sqlite3.Error).
 var ErrSQLSerialization = errors.New("chaos: sql serialization failure (SQLSTATE 40001)")
 
+// ErrSQLAmbiguousCommit is returned on autocommit Exec when SQLFaultAmbiguousCommit fires
+// after the backend already committed the statement. Returning a non-ErrBadConn error prevents
+// database/sql's transparent DB.retry loop from silently re-executing the statement while
+// still poisoning the connection (IsValid() == false).
+var ErrSQLAmbiguousCommit = errors.New("chaos: sql response lost after backend execution (ambiguous commit)")
+
 // SQLFaultKind classifies a database/sql/driver fault injected by SQLController.
 //
 // Zero is SQLFaultNone so Choice-Tape shortlex shrinking naturally eliminates
@@ -263,13 +269,31 @@ func (c *SQLController) pop(allowAmbiguous bool) (SQLFault, bool) {
 		c.byKind[SQLFaultNone]++
 		return SQLFault{Kind: SQLFaultNone}, false
 	}
-	f := c.queue[c.head]
-	if f.Kind == SQLFaultAmbiguousCommit && !allowAmbiguous {
+
+	// Find the first eligible fault without letting an ineligible AmbiguousCommit
+	// (e.g. during Query or in-tx Exec) head-of-line block subsequent faults.
+	idx := -1
+	for i := c.head; i < len(c.queue); i++ {
+		if c.queue[i].Kind == SQLFaultAmbiguousCommit && !allowAmbiguous {
+			continue
+		}
+		idx = i
+		break
+	}
+	if idx < 0 {
 		c.byKind[SQLFaultNone]++
 		return SQLFault{Kind: SQLFaultNone}, false
 	}
-	c.queue[c.head] = SQLFault{}
-	c.head++
+
+	f := c.queue[idx]
+	if idx == c.head {
+		c.queue[c.head] = SQLFault{}
+		c.head++
+	} else {
+		copy(c.queue[idx:], c.queue[idx+1:])
+		c.queue[len(c.queue)-1] = SQLFault{}
+		c.queue = c.queue[:len(c.queue)-1]
+	}
 	if c.head >= len(c.queue) {
 		c.queue = nil
 		c.head = 0
@@ -511,7 +535,7 @@ func (c *chaosConn) ExecContext(ctx context.Context, query string, args []driver
 	if fault.Kind == SQLFaultAmbiguousCommit {
 		c.bad.Store(true)
 		c.ctrl.recordAmbiguous()
-		return nil, driver.ErrBadConn
+		return nil, ErrSQLAmbiguousCommit
 	}
 	return res, nil
 }
@@ -658,7 +682,7 @@ func (s *chaosStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 	if fault.Kind == SQLFaultAmbiguousCommit {
 		s.conn.bad.Store(true)
 		s.conn.ctrl.recordAmbiguous()
-		return nil, driver.ErrBadConn
+		return nil, ErrSQLAmbiguousCommit
 	}
 	return res, nil
 }
@@ -705,6 +729,9 @@ func (s *chaosStmt) QueryContext(ctx context.Context, args []driver.NamedValue) 
 
 func (s *chaosStmt) CheckNamedValue(nv *driver.NamedValue) error {
 	if nvc, ok := s.inner.(driver.NamedValueChecker); ok {
+		return nvc.CheckNamedValue(nv)
+	}
+	if nvc, ok := s.conn.inner.(driver.NamedValueChecker); ok {
 		return nvc.CheckNamedValue(nv)
 	}
 	return driver.ErrSkip

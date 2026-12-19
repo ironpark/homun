@@ -119,8 +119,13 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 }
 
 func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
-	if goflagsHasOverlay(os.Getenv("GOFLAGS")) {
+	if goflagsHasFlag(os.Getenv("GOFLAGS"), "overlay") {
 		return errors.New("homun test: GOFLAGS contains -overlay, which conflicts with homun test -inject")
+	}
+	for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode"} {
+		if goflagsHasFlag(os.Getenv("GOFLAGS"), cf) {
+			return fmt.Errorf("homun test: GOFLAGS contains -%s, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files", cf)
+		}
 	}
 
 	opts, err := parseTestArgs(args)
@@ -205,10 +210,10 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func goflagsHasOverlay(goflags string) bool {
+func goflagsHasFlag(goflags, flagName string) bool {
 	for f := range strings.FieldsSeq(goflags) {
 		name, _, _, isFlag := splitFlag(f)
-		if isFlag && name == "overlay" {
+		if isFlag && name == flagName {
 			return true
 		}
 	}
@@ -243,7 +248,7 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		if name == "overlay" {
 			return opts, errors.New("homun test: cannot combine user -overlay flag with homun test -inject")
 		}
-		if name == "cover" || name == "coverpkg" || name == "coverprofile" {
+		if name == "cover" || name == "coverpkg" || name == "coverprofile" || name == "covermode" {
 			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject", name)
 		}
 		if name == "C" {

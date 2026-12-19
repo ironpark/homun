@@ -289,7 +289,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		roundMode := modeForRound(opts.Mode, round)
-		newFindingsThisRound := false
+		failFastHitThisRound := false
 		roundTestsStarted := 0
 		roundTruncated := false
 
@@ -316,9 +316,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if len(res.events) > 0 {
 				anyHomunEvents = true
 			}
-			newInPkg := reconcilePackageRound(store, cp.info.ImportPath, round+1, roundMode, roundSeed, res, &totalChecks, &totalDiscards)
-			if newInPkg {
-				newFindingsThisRound = true
+			rec := reconcilePackageRound(store, cp.info.ImportPath, round+1, roundMode, roundSeed, res, &totalChecks, &totalDiscards)
+			switch opts.FailOn {
+			case FailOnNew:
+				if rec.addedNewNonKnown {
+					failFastHitThisRound = true
+				}
+			default:
+				if rec.addedAny {
+					failFastHitThisRound = true
+				}
 			}
 
 			// Clean up per-round temp dir now that winning traces are staged.
@@ -332,7 +339,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 
-		if round == 0 && !roundTruncated && roundTestsStarted == 0 {
+		// Only report "no tests matched" if nothing ran AND no crash/init panic was discovered.
+		if round == 0 && !roundTruncated && roundTestsStarted == 0 && store.TotalHits() == 0 {
 			return nil, &ExitError{Code: 2, Msg: "homun explore: no tests matched (check -run / -skip patterns)"}
 		}
 
@@ -340,7 +348,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			roundsCompleted++
 		}
 
-		if opts.FailFast && newFindingsThisRound {
+		if opts.FailFast && failFastHitThisRound {
 			stopReason = "fail_fast"
 			break
 		}
@@ -360,10 +368,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	findings := store.SortedFindings()
 
-	// Replay verification pass against compiled binaries (skipped when interrupted by signal).
+	// Replay verification pass against compiled binaries (respects SIGINT/SIGTERM cancellation).
 	if !interrupted.Load() {
-		verifyCtx := context.Background()
 		for _, f := range findings {
+			if runCtx.Err() != nil || interrupted.Load() {
+				break
+			}
 			if f.Kind != "failure" || !f.ValidToken || f.ReplayToken == "" || f.Flaky || f.AlsoFound || f.TestName == "" {
 				continue
 			}
@@ -371,7 +381,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if !ok {
 				continue
 			}
-			if verifyReplay(verifyCtx, opts, cp, f, tmpDir) {
+			if verifyReplay(runCtx, opts, cp, f, tmpDir) {
 				f.Verified = true
 			}
 		}
@@ -448,9 +458,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	shouldFail := false
 	switch opts.FailOn {
 	case FailOnNew:
-		shouldFail = rep.NewFindings > 0
+		shouldFail = rep.NewFindings > 0 || store.DroppedNew() > 0
 	default:
-		shouldFail = rep.UniqueFindings > 0
+		shouldFail = rep.UniqueFindings > 0 || store.DroppedAny() > 0
 	}
 	if shouldFail {
 		return rep, &ExitError{
@@ -462,15 +472,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 type pkgRoundResult struct {
-	roundDir     string
-	traceDir     string
-	summary      *pkgRunSummary
-	events       []runtimeEvent
-	testsStarted int
-	exitCode     int
-	signaled     bool
-	truncated    bool
-	launchErr    error
+	roundDir      string
+	traceDir      string
+	summary       *pkgRunSummary
+	events        []runtimeEvent
+	testsStarted  int
+	exitCode      int
+	signaled      bool
+	truncated     bool
+	roundTimedOut bool
+	launchErr     error
 }
 
 func executePackageRound(
@@ -562,10 +573,23 @@ func executePackageRound(
 
 	binDone := make(chan struct{})
 	var truncated atomic.Bool
+	var roundTimedOut atomic.Bool
+
+	// Hard per-round timeout guards against hangs outside testing's own timer (e.g. TestMain setup).
+	hardGrace := 15 * time.Second
+	if opts.RoundTimeout < 2*time.Second {
+		hardGrace = 2 * time.Second
+	}
+	hardTimer := time.NewTimer(opts.RoundTimeout + hardGrace)
+	defer hardTimer.Stop()
+
 	go func() {
 		select {
 		case <-ctx.Done():
 			truncated.Store(true)
+			terminateCmdGroup(binCmd, binDone, 2*time.Second)
+		case <-hardTimer.C:
+			roundTimedOut.Store(true)
 			terminateCmdGroup(binCmd, binDone, 2*time.Second)
 		case <-binDone:
 		}
@@ -573,7 +597,24 @@ func executePackageRound(
 
 	waitErr := binCmd.Wait()
 	close(binDone)
-	parseWG.Wait()
+
+	// Reap any leaked child processes in the test's process group that inherited stdout/stderr
+	// so parseWG.Wait() can never hang waiting for EOF from an orphaned grandchild.
+	killProcessGroupImmediate(launchedPID)
+
+	parseDone := make(chan struct{})
+	go func() {
+		parseWG.Wait()
+		close(parseDone)
+	}()
+	select {
+	case <-parseDone:
+	case <-time.After(3 * time.Second):
+		if t2jCmd.Process != nil {
+			_ = t2jCmd.Process.Kill()
+		}
+		<-parseDone
+	}
 	_ = t2jCmd.Wait()
 
 	if summary == nil {
@@ -583,15 +624,21 @@ func executePackageRound(
 	events := readEventsFile(eventsPath, launchedPID)
 
 	return pkgRoundResult{
-		roundDir:     roundDir,
-		traceDir:     traceDir,
-		summary:      summary,
-		events:       events,
-		testsStarted: summary.totalTestsStarted(),
-		exitCode:     exitCode,
-		signaled:     signaled,
-		truncated:    truncated.Load(),
+		roundDir:      roundDir,
+		traceDir:      traceDir,
+		summary:       summary,
+		events:        events,
+		testsStarted:  summary.totalTestsStarted(),
+		exitCode:      exitCode,
+		signaled:      signaled,
+		truncated:     truncated.Load(),
+		roundTimedOut: roundTimedOut.Load(),
 	}
+}
+
+type reconcileResult struct {
+	addedAny         bool
+	addedNewNonKnown bool
 }
 
 func reconcilePackageRound(
@@ -603,9 +650,23 @@ func reconcilePackageRound(
 	res pkgRoundResult,
 	totalChecks *int64,
 	totalDiscards *int64,
-) (newFindings bool) {
+) reconcileResult {
+	var out reconcileResult
+	recordedAnyInRun := false
+	record := func(added, known bool) {
+		recordedAnyInRun = true
+		if added {
+			out.addedAny = true
+			if !known {
+				out.addedNewNonKnown = true
+			}
+		}
+	}
+
 	if res.launchErr != nil {
-		return store.AddSynthesized(pkg, round, mode, roundSeed, "launch_error", "", "launch_error", res.launchErr.Error())
+		added := store.AddSynthesized(pkg, round, mode, roundSeed, "launch_error", "", "launch_error", res.launchErr.Error())
+		record(added, false)
+		return out
 	}
 
 	// Track which tests had a homun failure event, and avoid double-counting checks/discards
@@ -617,6 +678,9 @@ func reconcilePackageRound(
 	primarySigSeen := make(map[sigKey]bool)
 
 	for _, ev := range res.events {
+		if ev.DuplicatePropID && ev.PropID != "" {
+			store.MarkDuplicatePropID(pkg, ev.PropID)
+		}
 		if ev.Kind != "pass" && !ev.AlsoFound {
 			primarySigSeen[sigKey{propID: ev.PropID, sig: ev.FailureSig}] = true
 		}
@@ -640,30 +704,23 @@ func reconcilePackageRound(
 		if ev.AlsoFound && primarySigSeen[sigKey{propID: ev.PropID, sig: ev.FailureSig}] {
 			continue
 		}
-		if store.AddRuntimeEvent(pkg, round, mode, roundSeed, ev, res.traceDir) {
-			newFindings = true
-		}
-	}
-
-	// Do NOT synthesize timeout/crash/failure findings if this round was cut short by -duration or SIGINT.
-	if res.truncated {
-		return newFindings
+		added := store.AddRuntimeEvent(pkg, round, mode, roundSeed, ev, res.traceDir)
+		record(added, ev.Known)
 	}
 
 	sum := res.summary
-	// Reconcile failed leaf tests from test2json.
+	// Always reconcile completed failed tests (even if a later test was truncated by -duration/SIGINT).
 	for _, ts := range sum.failedLeafTests() {
 		if ts.HasRace {
 			sig := "race"
 			if len(ts.RaceFrames) > 0 {
 				sig = "race(" + strings.Join(ts.RaceFrames, ",") + ")"
 			}
-			if store.AddSynthesized(pkg, round, mode, roundSeed, "race", ts.Name, sig, "WARNING: DATA RACE detected") {
-				newFindings = true
-			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "race", ts.Name, sig, "WARNING: DATA RACE detected")
+			record(added, false)
 			continue
 		}
-		if explainedTests[ts.Name] {
+		if explainedTests[ts.Name] && !ts.HasOwnError && !ts.HasPanic {
 			continue
 		}
 		if ts.HasPanic {
@@ -671,9 +728,8 @@ func reconcilePackageRound(
 			if ts.PanicFrame != "" {
 				sig = "panic(@" + ts.PanicFrame + ")"
 			}
-			if store.AddSynthesized(pkg, round, mode, roundSeed, "crash", ts.Name, sig, ts.PanicLine) {
-				newFindings = true
-			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "crash", ts.Name, sig, ts.PanicLine)
+			record(added, false)
 			continue
 		}
 		sig := "test_failure"
@@ -684,15 +740,19 @@ func reconcilePackageRound(
 		if summaryText == "" {
 			summaryText = firstNonEmptyLine(string(ts.OutputTail))
 		}
-		if store.AddSynthesized(pkg, round, mode, roundSeed, "test_failure", ts.Name, sig, summaryText) {
-			newFindings = true
-		}
+		added := store.AddSynthesized(pkg, round, mode, roundSeed, "test_failure", ts.Name, sig, summaryText)
+		record(added, false)
 	}
 
-	// Package-level non-zero exit without a package terminal pass/fail event -> timeout or crash.
-	if (res.exitCode != 0 || res.signaled) && !sum.PkgPassed && !sum.PkgFailed {
+	// Do NOT synthesize package-level timeout/crash findings if this round was cut short by -duration or SIGINT.
+	if res.truncated {
+		return out
+	}
+
+	// Package-level non-zero exit (or hard round timeout) with no captured finding -> timeout, race, or crash.
+	if (res.exitCode != 0 || res.signaled || res.roundTimedOut) && !recordedAnyInRun {
 		switch {
-		case sum.HasTimeout:
+		case sum.HasTimeout || res.roundTimedOut:
 			running := slices.Clone(sum.RunningTests)
 			slices.Sort(running)
 			running = slices.Compact(running)
@@ -708,13 +768,11 @@ func reconcilePackageRound(
 			if msg == "" {
 				msg = "test binary timed out"
 			}
-			if store.AddSynthesized(pkg, round, mode, roundSeed, "timeout", testName, sig, msg) {
-				newFindings = true
-			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "timeout", testName, sig, msg)
+			record(added, false)
 		case sum.HasRace:
-			if store.AddSynthesized(pkg, round, mode, roundSeed, "race", "", "race", "WARNING: DATA RACE detected") {
-				newFindings = true
-			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "race", "", "race", "WARNING: DATA RACE detected")
+			record(added, false)
 		default:
 			sig := fmt.Sprintf("crash(exit=%d)", res.exitCode)
 			if sum.PanicFrame != "" {
@@ -724,13 +782,12 @@ func reconcilePackageRound(
 			if msg == "" {
 				msg = fmt.Sprintf("test binary exited abnormally (exit=%d, signaled=%t)", res.exitCode, res.signaled)
 			}
-			if store.AddSynthesized(pkg, round, mode, roundSeed, "crash", "", sig, msg) {
-				newFindings = true
-			}
+			added := store.AddSynthesized(pkg, round, mode, roundSeed, "crash", "", sig, msg)
+			record(added, false)
 		}
 	}
 
-	return newFindings
+	return out
 }
 
 func verifyReplay(ctx context.Context, opts Options, cp compiledPkg, f *Finding, tmpRoot string) bool {
@@ -767,17 +824,22 @@ func verifyReplay(ctx context.Context, opts Options, cp compiledPkg, f *Finding,
 	configureCmdProcGroup(cmd)
 
 	runErr := cmd.Run()
-	if runErr == nil {
-		return false // Replay passed -> bug did not reproduce!
+	if cmd.Process != nil {
+		killProcessGroupImmediate(cmd.Process.Pid)
+	}
+	if runErr == nil || vCtx.Err() != nil {
+		return false // Replay passed or canceled -> bug did not verify!
 	}
 	raw, err := os.ReadFile(evPath)
 	if err != nil {
 		return false
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(f.ReplayToken)))
-	wantPrefix := "REPLAY_RUN\t" + hex.EncodeToString(sum[:]) + "\t"
+	// Require post-validation REPLAY_FAIL matching exact token hash, propID, and FailureSig
+	// (rejects overruns, discards, and schema mismatches that exit non-zero after REPLAY_RUN).
+	wantLine := fmt.Sprintf("REPLAY_FAIL\t%s\t%s\t%s", hex.EncodeToString(sum[:]), f.PropID, f.FailureSig)
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), wantPrefix) {
+		if strings.TrimSpace(line) == wantLine {
 			return true
 		}
 	}
@@ -901,8 +963,10 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 		if goflagsHasFlag(goflags, "overlay") {
 			return parsedInject{}, false, opts, errors.New("homun explore: GOFLAGS contains -overlay, which conflicts with -inject")
 		}
-		if goflagsHasFlag(goflags, "cover") || goflagsHasFlag(goflags, "coverpkg") {
-			return parsedInject{}, false, opts, errors.New("homun explore: GOFLAGS contains -cover/-coverpkg, which bypasses -inject overlays in Go")
+		for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode"} {
+			if goflagsHasFlag(goflags, cf) {
+				return parsedInject{}, false, opts, fmt.Errorf("homun explore: GOFLAGS contains -%s, which bypasses -inject overlays in Go", cf)
+			}
 		}
 		if (opts.CoverSet && opts.Cover) || opts.CoverPkg != "" {
 			return parsedInject{}, false, opts, errors.New("homun explore: -cover/-coverpkg cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject")
@@ -1091,7 +1155,9 @@ func compileTestBinary(ctx context.Context, opts Options, importPath, binPath, o
 			args = append(args, "-coverpkg="+opts.CoverPkg)
 		}
 	}
-	args = append(args, "--", importPath)
+	// Do NOT pass `--` before importPath: in `go test -c`, `--` starts test-binary args
+	// rather than package patterns, which would cause `go test -c` to compile `.` instead.
+	args = append(args, importPath)
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = opts.Dir

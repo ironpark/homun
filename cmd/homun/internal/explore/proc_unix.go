@@ -36,6 +36,13 @@ func terminateCmdGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration)
 	}
 }
 
+func killProcessGroupImmediate(pid int) {
+	if pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
 func signalExitCode(sigName string) int {
 	switch sigName {
 	case "interrupt":

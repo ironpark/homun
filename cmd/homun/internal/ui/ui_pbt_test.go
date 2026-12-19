@@ -12,7 +12,7 @@ import (
 
 func TestUI_PBT_LoadBytesSchedAndBundleResilience(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0xabcdef01, 0x23456789))
-	kinds := []string{"spawn", "switch", "preempt", "lock_pre", "lock_acq", "unlock", "block_lock", "block_chan", "wake", "exit"}
+	kinds := []string{"spawn", "switch", "lock_pre", "lock_post", "rlock_pre", "rlock_post", "unlock_post", "runlock_post", "block_lock", "block_rwlock", "block_wg", "block_once", "exit"}
 
 	for trial := range 60 {
 		nWorkers := 1 + rng.IntN(14)
@@ -111,5 +111,8 @@ func TestUI_PBT_LoadBytesSchedAndBundleResilience(t *testing.T) {
 			}
 			p.Close()
 		}
+	}
+	if c1, c2 := compareSpawnPath("01", "1"), compareSpawnPath("1", "01"); c1 == 0 || c1 != -c2 {
+		t.Fatalf("compareSpawnPath must be strictly antisymmetric for numeric-equal non-canonical paths: (%d, %d)", c1, c2)
 	}
 }

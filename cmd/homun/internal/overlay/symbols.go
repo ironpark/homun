@@ -458,4 +458,21 @@ var netBypassPackages = map[string]map[string]bool{
 		"Dialer":         true,
 		"Listen":         true,
 	},
+	"net/http": {
+		"Get":               true,
+		"Head":              true,
+		"Post":              true,
+		"PostForm":          true,
+		"ListenAndServe":    true,
+		"ListenAndServeTLS": true,
+	},
+	"net/smtp": {
+		"Dial":     true,
+		"SendMail": true,
+	},
+	"net/rpc": {
+		"Dial":         true,
+		"DialHTTP":     true,
+		"DialHTTPPath": true,
+	},
 }

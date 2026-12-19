@@ -99,3 +99,42 @@ func TestSched_PBT_GoodlockOrderedAndGateProtectedNoFalsePositives(t *testing.T)
 		ht.Sometimes("goodlock_tested_ordered", !useGate)
 	}, homun.WithChecks(40), homun.WithWorkers(1), homun.WithExpectReached("goodlock_tested_gate", "goodlock_tested_ordered"))
 }
+
+func TestSched_GoodlockSharedRLockDoesNotActAsMutualExclusionGate(t *testing.T) {
+	homun.Check(t, func(ht *homun.T) {
+		rep := sched.Run(ht, sched.Config{
+			DetectLockOrder: true,
+			MaxSteps:        500,
+		}, func(_ context.Context) {
+			var gate sched.RWMutex
+			var a, b sched.Mutex
+			var wg sched.WaitGroup
+
+			// Two workers both holding gate.RLock() concurrently are NOT serialized,
+			// so A->B and B->A under gate.RLock() IS a real AB/BA deadlock risk!
+			wg.Add(2)
+			sched.Go(func() {
+				defer wg.Done()
+				gate.RLock()
+				a.Lock()
+				b.Lock()
+				b.Unlock()
+				a.Unlock()
+				gate.RUnlock()
+			})
+			sched.Go(func() {
+				defer wg.Done()
+				gate.RLock()
+				b.Lock()
+				a.Lock()
+				a.Unlock()
+				b.Unlock()
+				gate.RUnlock()
+			})
+			wg.Wait()
+		})
+		if !rep.Deadlock && len(rep.LockOrderWarnings) == 0 {
+			ht.Fatalf("expected Goodlock warning (or real deadlock) when only shared gate.RLock() is held")
+		}
+	}, homun.WithChecks(10), homun.WithSeed(7), homun.WithWorkers(1), homun.WithNoCache())
+}

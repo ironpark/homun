@@ -31,7 +31,10 @@ type FindingStore struct {
 	maxDraws    int
 	stagingDir  string
 	byKey       map[findingKey]*Finding
+	dupPropIDs  map[string]bool // key: pkg+"\x00"+propID
 	truncated   bool
+	droppedAny  int
+	droppedNew  int
 	totalHits   int
 }
 
@@ -44,11 +47,28 @@ func newFindingStore(maxFindings, maxDraws int, stagingDir string) *FindingStore
 		maxDraws:    maxDraws,
 		stagingDir:  stagingDir,
 		byKey:       make(map[findingKey]*Finding),
+		dupPropIDs:  make(map[string]bool),
 	}
 }
 
 func (s *FindingStore) Truncated() bool { return s.truncated }
+func (s *FindingStore) DroppedAny() int { return s.droppedAny }
+func (s *FindingStore) DroppedNew() int { return s.droppedNew }
 func (s *FindingStore) TotalHits() int  { return s.totalHits }
+
+// MarkDuplicatePropID records that (pkg, propID) was observed as a duplicate explicit WithPropID
+// (including on passing checks) and propagates the flag to all stored findings for that propID.
+func (s *FindingStore) MarkDuplicatePropID(pkg, propID string) {
+	if propID == "" {
+		return
+	}
+	s.dupPropIDs[pkg+"\x00"+propID] = true
+	for k, f := range s.byKey {
+		if k.pkg == pkg && k.propID == propID {
+			f.DuplicatePropID = true
+		}
+	}
+}
 
 func (s *FindingStore) SortedFindings() []*Finding {
 	out := make([]*Finding, 0, len(s.byKey))
@@ -163,11 +183,19 @@ func (s *FindingStore) AddSynthesized(pkg string, round int, mode Mode, roundSee
 
 func (s *FindingStore) merge(cand *Finding, roundTraceDir, traceBasename string) (isNew bool) {
 	s.totalHits++
+	if cand.DuplicatePropID || s.dupPropIDs[cand.Package+"\x00"+cand.PropID] {
+		cand.DuplicatePropID = true
+		s.dupPropIDs[cand.Package+"\x00"+cand.PropID] = true
+	}
 	key := findingKey{pkg: cand.Package, propID: cand.PropID, sig: cand.FailureSig}
 	existing, ok := s.byKey[key]
 	if !ok {
 		if len(s.byKey) >= s.maxFindings {
 			s.truncated = true
+			s.droppedAny++
+			if !cand.Known {
+				s.droppedNew++
+			}
 			return false
 		}
 		if traceBasename != "" && roundTraceDir != "" {

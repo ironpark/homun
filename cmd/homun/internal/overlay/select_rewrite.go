@@ -272,8 +272,9 @@ func rewriteSelectStmt(
 		}
 	}
 
-	// Non-blocking rotation poll loop.
-	fmt.Fprintf(&hdr, "%s := -1; %s := %s.SelectStart(%d); ", chosenVar, startVar, schedAlias, nComms)
+	// Deterministic multi-ready polling inside sched.Run; pure native select outside sched.Run
+	// (avoiding nil-gap bias when running instrumented binaries outside sched.Run).
+	fmt.Fprintf(&hdr, "%s := -1; if %s.Active() { %s := %s.SelectStart(%d); ", chosenVar, schedAlias, startVar, schedAlias, nComms)
 	fmt.Fprintf(&hdr, "for %s := 0; %s < %d; %s++ { switch (%s + %s) %% %d { ", kVar, kVar, nComms, kVar, startVar, kVar, nComms)
 	for k, c := range comms {
 		fmt.Fprintf(&hdr, "case %d: select { ", k)
@@ -282,20 +283,24 @@ func rewriteSelectStmt(
 	}
 	fmt.Fprintf(&hdr, "}; if %s >= 0 { break } }; ", chosenVar)
 
-	// Blocking fallback (or default selection).
 	if defaultIdx >= 0 {
-		fmt.Fprintf(&hdr, "if %s < 0 { %s = %d }; ", chosenVar, chosenVar, defaultIdx)
+		fmt.Fprintf(&hdr, "if %s < 0 { %s = %d } ", chosenVar, chosenVar, defaultIdx)
 	} else {
 		fmt.Fprintf(&hdr, "if %s < 0 { ", chosenVar)
 		// Deterministically nil out later same-direction duplicate channel temps in rotation
-		// order so blocking selects on aliased channels never fall back to random selection.
+		// order so blocking selects on aliased channels (including distinct defined channel
+		// types with identical underlying element types) never fall back to random selection.
 		if nComms <= 16 && !isIdentShadowed(file, info, sel.Pos(), "nil") {
 			for i := range nComms {
 				for j := i + 1; j < nComms; j++ {
 					if sameSelectDir(comms[i].kind, comms[j].kind) && canCompareAndNilChan(comms[i].chType, comms[j].chType) {
+						conv := "AsRecv"
+						if comms[i].kind == commSend {
+							conv = "AsSend"
+						}
 						fmt.Fprintf(&hdr,
-							"if %s != nil && %s == %s { if (%d-%s+%d)%%%d < (%d-%s+%d)%%%d { %s = nil } else { %s = nil } }; ",
-							chVar(i), chVar(i), chVar(j),
+							"if %s != nil && %s.%s(%s) == %s.%s(%s) { if (%d-%s+%d)%%%d < (%d-%s+%d)%%%d { %s = nil } else { %s = nil } }; ",
+							chVar(i), schedAlias, conv, chVar(i), schedAlias, conv, chVar(j),
 							i, startVar, nComms, nComms,
 							j, startVar, nComms, nComms,
 							chVar(j), chVar(i),
@@ -308,8 +313,16 @@ func rewriteSelectStmt(
 		for k, c := range comms {
 			writeSelectCaseArm(&hdr, c, chVar(k), svVar(k), rvVar(k), okVar(k), chosenVar)
 		}
-		hdr.WriteString("} }; ")
+		hdr.WriteString("} } ")
 	}
+	hdr.WriteString("} else { select { ")
+	for k, c := range comms {
+		writeSelectCaseArm(&hdr, c, chVar(k), svVar(k), rvVar(k), okVar(k), chosenVar)
+	}
+	if defaultIdx >= 0 {
+		fmt.Fprintf(&hdr, "default: %s = %d; ", chosenVar, defaultIdx)
+	}
+	hdr.WriteString("} }; ")
 
 	if target.labelName != "" {
 		fmt.Fprintf(&hdr, "%s: ", target.labelName)
@@ -462,7 +475,12 @@ func canCompareAndNilChan(t1, t2 types.Type) bool {
 	if _, isTP := u2.(*types.TypeParam); isTP {
 		return false
 	}
-	return types.AssignableTo(t1, t2) || types.AssignableTo(t2, t1)
+	c1, ok1 := u1.Underlying().(*types.Chan)
+	c2, ok2 := u2.Underlying().(*types.Chan)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return types.Identical(c1.Elem(), c2.Elem())
 }
 
 func isIdentShadowed(file *ast.File, info *types.Info, pos token.Pos, name string) bool {

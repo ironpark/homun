@@ -242,7 +242,8 @@ func _(c Cache) { spec.Stateful(c) }
 ```
 
 ```bash
-homun test -inject=os,time,sched [-inject-deps] -v -race ./... # 通过 -overlay 将零修改 stdlib os/time/sync/go 接入 sim 与 sched
+homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # 通过 -overlay 将零修改 stdlib 接入 sim 与 sched
+homun explore -duration=15m -out=artifacts -summary=github ./...        # 编译一次连续探索（去重、重放验证、CI 报告与语料晋升）
 homun replay <token-or-file>                                  # 解析并查看重放元数据与选择值
 homun replay -snippet=TestSortRegression <token-or-file>      # 生成可直接粘贴的 homun.Replay 回归测试
 homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 通过 go test 执行隔离的严格重放

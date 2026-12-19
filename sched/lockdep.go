@@ -54,7 +54,6 @@ func (w *worker) addHeldLock(lockPtr any, lockID string, write bool, pc uintptr)
 
 func (w *worker) removeHeldLock(lockPtr any, write bool) {
 	for i, h := range slices.Backward(w.heldOrder) {
-
 		if h.lockPtr == lockPtr && h.write == write {
 			w.heldOrder = slices.Delete(w.heldOrder, i, i+1)
 			return
@@ -86,6 +85,11 @@ func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID str
 		}
 		var gates []string
 		for j := range i {
+			// Only exclusive write holds serialize two workers and form a mutual-exclusion gate;
+			// concurrent RLock holds cannot prevent an AB/BA deadlock.
+			if !w.heldOrder[j].write {
+				continue
+			}
 			gid := w.heldOrder[j].lockID
 			if gid == "" || gid == a.lockID || gid == bID {
 				continue

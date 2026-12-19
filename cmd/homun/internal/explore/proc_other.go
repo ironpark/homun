@@ -19,6 +19,8 @@ func terminateCmdGroup(cmd *exec.Cmd, _ <-chan struct{}, _ time.Duration) {
 	_ = cmd.Process.Kill()
 }
 
+func killProcessGroupImmediate(_ int) {}
+
 func signalExitCode(sigName string) int {
 	switch sigName {
 	case "terminated":

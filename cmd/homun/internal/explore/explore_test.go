@@ -753,3 +753,129 @@ func TestTrueTimeout(t *testing.T) {
 		t.Fatalf("expected exit 2 when no tests match, got %v", err4)
 	}
 }
+
+func TestExploreE2E_ReviewRegressions(t *testing.T) {
+	// C1: Multi-package module with passing root and failing ./sub must compile & test ./sub!
+	modDir := writeTempGoModule(t, map[string]string{
+		"root_test.go": `package exploree2e
+
+import "testing"
+
+func TestRootPasses(t *testing.T) {}
+`,
+		"sub/sub_test.go": `package sub
+
+import (
+	"testing"
+	"time"
+)
+
+func TestSubFailsQuickly(t *testing.T) {
+	t.Log("benign log before fatal")
+	t.Fatalf("sub package failure")
+}
+
+func TestSubSlowAfterFail(t *testing.T) {
+	time.Sleep(1500 * time.Millisecond)
+}
+`,
+		"testmain/main_test.go": `package testmain
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if code == 0 {
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
+func TestPassesInsideFailingTestMain(t *testing.T) {}
+`,
+		"initpanic/init_test.go": `package initpanic
+
+import "testing"
+
+func init() {
+	panic("init boom")
+}
+
+func TestNeverReached(t *testing.T) {}
+`,
+	})
+
+	var stdout, stderr bytes.Buffer
+	var ee *ExitError
+
+	// 1. C1 + H2: `./sub` fails TestSubFailsQuickly AND -duration cuts off TestSubSlowAfterFail;
+	// the completed failure MUST be reported (exit 1) and must NOT be dropped!
+	rep1, err1 := Run(context.Background(), Options{
+		Dir:          modDir,
+		Packages:     []string{"./sub"},
+		Duration:     450 * time.Millisecond,
+		RoundTimeout: 10 * time.Second,
+		Mode:         ModeDefault,
+		Stdout:       &stdout,
+		Stderr:       &stderr,
+	})
+	if !errors.As(err1, &ee) || ee.Code != 1 {
+		t.Fatalf("C1/H2: expected exit 1 for ./sub completed failure under -duration, got err=%v rep=%+v", err1, rep1)
+	}
+	if rep1.UniqueFindings != 1 || rep1.Findings[0].Package != "example.com/exploree2e/sub" {
+		t.Fatalf("C1/H2: expected finding in ./sub, got %+v", rep1.Findings)
+	}
+	// M14: summary must be from t.Fatalf (OutputType="error"), NOT from earlier t.Log!
+	if !strings.Contains(rep1.Findings[0].Summary, "sub package failure") {
+		t.Fatalf("M14: expected fatal summary, got %q", rep1.Findings[0].Summary)
+	}
+
+	// 2. H3: TestMain calling os.Exit(1) after passing m.Run() MUST be reported as exit 1!
+	stdout.Reset()
+	stderr.Reset()
+	rep2, err2 := Run(context.Background(), Options{
+		Dir:      modDir,
+		Packages: []string{"./testmain"},
+		Rounds:   1,
+		Mode:     ModeDefault,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if !errors.As(err2, &ee) || ee.Code != 1 || rep2.UniqueFindings != 1 {
+		t.Fatalf("H3: expected exit 1 for TestMain os.Exit(1), got err=%v rep=%+v", err2, rep2)
+	}
+
+	// 3. M4: init() panic must report crash (exit 1), NOT "no tests matched" (exit 2)!
+	stdout.Reset()
+	stderr.Reset()
+	rep3, err3 := Run(context.Background(), Options{
+		Dir:      modDir,
+		Packages: []string{"./initpanic"},
+		Rounds:   1,
+		Mode:     ModeDefault,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if !errors.As(err3, &ee) || ee.Code != 1 || rep3.UniqueFindings != 1 || rep3.Findings[0].Kind != "crash" {
+		t.Fatalf("M4: expected exit 1 crash for init() panic, got err=%v rep=%+v", err3, rep3)
+	}
+
+	// 4. M15: >2 KiB token reproduce_cmd with -out=<dir> must include <dir>/ prefix!
+	longTok := makeTestV1Token("TestLong", make([]uint64, 1500))
+	longF := &Finding{
+		Kind:        "failure",
+		Package:     "example.com/p",
+		PropID:      "TestLong",
+		TestName:    "TestLong",
+		ValidToken:  true,
+		ReplayToken: longTok,
+		ReplayFile:  "findings/testlong.replay",
+	}
+	repro := FormatReproduceCmd(longF, Options{OutDir: "artifacts/nightly"}, nil, "")
+	if !strings.Contains(repro, `$(cat artifacts/nightly/findings/testlong.replay)`) {
+		t.Fatalf("M15: expected OutDir prefix in cat path, got:\n%s", repro)
+	}
+}
