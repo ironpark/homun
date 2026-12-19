@@ -16,6 +16,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Exposed `Source` primitives (`BoolP`, `Chance`, `WeightVal`, `WithEdges`, `IntRangeEdges`), rejection-free exclusion & distinctness (`NonZeroByte`, `Excluding`, `Different`, `DistinctIndexPair`, `DistinctPair`, `Sample`), byte mutation & fixed-size arrays (`BytesN`, `Bytes8`, `Bytes16`, `Bytes32`, `FlipBit`, `TamperBytes`), unit-aligned time/duration (`DurationStep`, `TimeStep`), and collection/tuple ergonomics (`RuneOf`, `StringFrom`, `Subset`, `Subsequence`, `OneOfSlice`, `Index`, `ElementOf`, `Pair`/`Tuple2`, `Map2`, `Cases`/`Case`/`WeightedCase`).
 - **Generic Chaos Controller (`homun/chaos`)**:
   - Added `chaos.Controller[F comparable]` (`NewController`, `Arm`, `ArmFor`, `SetSchedule`, `Clear`, `Next`, `NextFor`, `Stats`) and `chaos.FaultAction[S, M, F]` for deterministic fault injection on custom domain interfaces.
+- **Stateful Ergonomics & Model Helpers (`homun/stateful`)**:
+  - Added unified `Config.Init func(t *homun.T) (S, M)` (with deterministic retry sub-tape replay in `ParallelProperty`) and `Config.CloseSUTErr func(S) error` teardown invariant assertions.
+  - Propagated `homun.WithFailureID(id, err)` through `step`, `CheckInvariant`, `CloseSUTErr`, and `FinalSnapshot` (`FinalErr`).
+  - Added `Cloner[T]` auto-detection in `Rule`, `StaticRule`, `BundleRule`, and `homun.CheckDiff`, functional options (`WithPre`, `WithFormat`, `WithCloneArgs`, `WithNoArgPre`/`Format`, `WithBundlePre`/`Format`/`CloneArgs`), ergonomic constructors (`StaticRuleErr`, `RuleErr`, `NoArgRule`, `NoArgRuleErr`, `VoidRule`, `StaticBundleRule`, `MixedBundleRule`, sequential-only `SeqRule`/`StaticSeqRule`), and deterministic `ModelHasher` (`HashSlice`, `HashMap`, `Bundle.Hash`).
+- **Core Execution Model (`homun`)**:
+  - Added per-worker lifecycle fixtures `homun.CheckWithFixture` / `homun.RunWithFixture` (one fixture per worker under `WithWorkers(n > 1)`, zero contention, deterministic cleanup).
+  - Added bounded finite-domain exhaustive mode `homun.Exhaust` / `homun.RunExhaust` (lexicographic Choice-Tape DFS odometer supporting 0-draw properties, `Assume` subtree pruning, and strict `v1:` replay tokens) and verified 0-draw `Check`/`SyncTest`/`Replay`/corpus support.
+  - Added a one-time diagnostic log when a single test invokes `homun.Check` multiple times without explicit `homun.WithPropID(...)` (keeping single-`Check` tests silent).
 
 ### Changed
 - Expanded `.agents/skills/homun/` documentation (`SKILL.md`, `references/{generators,diff-fuzz-synctest,dst-network,dst-history-chaos}.md`) covering `gen.Time`/`Duration` signatures, `t.TB()`, `t.Assume` vs bare `return`, `WithWorkers(1)` criteria, `SyncTest`/`Target` patterns, `TransportConfig{RetransmitInterval: 0}`, and all new core/gen/chaos APIs.

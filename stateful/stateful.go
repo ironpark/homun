@@ -97,9 +97,10 @@ type Action[S any, M any] interface {
 // across deletions during Choice-Tape shrinking (when argument generators have compatible
 // choice layouts). Weight defaults to 1 if 0; negative weights panic.
 type ActionSpec[S any, M any] struct {
-	Name   string
-	Weight int
-	Gen    func(m M) homun.Gen[Action[S, M]]
+	Name    string
+	Weight  int
+	Gen     func(m M) homun.Gen[Action[S, M]]
+	seqOnly bool
 }
 
 // Spec constructs an ActionSpec for a concrete action type A implementing Action[S, M],
@@ -160,10 +161,21 @@ type LivenessSpec[S any, M any] struct {
 
 // Config configures sequential stateful testing via Run / Property.
 type Config[S any, M any] struct {
-	MaxSteps       int                    // Maximum generated action steps per run (default 50).
-	NewSUT         func() S               // Required: constructs a fresh isolated SUT per iteration.
-	CloseSUT       func(S)                // Optional: cleans up SUT resources in t.Cleanup.
-	NewModel       func() M               // Required: constructs a fresh initial reference model.
+	MaxSteps int // Maximum generated action steps per run (default 50).
+	// Init is an optional unified initializer alternative to NewSUT + NewModel.
+	// It receives the iteration's *homun.T so initial configuration, keys, or temp dirs
+	// can be drawn once and shared between SUT and reference model.
+	// Mutually exclusive with NewSUT and NewModel (panics if mixed or if neither is set).
+	Init     func(t *homun.T) (S, M)
+	NewSUT   func() S // Constructs a fresh isolated SUT per iteration (required unless Init is set).
+	CloseSUT func(S)  // Optional: cleans up SUT resources in t.Cleanup (mutually exclusive with CloseSUTErr).
+	// CloseSUTErr is an optional teardown hook (mutually exclusive with CloseSUT) that
+	// cleans up SUT resources and may return a teardown invariant error.
+	// If the returned error carries a homun.WithFailureID tag, that FailureID is propagated;
+	// otherwise sequential Run uses "stateful:close_sut" and RunParallel uses
+	// "stateful:parallel:close_sut".
+	CloseSUTErr    func(S) error
+	NewModel       func() M               // Constructs a fresh initial reference model (required unless Init is set).
 	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
 	CheckInvariant func(sut S, m M) error // Optional: global invariant checked initially and after each step.
 	// Liveness registers bounded or post-Final liveness obligations checked initially (step 0)
@@ -195,11 +207,20 @@ type validatedConfig[S any, M any] struct {
 }
 
 func validateConfig[S any, M any](cfg Config[S, M]) validatedConfig[S, M] {
-	if cfg.NewSUT == nil {
-		panic("stateful: Config.NewSUT must not be nil")
+	if cfg.Init != nil {
+		if cfg.NewSUT != nil || cfg.NewModel != nil {
+			panic("stateful: Config.Init is mutually exclusive with Config.NewSUT and Config.NewModel")
+		}
+	} else {
+		if cfg.NewSUT == nil {
+			panic("stateful: Config.NewSUT must not be nil (or set Config.Init)")
+		}
+		if cfg.NewModel == nil {
+			panic("stateful: Config.NewModel must not be nil (or set Config.Init)")
+		}
 	}
-	if cfg.NewModel == nil {
-		panic("stateful: Config.NewModel must not be nil")
+	if cfg.CloseSUT != nil && cfg.CloseSUTErr != nil {
+		panic("stateful: Config.CloseSUT and Config.CloseSUTErr are mutually exclusive")
 	}
 	if len(cfg.Actions) == 0 {
 		panic("stateful: Config.Actions must not be empty")
@@ -349,15 +370,23 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 	vc := validateConfig(cfg)
 
 	runBody := func(t *homun.T) {
-		sut := cfg.NewSUT()
-		if cfg.CloseSUT != nil {
-			t.Cleanup(func() { cfg.CloseSUT(sut) })
+		var (
+			sut   S
+			model M
+		)
+		if cfg.Init != nil {
+			sut, model = cfg.Init(t)
+			registerCloseSUT(t, cfg, sut)
+			if t.Failed() {
+				return
+			}
+		} else {
+			sut = cfg.NewSUT()
+			registerCloseSUT(t, cfg, sut)
+			callModelGuard(t, "stateful:model_panic:NewModel", "Config.NewModel", func() {
+				model = cfg.NewModel()
+			})
 		}
-
-		var model M
-		callModelGuard(t, "stateful:model_panic:NewModel", "Config.NewModel", func() {
-			model = cfg.NewModel()
-		})
 
 		type livenessState struct {
 			armed          bool
@@ -490,7 +519,11 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 				stepErr = obs.Step(&model)
 			})
 			if stepErr != nil {
-				t.FailureID(fmt.Sprintf("stateful:spec:%s", ds.specName))
+				if id, ok := homun.FailureIDOf(stepErr); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID(fmt.Sprintf("stateful:spec:%s", ds.specName))
+				}
 				t.Fatalf("stateful spec violation at step %d (%s): %v", execCount, stepDesc, stepErr)
 			}
 
@@ -566,13 +599,32 @@ func Run[S any, M any](t *testing.T, cfg Config[S, M], opts ...homun.Option) {
 	homun.Check(t, Property(cfg), opts...)
 }
 
+func registerCloseSUT[S any, M any](t *homun.T, cfg Config[S, M], sut S) {
+	if cfg.CloseSUT != nil {
+		t.Cleanup(func() { cfg.CloseSUT(sut) })
+	} else if cfg.CloseSUTErr != nil {
+		t.Cleanup(func() {
+			if err := cfg.CloseSUTErr(sut); err != nil {
+				if id, ok := homun.FailureIDOf(err); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID("stateful:close_sut")
+				}
+				t.Errorf("stateful CloseSUTErr failed: %v", err)
+			}
+		})
+	}
+}
+
 func checkInvariant[S any, M any](t *homun.T, step int, desc string, fn func(S, M) error, sut S, m M) {
 	var invErr error
 	callModelGuard(t, "stateful:model_panic:CheckInvariant", fmt.Sprintf("CheckInvariant(step %d: %s)", step, desc), func() {
 		invErr = fn(sut, m)
 	})
 	if invErr != nil {
-		if step == 0 {
+		if id, ok := homun.FailureIDOf(invErr); ok {
+			t.FailureID(id)
+		} else if step == 0 {
 			t.FailureID("stateful:invariant:init")
 		} else {
 			t.FailureID("stateful:invariant:step")

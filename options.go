@@ -20,6 +20,7 @@ const (
 
 type config struct {
 	checks            int
+	checksSet         bool
 	seed              uint64
 	hasSeed           bool
 	maxShrinks        int
@@ -71,6 +72,7 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	// invocations can adjust check counts, seeds, or replays without editing tests.
 	if n, ok := parseEnvPositiveInt("HOMUN_CHECKS"); ok {
 		cfg.checks = n
+		cfg.checksSet = true
 	}
 	if v := strings.TrimSpace(os.Getenv("HOMUN_SEED")); v != "" {
 		if s, err := strconv.ParseUint(v, 0, 64); err == nil {
@@ -150,11 +152,13 @@ func isEnvTrue(v string) bool {
 // Option customizes Check, Run, Fuzz, or Replay behavior.
 type Option func(*config)
 
-// WithChecks sets the number of passing test cases required by Check/Run (default 100).
+// WithChecks sets the number of passing test cases required by Check/Run (default 100),
+// or the maximum evaluated cases cap for Exhaust/RunExhaust (default 1024).
 func WithChecks(n int) Option {
 	return func(c *config) {
 		if n > 0 {
 			c.checks = n
+			c.checksSet = true
 		}
 	}
 }

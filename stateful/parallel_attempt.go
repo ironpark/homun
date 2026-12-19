@@ -3,13 +3,78 @@ package stateful
 import (
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 )
+
+const parallelInitPropName = "stateful:parallel:init"
+
+type capturedInitTape struct {
+	replayToken string
+}
+
+func captureInitTape(ts *tape.Source, startChoice, startSpan int) capturedInitTape {
+	allChoices := ts.Choices()
+	allSpans := ts.Spans()
+	if startChoice < 0 {
+		startChoice = 0
+	}
+	if startChoice > len(allChoices) {
+		startChoice = len(allChoices)
+	}
+	if startSpan < 0 {
+		startSpan = 0
+	}
+	if startSpan > len(allSpans) {
+		startSpan = len(allSpans)
+	}
+	subChoices := slices.Clone(allChoices[startChoice:])
+	var subSpans []tape.Span
+	if startSpan < len(allSpans) {
+		subSpans = make([]tape.Span, 0, len(allSpans)-startSpan)
+		for _, sp := range allSpans[startSpan:] {
+			if sp.Start < startChoice {
+				continue
+			}
+			relParent := -1
+			if sp.Parent >= startSpan {
+				relParent = sp.Parent - startSpan
+			}
+			end := max(sp.End-startChoice, 0)
+			subSpans = append(subSpans, tape.Span{
+				Start:  sp.Start - startChoice,
+				End:    end,
+				Kind:   sp.Kind,
+				Label:  sp.Label,
+				Parent: relParent,
+			})
+		}
+	}
+	return capturedInitTape{
+		replayToken: tape.EncodeReplay(parallelInitPropName, subChoices, subSpans),
+	}
+}
+
+func hasAttemptFailure[M any](res *parallelAttempt[M]) bool {
+	return res.bubbleDeadlock != "" ||
+		res.workerTimeout != "" ||
+		res.modelPanic != nil ||
+		res.workerGoexit ||
+		res.sutPanic != nil ||
+		res.initInvErr != nil ||
+		res.prefixSpecErr != nil ||
+		res.prefixInvErr != nil ||
+		res.closePanic != nil ||
+		res.closeGoexit ||
+		res.closeBlocked ||
+		res.closeErr != nil
+}
 
 // runInSyncTestBubble runs fn inside a Go 1.27 testing/synctest bubble while recovering
 // bubble deadlock panics (which synctest raises on the CALLING goroutine outside fn) and
@@ -42,9 +107,17 @@ func runInSyncTestBubble[M any](
 type hookRunOutcome struct {
 	panicVal any
 	goexit   bool
+	err      error
 }
 
 func runHookAsync(fn func()) <-chan hookRunOutcome {
+	return runHookErrAsync(func() error {
+		fn()
+		return nil
+	})
+}
+
+func runHookErrAsync(fn func() error) <-chan hookRunOutcome {
 	done := make(chan hookRunOutcome, 1)
 	go func() {
 		completed := false
@@ -53,28 +126,47 @@ func runHookAsync(fn func()) <-chan hookRunOutcome {
 				done <- hookRunOutcome{goexit: true}
 			}
 		}()
-		if pval, _, ok := guardRecover(fn); ok {
+		var err error
+		if pval, _, ok := guardRecover(func() { err = fn() }); ok {
 			completed = true
 			done <- hookRunOutcome{panicVal: pval}
 			return
 		}
 		completed = true
-		done <- hookRunOutcome{}
+		done <- hookRunOutcome{err: err}
 	}()
 	return done
 }
 
-// closeSUTSafe closes sut. In non-synctest mode with AttemptTimeout > 0, CloseSUT is always
-// bounded on a separate goroutine so a lock-contending CloseSUT (whether workers timed out or
-// leaked a mutex before returning) cannot hang `go test`. Goexit inside CloseSUT is also
-// detected immediately instead of blocking until AttemptTimeout.
-func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut bool, attemptTimeout time.Duration, res *parallelAttempt[M]) {
-	if closeFn == nil || res.skipClose {
+// closeSUTSafe closes sut via CloseSUT or CloseSUTErr. In non-synctest mode with
+// AttemptTimeout > 0, teardown is always bounded on a separate goroutine so a lock-contending
+// close hook (whether workers timed out or leaked a mutex before returning) cannot hang
+// `go test`. Goexit inside CloseSUT/CloseSUTErr is also detected immediately instead of
+// blocking until AttemptTimeout.
+func closeSUTSafe[S any, M any](
+	closeFn func(S),
+	closeErrFn func(S) error,
+	sut S,
+	inSyncTest, timedOut bool,
+	attemptTimeout time.Duration,
+	res *parallelAttempt[M],
+) {
+	if (closeFn == nil && closeErrFn == nil) || res.skipClose {
 		return
 	}
+	runClose := func() error {
+		if closeErrFn != nil {
+			return closeErrFn(sut)
+		}
+		closeFn(sut)
+		return nil
+	}
 	if inSyncTest || attemptTimeout <= 0 {
-		if pval, _, ok := guardRecover(func() { closeFn(sut) }); ok {
+		var err error
+		if pval, _, ok := guardRecover(func() { err = runClose() }); ok {
 			res.closePanic = pval
+		} else if err != nil {
+			res.closeErr = err
 		}
 		return
 	}
@@ -83,7 +175,7 @@ func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut boo
 	if timedOut && grace > maxCloseGraceTimeout {
 		grace = maxCloseGraceTimeout
 	}
-	done := runHookAsync(func() { closeFn(sut) })
+	done := runHookErrAsync(runClose)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
@@ -92,6 +184,8 @@ func closeSUTSafe[S any, M any](closeFn func(S), sut S, inSyncTest, timedOut boo
 			res.closeGoexit = true
 		} else if out.panicVal != nil {
 			res.closePanic = out.panicVal
+		} else if out.err != nil {
+			res.closeErr = out.err
 		}
 	case <-timer.C:
 		res.closeBlocked = true
@@ -102,6 +196,43 @@ func runParallelReplayAttempt[S any, M any](
 	cfg ParallelConfig[S, M],
 	vc validatedConfig[S, M],
 	attemptTimeout time.Duration,
+	initTape capturedInitTape,
+	prefixPlan []drawnStep[S, M],
+	workerPlans [][]drawnStep[S, M],
+	inSyncTest bool,
+	activeState **workerRunState[M],
+	res *parallelAttempt[M],
+) {
+	if cfg.Init != nil {
+		evalRes, err := testhook.EvalStrictReplay(parallelInitPropName, func(initT *homun.T) {
+			runParallelReplayAttemptBody(cfg, vc, attemptTimeout, initT, prefixPlan, workerPlans, inSyncTest, activeState, res)
+		}, initTape.replayToken)
+		if err != nil {
+			res.rebindFailed = true
+			return
+		}
+		if hasAttemptFailure(res) || res.prefixIndeterminate || res.rebindFailed {
+			return
+		}
+		if evalRes.Outcome == tape.OutcomeOverrun || evalRes.Outcome == tape.OutcomeDiscard || evalRes.SchemaStatus != tape.OutcomePass {
+			res.rebindFailed = true
+			return
+		}
+		if evalRes.Outcome == tape.OutcomeFail {
+			res.modelPanic = fmt.Sprintf("Config.Init failed during parallel retry (%s)", evalRes.Sig)
+			res.modelPanicWhere = "Config.Init"
+			return
+		}
+		return
+	}
+	runParallelReplayAttemptBody(cfg, vc, attemptTimeout, nil, prefixPlan, workerPlans, inSyncTest, activeState, res)
+}
+
+func runParallelReplayAttemptBody[S any, M any](
+	cfg ParallelConfig[S, M],
+	vc validatedConfig[S, M],
+	attemptTimeout time.Duration,
+	initT *homun.T,
 	prefixPlan []drawnStep[S, M],
 	workerPlans [][]drawnStep[S, M],
 	inSyncTest bool,
@@ -114,11 +245,14 @@ func runParallelReplayAttempt[S any, M any](
 	)
 	defer func() {
 		if sutReady {
-			closeSUTSafe(cfg.CloseSUT, sut, inSyncTest, res.workerTimeout != "", attemptTimeout, res)
+			closeSUTSafe(cfg.CloseSUT, cfg.CloseSUTErr, sut, inSyncTest, res.workerTimeout != "", attemptTimeout, res)
 		}
 	}()
 	defer func() {
 		if r := recover(); r != nil {
+			if tape.IsControlSignal(r) {
+				panic(r)
+			}
 			if isBubbleDeadlock(r) {
 				res.bubbleDeadlock = fmt.Sprint(r)
 				return
@@ -133,20 +267,36 @@ func runParallelReplayAttempt[S any, M any](
 		}
 	}()
 
-	if pval, stack, ok := guardRecover(func() { sut = cfg.NewSUT() }); ok {
-		res.sutPanic = pval
-		res.sutPanicDesc = "Config.NewSUT"
-		res.sutPanicStack = stack
-		return
-	}
-	sutReady = true
-
 	var model M
-	if pval, stack, ok := guardRecover(func() { model = cfg.NewModel() }); ok {
-		res.modelPanic = pval
-		res.modelPanicWhere = "Config.NewModel"
-		res.modelPanicStack = stack
-		return
+	if cfg.Init != nil {
+		if pval, stack, ok := guardRecover(func() { sut, model = cfg.Init(initT) }); ok {
+			if tape.IsControlSignal(pval) {
+				panic(pval)
+			}
+			res.sutPanic = pval
+			res.sutPanicDesc = "Config.Init"
+			res.sutPanicStack = stack
+			return
+		}
+		sutReady = true
+		if initT.Failed() {
+			return
+		}
+	} else {
+		if pval, stack, ok := guardRecover(func() { sut = cfg.NewSUT() }); ok {
+			res.sutPanic = pval
+			res.sutPanicDesc = "Config.NewSUT"
+			res.sutPanicStack = stack
+			return
+		}
+		sutReady = true
+
+		if pval, stack, ok := guardRecover(func() { model = cfg.NewModel() }); ok {
+			res.modelPanic = pval
+			res.modelPanicWhere = "Config.NewModel"
+			res.modelPanicStack = stack
+			return
+		}
 	}
 
 	if cfg.CheckInvariant != nil {

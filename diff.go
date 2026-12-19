@@ -1,11 +1,19 @@
 package homun
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ironpark/homun/internal/valfmt"
 )
+
+// Cloner is implemented by input types that can deep-copy themselves.
+// When DiffSpec.Clone is nil, DiffProperty automatically detects inputs implementing
+// Cloner[In] and clones both Reference and Candidate inputs via Clone().
+type Cloner[T any] interface {
+	Clone() T
+}
 
 // DiffSpec configures differential testing between a Reference oracle and a Candidate
 // implementation under test.
@@ -16,7 +24,9 @@ type DiffSpec[In any, Out any] struct {
 	// Clone optionally deep-copies In before invoking implementations.
 	// When non-nil, Clone is called TWICE before invoking either Reference or Candidate
 	// so neither implementation can mutate the other's input or corrupt the drawn value
-	// printed in failure reports. When nil, both implementations must treat In as read-only.
+	// printed in failure reports. When nil, DiffProperty automatically clones inputs
+	// whose type implements Cloner[In] (safely skipping nil pointers/interfaces); for
+	// other types, both implementations must treat In as read-only.
 	Clone func(In) In
 
 	// Reference is the oracle implementation (required; panics if nil).
@@ -53,15 +63,33 @@ func DiffProperty[In any, Out any](spec DiffSpec[In, Out]) func(t *T) {
 		panic("homun.DiffProperty: Equal must be non-nil")
 	}
 
+	cloneFn := spec.Clone
+	if cloneFn == nil {
+		inType := reflect.TypeFor[In]()
+		clonerType := reflect.TypeFor[Cloner[In]]()
+		if inType != nil && inType.Implements(clonerType) {
+			isPointerOrInterface := inType.Kind() == reflect.Pointer || inType.Kind() == reflect.Interface
+			cloneFn = func(v In) In {
+				if isPointerOrInterface {
+					rv := reflect.ValueOf(v)
+					if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+						return v
+					}
+				}
+				return any(v).(Cloner[In]).Clone()
+			}
+		}
+	}
+
 	return func(t *T) {
 		t.Helper()
 		in := t.Draw("in", spec.Gen)
 
 		refIn := in
 		candIn := in
-		if spec.Clone != nil {
-			refIn = spec.Clone(in)
-			candIn = spec.Clone(in)
+		if cloneFn != nil {
+			refIn = cloneFn(in)
+			candIn = cloneFn(in)
 		}
 
 		refOut, refErr := spec.Reference(refIn)

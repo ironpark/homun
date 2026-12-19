@@ -11,7 +11,7 @@ import (
 )
 
 func reportCloseFailure[M any](t *homun.T, res *parallelAttempt[M], withTimeline bool, attachTimeline func(*parallelAttempt[M])) {
-	if res.closePanic == nil && !res.closeGoexit && !res.closeBlocked {
+	if res.closePanic == nil && !res.closeGoexit && !res.closeBlocked && res.closeErr == nil {
 		return
 	}
 	if withTimeline && attachTimeline != nil {
@@ -31,9 +31,18 @@ func reportCloseFailure[M any](t *homun.T, res *parallelAttempt[M], withTimeline
 		t.Fatalf("stateful parallel CloseSUT exited via runtime.Goexit\nprefix:\n%s%s",
 			formatPrefixLogs(res.prefixLogs), timelineSuffix)
 	}
-	t.FailureID("stateful:parallel:deadlock")
-	t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s%s",
-		formatPrefixLogs(res.prefixLogs), timelineSuffix)
+	if res.closeBlocked {
+		t.FailureID("stateful:parallel:deadlock")
+		t.Fatalf("stateful parallel CloseSUT blocked past timeout (likely waiting on leaked lock; goroutine leaked)\nprefix:\n%s%s",
+			formatPrefixLogs(res.prefixLogs), timelineSuffix)
+	}
+	if id, ok := homun.FailureIDOf(res.closeErr); ok {
+		t.FailureID(id)
+	} else {
+		t.FailureID("stateful:parallel:close_sut")
+	}
+	t.Fatalf("stateful parallel CloseSUTErr failed: %v\nprefix:\n%s%s",
+		res.closeErr, formatPrefixLogs(res.prefixLogs), timelineSuffix)
 }
 
 func isBubbleDeadlock(r any) bool {

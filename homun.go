@@ -41,6 +41,7 @@ var (
 )
 
 func nextPropID(t *testing.T) (propID string, counter *atomic.Int64) {
+	t.Helper()
 	val, loaded := checkCallCounts.LoadOrStore(t, &atomic.Int64{})
 	if !loaded {
 		t.Cleanup(func() { checkCallCounts.Delete(t) })
@@ -50,7 +51,11 @@ func nextPropID(t *testing.T) (propID string, counter *atomic.Int64) {
 	if n == 1 {
 		return t.Name(), cnt
 	}
-	return fmt.Sprintf("%s#%d", t.Name(), n), cnt
+	propID = fmt.Sprintf("%s#%d", t.Name(), n)
+	if n == 2 {
+		t.Logf("homun: note: %s calls Check multiple times without explicit WithPropID(...); using ordinal ID %q (add homun.WithPropID for stable replay/corpus identity across reorders)", t.Name(), propID)
+	}
+	return propID, cnt
 }
 
 func recordExplicitPropIDCallSite(propID string) (duplicated bool) {
@@ -375,14 +380,15 @@ func (s *checkStats) evaluateAssertions(passed int, expectReached []string) (ass
 }
 
 type checkRunner struct {
-	outer     testing.TB
-	propID    string
-	testName  string
-	cfg       config
-	prop      func(*T)
-	limits    tape.Limits
-	rng       *rand.Rand
-	multiFail bool
+	outer             testing.TB
+	propID            string
+	testName          string
+	cfg               config
+	prop              func(*T)
+	workerPropFactory func() (func(*T), func())
+	limits            tape.Limits
+	rng               *rand.Rand
+	multiFail         bool
 
 	stats          checkStats
 	te             *targetEngine
@@ -483,7 +489,7 @@ type parallelCommitState struct {
 	stopDispatch     bool
 }
 
-func (r *checkRunner) runParallelAttempt(attemptIdx int) runOutcome {
+func (r *checkRunner) runParallelAttempt(attemptIdx int, prop func(*T)) runOutcome {
 	var attemptSize float64
 	if attemptIdx < r.cfg.checks {
 		attemptSize = float64(attemptIdx) / float64(r.cfg.checks-1)
@@ -498,7 +504,7 @@ func (r *checkRunner) runParallelAttempt(attemptIdx int) runOutcome {
 	if r.cfg.swarm {
 		src.EnableSwarm(r.cfg.seed ^ (uint64(attemptIdx+1) * 0x9e3779b97f4a7c15))
 	}
-	return runSingle(r.outer, r.propID, src, r.prop, r.goexitCheckHint)
+	return runSingle(r.outer, r.propID, src, prop, r.goexitCheckHint)
 }
 
 func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitState) {
@@ -621,19 +627,36 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	maxWindow := min(numWorkers*2, max(r.cfg.checks, numWorkers))
 
 	type workerResult struct {
-		idx      int
-		out      runOutcome
-		skipped  bool
-		goexited bool
+		idx         int
+		out         runOutcome
+		skipped     bool
+		goexited    bool
+		setupGoexit bool
 	}
 	jobsCh := make(chan int, maxInFlight)
-	resultsCh := make(chan workerResult, maxInFlight)
+	resultsCh := make(chan workerResult, maxInFlight+numWorkers)
 
 	var cutoff parallelCutoff
 	cutoff.firstSkipped.Store(math.MaxInt64)
 	var wg sync.WaitGroup
 	for range numWorkers {
 		wg.Go(func() {
+			workerProp := r.prop
+			if r.workerPropFactory != nil {
+				setupDone := false
+				var workerCleanup func()
+				defer func() {
+					if workerCleanup != nil {
+						workerCleanup()
+					}
+					if !setupDone {
+						cutoff.stopAt(0)
+						resultsCh <- workerResult{setupGoexit: true}
+					}
+				}()
+				workerProp, workerCleanup = r.workerPropFactory()
+				setupDone = true
+			}
 			for idx := range jobsCh {
 				if cutoff.skip(idx) {
 					resultsCh <- workerResult{idx: idx, skipped: true}
@@ -647,7 +670,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 							resultsCh <- workerResult{idx: attemptIdx, goexited: true}
 						}
 					}()
-					out := r.runParallelAttempt(attemptIdx)
+					out := r.runParallelAttempt(attemptIdx, workerProp)
 					resultsCh <- workerResult{idx: attemptIdx, out: out}
 					sent = true
 				}(idx)
@@ -681,6 +704,16 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	dispatchMore()
 	for inFlight > 0 && activeWorkers > 0 {
 		wr := <-resultsCh
+		if wr.setupGoexit {
+			activeWorkers--
+			anyGoexit = true
+			st.stopDispatch = true
+			if !jobsClosed {
+				close(jobsCh)
+				jobsClosed = true
+			}
+			continue
+		}
 		inFlight--
 		if wr.skipped {
 			continue
@@ -942,8 +975,9 @@ func (r *checkRunner) finalize() checkExecution {
 	return exec
 }
 
-func executeCheckFull(outer testing.TB, propID, testName string, cfg config, prop func(*T)) (checkExecution, []string) {
+func executeCheckWithFactory(outer testing.TB, propID, testName string, cfg config, prop func(*T), workerPropFactory func() (func(*T), func())) (checkExecution, []string) {
 	r := newCheckRunner(outer, propID, testName, cfg, prop)
+	r.workerPropFactory = workerPropFactory
 	if r.cfg.workers > 1 && r.cfg.checks > 1 && !r.cfg.coverageGuided {
 		if exec, done := r.runParallel(); done {
 			return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
@@ -954,6 +988,10 @@ func executeCheckFull(outer testing.TB, propID, testName string, cfg config, pro
 	}
 	exec := r.finalize()
 	return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
+}
+
+func executeCheckFull(outer testing.TB, propID, testName string, cfg config, prop func(*T)) (checkExecution, []string) {
+	return executeCheckWithFactory(outer, propID, testName, cfg, prop, nil)
 }
 
 // executeCheck is the shared find+shrink core used by both Check and Run.
@@ -1007,12 +1045,16 @@ type Result struct {
 // Unlike Check, Run is strictly deterministic from opts alone and does NOT read HOMUN_*
 // environment variables or the local failure cache.
 func Run(propName string, prop func(t *T), opts ...Option) Result {
+	return runWithFactory(propName, prop, nil, opts...)
+}
+
+func runWithFactory(propName string, prop func(t *T), workerPropFactory func() (func(*T), func()), opts ...Option) Result {
 	cfg := resolveConfig(opts, false)
 	propID := propName
 	if cfg.propID != "" {
 		propID = cfg.propID
 	}
-	execRes, vacuousWarnings := executeCheckFull(nil, propID, propName, cfg, prop)
+	execRes, vacuousWarnings := executeCheckWithFactory(nil, propID, propName, cfg, prop, workerPropFactory)
 	if execRes.passed {
 		return Result{
 			Passed:          true,
@@ -1140,6 +1182,11 @@ func Run(propName string, prop func(t *T), opts ...Option) Result {
 // Check runs prop repeatedly against generated inputs, shrinking any counterexample
 // using the unified Choice-Tape shortlex shrinker before reporting to t.
 func Check(t *testing.T, prop func(t *T), opts ...Option) {
+	t.Helper()
+	checkWithFactory(t, prop, nil, opts...)
+}
+
+func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (func(*T), func()), opts ...Option) {
 	t.Helper()
 	cfg := resolveConfig(opts, true)
 	propID := cfg.propID
@@ -1394,7 +1441,7 @@ func Check(t *testing.T, prop func(t *T), opts ...Option) {
 		}
 	}
 
-	execRes := executeCheck(t, propID, t.Name(), cfg, prop)
+	execRes, _ := executeCheckWithFactory(t, propID, t.Name(), cfg, prop, workerPropFactory)
 	_, isDupPropID := duplicatePropIDs.Load(propID)
 	if execRes.passed {
 		emitExploreEvent(cfg, exploreEvent{

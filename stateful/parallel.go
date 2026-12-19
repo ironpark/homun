@@ -88,6 +88,11 @@ func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedPar
 		panic("stateful: ParallelConfig does not support Config.Liveness")
 	}
 	vc := validateConfig(cfg.Config)
+	for i, spec := range cfg.Config.Actions {
+		if spec.seqOnly {
+			panic(fmt.Sprintf("stateful: ActionSpec[%d] (%q) is sequential-only (SeqRule/StaticSeqRule) and cannot be used with RunParallel; use Rule/StaticRule instead", i, spec.Name))
+		}
+	}
 	if cfg.Config.Final != nil {
 		panic("stateful: ParallelConfig does not support Config.Final (use ParallelConfig.FinalSnapshot instead)")
 	}
@@ -167,6 +172,7 @@ type parallelAttempt[M any] struct {
 	closePanic          any
 	closeGoexit         bool
 	closeBlocked        bool
+	closeErr            error
 	modelPanic          any
 	modelPanicWhere     string
 	modelPanicStack     string
@@ -258,6 +264,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		// so state-aware Gen(m) and worker Pre(m) observe the true post-prefix model state.
 		var (
 			plannedSteps int
+			initTape     capturedInitTape
 			prefixPlan   []drawnStep[S, M]
 			workerPlans  [][]drawnStep[S, M]
 			attempt0     parallelAttempt[M]
@@ -272,7 +279,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			)
 			defer func() {
 				if sutReady {
-					closeSUTSafe(cfg.CloseSUT, sut, inSyncTest, attempt0.workerTimeout != "", vpc.attemptTimeout, &attempt0)
+					closeSUTSafe(cfg.CloseSUT, cfg.CloseSUTErr, sut, inSyncTest, attempt0.workerTimeout != "", vpc.attemptTimeout, &attempt0)
 				}
 			}()
 			defer func() {
@@ -295,20 +302,52 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				}
 			}()
 
-			if pval, stack, ok := guardRecover(func() { sut = cfg.NewSUT() }); ok {
-				attempt0.sutPanic = pval
-				attempt0.sutPanicDesc = "Config.NewSUT"
-				attempt0.sutPanicStack = stack
-				return
-			}
-			sutReady = true
-
 			var model M
-			if pval, stack, ok := guardRecover(func() { model = cfg.NewModel() }); ok {
-				attempt0.modelPanic = pval
-				attempt0.modelPanicWhere = "Config.NewModel"
-				attempt0.modelPanicStack = stack
-				return
+			if cfg.Init != nil {
+				var ts *tape.Source
+				t.Repeat(1, 1, func(s *homun.Source, _ int) bool {
+					if tape.UnwrapSource != nil {
+						ts = tape.UnwrapSource(s)
+					}
+					return true
+				})
+				startChoice := 0
+				startSpan := 0
+				if ts != nil {
+					startChoice = ts.ChoiceLen()
+					startSpan = ts.SpanLen()
+				}
+				if pval, stack, ok := guardRecover(func() { sut, model = cfg.Init(t) }); ok {
+					if tape.IsControlSignal(pval) {
+						panic(pval)
+					}
+					attempt0.sutPanic = pval
+					attempt0.sutPanicDesc = "Config.Init"
+					attempt0.sutPanicStack = stack
+					return
+				}
+				sutReady = true
+				if t.Failed() {
+					return
+				}
+				if ts != nil {
+					initTape = captureInitTape(ts, startChoice, startSpan)
+				}
+			} else {
+				if pval, stack, ok := guardRecover(func() { sut = cfg.NewSUT() }); ok {
+					attempt0.sutPanic = pval
+					attempt0.sutPanicDesc = "Config.NewSUT"
+					attempt0.sutPanicStack = stack
+					return
+				}
+				sutReady = true
+
+				if pval, stack, ok := guardRecover(func() { model = cfg.NewModel() }); ok {
+					attempt0.modelPanic = pval
+					attempt0.modelPanicWhere = "Config.NewModel"
+					attempt0.modelPanicStack = stack
+					return
+				}
 			}
 
 			if cfg.CheckInvariant != nil {
@@ -397,17 +436,31 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			runAttempt0(false)
 		}
 		if ctrlSignal != nil {
-			// If a discard/skip control signal (e.g. Assume(false)) triggered teardown and CloseSUT
-			// panicked, Goexited, or blocked, report the teardown failure rather than discarding it.
+			// If a discard/skip control signal (e.g. Assume(false)) triggered teardown and CloseSUT/CloseSUTErr
+			// panicked, Goexited, blocked, or errored, report the teardown failure rather than discarding it.
 			// Primary FailNow / Overrun signals keep precedence while logging teardown context.
 			_, isFailNow := ctrlSignal.(tape.FailNowSignal)
 			_, isOverrun := ctrlSignal.(tape.OverrunSignal)
 			if !isFailNow && !isOverrun {
 				reportCloseFailure(t, &attempt0, false, nil)
-			} else if attempt0.closePanic != nil {
-				t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
+			} else {
+				if attempt0.closePanic != nil {
+					t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
+				}
+				if attempt0.closeErr != nil {
+					t.Logf("stateful parallel CloseSUTErr failed during teardown: %v", attempt0.closeErr)
+				}
 			}
 			panic(ctrlSignal)
+		}
+		if t.Failed() {
+			if attempt0.closePanic != nil {
+				t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
+			}
+			if attempt0.closeErr != nil {
+				t.Logf("stateful parallel CloseSUTErr failed during teardown: %v", attempt0.closeErr)
+			}
+			return
 		}
 
 		allUnknown := true
@@ -437,6 +490,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				res.sutPanic == nil &&
 				!res.workerGoexit &&
 				res.closePanic == nil &&
+				res.closeErr == nil &&
 				res.initInvErr == nil &&
 				res.prefixSpecErr == nil &&
 				res.prefixInvErr == nil {
@@ -461,6 +515,9 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}
 			if res.closeBlocked {
 				closeSuffix += "\nCloseSUT also blocked past grace timeout (likely waiting on leaked lock; goroutine leaked)"
+			}
+			if res.closeErr != nil {
+				closeSuffix += fmt.Sprintf("\nCloseSUTErr failed: %v", res.closeErr)
 			}
 
 			attachTimeline := func(res *parallelAttempt[M]) {
@@ -511,16 +568,28 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), closeSuffix)
 			}
 			if res.initInvErr != nil {
-				t.FailureID("stateful:parallel:invariant:init")
+				if id, ok := homun.FailureIDOf(res.initInvErr); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID("stateful:parallel:invariant:init")
+				}
 				t.Fatalf("stateful parallel initial invariant violation: %v%s", res.initInvErr, closeSuffix)
 			}
 			if res.prefixSpecErr != nil {
-				t.FailureID(fmt.Sprintf("stateful:parallel:prefix_spec:%s", res.prefixSpecName))
+				if id, ok := homun.FailureIDOf(res.prefixSpecErr); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID(fmt.Sprintf("stateful:parallel:prefix_spec:%s", res.prefixSpecName))
+				}
 				t.Fatalf("stateful parallel prefix spec violation (%s): %v\nprefix:\n%s%s",
 					res.prefixStepDesc, res.prefixSpecErr, formatPrefixLogs(res.prefixLogs), closeSuffix)
 			}
 			if res.prefixInvErr != nil {
-				t.FailureID("stateful:parallel:prefix_invariant")
+				if id, ok := homun.FailureIDOf(res.prefixInvErr); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID("stateful:parallel:prefix_invariant")
+				}
 				t.Fatalf("stateful parallel prefix invariant violation: %v\nprefix:\n%s%s",
 					res.prefixInvErr, formatPrefixLogs(res.prefixLogs), closeSuffix)
 			}
@@ -539,7 +608,11 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			case linearize.NonLinearizable:
 				allUnknown = false
 				attachTimeline(res)
-				t.FailureID("stateful:parallel:non_linearizable")
+				if id, ok := homun.FailureIDOf(res.linRes.FinalErr); ok {
+					t.FailureID(id)
+				} else {
+					t.FailureID("stateful:parallel:non_linearizable")
+				}
 				t.Fatalf("stateful parallel non-linearizable execution (attempt %d/%d, nodes=%d): %s\nprefix:\n%s\ntimeline:\n%s",
 					attemptIdx+1, targetRetries, res.linRes.Nodes, res.linRes.Reason,
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimelineWithResult(res.ops, res.linRes))
@@ -575,10 +648,10 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				)
 				if cfg.useSyncTest() {
 					runInSyncTestBubble(outerT, &activeState, &res, func() {
-						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, prefixPlan, workerPlans, true, &activeState, &res)
+						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, true, &activeState, &res)
 					})
 				} else {
-					runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, prefixPlan, workerPlans, false, &activeState, &res)
+					runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, false, &activeState, &res)
 				}
 				handleAttempt(attempt, &res)
 			}

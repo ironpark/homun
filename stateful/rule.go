@@ -35,6 +35,55 @@ func callRuleClone[A any](displayName string, cloneFn func(A) A, args A) (out A)
 	return cloneFn(args)
 }
 
+// Cloner may be implemented by an action argument type T so Rule, StaticRule, BundleRule,
+// and ergonomic rule constructors automatically isolate arguments before Invoke(sut) without
+// requiring an explicit CloneArgs / WithCloneArgs hook.
+//
+// Pointer receivers are handled safely: a nil pointer argument is returned as-is without
+// calling Clone() on a nil receiver.
+type Cloner[T any] interface {
+	Clone() T
+}
+
+func autoCloneFn[A any](explicit func(A) A) func(A) A {
+	if explicit != nil {
+		return explicit
+	}
+	at := reflect.TypeFor[A]()
+	if at == nil {
+		return nil
+	}
+	clonerType := reflect.TypeFor[Cloner[A]]()
+	if !at.Implements(clonerType) {
+		return nil
+	}
+	switch at.Kind() {
+	case reflect.Pointer:
+		return func(a A) A {
+			if reflect.ValueOf(a).IsNil() {
+				return a
+			}
+			return any(a).(Cloner[A]).Clone()
+		}
+	case reflect.Interface:
+		return func(a A) A {
+			c, ok := any(a).(Cloner[A])
+			if !ok || c == nil {
+				return a
+			}
+			rv := reflect.ValueOf(a)
+			if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+				return a
+			}
+			return c.Clone()
+		}
+	default:
+		return func(a A) A {
+			return any(a).(Cloner[A]).Clone()
+		}
+	}
+}
+
 // IndeterminateResult may be implemented by a Rule, StaticRule, or BundleRule call return
 // type R to dynamically mark ambiguous outcomes (such as RPC timeouts or dropped responses)
 // as ObserveIndeterminate during parallel linearizability verification.
@@ -205,11 +254,12 @@ func Rule[S any, M any, A any, R any](
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
 	indetMode := typeIndeterminateMode[R]()
+	cloneArgs := autoCloneFn(opt.CloneArgs)
 
 	buildAction := func(rawArgs A) Action[S, M] {
 		planArgs := rawArgs
-		if opt.CloneArgs != nil {
-			planArgs = opt.CloneArgs(rawArgs)
+		if cloneArgs != nil {
+			planArgs = cloneArgs(rawArgs)
 		}
 		return ruleAction[S, M, A, R]{
 			displayName: displayName,
@@ -221,7 +271,7 @@ func Rule[S any, M any, A any, R any](
 			step:        step,
 			pre:         opt.Pre,
 			format:      opt.Format,
-			cloneArgs:   opt.CloneArgs,
+			cloneArgs:   cloneArgs,
 		}
 	}
 
@@ -262,14 +312,15 @@ func StaticRule[S any, M any, A any, R any](
 	isEmptyArgs := reflect.TypeFor[A]() == reflect.TypeFor[struct{}]()
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
 	indetMode := typeIndeterminateMode[R]()
+	cloneArgs := autoCloneFn(opt.CloneArgs)
 
 	if genArgs.IsZero() {
 		panic(fmt.Sprintf("stateful.StaticRule(%q): genArgs must not be zero-value Gen", name))
 	}
 	wrapped := genArgs.Map(func(rawArgs A) Action[S, M] {
 		planArgs := rawArgs
-		if opt.CloneArgs != nil {
-			planArgs = opt.CloneArgs(rawArgs)
+		if cloneArgs != nil {
+			planArgs = cloneArgs(rawArgs)
 		}
 		return ruleAction[S, M, A, R]{
 			displayName: displayName,
@@ -281,7 +332,7 @@ func StaticRule[S any, M any, A any, R any](
 			step:        step,
 			pre:         opt.Pre,
 			format:      opt.Format,
-			cloneArgs:   opt.CloneArgs,
+			cloneArgs:   cloneArgs,
 		}
 	})
 
@@ -395,6 +446,7 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 	isEmptyRes := reflect.TypeFor[R]() == reflect.TypeFor[struct{}]()
 	indetMode := typeIndeterminateMode[R]()
 	noGenArgs := genArgs == nil
+	cloneArgs := autoCloneFn(opt.CloneArgs)
 
 	return ActionSpec[S, M]{
 		Name:   name,
@@ -416,8 +468,8 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 					rawArgs = s.Draw(genArgs(handle, m))
 				}
 				planArgs := rawArgs
-				if opt.CloneArgs != nil {
-					planArgs = opt.CloneArgs(rawArgs)
+				if cloneArgs != nil {
+					planArgs = cloneArgs(rawArgs)
 				}
 				return bundleRuleAction[S, M, T, A, R]{
 					displayName: displayName,
@@ -433,7 +485,7 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 					step:        step,
 					pre:         opt.Pre,
 					format:      opt.Format,
-					cloneArgs:   opt.CloneArgs,
+					cloneArgs:   cloneArgs,
 				}
 			})
 		},

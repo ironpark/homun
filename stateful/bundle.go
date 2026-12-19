@@ -91,6 +91,21 @@ func (b Bundle[T]) Equal(other Bundle[T]) bool {
 	return slices.Equal(b.items, other.items)
 }
 
+// Hash writes len(b) and each handle in insertion order into h, matching Bundle.Equal's
+// order-sensitive equality semantics for ParallelConfig.HashModel.
+func (b Bundle[T]) Hash(h *ModelHasher, writeItem func(*ModelHasher, T)) {
+	if h == nil {
+		panic("stateful.Bundle.Hash: hasher must not be nil")
+	}
+	if writeItem == nil {
+		panic("stateful.Bundle.Hash: writeItem must not be nil")
+	}
+	h.WriteUint64(uint64(len(b.items)))
+	for _, item := range b.items {
+		writeItem(h, item)
+	}
+}
+
 // Gen returns a Choice-Tape generator that picks an existing handle by ordinal index
 // (choice in [0, b.Len()-1]). If b is empty, Gen consumes a single zero-max choice and
 // returns the zero value of T so choice alignment stays stable across step deletions;
