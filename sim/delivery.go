@@ -560,6 +560,15 @@ func (n *Network[M]) DeliverAll(maxSteps int) int {
 	return delivered
 }
 
+func (n *Network[M]) hasFuturePending(now time.Time) bool {
+	for _, env := range n.Pending() {
+		if env.ReadyAt.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 // Pump repeatedly settles and delivers due envelopes, advancing virtual time by idleStep
 // whenever no envelope is currently deliverable, until until() returns true, no further
 // progress can be made, or maxSteps iterations have run (defaults to 1000 when maxSteps <= 0).
@@ -570,7 +579,7 @@ func (n *Network[M]) Pump(maxSteps int, idleStep time.Duration, until func() boo
 	}
 	n.Settle()
 	delivered := 0
-	for range maxSteps {
+	for step := range maxSteps {
 		if until != nil && until() {
 			return delivered
 		}
@@ -581,10 +590,12 @@ func (n *Network[M]) Pump(maxSteps int, idleStep time.Duration, until func() boo
 		if idleStep <= 0 {
 			break
 		}
-		if until == nil && len(n.Pending()) == 0 {
+		if until == nil && !n.hasFuturePending(time.Now()) {
 			break
 		}
-		n.Advance(idleStep)
+		if step+1 < maxSteps {
+			n.Advance(idleStep)
+		}
 	}
 	return delivered
 }
@@ -602,7 +613,7 @@ func (n *Network[M]) PumpFiltered(maxSteps int, idleStep time.Duration, allow fu
 	}
 	n.Settle()
 	delivered := 0
-	for range maxSteps {
+	for step := range maxSteps {
 		if until != nil && until() {
 			return delivered
 		}
@@ -616,16 +627,18 @@ func (n *Network[M]) PumpFiltered(maxSteps int, idleStep time.Duration, allow fu
 		if targetID != 0 {
 			if _, ok := n.Deliver(targetID); ok {
 				delivered++
-				continue
 			}
+			continue
 		}
 		if idleStep <= 0 {
 			break
 		}
-		if until == nil && len(n.Pending()) == 0 {
+		if until == nil && !n.hasFuturePending(time.Now()) {
 			break
 		}
-		n.Advance(idleStep)
+		if step+1 < maxSteps {
+			n.Advance(idleStep)
+		}
 	}
 	return delivered
 }

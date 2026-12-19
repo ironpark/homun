@@ -520,39 +520,41 @@ func (c *Clock) FormatTrace() string {
 // (or prefer SleepContext) before Close so the synctest bubble exits cleanly.
 // Safe to call multiple times (for example, inside CloseSUT or t.Cleanup).
 func (c *Clock) Close() {
-	var tickerDones []chan struct{}
-	for _, id := range c.nodes {
-		st := c.byID[id]
-		st.mu.Lock()
-		st.closed = true
-		for tm := range st.timers {
-			tm.active = false
-			tm.gen++
-			if tm.inner != nil {
-				tm.inner.Stop()
-				tm.inner = nil
-			}
-		}
-		clear(st.timers)
-		for tk := range st.tickers {
-			if done := tk.cancelCurrentLocked(); done != nil {
-				tickerDones = append(tickerDones, done)
-			}
-		}
-		clear(st.tickers)
-		st.mu.Unlock()
-	}
-	// Close closedCh AFTER marking every node closed so goroutines woken from SleepContext
-	// observe st.closed == true immediately on any subsequent check.
 	c.closeOnce.Do(func() {
+		var tickerDones []chan struct{}
+		for _, id := range c.nodes {
+			st := c.byID[id]
+			st.mu.Lock()
+			st.closed = true
+			for tm := range st.timers {
+				tm.active = false
+				tm.gen++
+				if tm.inner != nil {
+					tm.inner.Stop()
+					tm.inner = nil
+				}
+			}
+			clear(st.timers)
+			for tk := range st.tickers {
+				if done := tk.cancelCurrentLocked(); done != nil {
+					tickerDones = append(tickerDones, done)
+				}
+			}
+			clear(st.tickers)
+			st.mu.Unlock()
+		}
+		// Close closedCh AFTER marking every node closed so goroutines woken from SleepContext
+		// observe st.closed == true immediately on any subsequent check, and wait for all
+		// deliverAndRearm goroutines inside closeOnce.Do so every concurrent Close() caller
+		// blocks until teardown is fully complete.
 		if c.unregTeardown != nil {
 			c.unregTeardown()
 		}
 		close(c.closedCh)
+		for _, done := range tickerDones {
+			<-done
+		}
 	})
-	for _, done := range tickerDones {
-		<-done
-	}
 }
 
 func formatSignedDuration(d time.Duration) string {

@@ -5,7 +5,9 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -453,6 +455,23 @@ func TestDurationStepAndTimeStep(t *testing.T) {
 			ht.Fatalf("dNearMin %d not step-3 aligned to top %d", dNearMin, time.Duration(math.MinInt64)+9)
 		}
 	}, homun.WithChecks(200), homun.WithSeed(31), homun.WithNoCache())
+
+	// Monotonic clock readings must be stripped consistently for both k==0 and k>0
+	// (as well as single-point maxSteps==0 ranges) so == and reflect.DeepEqual hold.
+	now := time.Now()
+	res := homun.RunExhaust("timestep_monotonic_stripped", func(ht *homun.T) {
+		v := ht.Draw("v", gen.TimeStep(now, now.Add(2*time.Second), time.Second))
+		vConst := ht.Draw("vConst", gen.TimeStep(now, now, time.Second))
+		for _, got := range []time.Time{v, vConst} {
+			want := got.Round(0)
+			if got != want || !reflect.DeepEqual(got, want) || strings.Contains(got.String(), "m=") {
+				ht.Fatalf("TimeStep preserved monotonic clock: got=%q want=%q", got.String(), want.String())
+			}
+		}
+	})
+	if !res.Passed || !res.Exhausted || res.Cases != 3 {
+		t.Fatalf("expected 3 exhausted TimeStep cases without monotonic clock, got %+v", res)
+	}
 }
 
 func TestStringCollectionAndNamedCases(t *testing.T) {

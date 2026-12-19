@@ -605,3 +605,109 @@ func TestSchedCond_ConcurrentOutsideUseReportsUntracked(t *testing.T) {
 		t.Fatalf("expected %s when Cond is concurrently active outside sched.Run, got:\n%s", sched.FailureUntracked, report)
 	}
 }
+
+func TestSchedCond_OutsideUseWhileBubbleOwnedFailsFastAndRecovers(t *testing.T) {
+	if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
+		var subMu sched.Mutex
+		subCond := sched.NewCond(&subMu)
+
+		t.Run("conflict", func(t *testing.T) {
+			homun.Check(t, func(ht *homun.T) {
+				claimed := make(chan struct{})
+				outsideDone := make(chan struct{})
+				var outsidePanicWait, outsidePanicSignal, outsidePanicBroadcast atomic.Value
+
+				go func() {
+					defer close(outsideDone)
+					<-claimed
+
+					callAndRecover := func(fn func()) string {
+						var msg string
+						func() {
+							defer func() {
+								if r := recover(); r != nil {
+									msg = r.(string)
+								}
+							}()
+							fn()
+						}()
+						return msg
+					}
+
+					var outerMu sync.Mutex
+					subCond.L = &outerMu
+					outsidePanicWait.Store(callAndRecover(func() {
+						outerMu.Lock()
+						defer outerMu.Unlock()
+						subCond.Wait()
+					}))
+					outsidePanicSignal.Store(callAndRecover(func() {
+						subCond.Signal()
+					}))
+					outsidePanicBroadcast.Store(callAndRecover(func() {
+						subCond.Broadcast()
+					}))
+				}()
+
+				sched.Run(ht, sched.Config{MaxSteps: 200}, func(_ context.Context) {
+					subCond.Signal()
+					close(claimed)
+					<-outsideDone
+				})
+
+				for name, got := range map[string]any{
+					"Wait":      outsidePanicWait.Load(),
+					"Signal":    outsidePanicSignal.Load(),
+					"Broadcast": outsidePanicBroadcast.Load(),
+				} {
+					s, _ := got.(string)
+					if !strings.Contains(s, "called outside sched.Run while Cond is owned by an active bubble") {
+						t.Errorf("outside Cond.%s panic = %q, want bubble-owned conflict panic", name, s)
+					}
+				}
+			}, homun.WithChecks(1), homun.WithWorkers(1), homun.WithMaxShrinks(0), homun.WithSeed(1), homun.WithNoCache())
+		})
+
+		t.Run("reuse", func(t *testing.T) {
+			subCond.L = &subMu
+			homun.Check(t, func(ht *homun.T) {
+				ready := false
+				sched.Run(ht, sched.Config{MaxSteps: 400}, func(_ context.Context) {
+					var wg sched.WaitGroup
+					wg.Add(2)
+					sched.Go(func() {
+						defer wg.Done()
+						subMu.Lock()
+						for !ready {
+							subCond.Wait()
+						}
+						subMu.Unlock()
+					})
+					sched.Go(func() {
+						defer wg.Done()
+						subMu.Lock()
+						ready = true
+						subCond.Signal()
+						subMu.Unlock()
+					})
+					wg.Wait()
+				})
+			}, homun.WithChecks(5), homun.WithWorkers(1), homun.WithNoCache())
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+	cmd.Env = append(os.Environ(), "HOMUN_SCHED_SUBPROC=1")
+	out, err := cmd.CombinedOutput()
+	report := string(out)
+	if err == nil {
+		t.Fatalf("expected conflict subtest to fail:\n%s", report)
+	}
+	if !strings.Contains(report, sched.FailureUntracked) {
+		t.Fatalf("expected %s in conflict subtest:\n%s", sched.FailureUntracked, report)
+	}
+	if !strings.Contains(report, "--- PASS: "+t.Name()+"/reuse") {
+		t.Fatalf("expected subsequent reuse subtest to PASS cleanly:\n%s", report)
+	}
+}

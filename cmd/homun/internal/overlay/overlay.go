@@ -787,7 +787,7 @@ func rewriteFile(
 			return true
 		}
 
-		if opts.InjectNet {
+		if opts.InjectOS || opts.InjectNet {
 			var fn *types.Func
 			if selInfo := info.Selections[sel]; selInfo != nil {
 				fn, _ = selInfo.Obj().(*types.Func)
@@ -795,10 +795,19 @@ func rewriteFile(
 			if fn == nil {
 				fn, _ = info.Uses[sel.Sel].(*types.Func)
 			}
-			if typeKey, methodName, ok := matchNetBypassMethod(fn); ok {
-				pos := fset.Position(sel.Pos())
-				firstErr = fmt.Errorf("overlay: %s:%d: (*%s).%s bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)", origPath, pos.Line, typeKey, methodName)
-				return false
+			if opts.InjectNet {
+				if typeKey, methodName, ok := matchBypassMethod(fn, netBypassMethods); ok {
+					pos := fset.Position(sel.Pos())
+					firstErr = fmt.Errorf("overlay: %s:%d: (*%s).%s bypasses sim.Transport and is unsupported under -inject=net (use net.Listen + srv.Serve instead)", origPath, pos.Line, typeKey, methodName)
+					return false
+				}
+			}
+			if opts.InjectOS {
+				if typeKey, methodName, ok := matchBypassMethod(fn, osBypassMethods); ok {
+					pos := fset.Position(sel.Pos())
+					firstErr = fmt.Errorf("overlay: %s:%d: (*%s).%s bypasses sim.Disk by reading cert/key files from the host OS and is unsupported under -inject=os (load tls.Certificate via os.ReadFile and pass tls.Config instead)", origPath, pos.Line, typeKey, methodName)
+					return false
+				}
 			}
 		}
 
@@ -1061,8 +1070,8 @@ func rewriteFile(
 	return out, rewriteCount, nil
 }
 
-// matchNetBypassMethod reports whether fn is a stdlib method listed in netBypassMethods.
-func matchNetBypassMethod(fn *types.Func) (typeKey, methodName string, ok bool) {
+// matchBypassMethod reports whether fn is a stdlib method listed in table.
+func matchBypassMethod(fn *types.Func, table map[string]map[string]bool) (typeKey, methodName string, ok bool) {
 	if fn == nil {
 		return "", "", false
 	}
@@ -1084,7 +1093,7 @@ func matchNetBypassMethod(fn *types.Func) (typeKey, methodName string, ok bool) 
 	}
 	typeKey = obj.Pkg().Path() + "." + obj.Name()
 	methodName = fn.Name()
-	if methods := netBypassMethods[typeKey]; methods[methodName] {
+	if methods := table[typeKey]; methods[methodName] {
 		return typeKey, methodName, true
 	}
 	return "", "", false

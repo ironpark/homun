@@ -278,8 +278,20 @@ var osBypassPackages = map[string]map[string]bool{
 		"WriteFile": true,
 	},
 	"net/http": {
-		"Dir":       true,
-		"ServeFile": true,
+		"Dir":               true,
+		"ListenAndServeTLS": true,
+		"ServeFile":         true,
+		"ServeTLS":          true,
+	},
+}
+
+// osBypassMethods lists stdlib methods that bypass sim.Disk by reading files directly from
+// the host OS filesystem when InjectOS is active.
+// Keys are "<pkgpath>.<TypeName>" (receiver pointer stripped).
+var osBypassMethods = map[string]map[string]bool{
+	"net/http.Server": {
+		"ListenAndServeTLS": true,
+		"ServeTLS":          true,
 	},
 }
 

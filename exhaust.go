@@ -179,6 +179,22 @@ func executeExhaust(outer testing.TB, propID, testName string, cfg config, prop 
 
 		case tape.OutcomeDiscard:
 			discards++
+			if out.maxDrawsHit {
+				statsReport := stats.buildStatsReport(cfg.stats, cases, nil, nil, cfg.expectReached)
+				return ExhaustResult{
+					Passed:     false,
+					Cases:      cases,
+					Discards:   discards,
+					Exhausted:  false,
+					Truncated:  true,
+					FailureSig: "truncated",
+					FailureReport: fmt.Sprintf(
+						"homun: Exhaust hit WithMaxDraws(%d) limit (%d passed, %d discarded), truncating the finite domain; raise the limit with homun.WithMaxDraws(n) or bound generator depth",
+						maxDraws, cases, discards,
+					),
+					Logs: out.payload.logs,
+				}, statsReport, nil
+			}
 
 		default:
 			statsReport := stats.buildStatsReport(cfg.stats, cases, nil, nil, cfg.expectReached)
@@ -228,12 +244,31 @@ func executeExhaust(outer testing.TB, propID, testName string, cfg config, prop 
 	}
 
 	statsReport := stats.buildStatsReport(cfg.stats, cases, nil, nil, cfg.expectReached)
+	if cases == 0 && discards > 0 {
+		return ExhaustResult{
+			Passed:     false,
+			Cases:      cases,
+			Discards:   discards,
+			Exhausted:  true,
+			FailureSig: "all_discarded",
+			FailureReport: fmt.Sprintf(
+				"homun: Exhaust evaluated 0 passing cases because all %d finite path(s) were discarded (Assume(false) / Filter); loosen preconditions so at least one case passes",
+				discards,
+			),
+		}, statsReport, nil
+	}
+
+	coverReport, coverFailed := stats.evaluateCoverThresholds(cases, nil, nil)
 	assertReport, assertFailed := stats.evaluateAssertions(cases, cfg.expectReached)
 	warnings := stats.detectVacuousObservations(cases, nil, nil, cfg.expectReached)
 	strictVacuousFailed := cfg.strictCoverage && len(warnings) > 0
-	if assertFailed || strictVacuousFailed {
+	if coverFailed || assertFailed || strictVacuousFailed {
 		var parts []string
 		var sigParts []string
+		if coverFailed {
+			parts = append(parts, coverReport)
+			sigParts = append(sigParts, "coverage")
+		}
 		if assertFailed {
 			parts = append(parts, assertReport)
 			sigParts = append(sigParts, "assertions")

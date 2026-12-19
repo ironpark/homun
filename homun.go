@@ -17,6 +17,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -567,7 +568,24 @@ func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitSt
 	}
 }
 
-func (r *checkRunner) finishParallel(st *parallelCommitState, goexitedCommitted, anyGoexit bool) (checkExecution, bool) {
+func makeWorkerLifecyclePanicOutcome(phase string, panicVal any, stack string) runOutcome {
+	return runOutcome{
+		outcome: tape.OutcomeFail,
+		sig: tape.FailureSig{
+			ID:        "fixture:" + phase,
+			Kind:      tape.FailurePanic,
+			Location:  captureStackUserLocation(nil),
+			PanicType: fmt.Sprintf("%T", panicVal),
+		},
+		payload: runPayload{
+			failMsgs:   []string{fmt.Sprintf("homun: worker fixture %s panicked", phase)},
+			panicVal:   panicVal,
+			panicStack: tape.TrimPanicStack(stack),
+		},
+	}
+}
+
+func (r *checkRunner) finishParallel(st *parallelCommitState, goexitedCommitted, anyGoexit bool, lifecycleFail *runOutcome) (checkExecution, bool) {
 	if len(st.pendingOrigFails) > 0 {
 		for _, orig := range st.pendingOrigFails {
 			r.shrinkAndCollect(orig)
@@ -577,9 +595,24 @@ func (r *checkRunner) finishParallel(st *parallelCommitState, goexitedCommitted,
 		}
 	}
 	if st.failOut != nil {
-		return r.shrinkAndReportSingle(*st.failOut), true
+		orig := *st.failOut
+		if lifecycleFail != nil && lifecycleFail.payload.panicVal != nil {
+			orig.payload.cleanupErrs = append(orig.payload.cleanupErrs, lifecycleFail.payload.panicVal)
+		}
+		return r.shrinkAndReportSingle(orig), true
 	}
-	if goexitedCommitted || (anyGoexit && (!st.doneCommit || (r.outer != nil && r.outer.Failed()))) {
+	if lifecycleFail != nil {
+		exec := r.baseExec()
+		exec.origOut = *lifecycleFail
+		exec.shrinkRes = tape.ShrinkResult{
+			Status:      tape.ShrinkFlaky,
+			BestSig:     lifecycleFail.sig,
+			BestPayload: lifecycleFail.payload,
+		}
+		exec.failures = []collectedFailure{{origOut: exec.origOut, shrinkRes: exec.shrinkRes}}
+		return exec, true
+	}
+	if goexitedCommitted || (anyGoexit && (!st.doneCommit || (r.outer != nil && (r.outer.Failed() || r.outer.Skipped())))) {
 		exec := r.baseExec()
 		exec.goexited = true
 		return exec, true
@@ -627,14 +660,15 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	maxWindow := min(numWorkers*2, max(r.cfg.checks, numWorkers))
 
 	type workerResult struct {
-		idx         int
-		out         runOutcome
-		skipped     bool
-		goexited    bool
-		setupGoexit bool
+		idx           int
+		out           runOutcome
+		skipped       bool
+		goexited      bool
+		setupGoexit   bool
+		lifecycleFail bool
 	}
 	jobsCh := make(chan int, maxInFlight)
-	resultsCh := make(chan workerResult, maxInFlight+numWorkers)
+	resultsCh := make(chan workerResult, maxInFlight+numWorkers*2)
 
 	var cutoff parallelCutoff
 	cutoff.firstSkipped.Store(math.MaxInt64)
@@ -643,19 +677,58 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 		wg.Go(func() {
 			workerProp := r.prop
 			if r.workerPropFactory != nil {
-				setupDone := false
 				var workerCleanup func()
+				setupDone := false
+				setupPanicked := false
 				defer func() {
-					if workerCleanup != nil {
-						workerCleanup()
-					}
-					if !setupDone {
+					if !setupDone && !setupPanicked {
+						// setup exited via runtime.Goexit (e.g., tb.SkipNow/tb.FailNow).
 						cutoff.stopAt(0)
 						resultsCh <- workerResult{setupGoexit: true}
+						return
+					}
+					if workerCleanup != nil {
+						cleanupDone := false
+						cleanupPanicked := false
+						defer func() {
+							if !cleanupDone && !cleanupPanicked {
+								cutoff.stopAt(0)
+								resultsCh <- workerResult{setupGoexit: true}
+							}
+						}()
+						func() {
+							defer func() {
+								if pv := recover(); pv != nil {
+									cleanupPanicked = true
+									cutoff.stopAt(0)
+									resultsCh <- workerResult{
+										lifecycleFail: true,
+										out:           makeWorkerLifecyclePanicOutcome("cleanup", pv, string(debug.Stack())),
+									}
+								}
+							}()
+							workerCleanup()
+							cleanupDone = true
+						}()
 					}
 				}()
-				workerProp, workerCleanup = r.workerPropFactory()
-				setupDone = true
+				func() {
+					defer func() {
+						if pv := recover(); pv != nil {
+							setupPanicked = true
+							cutoff.stopAt(0)
+							resultsCh <- workerResult{
+								lifecycleFail: true,
+								out:           makeWorkerLifecyclePanicOutcome("setup", pv, string(debug.Stack())),
+							}
+						}
+					}()
+					workerProp, workerCleanup = r.workerPropFactory()
+					setupDone = true
+				}()
+				if setupPanicked {
+					return
+				}
 			}
 			for idx := range jobsCh {
 				if cutoff.skip(idx) {
@@ -691,6 +764,7 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 		st                parallelCommitState
 		goexitedCommitted bool
 		anyGoexit         bool
+		lifecycleFail     *runOutcome
 	)
 
 	dispatchMore := func() {
@@ -704,6 +778,21 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 	dispatchMore()
 	for inFlight > 0 && activeWorkers > 0 {
 		wr := <-resultsCh
+		if wr.lifecycleFail {
+			activeWorkers--
+			if lifecycleFail == nil {
+				o := wr.out
+				lifecycleFail = &o
+			}
+			st.stopDispatch = true
+			st.doneCommit = true
+			cutoff.stopAt(0)
+			if !jobsClosed {
+				close(jobsCh)
+				jobsClosed = true
+			}
+			continue
+		}
 		if wr.setupGoexit {
 			activeWorkers--
 			anyGoexit = true
@@ -759,8 +848,18 @@ func (r *checkRunner) runParallel() (checkExecution, bool) {
 		jobsClosed = true
 	}
 	wg.Wait()
+	close(resultsCh)
+	for wr := range resultsCh {
+		if wr.lifecycleFail && lifecycleFail == nil {
+			o := wr.out
+			lifecycleFail = &o
+		}
+		if wr.setupGoexit {
+			anyGoexit = true
+		}
+	}
 
-	return r.finishParallel(&st, goexitedCommitted, anyGoexit)
+	return r.finishParallel(&st, goexitedCommitted, anyGoexit, lifecycleFail)
 }
 
 type seqAttemptPlan struct {
@@ -1487,6 +1586,10 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 		return
 	}
 	if execRes.goexited {
+		if t.Skipped() && !t.Failed() {
+			t.SkipNow()
+			return
+		}
 		emitExploreEvent(cfg, exploreEvent{
 			Kind:            "goexit",
 			PropID:          propID,

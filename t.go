@@ -39,7 +39,7 @@ type coverEntry struct {
 //   - T intentionally does NOT embed `testing.TB` so process-global or non-isolated methods
 //     (`Setenv`, `Chdir`, `Parallel`, `TempDir`) cannot leak to the outer test.
 //   - T is safe for concurrent Log/Error/Fail/Cleanup calls from goroutines spawned within
-//     a single property iteration. Draw and Repeat must be called on the main test goroutine.
+//     a single property iteration. Draw, Repeat, and Scope must be called on the main test goroutine.
 type T struct {
 	outer    testing.TB
 	propName string
@@ -110,8 +110,12 @@ func Case(name string, fn func(t *T)) Branch {
 	return Branch{Name: name, Weight: 1, Fn: fn}
 }
 
-// WeightedCase constructs a Branch with an explicit relative weight for (*T).Choose.
+// WeightedCase constructs a Branch with an explicit positive relative weight for (*T).Choose.
+// Panics if weight <= 0.
 func WeightedCase(name string, weight int, fn func(t *T)) Branch {
+	if weight <= 0 {
+		panic(fmt.Sprintf("homun.WeightedCase: weight (%d) must be positive", weight))
+	}
 	return Branch{Name: name, Weight: weight, Fn: fn}
 }
 
@@ -244,7 +248,9 @@ func (t *T) Cover(name string, minPct float64, cond bool) {
 // percent (0..100) of passing Check/Run iterations.
 //
 // Calling CoverOneOf unconditionally avoids vacuous branch-local Cover labels because
-// every variant records both true and false observations on every iteration.
+// every variant records both true and false observations on every iteration. Each variant
+// is labeled using fmt.Sprintf("%s:%v", prefix, v), so %v formatting must uniquely
+// distinguish all variants in all.
 // Panics if prefix is empty, all is empty, or minPct is not in [0, 100].
 func (t *T) CoverOneOf[V comparable](prefix string, minPct float64, got V, all ...V) {
 	if prefix == "" {
@@ -333,6 +339,7 @@ func (t *T) setFailureIDIfNotFailed(id string) {
 // FailureID automatically receives a FailureID equal to the colon-joined scope
 // path (e.g., "outer:inner") so SameFailure shrinking isolates sub-invariants.
 //
+// Like Draw and Repeat, Scope must only be called on the main test goroutine.
 // Panics if name is empty or fn is nil.
 func (t *T) Scope(name string, fn func(t *T)) {
 	if name == "" {
@@ -930,7 +937,10 @@ func (t *T) captureUserLocation() string {
 		helpers = maps.Clone(t.helpers)
 	}
 	t.mu.Unlock()
+	return captureStackUserLocation(helpers)
+}
 
+func captureStackUserLocation(helpers map[string]struct{}) string {
 	var pcs [32]uintptr
 	n := runtime.Callers(1, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])

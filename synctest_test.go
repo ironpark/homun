@@ -444,4 +444,72 @@ func TestSettleAdvanceUntilAndBubbleTeardownHooks(t *testing.T) {
 			t.Fatalf("teardown order = %q, want %q", got, want)
 		}
 	})
+
+	t.Run("unmanaged_bubble_register_is_noop", func(t *testing.T) {
+		const rawBubbleID uint64 = 77777
+		ran := false
+		unreg := injectrt.RegisterBubbleTeardown(rawBubbleID, func() { ran = true })
+		injectrt.RunBubbleTeardowns(rawBubbleID)
+		unreg()
+		if ran {
+			t.Fatal("RegisterBubbleTeardown must be a no-op for unmanaged bubble IDs")
+		}
+	})
+
+	t.Run("discard_bubble_teardowns_unmanages_bubble", func(t *testing.T) {
+		const bid uint64 = 88888
+		ran := false
+		injectrt.BeginSyncTestBubble(bid)
+		_ = injectrt.RegisterBubbleTeardown(bid, func() { ran = true })
+		injectrt.DiscardBubbleTeardowns(bid)
+		// Bubble is no longer managed, so a subsequent registration must be a no-op.
+		_ = injectrt.RegisterBubbleTeardown(bid, func() { ran = true })
+		injectrt.RunBubbleTeardowns(bid)
+		if ran {
+			t.Fatal("discarded bubble teardown hook must not run and bubble must be unmanaged afterward")
+		}
+	})
+
+	t.Run("teardown_panic_runs_remaining_lifo_hooks_and_fails_cleanly", func(t *testing.T) {
+		const bid uint64 = 9002
+		injectrt.RegisterBubbleIDFunc(func() uint64 { return bid })
+		defer injectrt.RegisterBubbleIDFunc(nil)
+
+		var order []string
+		rng := rand.New(rand.NewPCG(1, 2))
+		src := tape.NewCheckSource(rng, 0.5, tape.Limits{})
+		out := runSingle(t, "synctest_teardown_panic", src, func(ht *T) {
+			SyncTest(ht, func(ht *T) {
+				id := injectrt.CurrentBubbleID()
+				_ = injectrt.RegisterBubbleTeardown(id, func() { order = append(order, "t1") })
+				_ = injectrt.RegisterBubbleTeardown(id, func() {
+					order = append(order, "t2")
+					panic("t2 boom")
+				})
+				_ = injectrt.RegisterBubbleTeardown(id, func() {
+					order = append(order, "t3")
+					panic("t3 boom")
+				})
+			})
+		}, nil)
+
+		wantOrder := "t3,t2,t1"
+		if got := strings.Join(order, ","); got != wantOrder {
+			t.Fatalf("expected all LIFO teardown hooks to run despite panics: got %q want %q", got, wantOrder)
+		}
+		if out.outcome != tape.OutcomeFail {
+			t.Fatalf("expected OutcomeFail when bubble teardown panics, got %s", out.outcome)
+		}
+		if out.payload.panicVal != "t3 boom" {
+			t.Fatalf("expected first LIFO teardown panic \"t3 boom\", got %v", out.payload.panicVal)
+		}
+
+		// After SyncTest returns, bid must no longer be managed.
+		ranLate := false
+		_ = injectrt.RegisterBubbleTeardown(bid, func() { ranLate = true })
+		injectrt.RunBubbleTeardowns(bid)
+		if ranLate {
+			t.Fatal("bubble ID remained managed after SyncTest teardown completed")
+		}
+	})
 }

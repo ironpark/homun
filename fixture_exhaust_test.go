@@ -551,14 +551,18 @@ func TestRunExhaustZeroDrawBoolProductAndDependentFlatMap(t *testing.T) {
 			t.Fatalf("expected 6 pairs, got %v", pairs)
 		}
 
-		// Full subtree pruning over a huge downstream domain completes in just 2 discards!
+		// Full subtree pruning over a huge downstream domain completes in just 2 discards
+		// and fails with all_discarded because 0 passing cases were evaluated.
 		resAll := homun.RunExhaust("exhaust_prune_all", func(ht *homun.T) {
 			_ = ht.Draw("flag", gen.Bool())
 			ht.Assume(false)
 			_ = ht.Draw("huge", gen.IntRange(0, 1_000_000))
 		})
-		if !resAll.Passed || !resAll.Exhausted || resAll.Truncated || resAll.Cases != 0 || resAll.Discards != 2 {
-			t.Fatalf("expected 0 cases, 2 pruned discards, Exhausted=true; got %+v", resAll)
+		if resAll.Passed || !resAll.Exhausted || resAll.Truncated || resAll.Cases != 0 || resAll.Discards != 2 || resAll.FailureSig != "all_discarded" {
+			t.Fatalf("expected all_discarded failure with 0 cases, 2 pruned discards, Exhausted=true; got %+v", resAll)
+		}
+		if !strings.Contains(resAll.FailureReport, "discarded") {
+			t.Fatalf("expected discarded explanation in FailureReport, got:\n%s", resAll.FailureReport)
 		}
 	})
 
@@ -979,6 +983,216 @@ func TestCheckDiffAutoDetectsCloner(t *testing.T) {
 		if customClones.Load() != 40 || autoClones.Load() != 0 {
 			t.Fatalf("expected explicit Clone (40) to override Cloner.Clone (0), got custom=%d auto=%d",
 				customClones.Load(), autoClones.Load())
+		}
+	})
+}
+
+func TestRunWithFixtureSequentialSetupPanicLatched(t *testing.T) {
+	var setups atomic.Int64
+	res := homun.RunWithFixture("fixture_seq_setup_panic_latch",
+		func() (int, func()) {
+			setups.Add(1)
+			panic("seq setup boom")
+		},
+		func(ht *homun.T, fix int) {
+			_ = ht.Draw("x", gen.IntRange(0, 10))
+		},
+		homun.WithChecks(10),
+		homun.WithSeed(1),
+		homun.WithWorkers(1),
+	)
+	if res.Passed {
+		t.Fatal("expected failure when sequential setup panics")
+	}
+	if !strings.Contains(res.FailureReport, "seq setup boom") {
+		t.Fatalf("expected setup panic in FailureReport, got:\n%s", res.FailureReport)
+	}
+	if got := setups.Load(); got != 1 {
+		t.Fatalf("expected sequential setup to be called once (latched on panic), got %d", got)
+	}
+}
+
+func TestRunWithFixtureParallelSetupAndCleanupPanic(t *testing.T) {
+	t.Run("all_workers_setup_panic", func(t *testing.T) {
+		res := homun.RunWithFixture("fixture_par_setup_panic_all",
+			func() (int, func()) {
+				panic("worker setup boom")
+			},
+			func(ht *homun.T, _ int) {
+				_ = ht.Draw("x", gen.IntRange(0, 10))
+			},
+			homun.WithChecks(20),
+			homun.WithSeed(1),
+			homun.WithWorkers(4),
+		)
+		if res.Passed {
+			t.Fatal("expected failure on worker setup panic")
+		}
+		if !strings.Contains(res.FailureReport, "worker setup boom") {
+			t.Fatalf("expected setup panic in FailureReport, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("single_worker_setup_panic_others_cleanup", func(t *testing.T) {
+		var seq atomic.Int64
+		var cleanups atomic.Int64
+		res := homun.RunWithFixture("fixture_par_setup_panic_one",
+			func() (int64, func()) {
+				id := seq.Add(1)
+				if id == 2 {
+					panic("worker 2 setup boom")
+				}
+				return id, func() { cleanups.Add(1) }
+			},
+			func(ht *homun.T, _ int64) {
+				_ = ht.Draw("x", gen.IntRange(0, 10))
+			},
+			homun.WithChecks(20),
+			homun.WithSeed(2),
+			homun.WithWorkers(4),
+		)
+		if res.Passed {
+			t.Fatal("expected failure when one worker setup panics")
+		}
+		if !strings.Contains(res.FailureReport, "worker 2 setup boom") {
+			t.Fatalf("expected worker 2 setup panic in FailureReport, got:\n%s", res.FailureReport)
+		}
+		if got := cleanups.Load(); got != seq.Load()-1 {
+			t.Fatalf("expected all non-panicking workers to run cleanup: setups=%d cleanups=%d", seq.Load(), got)
+		}
+	})
+
+	t.Run("worker_cleanup_panic", func(t *testing.T) {
+		var seq atomic.Int64
+		res := homun.RunWithFixture("fixture_par_cleanup_panic",
+			func() (int64, func()) {
+				id := seq.Add(1)
+				return id, func() {
+					if id == 1 {
+						panic("worker cleanup boom")
+					}
+				}
+			},
+			func(ht *homun.T, _ int64) {
+				_ = ht.Draw("x", gen.IntRange(0, 10))
+			},
+			homun.WithChecks(20),
+			homun.WithSeed(3),
+			homun.WithWorkers(4),
+		)
+		if res.Passed {
+			t.Fatal("expected failure when worker cleanup panics")
+		}
+		if !strings.Contains(res.FailureReport, "worker cleanup boom") {
+			t.Fatalf("expected cleanup panic in FailureReport, got:\n%s", res.FailureReport)
+		}
+	})
+}
+
+func TestCheckWithFixtureParallelSetupPanicAndSkipSubprocess(t *testing.T) {
+	mode := os.Getenv("HOMUN_PAR_LIFECYCLE_SUB")
+	switch mode {
+	case "setup_panic":
+		homun.CheckWithFixture(t,
+			func(tb testing.TB) (int, func()) {
+				panic("parallel check setup boom")
+			},
+			func(ht *homun.T, _ int) {
+				_ = ht.Draw("x", gen.IntRange(0, 10))
+			},
+			homun.WithChecks(20),
+			homun.WithSeed(1),
+			homun.WithWorkers(4),
+			homun.WithNoCache(),
+		)
+		return
+	case "skip_prop":
+		homun.Check(t, func(ht *homun.T) {
+			_ = ht.Draw("x", gen.IntRange(0, 10))
+			t.Skip("skipping parallel check")
+		}, homun.WithChecks(20), homun.WithSeed(1), homun.WithWorkers(4), homun.WithNoCache())
+		return
+	case "skip_fixture_setup":
+		homun.CheckWithFixture(t,
+			func(tb testing.TB) (int, func()) {
+				tb.Skip("skipping in fixture setup")
+				return 0, nil
+			},
+			func(ht *homun.T, _ int) {
+				_ = ht.Draw("x", gen.IntRange(0, 10))
+			},
+			homun.WithChecks(20),
+			homun.WithSeed(1),
+			homun.WithWorkers(4),
+			homun.WithNoCache(),
+		)
+		return
+	}
+
+	t.Run("setup_panic_fails_cleanly_without_crashing_binary", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCheckWithFixtureParallelSetupPanicAndSkipSubprocess$", "-test.v")
+		cmd.Env = append(os.Environ(), "HOMUN_PAR_LIFECYCLE_SUB=setup_panic")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected setup_panic subprocess to fail, output:\n%s", string(out))
+		}
+		s := string(out)
+		if !strings.Contains(s, "--- FAIL: TestCheckWithFixtureParallelSetupPanicAndSkipSubprocess") ||
+			!strings.Contains(s, "parallel check setup boom") {
+			t.Fatalf("expected clean test failure with setup panic message, got:\n%s", s)
+		}
+	})
+
+	for _, skipMode := range []string{"skip_prop", "skip_fixture_setup"} {
+		t.Run(skipMode+"_reports_SKIP_not_FAIL", func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCheckWithFixtureParallelSetupPanicAndSkipSubprocess$", "-test.v")
+			cmd.Env = append(os.Environ(), "HOMUN_PAR_LIFECYCLE_SUB="+skipMode)
+			out, err := cmd.CombinedOutput()
+			s := string(out)
+			if err != nil {
+				t.Fatalf("expected %s subprocess to skip cleanly (exit 0), err=%v\noutput:\n%s", skipMode, err, s)
+			}
+			if !strings.Contains(s, "--- SKIP: TestCheckWithFixtureParallelSetupPanicAndSkipSubprocess") ||
+				strings.Contains(s, "--- FAIL:") {
+				t.Fatalf("expected SKIP without FAIL for %s, got:\n%s", skipMode, s)
+			}
+		})
+	}
+}
+
+func TestExhaustMaxDrawsAndCoverThresholds(t *testing.T) {
+	t.Run("max_draws_truncates_exhaust", func(t *testing.T) {
+		res := homun.RunExhaust("exhaust_max_draws", func(ht *homun.T) {
+			_ = ht.Draw("a", gen.Bool())
+			_ = ht.Draw("b", gen.Bool())
+			_ = ht.Draw("c", gen.Bool())
+		}, homun.WithMaxDraws(2))
+		if res.Passed || res.Exhausted || !res.Truncated || res.FailureSig != "truncated" {
+			t.Fatalf("expected Truncated=true Exhausted=false Passed=false on WithMaxDraws hit, got %+v", res)
+		}
+		if !strings.Contains(res.FailureReport, "WithMaxDraws") {
+			t.Fatalf("expected WithMaxDraws in FailureReport, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("cover_threshold_failure_and_pass", func(t *testing.T) {
+		failRes := homun.RunExhaust("exhaust_cover_fail", func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 99))
+			ht.Cover("never_hit", 25, x > 200)
+		})
+		if failRes.Passed || !failRes.Exhausted || failRes.FailureSig != "coverage" {
+			t.Fatalf("expected coverage failure after exhaustion, got %+v", failRes)
+		}
+		if !strings.Contains(failRes.FailureReport, "never_hit") {
+			t.Fatalf("expected never_hit in FailureReport, got:\n%s", failRes.FailureReport)
+		}
+
+		passRes := homun.RunExhaust("exhaust_cover_pass", func(ht *homun.T) {
+			x := ht.Draw("x", gen.IntRange(0, 99))
+			ht.Cover("half", 40, x < 50)
+		})
+		if !passRes.Passed || !passRes.Exhausted || passRes.Cases != 100 {
+			t.Fatalf("expected passing Cover under Exhaust, got %+v", passRes)
 		}
 	})
 }

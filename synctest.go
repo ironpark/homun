@@ -173,6 +173,7 @@ func SyncTest(t *T, fn func(t *T)) {
 
 		synctest.Test(realT, func(st *testing.T) {
 			bubbleID = injectrt.CurrentBubbleID()
+			injectrt.BeginSyncTestBubble(bubbleID)
 			t.mu.Lock()
 			t.baseCtx = st.Context()
 			t.mu.Unlock()
@@ -195,8 +196,22 @@ func SyncTest(t *T, fn func(t *T)) {
 				// Deterministically run bubble-scoped resource teardowns (e.g., closing
 				// sim.Clock instances whose unread Tickers would otherwise remain parked)
 				// after user cleanups and before synctest.Test verifies quiescence.
-				injectrt.RunBubbleTeardowns(bubbleID)
-				innerTeardownRan = true
+				func() {
+					defer func() {
+						innerTeardownRan = true
+						if r := recover(); r != nil {
+							cleanupOut.errors = append(cleanupOut.errors, r)
+							if !cleanupOut.panicked {
+								cleanupOut.panicked = true
+								cleanupOut.panicVal = r
+								cleanupOut.panicType = fmt.Sprintf("%T", r)
+								cleanupOut.panicLoc = t.captureUserLocation()
+								cleanupOut.panicStack = tape.TrimPanicStack(string(debug.Stack()))
+							}
+						}
+					}()
+					injectrt.RunBubbleTeardowns(bubbleID)
+				}()
 			}()
 
 			func() {
@@ -299,6 +314,7 @@ func Advance(d time.Duration) {
 // Settle waits until all other goroutines in the current testing/synctest bubble are durably
 // blocked without advancing virtual time (self-documenting alias for Advance(0)).
 // Panics if called outside a homun.SyncTest or testing/synctest.Test bubble.
+// See Advance for the single-caller concurrency contract inside a bubble.
 func Settle() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -314,6 +330,7 @@ func Settle() {
 // AdvanceUntil advances the current testing/synctest bubble's virtual clock until target
 // (sleeping target.Sub(time.Now()) if target is in the future, otherwise settling without
 // advancing time). Panics if called outside a homun.SyncTest or testing/synctest.Test bubble.
+// See Advance for the single-caller concurrency contract inside a bubble.
 func AdvanceUntil(target time.Time) {
 	defer func() {
 		if r := recover(); r != nil {

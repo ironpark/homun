@@ -3,6 +3,7 @@ package homun
 import (
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/homun/internal/tape"
@@ -28,6 +29,7 @@ type runOutcome struct {
 	outcome            tape.Outcome
 	sig                tape.FailureSig
 	synctestDeadlocked bool
+	maxDrawsHit        bool
 	choices            []tape.Choice
 	canonical          []uint64
 	spans              []tape.Span
@@ -157,6 +159,9 @@ func runSingle(outer testing.TB, propName string, src *tape.Source, prop func(*T
 					res.outcome = tape.OutcomeDiscard
 				}
 			case tape.DiscardSignal:
+				if strings.Contains(sig.Reason, "max draws") || strings.Contains(sig.Reason, "max steps") {
+					res.maxDrawsHit = true
+				}
 				if failed {
 					res.outcome = tape.OutcomeFail
 					res.sig = tape.FailureSig{

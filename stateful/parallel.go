@@ -1,6 +1,7 @@
 package stateful
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"runtime/debug"
@@ -12,6 +13,7 @@ import (
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/internal/linearize"
 	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/testhook"
 )
 
 const (
@@ -163,6 +165,10 @@ type parallelAttempt[M any] struct {
 	sutPanic            any
 	sutPanicStack       string
 	sutPanicDesc        string
+	initFailID          string
+	initFailMsg         string
+	initFailPanic       any
+	initFailStack       string
 	workerGoexit        bool
 	bubbleDeadlock      string
 	workerTimeout       string
@@ -173,6 +179,9 @@ type parallelAttempt[M any] struct {
 	closeGoexit         bool
 	closeBlocked        bool
 	closeErr            error
+	cleanupPanic        any
+	cleanupPanicStack   string
+	cleanupErrs         []any
 	modelPanic          any
 	modelPanicWhere     string
 	modelPanicStack     string
@@ -270,13 +279,41 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			attempt0     parallelAttempt[M]
 			activeState0 *workerRunState[M]
 			ctrlSignal   any
+			abortScope0  atomic.Pointer[func()]
 		)
+		defer func() {
+			if p := abortScope0.Load(); p != nil {
+				(*p)()
+			}
+		}()
 
-		runAttempt0 := func(inSyncTest bool) {
+		runAttempt0 := func(inSyncTest bool, bubbleCtx context.Context) {
 			var (
 				sut      S
 				sutReady bool
 			)
+			var finishScope func() (cleanupErrs []any, panicked bool, panicVal any, panicLoc string, panicStack string)
+			if inSyncTest || cfg.Init != nil {
+				baseCtx := bubbleCtx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				var abort func()
+				finishScope, abort = testhook.EnterAttemptScope(t, baseCtx)
+				abortScope0.Store(&abort)
+			}
+			defer func() {
+				if finishScope != nil {
+					cleanupErrs, panicked, panicVal, _, panicStack := finishScope()
+					if len(cleanupErrs) > 0 {
+						attempt0.cleanupErrs = append(attempt0.cleanupErrs, cleanupErrs...)
+					}
+					if panicked && attempt0.cleanupPanic == nil {
+						attempt0.cleanupPanic = panicVal
+						attempt0.cleanupPanicStack = panicStack
+					}
+				}
+			}()
 			defer func() {
 				if sutReady {
 					closeSUTSafe(cfg.CloseSUT, cfg.CloseSUTErr, sut, inSyncTest, attempt0.workerTimeout != "", vpc.attemptTimeout, &attempt0)
@@ -429,11 +466,14 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		}
 
 		if cfg.useSyncTest() {
-			runInSyncTestBubble(outerT, &activeState0, &attempt0, func() {
-				runAttempt0(true)
+			runInSyncTestBubble(outerT, &activeState0, &attempt0, func(bubbleCtx context.Context) {
+				runAttempt0(true, bubbleCtx)
 			})
 		} else {
-			runAttempt0(false)
+			runAttempt0(false, nil)
+		}
+		if p := abortScope0.Load(); p != nil {
+			(*p)()
 		}
 		if ctrlSignal != nil {
 			// If a discard/skip control signal (e.g. Assume(false)) triggered teardown and CloseSUT/CloseSUTErr
@@ -444,22 +484,12 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			if !isFailNow && !isOverrun {
 				reportCloseFailure(t, &attempt0, false, nil)
 			} else {
-				if attempt0.closePanic != nil {
-					t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
-				}
-				if attempt0.closeErr != nil {
-					t.Logf("stateful parallel CloseSUTErr failed during teardown: %v", attempt0.closeErr)
-				}
+				logSecondaryTeardown(t, &attempt0)
 			}
 			panic(ctrlSignal)
 		}
-		if t.Failed() {
-			if attempt0.closePanic != nil {
-				t.Logf("stateful parallel CloseSUT panic during teardown: %v", attempt0.closePanic)
-			}
-			if attempt0.closeErr != nil {
-				t.Logf("stateful parallel CloseSUTErr failed during teardown: %v", attempt0.closeErr)
-			}
+		if t.Failed() && !hasAttemptFailure(&attempt0) {
+			logSecondaryTeardown(t, &attempt0)
 			return
 		}
 
@@ -481,19 +511,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.Label("parallel:rebind_pre_skip")
 			}
 			// Finish linearize.Check outside synctest bubble (real wall-clock timeout) when deferred.
-			if !res.linChecked &&
-				res.bubbleDeadlock == "" &&
-				res.workerTimeout == "" &&
-				!res.closeBlocked &&
-				!res.closeGoexit &&
-				res.modelPanic == nil &&
-				res.sutPanic == nil &&
-				!res.workerGoexit &&
-				res.closePanic == nil &&
-				res.closeErr == nil &&
-				res.initInvErr == nil &&
-				res.prefixSpecErr == nil &&
-				res.prefixInvErr == nil {
+			if !res.linChecked && !hasAttemptFailure(res) {
 				res.linRes = linearize.Check(res.ops, cfg.linearizeConfig(res.prefixModel, res.finalCheck, cfg.LinearizeTimeout))
 				res.linChecked = true
 			}
@@ -517,7 +535,13 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				closeSuffix += "\nCloseSUT also blocked past grace timeout (likely waiting on leaked lock; goroutine leaked)"
 			}
 			if res.closeErr != nil {
-				closeSuffix += fmt.Sprintf("\nCloseSUTErr failed: %v", res.closeErr)
+				closeSuffix += fmt.Sprintf("\nCloseSUTErr failed: %s", safeErrString(res.closeErr))
+			}
+			if res.cleanupPanic != nil {
+				closeSuffix += fmt.Sprintf("\nCleanup panic: %v", res.cleanupPanic)
+			}
+			if len(res.cleanupErrs) > 1 {
+				closeSuffix += fmt.Sprintf("\nAdditional cleanup panics: %v", res.cleanupErrs[1:])
 			}
 
 			attachTimeline := func(res *parallelAttempt[M]) {
@@ -566,6 +590,22 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.Fatalf("stateful parallel SUT panic in %s: %v\n%s\nprefix:\n%s\ntimeline:\n%s%s",
 					res.sutPanicDesc, res.sutPanic, res.sutPanicStack,
 					formatPrefixLogs(res.prefixLogs), linearize.FormatTimeline(res.ops), closeSuffix)
+			}
+			if res.initFailPanic != nil || res.initFailMsg != "" {
+				if res.initFailID != "" {
+					t.FailureID(res.initFailID)
+				} else {
+					t.FailureID("stateful:parallel:init_fail")
+				}
+				if res.initFailPanic != nil {
+					if res.initFailMsg != "" {
+						t.Fatalf("stateful parallel Config.Init failed during retry: %s\npanic: %v\n%s%s",
+							res.initFailMsg, res.initFailPanic, res.initFailStack, closeSuffix)
+					}
+					t.Fatalf("stateful parallel Config.Init/cleanup panicked during retry: %v\n%s%s",
+						res.initFailPanic, res.initFailStack, closeSuffix)
+				}
+				t.Fatalf("stateful parallel Config.Init failed during retry: %s%s", res.initFailMsg, closeSuffix)
 			}
 			if res.initInvErr != nil {
 				if id, ok := homun.FailureIDOf(res.initInvErr); ok {
@@ -647,11 +687,11 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					activeState *workerRunState[M]
 				)
 				if cfg.useSyncTest() {
-					runInSyncTestBubble(outerT, &activeState, &res, func() {
-						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, true, &activeState, &res)
+					runInSyncTestBubble(outerT, &activeState, &res, func(bubbleCtx context.Context) {
+						runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, true, bubbleCtx, &activeState, &res)
 					})
 				} else {
-					runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, false, &activeState, &res)
+					runParallelReplayAttempt(cfg, vpc.vc, vpc.attemptTimeout, initTape, prefixPlan, workerPlans, false, nil, &activeState, &res)
 				}
 				handleAttempt(attempt, &res)
 			}

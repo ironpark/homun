@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -578,5 +580,233 @@ func TestPipeHTTP_ConcurrentStreamingAndCloseUnderRace(t *testing.T) {
 			t.Fatalf("pipe.Close: %v", err)
 		}
 		wg.Wait()
+	})
+}
+
+func TestHTTPServerFixture_ScopedCloseAndPostClose503(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{
+			Nodes:              []sim.NodeID{"client", "api"},
+			RetransmitInterval: 20 * time.Millisecond,
+		})
+		defer tr.Close()
+
+		fixA, err := tr.ServeHTTP("api", 80, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("from-A"))
+		}))
+		if err != nil {
+			t.Fatalf("ServeHTTP A: %v", err)
+		}
+		defer fixA.Close()
+
+		var bCalls atomic.Int32
+		fixB, err := tr.ServeHTTP("api", 81, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := bCalls.Add(1)
+			_, _ = fmt.Fprintf(w, "from-B-%d", n)
+		}))
+		if err != nil {
+			t.Fatalf("ServeHTTP B: %v", err)
+		}
+		defer fixB.Close()
+
+		clientA := tr.HTTPClient("client", time.Second)
+		defer clientA.CloseIdleConnections()
+		clientB := tr.HTTPClient("client", time.Second)
+		defer clientB.CloseIdleConnections()
+
+		netw := tr.Network()
+		doGet := func(c *http.Client, url string) (string, error) {
+			var done atomic.Bool
+			var body string
+			var reqErr error
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				defer done.Store(true)
+				resp, err := c.Get(url)
+				if err != nil {
+					reqErr = err
+					return
+				}
+				defer resp.Body.Close()
+				b, err := io.ReadAll(resp.Body)
+				body, reqErr = string(b), err
+			})
+			netw.Pump(200, 10*time.Millisecond, done.Load)
+			wg.Wait()
+			return body, reqErr
+		}
+
+		// Warm keep-alive connections to both servers on the same node "api".
+		if got, err := doGet(clientA, "http://"+fixA.Addr+"/"); err != nil || got != "from-A" {
+			t.Fatalf("GET A = (%q, %v)", got, err)
+		}
+		if got, err := doGet(clientB, "http://"+fixB.Addr+"/"); err != nil || got != "from-B-1" {
+			t.Fatalf("GET B #1 = (%q, %v)", got, err)
+		}
+
+		// Close fixA only; fixB's live keep-alive connection on the same node must stay intact.
+		if err := fixA.Close(); err != nil {
+			t.Fatalf("fixA.Close: %v", err)
+		}
+		clientA.CloseIdleConnections()
+		netw.Pump(200, 10*time.Millisecond, nil)
+
+		if got, err := doGet(clientB, "http://"+fixB.Addr+"/"); err != nil || got != "from-B-2" {
+			t.Fatalf("GET B #2 after fixA.Close = (%q, %v), want from-B-2", got, err)
+		}
+
+		// Post-close handler invocation must return 503 Service Unavailable (not silent 200 OK).
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		fixA.Server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("post-close handler status = %d, want 503", rec.Code)
+		}
+	})
+}
+
+func TestPipeHTTP_GoexitHeadAndCloseBlockedRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		blockedEntered := make(chan struct{})
+		var headWriteN int
+		var headWriteErr error
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/goexit-before", func(w http.ResponseWriter, r *http.Request) {
+			runtime.Goexit()
+		})
+		mux.HandleFunc("/goexit-after", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			runtime.Goexit()
+		})
+		mux.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "11")
+			headWriteN, headWriteErr = w.Write([]byte("hello world"))
+		})
+		mux.HandleFunc("/block-headers", func(w http.ResponseWriter, r *http.Request) {
+			close(blockedEntered)
+			<-r.Context().Done()
+		})
+
+		pipe := sim.NewPipeHTTP(mux)
+		defer pipe.Close()
+		client := pipe.Client()
+
+		// 1. runtime.Goexit before headers is reported distinctly from panic.
+		if _, err := client.Get("http://sim/goexit-before"); err == nil || !strings.Contains(err.Error(), "runtime.Goexit") {
+			t.Fatalf("GET /goexit-before err = %v, want runtime.Goexit error", err)
+		}
+
+		// 2. runtime.Goexit after headers surfaces on Body.Read.
+		resp, err := client.Get("http://sim/goexit-after")
+		if err != nil {
+			t.Fatalf("GET /goexit-after headers err = %v", err)
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil || !strings.Contains(readErr.Error(), "runtime.Goexit") {
+			t.Fatalf("GET /goexit-after body err = %v, want runtime.Goexit error", readErr)
+		}
+
+		// 3. HEAD suppresses body bytes while committing headers and returning (len(p), nil).
+		resp, err = client.Head("http://sim/head")
+		if err != nil {
+			t.Fatalf("HEAD /head err = %v", err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || len(b) != 0 {
+			t.Fatalf("HEAD body = (%q, %v), want empty", b, err)
+		}
+		if headWriteN != 11 || headWriteErr != nil {
+			t.Fatalf("HEAD handler Write = (%d, %v), want (11, nil)", headWriteN, headWriteErr)
+		}
+		if resp.Header.Get("Content-Type") == "" || resp.ContentLength != 11 {
+			t.Fatalf("HEAD headers Content-Type=%q ContentLength=%d", resp.Header.Get("Content-Type"), resp.ContentLength)
+		}
+
+		// 4. PipeHTTP.Close cancels RoundTrip blocked waiting for headers with net.ErrClosed.
+		var rtErr error
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			req, err := http.NewRequest(http.MethodGet, "http://sim/block-headers", nil)
+			if err != nil {
+				rtErr = err
+				return
+			}
+			_, rtErr = pipe.RoundTrip(req)
+		})
+		<-blockedEntered
+		if err := pipe.Close(); err != nil {
+			t.Fatalf("pipe.Close: %v", err)
+		}
+		wg.Wait()
+		if !errors.Is(rtErr, net.ErrClosed) {
+			t.Fatalf("blocked RoundTrip on Close err = %v, want net.ErrClosed", rtErr)
+		}
+	})
+}
+
+func TestNetwork_PumpNoSpinOnBlockedAndNoTrailingAdvance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var delivered []string
+		var netw *sim.Network[string]
+		netw = sim.New(sim.Config[string]{
+			Nodes: []sim.NodeID{"a", "b", "c"},
+			Deliver: func(env sim.Envelope[string]) {
+				delivered = append(delivered, env.Payload)
+			},
+		})
+
+		// 1. Cut link with already-due pending message and until == nil must not spin Advances.
+		netw.Cut("a", "b")
+		netw.Send("a", "b", "stuck")
+		if got := netw.Pump(50, 10*time.Millisecond, nil); got != 0 {
+			t.Fatalf("Pump on cut link delivered %d, want 0", got)
+		}
+		if adv := netw.Stats().Advances; adv != 0 {
+			t.Fatalf("Pump on cut link spun %d advances, want 0", adv)
+		}
+
+		// 2. PumpFiltered with until == nil and only filtered-out due envelopes must not spin Advances.
+		netw.Heal("a", "b")
+		if got := netw.PumpFiltered(50, 10*time.Millisecond, func(sim.Envelope[string]) bool { return false }, nil); got != 0 {
+			t.Fatalf("PumpFiltered(allow=false) delivered %d, want 0", got)
+		}
+		if adv := netw.Stats().Advances; adv != 0 {
+			t.Fatalf("PumpFiltered on filtered-out due envelope spun %d advances, want 0", adv)
+		}
+
+		// 3. PumpFiltered when Deliver returns false must continue without advancing time.
+		netw.Send("a", "c", "second")
+		droppedOnce := false
+		advBefore := netw.Stats().Advances
+		got := netw.PumpFiltered(10, 10*time.Millisecond, func(env sim.Envelope[string]) bool {
+			if env.Payload == "stuck" && !droppedOnce {
+				droppedOnce = true
+				netw.Drop(env.ID)
+				return true
+			}
+			return env.Payload == "second"
+		}, nil)
+		if got != 1 || len(delivered) != 1 || delivered[0] != "second" {
+			t.Fatalf("PumpFiltered after failed Deliver = (%d, %v), want (1, [second])", got, delivered)
+		}
+		if netw.Stats().Advances != advBefore {
+			t.Fatalf("PumpFiltered advanced time (%d -> %d) when Deliver returned false", advBefore, netw.Stats().Advances)
+		}
+
+		// 4. Final step must never perform a wasted trailing Advance.
+		advBefore = netw.Stats().Advances
+		netw.Pump(3, 10*time.Millisecond, func() bool { return false })
+		if gotAdv := netw.Stats().Advances - advBefore; gotAdv != 2 {
+			t.Fatalf("Pump(maxSteps=3) advances = %d, want 2 (no trailing advance)", gotAdv)
+		}
+		advBefore = netw.Stats().Advances
+		netw.PumpFiltered(3, 10*time.Millisecond, func(sim.Envelope[string]) bool { return true }, func() bool { return false })
+		if gotAdv := netw.Stats().Advances - advBefore; gotAdv != 2 {
+			t.Fatalf("PumpFiltered(maxSteps=3) advances = %d, want 2 (no trailing advance)", gotAdv)
+		}
 	})
 }

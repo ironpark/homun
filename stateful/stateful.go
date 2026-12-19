@@ -174,6 +174,9 @@ type Config[S any, M any] struct {
 	// If the returned error carries a homun.WithFailureID tag, that FailureID is propagated;
 	// otherwise sequential Run uses "stateful:close_sut" and RunParallel uses
 	// "stateful:parallel:close_sut".
+	// Under sequential stateful.Run, non-panic teardown errors after a discarded run
+	// (Assume(false) / ObserveIndeterminate) follow homun's discard contract (unlike
+	// RunParallel, which reports CloseSUTErr failures even after an indeterminate prefix).
 	CloseSUTErr    func(S) error
 	NewModel       func() M               // Constructs a fresh initial reference model (required unless Init is set).
 	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
@@ -370,19 +373,28 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 	vc := validateConfig(cfg)
 
 	runBody := func(t *homun.T) {
+		bodyCompleted := false
+		bodyPanicked := false
+		defer func() {
+			if !bodyCompleted {
+				bodyPanicked = true
+			}
+		}()
+
 		var (
 			sut   S
 			model M
 		)
 		if cfg.Init != nil {
 			sut, model = cfg.Init(t)
-			registerCloseSUT(t, cfg, sut)
+			registerCloseSUT(t, cfg, sut, &bodyPanicked)
 			if t.Failed() {
+				bodyCompleted = true
 				return
 			}
 		} else {
 			sut = cfg.NewSUT()
-			registerCloseSUT(t, cfg, sut)
+			registerCloseSUT(t, cfg, sut, &bodyPanicked)
 			callModelGuard(t, "stateful:model_panic:NewModel", "Config.NewModel", func() {
 				model = cfg.NewModel()
 			})
@@ -468,56 +480,92 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			}
 
 			// Execute SUT outside model-panic guard so SUT panics remain genuine SUT bugs,
-			// while recording the pre-snapshotted action description if Invoke panics and
-			// attributing internal Rule CloneArgs panics to stateful:model_panic.
-			var obs Observation[M]
-			var rulePanic *ruleModelPanic
-			invoked := false
-			func() {
-				defer func() {
-					if !invoked {
-						if r := recover(); r != nil {
-							if rmp, ok := r.(ruleModelPanic); ok {
-								rulePanic = &rmp
-								return
+			// while recording the pre-snapshotted action description if Invoke/execDirect panics
+			// and attributing internal Rule CloneArgs panics to stateful:model_panic.
+			var (
+				stepDesc string
+				stepErr  error
+			)
+			if direct, isDirect := ds.act.(seqDirectAction[S, M]); isDirect {
+				var rulePanic *ruleModelPanic
+				invoked := false
+				func() {
+					defer func() {
+						if !invoked {
+							if r := recover(); r != nil {
+								if rmp, ok := r.(ruleModelPanic); ok {
+									rulePanic = &rmp
+									return
+								}
+								if !tape.IsControlSignal(r) {
+									t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+								}
+								panic(r)
 							}
 							t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
-							panic(r)
 						}
-						t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
-					}
+					}()
+					stepErr = direct.execDirect(sut, &model)
+					invoked = true
 				}()
-				obs = ds.act.Invoke(sut)
-				invoked = true
-			}()
-			if rulePanic != nil {
-				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:%s", ds.specName, rulePanic.suffix))
-				t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, trimStack(rulePanic.stack))
+				if rulePanic != nil {
+					t.FailureID(fmt.Sprintf("stateful:model_panic:%s:%s", ds.specName, rulePanic.suffix))
+					t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, trimStack(rulePanic.stack))
+				}
+
+				execCount++
+				executed[ds.specIdx] = true
+				stepDesc = ds.actDesc
+				t.Logf("  %d. %s", execCount, stepDesc)
+			} else {
+				var obs Observation[M]
+				var rulePanic *ruleModelPanic
+				invoked := false
+				func() {
+					defer func() {
+						if !invoked {
+							if r := recover(); r != nil {
+								if rmp, ok := r.(ruleModelPanic); ok {
+									rulePanic = &rmp
+									return
+								}
+								t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+								panic(r)
+							}
+							t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+						}
+					}()
+					obs = ds.act.Invoke(sut)
+					invoked = true
+				}()
+				if rulePanic != nil {
+					t.FailureID(fmt.Sprintf("stateful:model_panic:%s:%s", ds.specName, rulePanic.suffix))
+					t.Fatalf("stateful model/harness panic in %s: %v\n%s", rulePanic.where, rulePanic.val, trimStack(rulePanic.stack))
+				}
+
+				if obs == nil {
+					t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilObservation", ds.specName))
+					t.Fatalf("stateful: %s.Invoke returned nil Observation", ds.actDesc)
+				}
+				if ic, ok := obs.(indeterminateChecker); ok && ic.isIndeterminate() {
+					// Sequential execution cannot branch on ambiguous outcomes; discard cleanly.
+					t.Assume(false)
+				}
+
+				var obsDesc string
+				callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:ObsString", ds.specName), fmt.Sprintf("%s.Observation.String", ds.actDesc), func() {
+					obsDesc = obs.String()
+				})
+
+				execCount++
+				executed[ds.specIdx] = true
+				stepDesc = formatStep(ds.actDesc, obsDesc)
+				t.Logf("  %d. %s", execCount, stepDesc)
+
+				callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Step", ds.specName), fmt.Sprintf("%s.Step", stepDesc), func() {
+					stepErr = obs.Step(&model)
+				})
 			}
-
-			if obs == nil {
-				t.FailureID(fmt.Sprintf("stateful:model_panic:%s:NilObservation", ds.specName))
-				t.Fatalf("stateful: %s.Invoke returned nil Observation", ds.actDesc)
-			}
-			if ic, ok := obs.(indeterminateChecker); ok && ic.isIndeterminate() {
-				// Sequential execution cannot branch on ambiguous outcomes; discard cleanly.
-				t.Assume(false)
-			}
-
-			var obsDesc string
-			callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:ObsString", ds.specName), fmt.Sprintf("%s.Observation.String", ds.actDesc), func() {
-				obsDesc = obs.String()
-			})
-
-			execCount++
-			executed[ds.specIdx] = true
-			stepDesc := formatStep(ds.actDesc, obsDesc)
-			t.Logf("  %d. %s", execCount, stepDesc)
-
-			var stepErr error
-			callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:Step", ds.specName), fmt.Sprintf("%s.Step", stepDesc), func() {
-				stepErr = obs.Step(&model)
-			})
 			if stepErr != nil {
 				if id, ok := homun.FailureIDOf(stepErr); ok {
 					t.FailureID(id)
@@ -583,6 +631,7 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 		} else if execCount == 0 {
 			t.Label("stateful:all_pre_skipped")
 		}
+		bodyCompleted = true
 	}
 
 	if cfg.UseSyncTest {
@@ -599,16 +648,18 @@ func Run[S any, M any](t *testing.T, cfg Config[S, M], opts ...homun.Option) {
 	homun.Check(t, Property(cfg), opts...)
 }
 
-func registerCloseSUT[S any, M any](t *homun.T, cfg Config[S, M], sut S) {
+func registerCloseSUT[S any, M any](t *homun.T, cfg Config[S, M], sut S, bodyPanicked *bool) {
 	if cfg.CloseSUT != nil {
 		t.Cleanup(func() { cfg.CloseSUT(sut) })
 	} else if cfg.CloseSUTErr != nil {
 		t.Cleanup(func() {
 			if err := cfg.CloseSUTErr(sut); err != nil {
-				if id, ok := homun.FailureIDOf(err); ok {
-					t.FailureID(id)
-				} else {
-					t.FailureID("stateful:close_sut")
+				if !*bodyPanicked && !t.Failed() {
+					if id, ok := homun.FailureIDOf(err); ok {
+						t.FailureID(id)
+					} else {
+						t.FailureID("stateful:close_sut")
+					}
 				}
 				t.Errorf("stateful CloseSUTErr failed: %v", err)
 			}

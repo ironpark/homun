@@ -691,14 +691,18 @@ func TestChoose_UniformWeightedLoggingShrinkingAndReplay(t *testing.T) {
 		t.Fatalf("expected all-zero tape Choose to select branch 0, got uniform=%q weighted=%q", zeroUniform, zeroWeighted)
 	}
 
-	// 6. Validation panics on empty branches, nil Fn, or negative Weight.
+	// 6. Validation panics on empty branches, nil Fn, non-positive WeightedCase, or negative Branch Weight.
 	for _, tc := range []struct {
 		name string
 		fn   func(ht *homun.T)
 	}{
 		{"Choose_empty", func(ht *homun.T) { ht.Choose("op") }},
 		{"Choose_nil_fn", func(ht *homun.T) { ht.Choose("op", homun.Case("bad", nil)) }},
-		{"Choose_neg_weight", func(ht *homun.T) { ht.Choose("op", homun.WeightedCase("bad", -1, func(*homun.T) {})) }},
+		{"WeightedCase_zero_weight", func(ht *homun.T) { _ = homun.WeightedCase("bad", 0, func(*homun.T) {}) }},
+		{"WeightedCase_neg_weight", func(ht *homun.T) { _ = homun.WeightedCase("bad", -1, func(*homun.T) {}) }},
+		{"Choose_neg_branch_weight", func(ht *homun.T) {
+			ht.Choose("op", homun.Branch{Name: "bad", Weight: -1, Fn: func(*homun.T) {}})
+		}},
 	} {
 		panicked := false
 		res := homun.Run(tc.name, func(ht *homun.T) {

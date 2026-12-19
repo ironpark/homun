@@ -416,6 +416,66 @@ func F(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "a.txt") }
 			wantErrSub: "bad.go:3: net/http.ServeFile bypasses sim.Disk and is unsupported under -inject=os",
 		},
 		{
+			name: "net/http.ListenAndServeTLS bypass rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+func F() error { return http.ListenAndServeTLS(":443", "cert.pem", "key.pem", nil) }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: net/http.ListenAndServeTLS bypasses sim.Disk and is unsupported under -inject=os",
+		},
+		{
+			name: "net/http.ServeTLS bypass rejected under -inject=os",
+			prodSrc: `package bad
+import (
+	"net"
+	"net/http"
+)
+func F(ln net.Listener) error { return http.ServeTLS(ln, nil, "cert.pem", "key.pem") }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:6: net/http.ServeTLS bypasses sim.Disk and is unsupported under -inject=os",
+		},
+		{
+			name: "(*net/http.Server).ServeTLS method call rejected under -inject=os",
+			prodSrc: `package bad
+import (
+	"net"
+	"net/http"
+)
+func F(srv *http.Server, ln net.Listener) error { return srv.ServeTLS(ln, "cert.pem", "key.pem") }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:6: (*net/http.Server).ServeTLS bypasses sim.Disk by reading cert/key files from the host OS",
+		},
+		{
+			name: "(*net/http.Server).ServeTLS method expression rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+var F = (*http.Server).ServeTLS
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ServeTLS bypasses sim.Disk by reading cert/key files from the host OS",
+		},
+		{
+			name: "(*net/http.Server).ListenAndServeTLS method call rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+func F(srv *http.Server) error { return srv.ListenAndServeTLS("cert.pem", "key.pem") }
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServeTLS bypasses sim.Disk by reading cert/key files from the host OS",
+		},
+		{
+			name: "(*net/http.Server).ListenAndServeTLS method expression rejected under -inject=os",
+			prodSrc: `package bad
+import "net/http"
+var F = (*http.Server).ListenAndServeTLS
+`,
+			injectOS:   true,
+			wantErrSub: "bad.go:3: (*net/http.Server).ListenAndServeTLS bypasses sim.Disk by reading cert/key files from the host OS",
+		},
+		{
 			name: "dot import of net/http rejected under -inject=os",
 			prodSrc: `package bad
 import . "net/http"

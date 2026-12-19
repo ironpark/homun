@@ -1,15 +1,18 @@
 package sim
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,7 +25,7 @@ type PipeHTTP struct {
 	handler http.Handler
 
 	mu     sync.Mutex
-	closed bool
+	closed atomic.Bool
 	nextID uint64
 	active map[uint64]*pipeActiveReq
 
@@ -71,7 +74,7 @@ func (p *PipeHTTP) Close() error {
 		return nil
 	}
 	p.mu.Lock()
-	p.closed = true
+	p.closed.Store(true)
 	active := make([]*pipeActiveReq, 0, len(p.active))
 	for _, req := range p.active {
 		active = append(active, req)
@@ -104,7 +107,7 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed.Load() {
 		p.mu.Unlock()
 		closeReqBody()
 		return nil, net.ErrClosed
@@ -146,32 +149,45 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	rw := &pipeResponseWriter{
-		header:      make(http.Header),
-		respTrailer: make(http.Header),
-		pw:          pw,
-		headerReady: make(chan struct{}),
+		header:       make(http.Header),
+		respTrailer:  make(http.Header),
+		suppressBody: clonedReq.Method == http.MethodHead,
+		pw:           pw,
+		headerReady:  make(chan struct{}),
 	}
 
 	p.wg.Go(func() {
 		var panicVal any
-		panicked := true
+		exitedNormally := false
 		defer func() {
 			if clonedReq.Body != nil {
 				_ = clonedReq.Body.Close()
 			}
-			if panicked {
+			if !exitedNormally {
 				var err error
-				if panicVal == http.ErrAbortHandler {
+				switch {
+				case panicVal == http.ErrAbortHandler:
 					err = http.ErrAbortHandler
-				} else {
+				case panicVal != nil:
 					err = fmt.Errorf("sim.PipeHTTP: handler panic: %v", panicVal)
+				default:
+					err = errors.New("sim.PipeHTTP: handler exited via runtime.Goexit")
 				}
 				rw.failBeforeHeaders(err)
 				_ = pw.CloseWithError(err)
-			} else {
-				if !rw.wroteHeader {
+			} else if !rw.wroteHeader {
+				if p.closed.Load() {
+					rw.failBeforeHeaders(net.ErrClosed)
+					_ = pw.CloseWithError(net.ErrClosed)
+				} else if err := reqCtx.Err(); err != nil {
+					rw.failBeforeHeaders(err)
+					_ = pw.CloseWithError(err)
+				} else {
 					rw.commit(http.StatusOK)
+					rw.populateTrailers()
+					_ = pw.Close()
 				}
+			} else {
 				rw.populateTrailers()
 				_ = pw.Close()
 			}
@@ -187,7 +203,7 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 			}()
 			p.handler.ServeHTTP(rw, clonedReq)
-			panicked = false
+			exitedNormally = true
 		}()
 	})
 	p.mu.Unlock()
@@ -219,6 +235,9 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 		}, nil
 	case <-reqCtx.Done():
 		err := reqCtx.Err()
+		if p.closed.Load() {
+			err = net.ErrClosed
+		}
 		cancel()
 		_ = pr.CloseWithError(err)
 		return nil, err
@@ -226,13 +245,14 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type pipeResponseWriter struct {
-	header      http.Header
-	snapHeader  http.Header
-	respTrailer http.Header
-	trailerKeys []string
-	statusCode  int
-	wroteHeader bool
-	handlerErr  error
+	header       http.Header
+	snapHeader   http.Header
+	respTrailer  http.Header
+	trailerKeys  []string
+	statusCode   int
+	wroteHeader  bool
+	suppressBody bool
+	handlerErr   error
 
 	pw          *io.PipeWriter
 	headerReady chan struct{}
@@ -261,6 +281,9 @@ func (w *pipeResponseWriter) Write(b []byte) (int, error) {
 			w.header.Set("Content-Type", http.DetectContentType(b))
 		}
 		w.commit(http.StatusOK)
+	}
+	if w.suppressBody {
+		return len(b), nil
 	}
 	return w.pw.Write(b)
 }
@@ -336,8 +359,6 @@ type HTTPServerFixture struct {
 	Listener *Listener
 	Addr     string
 
-	tr         *Transport
-	node       NodeID
 	baseCancel context.CancelFunc
 
 	closeOnce sync.Once
@@ -347,16 +368,62 @@ type HTTPServerFixture struct {
 	closed    bool
 	handlerWG sync.WaitGroup
 
-	connMu sync.Mutex
-	conns  map[net.Conn]bool
-	connWG sync.WaitGroup
+	connMu       sync.Mutex
+	closing      bool
+	conns        map[net.Conn]bool
+	simConns     map[*Conn]struct{}
+	resetTargets map[*Conn]struct{}
+	connWG       sync.WaitGroup
 
 	serveWG sync.WaitGroup
 }
 
+func sortSimConns(conns []*Conn) {
+	slices.SortFunc(conns, func(a, b *Conn) int {
+		if c := cmp.Compare(a.connID, b.connID); c != 0 {
+			return c
+		}
+		if a.fromClient == b.fromClient {
+			return 0
+		}
+		if a.fromClient {
+			return -1
+		}
+		return 1
+	})
+}
+
+func (f *HTTPServerFixture) abortOwnedConns(clearAll bool) {
+	f.connMu.Lock()
+	toReset := make([]*Conn, 0, len(f.resetTargets))
+	for sc := range f.resetTargets {
+		toReset = append(toReset, sc)
+	}
+	clear(f.resetTargets)
+
+	toAbort := make([]*Conn, 0, len(f.simConns))
+	for sc := range f.simConns {
+		toAbort = append(toAbort, sc)
+	}
+	if clearAll {
+		clear(f.simConns)
+	}
+	f.connMu.Unlock()
+
+	sortSimConns(toReset)
+	for _, sc := range toReset {
+		sc.injectReset(true)
+	}
+	sortSimConns(toAbort)
+	for _, sc := range toAbort {
+		sc.forceAbort(net.ErrClosed)
+	}
+}
+
 // Close idempotently tears down the HTTP server fixture: cancels the server base context,
-// closes Server and Listener, resets all connections on the server node, and waits for the
-// Serve loop, per-connection serve loops, and all tracked in-flight HTTP handlers to exit.
+// closes Server and Listener, resets and aborts only connections accepted by this fixture
+// (leaving other servers or outbound client connections on the same node untouched), and waits
+// for the Serve loop, per-connection serve loops, and all tracked in-flight HTTP handlers to exit.
 func (f *HTTPServerFixture) Close() error {
 	if f == nil {
 		return nil
@@ -365,6 +432,15 @@ func (f *HTTPServerFixture) Close() error {
 		f.handlerMu.Lock()
 		f.closed = true
 		f.handlerMu.Unlock()
+
+		f.connMu.Lock()
+		f.closing = true
+		for c := range f.conns {
+			if sc, ok := c.(*Conn); ok {
+				f.resetTargets[sc] = struct{}{}
+			}
+		}
+		f.connMu.Unlock()
 
 		if f.baseCancel != nil {
 			f.baseCancel()
@@ -375,19 +451,19 @@ func (f *HTTPServerFixture) Close() error {
 		if f.Listener != nil {
 			_ = f.Listener.Close()
 		}
-		if f.tr != nil {
-			f.tr.ResetNodeConns(f.node)
-		}
+		f.abortOwnedConns(false)
 		f.serveWG.Wait()
 		f.connWG.Wait()
 		f.handlerWG.Wait()
+		f.abortOwnedConns(true)
 	})
 	return f.closeErr
 }
 
 // ServeHTTP starts an *http.Server listening on (node, port) over tr and returns an
 // HTTPServerFixture whose Close() performs bubble-safe teardown (canceling request contexts,
-// closing Server/Listener, resetting node conns, and joining Serve and all in-flight handlers).
+// closing Server/Listener, resetting this fixture's connections, and joining Serve and all
+// in-flight handlers).
 // If port == 0, an ephemeral port is allocated deterministically.
 // Panics if tr is nil, handler is nil, or node is unknown.
 func (tr *Transport) ServeHTTP(node NodeID, port int, handler http.Handler) (*HTTPServerFixture, error) {
@@ -413,18 +489,19 @@ func (tr *Transport) ServeHTTP(node NodeID, port int, handler http.Handler) (*HT
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	fix := &HTTPServerFixture{
-		Listener:   ln,
-		Addr:       ln.Addr().String(),
-		tr:         tr,
-		node:       node,
-		baseCancel: baseCancel,
-		conns:      make(map[net.Conn]bool),
+		Listener:     ln,
+		Addr:         ln.Addr().String(),
+		baseCancel:   baseCancel,
+		conns:        make(map[net.Conn]bool),
+		simConns:     make(map[*Conn]struct{}),
+		resetTargets: make(map[*Conn]struct{}),
 	}
 
 	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fix.handlerMu.Lock()
 		if fix.closed {
 			fix.handlerMu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		fix.handlerWG.Add(1)
@@ -445,6 +522,12 @@ func (tr *Transport) ServeHTTP(node NodeID, port int, handler http.Handler) (*HT
 				if !fix.conns[c] {
 					fix.conns[c] = true
 					fix.connWG.Add(1)
+				}
+				if sc, ok := c.(*Conn); ok {
+					fix.simConns[sc] = struct{}{}
+					if fix.closing {
+						fix.resetTargets[sc] = struct{}{}
+					}
 				}
 			case http.StateClosed, http.StateHijacked:
 				if fix.conns[c] {

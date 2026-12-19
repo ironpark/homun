@@ -366,3 +366,45 @@ func TestClock_SyncTestBubbleExitAutoTeardown(t *testing.T) {
 		t.Fatalf("expected unstopped inject/time.Tick + blocked root to trigger synctest deadlock")
 	}
 }
+
+func TestClock_ConcurrentCloseSynchronizesAllCallers(t *testing.T) {
+	for range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			clk := sim.NewClock(sim.ClockConfig{
+				Nodes:    []sim.NodeID{"n1", "n2"},
+				BaseTime: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC),
+			})
+			var tickers []*sim.Ticker
+			for _, id := range []sim.NodeID{"n1", "n2"} {
+				nc := clk.Node(id)
+				for range 4 {
+					tickers = append(tickers, nc.NewTicker(5*time.Millisecond))
+				}
+			}
+			// Let all 8 tickers fire and park their deliverAndRearm goroutines on unbuffered C().
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					<-start
+					clk.Close()
+				})
+			}
+			close(start)
+			// Root goroutine races Close() with the 4 worker callers; every caller must wait
+			// until all deliverAndRearm goroutines have exited before returning.
+			clk.Close()
+			for _, tk := range tickers {
+				select {
+				case v := <-tk.C():
+					t.Fatalf("received tick %v after Close() returned", v)
+				default:
+				}
+			}
+			wg.Wait()
+		})
+	}
+}

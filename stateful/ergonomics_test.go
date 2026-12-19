@@ -1399,3 +1399,440 @@ func TestModelHasherAndBundleHashInRunParallel(t *testing.T) {
 
 	stateful.RunParallel(t, cfg, homun.WithChecks(25), homun.WithSeed(601))
 }
+
+// =============================================================================
+// 6. Review Regressions (Scoped Init Context/Cleanup, Wrapped Indeterminate,
+//    SeqRule SUT Panic Attribution, CloseSUTErr FailureSig, Retry Init Details)
+// =============================================================================
+
+func TestParallelConfigInitScopedContextAndCleanupSyncTest(t *testing.T) {
+	// 1. Under UseSyncTest: true, Attempt 0's t.Context() and t.Cleanup() must be scoped
+	//    to Attempt 0's synctest bubble so background goroutines watching <-t.Context().Done()
+	//    stop BEFORE synctest.Test checks quiescence and cleanups run before retry 1 starts
+	//    without leaking outside the bubble.
+	var (
+		inits           atomic.Int64
+		cleanups        atomic.Int64
+		leakedOnRetry   atomic.Bool
+		ctxNotCanceled  atomic.Bool
+		attempt0CtxDone atomic.Bool
+		ctxNotDoneLater atomic.Bool
+	)
+
+	cfg := stateful.ParallelConfig[*boundedCounterSUT, boundedCounterModel]{
+		Config: stateful.Config[*boundedCounterSUT, boundedCounterModel]{
+			Init: func(ht *homun.T) (*boundedCounterSUT, boundedCounterModel) {
+				idx := inits.Add(1)
+				if idx > 1 {
+					// Previous attempt's cleanup must already have finished before this retry starts!
+					if cleanups.Load() != idx-1 {
+						leakedOnRetry.Store(true)
+					}
+					if !attempt0CtxDone.Load() {
+						ctxNotDoneLater.Store(true)
+					}
+				}
+				_ = ht.Draw("cap", gen.IntRange(5, 20))
+				ctx := ht.Context()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					<-ctx.Done()
+				}()
+				ht.Cleanup(func() {
+					if ctx.Err() == nil {
+						ctxNotCanceled.Store(true)
+					}
+					<-done
+					if idx == 1 {
+						attempt0CtxDone.Store(true)
+					}
+					cleanups.Add(1)
+				})
+				return &boundedCounterSUT{capacity: 100}, boundedCounterModel{capacity: 100}
+			},
+			Actions: []stateful.ActionSpec[*boundedCounterSUT, boundedCounterModel]{
+				stateful.StaticRule(
+					"Add", 1,
+					gen.IntRange(1, 3),
+					func(s *boundedCounterSUT, d int) int { return s.add(d) },
+					func(m *boundedCounterModel, d int, got int) error {
+						m.val += d
+						if got != m.val {
+							return fmt.Errorf("got %d, want %d", got, m.val)
+						}
+						return nil
+					},
+				),
+			},
+		},
+		Workers:          2,
+		MaxParallelSteps: 2,
+		ParallelRetries:  3,
+		UseSyncTest:      true,
+		CloneModel:       func(m boundedCounterModel) boundedCounterModel { return m },
+		EqualModel:       func(a, b boundedCounterModel) bool { return a == b },
+	}
+
+	// Evaluate a concrete tape with 2 active workers (attempt 0 + 2 retries = 3 Init calls).
+	res := homun.Run("par_init_synctest_scope", stateful.ParallelPropertyWithT(t, cfg),
+		homun.WithChecks(5), homun.WithSeed(701))
+	if !res.Passed {
+		t.Fatalf("expected UseSyncTest Init context/cleanup scoping to pass, got:\n%s", res.FailureReport)
+	}
+	if inits.Load() < 5 {
+		t.Fatalf("expected multiple Init executions across attempts, got %d", inits.Load())
+	}
+	if cleanups.Load() != inits.Load() {
+		t.Fatalf("expected cleanups (%d) == inits (%d)", cleanups.Load(), inits.Load())
+	}
+	if leakedOnRetry.Load() {
+		t.Fatalf("attempt cleanup leaked past attempt boundary into subsequent retry")
+	}
+	if ctxNotCanceled.Load() {
+		t.Fatalf("attempt t.Context() was not canceled before t.Cleanup ran")
+	}
+	if ctxNotDoneLater.Load() {
+		t.Fatalf("attempt 0 t.Context() was still live when retry 1 started")
+	}
+
+	// 2. Non-synctest mode also scopes Attempt 0's t.Context() and t.Cleanup() before retry 1.
+	var nonSyncInits, nonSyncCleanups atomic.Int64
+	var nonSyncLeaked atomic.Bool
+	nonSyncCfg := cfg
+	nonSyncCfg.UseSyncTest = false
+	nonSyncCfg.Config.Init = func(ht *homun.T) (*boundedCounterSUT, boundedCounterModel) {
+		idx := nonSyncInits.Add(1)
+		if idx > 1 && nonSyncCleanups.Load() != idx-1 {
+			nonSyncLeaked.Store(true)
+		}
+		ctx := ht.Context()
+		ht.Cleanup(func() {
+			if ctx.Err() == nil {
+				nonSyncLeaked.Store(true)
+			}
+			nonSyncCleanups.Add(1)
+		})
+		return &boundedCounterSUT{capacity: 100}, boundedCounterModel{capacity: 100}
+	}
+	resNonSync := homun.Run("par_init_nonsync_scope", stateful.ParallelProperty(nonSyncCfg),
+		homun.WithChecks(5), homun.WithSeed(702))
+	if !resNonSync.Passed {
+		t.Fatalf("expected non-synctest Init scoping to pass, got:\n%s", resNonSync.FailureReport)
+	}
+	if nonSyncCleanups.Load() != nonSyncInits.Load() || nonSyncLeaked.Load() {
+		t.Fatalf("non-synctest attempt scoping failed: inits=%d cleanups=%d leaked=%v",
+			nonSyncInits.Load(), nonSyncCleanups.Load(), nonSyncLeaked.Load())
+	}
+
+	// 3. Panic inside Attempt 0's t.Cleanup is captured and reported (never silently dropped).
+	panicCleanupCfg := cfg
+	panicCleanupCfg.ParallelRetries = 1
+	panicCleanupCfg.ShrinkRetries = 1
+	panicCleanupCfg.Config.Init = func(ht *homun.T) (*boundedCounterSUT, boundedCounterModel) {
+		ht.Cleanup(func() { panic("attempt0 cleanup boom") })
+		return &boundedCounterSUT{capacity: 100}, boundedCounterModel{capacity: 100}
+	}
+	resPanicCleanup := homun.Run("par_init_cleanup_panic", stateful.ParallelPropertyWithT(t, panicCleanupCfg),
+		homun.WithChecks(3), homun.WithSeed(703), homun.WithMaxShrinks(5))
+	if resPanicCleanup.Passed || resPanicCleanup.FailureSig != "id=stateful:parallel:cleanup_panic" {
+		t.Fatalf("expected id=stateful:parallel:cleanup_panic, got passed=%v sig=%q\n%s",
+			resPanicCleanup.Passed, resPanicCleanup.FailureSig, resPanicCleanup.FailureReport)
+	}
+	if !strings.Contains(resPanicCleanup.FailureReport, "attempt0 cleanup boom") {
+		t.Fatalf("expected cleanup panic detail in report:\n%s", resPanicCleanup.FailureReport)
+	}
+}
+
+type wrappedIndetErr struct {
+	indet bool
+}
+
+func (e wrappedIndetErr) Error() string         { return "rpc timeout" }
+func (e wrappedIndetErr) IsIndeterminate() bool { return e.indet }
+
+type ptrIndetErr struct {
+	indet bool
+}
+
+func (e *ptrIndetErr) Error() string         { return "ptr rpc timeout" }
+func (e *ptrIndetErr) IsIndeterminate() bool { return e.indet }
+
+func TestWrappedIndeterminateErrorDetection(t *testing.T) {
+	wrappedErr := fmt.Errorf("rpc wrap: %w", wrappedIndetErr{indet: true})
+	wrappedPtrErr := fmt.Errorf("rpc ptr wrap: %w", &ptrIndetErr{indet: true})
+
+	cases := []struct {
+		name string
+		spec stateful.ActionSpec[struct{}, struct{}]
+	}{
+		{
+			name: "StaticRuleErr_value",
+			spec: stateful.StaticRuleErr(
+				"CallStatic", 1, gen.Const(1),
+				func(struct{}, int) (int, error) { return 0, wrappedErr },
+				func(*struct{}, int, int, error) error { return errors.New("should not run step") },
+			),
+		},
+		{
+			name: "RuleErr_ptr",
+			spec: stateful.RuleErr(
+				"CallDyn", 1, func(struct{}) homun.Gen[int] { return gen.Const(1) },
+				func(struct{}, int) (int, error) { return 0, wrappedPtrErr },
+				func(*struct{}, int, int, error) error { return errors.New("should not run step") },
+			),
+		},
+		{
+			name: "NoArgRuleErr_wrapped",
+			spec: stateful.NoArgRuleErr(
+				"CallNoArg", 1,
+				func(struct{}) (int, error) { return 0, wrappedErr },
+				func(*struct{}, int, error) error { return errors.New("should not run step") },
+			),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prop := stateful.Property(stateful.Config[struct{}, struct{}]{
+				MaxSteps: 1,
+				NewSUT:   func() struct{} { return struct{}{} },
+				NewModel: func() struct{} { return struct{}{} },
+				Actions:  []stateful.ActionSpec[struct{}, struct{}]{tc.spec},
+			})
+			// Tape [1, 0, 0]: continue=1, actionIdx=0, arg=0 -> executes 1 step and must discard via ObserveIndeterminate!
+			ev := testhook.EvalShrinkTape(prop, []uint64{1, 0, 0})
+			if ev.Outcome != tape.OutcomeDiscard {
+				t.Fatalf("expected OutcomeDiscard for wrapped IndeterminateResult error, got %s (sig=%s)", ev.Outcome, ev.Sig)
+			}
+		})
+	}
+
+	// Typed-nil pointer wrapped with %w must NOT panic in isErrorIndeterminate and must NOT be treated as indeterminate.
+	var typedNil *ptrIndetErr
+	wrappedNilErr := fmt.Errorf("wrapped typed nil: %w", typedNil)
+	stepRan := false
+	propNil := stateful.Property(stateful.Config[struct{}, struct{}]{
+		MaxSteps: 1,
+		NewSUT:   func() struct{} { return struct{}{} },
+		NewModel: func() struct{} { return struct{}{} },
+		Actions: []stateful.ActionSpec[struct{}, struct{}]{
+			stateful.NoArgRuleErr(
+				"NilIndet", 1,
+				func(struct{}) (int, error) { return 0, wrappedNilErr },
+				func(*struct{}, int, error) error {
+					stepRan = true
+					return nil
+				},
+			),
+		},
+	})
+	evNil := testhook.EvalShrinkTape(propNil, []uint64{1, 0, 0, 0})
+	if evNil.Outcome != tape.OutcomePass || !stepRan {
+		t.Fatalf("expected wrapped typed-nil error to pass safely without panic, got outcome=%s stepRan=%v", evNil.Outcome, stepRan)
+	}
+}
+
+func TestSeqRuleSUTPanicAttribution(t *testing.T) {
+	// 1. StaticSeqRule panic in exec must be reported as a genuine SUT panic (NOT stateful:model_panic).
+	staticRes := homun.Run("static_seq_sut_panic", stateful.Property(stateful.Config[struct{}, int]{
+		MaxSteps: 3,
+		NewSUT:   func() struct{} { return struct{}{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[struct{}, int]{
+			stateful.StaticSeqRule(
+				"ExplodeStatic", 1,
+				gen.IntRange(1, 5),
+				func(struct{}, *int, int) error {
+					panic("sut boom static")
+				},
+			),
+		},
+	}), homun.WithChecks(10), homun.WithSeed(1))
+	if staticRes.Passed {
+		t.Fatalf("expected StaticSeqRule SUT panic to fail")
+	}
+	if strings.Contains(staticRes.FailureSig, "stateful:model_panic") {
+		t.Fatalf("StaticSeqRule SUT panic must NOT be attributed to stateful:model_panic, got %q", staticRes.FailureSig)
+	}
+	if !strings.HasPrefix(staticRes.FailureSig, "panic(string@") {
+		t.Fatalf("expected genuine SUT panic signature panic(string@...), got %q", staticRes.FailureSig)
+	}
+	if !strings.Contains(staticRes.FailureReport, "[PANIC]") {
+		t.Fatalf("expected [PANIC] log in report:\n%s", staticRes.FailureReport)
+	}
+
+	// 2. SeqRule panic in exec must also be reported as a genuine SUT panic (NOT stateful:model_panic).
+	dynRes := homun.Run("dyn_seq_sut_panic", stateful.Property(stateful.Config[struct{}, int]{
+		MaxSteps: 3,
+		NewSUT:   func() struct{} { return struct{}{} },
+		NewModel: func() int { return 0 },
+		Actions: []stateful.ActionSpec[struct{}, int]{
+			stateful.SeqRule(
+				"ExplodeDyn", 1,
+				func(int) homun.Gen[int] { return gen.IntRange(1, 5) },
+				func(struct{}, *int, int) error {
+					panic("sut boom dyn")
+				},
+			),
+		},
+	}), homun.WithChecks(10), homun.WithSeed(2))
+	if dynRes.Passed {
+		t.Fatalf("expected SeqRule SUT panic to fail")
+	}
+	if strings.Contains(dynRes.FailureSig, "stateful:model_panic") {
+		t.Fatalf("SeqRule SUT panic must NOT be attributed to stateful:model_panic, got %q", dynRes.FailureSig)
+	}
+	if !strings.HasPrefix(dynRes.FailureSig, "panic(string@") {
+		t.Fatalf("expected genuine SUT panic signature panic(string@...), got %q", dynRes.FailureSig)
+	}
+
+	// 3. CloneArgs panic inside StaticSeqRule must STILL be attributed to stateful:model_panic.
+	clonePanicRes := homun.Run("seq_clone_panic", stateful.Property(stateful.Config[struct{}, struct{}]{
+		MaxSteps: 3,
+		NewSUT:   func() struct{} { return struct{}{} },
+		NewModel: func() struct{} { return struct{}{} },
+		Actions: []stateful.ActionSpec[struct{}, struct{}]{
+			stateful.StaticSeqRule(
+				"BadCloneSeq", 1,
+				gen.Const(panickingClonerArg{failOnSecond: true}),
+				func(struct{}, *struct{}, panickingClonerArg) error { return nil },
+			),
+		},
+	}), homun.WithChecks(10), homun.WithSeed(3))
+	if clonePanicRes.Passed || clonePanicRes.FailureSig != "id=stateful:model_panic:BadCloneSeq:CloneArgs" {
+		t.Fatalf("expected id=stateful:model_panic:BadCloneSeq:CloneArgs, got passed=%v sig=%q",
+			clonePanicRes.Passed, clonePanicRes.FailureSig)
+	}
+}
+
+func TestSequentialCloseSUTErrPreservesPrimaryFailureSig(t *testing.T) {
+	// 1. Sequential UseSyncTest: true + CloseSUTErr + SUT panic must preserve the SUT panic's
+	//    FailureSig (ID == "", Kind == FailurePanic), NOT overwrite it with "stateful:close_sut".
+	propPanic := stateful.Property(stateful.Config[*int, int]{
+		MaxSteps:    1,
+		UseSyncTest: true,
+		Init:        func(_ *homun.T) (*int, int) { v := 0; return &v, 0 },
+		CloseSUTErr: func(*int) error { return errors.New("dirty close after panic") },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.NoArgRule(
+				"PanicOp", 1,
+				func(*int) int { panic("sut boom in synctest") },
+				func(*int, int) error { return nil },
+			),
+		},
+	})
+	ev := testhook.EvalShrinkTapeWithT(t, propPanic, []uint64{1, 0})
+	if ev.Outcome != tape.OutcomeFail {
+		t.Fatalf("expected OutcomeFail, got %s", ev.Outcome)
+	}
+	if ev.Sig.Kind != tape.FailurePanic {
+		t.Fatalf("expected FailurePanic, got %s", ev.Sig)
+	}
+	if ev.Sig.ID != "" {
+		t.Fatalf("CloseSUTErr clobbered SUT panic FailureSig.ID: got %q, want empty", ev.Sig.ID)
+	}
+	if ev.PanicVal != "sut boom in synctest" {
+		t.Fatalf("expected panic value %q, got %v", "sut boom in synctest", ev.PanicVal)
+	}
+	joinedMsgs := strings.Join(ev.FailMsgs, "\n")
+	if !strings.Contains(joinedMsgs, "dirty close after panic") {
+		t.Fatalf("expected CloseSUTErr message to remain attached in FailMsgs, got %q", joinedMsgs)
+	}
+
+	// 2. Un-ID'd body failure (t.Errorf in Config.Init) + CloseSUTErr must NOT clobber FailureSig.ID either.
+	propBodyErr := stateful.Property(stateful.Config[*int, int]{
+		MaxSteps:    1,
+		UseSyncTest: true,
+		Init: func(ht *homun.T) (*int, int) {
+			ht.Errorf("primary init error without ID")
+			v := 0
+			return &v, 0
+		},
+		CloseSUTErr: func(*int) error { return errors.New("secondary close err") },
+		Actions: []stateful.ActionSpec[*int, int]{
+			stateful.NoArgRule("Noop", 1, func(*int) int { return 0 }, func(*int, int) error { return nil }),
+		},
+	})
+	ev2 := testhook.EvalShrinkTapeWithT(t, propBodyErr, []uint64{0})
+	if ev2.Outcome != tape.OutcomeFail || ev2.Sig.Kind != tape.FailureAssert || ev2.Sig.ID != "" {
+		t.Fatalf("expected un-ID'd FailureAssert preserved, got outcome=%s sig=%s", ev2.Outcome, ev2.Sig)
+	}
+}
+
+type panickingError struct{}
+
+func (panickingError) Error() string { panic("error method exploded") }
+
+func TestParallelRetryConfigInitFailureDetailsAndCustomID(t *testing.T) {
+	// 1. When Config.Init passes on Attempt 0 and fails on retry (Attempt >= 1) with a custom
+	//    FailureID and message, both the custom FailureID and exact message must surface.
+	var calls atomic.Int64
+	cfg := stateful.ParallelConfig[*boundedCounterSUT, boundedCounterModel]{
+		Config: stateful.Config[*boundedCounterSUT, boundedCounterModel]{
+			Init: func(ht *homun.T) (*boundedCounterSUT, boundedCounterModel) {
+				capVal := ht.Draw("cap", gen.IntRange(5, 10))
+				if calls.Add(1) == 2 {
+					ht.FailureID("init:retry_broken")
+					ht.Fatalf("retry init detail: capacity=%d rejected", capVal)
+				}
+				return &boundedCounterSUT{capacity: capVal}, boundedCounterModel{capacity: capVal}
+			},
+			Actions: []stateful.ActionSpec[*boundedCounterSUT, boundedCounterModel]{
+				stateful.StaticRule(
+					"Add", 1,
+					gen.IntRange(1, 2),
+					func(s *boundedCounterSUT, d int) int { return s.add(d) },
+					func(m *boundedCounterModel, d int, got int) error {
+						if m.val+d <= m.capacity {
+							m.val += d
+						}
+						if got != m.val {
+							return fmt.Errorf("got %d, want %d", got, m.val)
+						}
+						return nil
+					},
+				),
+			},
+		},
+		Workers:          2,
+		MaxParallelSteps: 2,
+		ParallelRetries:  3,
+		ShrinkRetries:    2,
+		CloneModel:       func(m boundedCounterModel) boundedCounterModel { return m },
+	}
+	res := homun.Run("par_retry_init_fail", stateful.ParallelProperty(cfg),
+		homun.WithChecks(20), homun.WithSeed(801), homun.WithMaxShrinks(5))
+	if res.Passed {
+		t.Fatalf("expected retry Config.Init failure to fail")
+	}
+	if res.FailureSig != "id=init:retry_broken" {
+		t.Fatalf("expected id=init:retry_broken, got %q\n%s", res.FailureSig, res.FailureReport)
+	}
+	if !strings.Contains(res.FailureReport, "retry init detail:") {
+		t.Fatalf("expected real Config.Init failure message in report:\n%s", res.FailureReport)
+	}
+
+	// 2. CloseSUTErr returning an error whose Error() method panics must be formatted safely.
+	panicErrRes := homun.Run("par_panicking_close_err", stateful.ParallelProperty(stateful.ParallelConfig[*int, int]{
+		Config: stateful.Config[*int, int]{
+			Init:        func(_ *homun.T) (*int, int) { v := 0; return &v, 0 },
+			CloseSUTErr: func(*int) error { return panickingError{} },
+			Actions: []stateful.ActionSpec[*int, int]{
+				stateful.NoArgRule("Noop", 1, func(s *int) int { return *s }, func(*int, int) error { return nil }),
+			},
+		},
+		Workers:          2,
+		MaxParallelSteps: 2,
+		ParallelRetries:  1,
+		ShrinkRetries:    1,
+		CloneModel:       func(m int) int { return m },
+	}), homun.WithChecks(5), homun.WithSeed(802), homun.WithMaxShrinks(5))
+	if panicErrRes.Passed || panicErrRes.FailureSig != "id=stateful:parallel:close_sut" {
+		t.Fatalf("expected safe CloseSUTErr failure, got passed=%v sig=%q\n%s",
+			panicErrRes.Passed, panicErrRes.FailureSig, panicErrRes.FailureReport)
+	}
+	if !strings.Contains(panicErrRes.FailureReport, "panic in") {
+		t.Fatalf("expected safeErrString panic marker in report:\n%s", panicErrRes.FailureReport)
+	}
+}

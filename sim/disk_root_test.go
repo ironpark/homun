@@ -432,3 +432,85 @@ func TestDiskRoot_UnlinkedPinnedRootGCAndMaxFilesRecovery(t *testing.T) {
 		t.Fatalf("expected ErrNoSpace on 5th file (6th inode), got %v", err)
 	}
 }
+
+func TestDiskRoot_CloseLinkedDirAndDeepUnlinkedSubtreeGC(t *testing.T) {
+	// MaxFiles = 6: root(1) + live(2) + a(3) + b(4) + f1(5) + f2(6).
+	d := sim.NewDisk(sim.DiskConfig{MaxFiles: 6})
+	if err := d.MkdirAll("live/a/b", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("live/a/f1.txt", []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteFile("live/a/b/f2.txt", []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closing a *Root on a still-linked directory must preserve the directory and its subtree.
+	rLive, err := d.OpenRoot("live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rLive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.ReadFile("live/a/b/f2.txt"); err != nil || string(got) != "two" {
+		t.Fatalf("still-linked subtree lost after root.Close: got %q err=%v", got, err)
+	}
+
+	// Unlink an empty dir pinned by rOuter, populate nested subtrees under it, pin inner subtree
+	// with rInner, close rOuter, and verify unpinned branch is reclaimed while rInner survives!
+	d2 := sim.NewDisk(sim.DiskConfig{MaxFiles: 6})
+	if err := d2.Mkdir("tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rOuter, err := d2.OpenRoot("tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d2.Remove("tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rOuter.MkdirAll("keep/sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := rOuter.WriteFile("keep/sub/ok.txt", []byte("alive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := rOuter.WriteFile("drop.txt", []byte("gone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 6/6 inodes used: root, tmp, keep, sub, ok.txt, drop.txt.
+	if err := d2.WriteFile("full.txt", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("expected ErrNoSpace at 6/6 inodes, got %v", err)
+	}
+	rInner, err := rOuter.OpenRoot("keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing rOuter reclaims tmp + drop.txt (2 slots), keeping keep + sub + ok.txt!
+	if err := rOuter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rInner.ReadFile("sub/ok.txt"); err != nil || string(got) != "alive" {
+		t.Fatalf("rInner.ReadFile = (%q, %v), want (alive, nil)", got, err)
+	}
+	// Exactly 2 inode slots were freed.
+	for _, nm := range []string{"slot1.txt", "slot2.txt"} {
+		if err := d2.WriteFile(nm, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("expected freed slot for %s: %v", nm, err)
+		}
+	}
+	if err := d2.WriteFile("slot3.txt", []byte("x"), 0o644); !errors.Is(err, sim.ErrNoSpace) {
+		t.Fatalf("expected ErrNoSpace after filling 2 freed slots, got %v", err)
+	}
+	// Closing rInner reclaims keep + sub + ok.txt (3 more slots).
+	if err := rInner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, nm := range []string{"slot3.txt", "slot4.txt", "slot5.txt"} {
+		if err := d2.WriteFile(nm, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("expected freed slot for %s after rInner.Close: %v", nm, err)
+		}
+	}
+}

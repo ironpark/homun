@@ -1,9 +1,11 @@
 package stateful
 
 import (
+	"context"
 	"fmt"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +19,7 @@ const parallelInitPropName = "stateful:parallel:init"
 
 type capturedInitTape struct {
 	replayToken string
+	maxDraws    int
 }
 
 func captureInitTape(ts *tape.Source, startChoice, startSpan int) capturedInitTape {
@@ -56,8 +59,13 @@ func captureInitTape(ts *tape.Source, startChoice, startSpan int) capturedInitTa
 			})
 		}
 	}
+	maxDraws := 0
+	if lim := ts.Limits().MaxDraws; lim > 0 {
+		maxDraws = lim
+	}
 	return capturedInitTape{
 		replayToken: tape.EncodeReplay(parallelInitPropName, subChoices, subSpans),
+		maxDraws:    maxDraws,
 	}
 }
 
@@ -67,13 +75,16 @@ func hasAttemptFailure[M any](res *parallelAttempt[M]) bool {
 		res.modelPanic != nil ||
 		res.workerGoexit ||
 		res.sutPanic != nil ||
+		res.initFailMsg != "" ||
+		res.initFailPanic != nil ||
 		res.initInvErr != nil ||
 		res.prefixSpecErr != nil ||
 		res.prefixInvErr != nil ||
 		res.closePanic != nil ||
 		res.closeGoexit ||
 		res.closeBlocked ||
-		res.closeErr != nil
+		res.closeErr != nil ||
+		res.cleanupPanic != nil
 }
 
 // runInSyncTestBubble runs fn inside a Go 1.27 testing/synctest bubble while recovering
@@ -83,7 +94,7 @@ func runInSyncTestBubble[M any](
 	outerT *testing.T,
 	activeState **workerRunState[M],
 	res *parallelAttempt[M],
-	fn func(),
+	fn func(bubbleCtx context.Context),
 ) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -99,8 +110,8 @@ func runInSyncTestBubble[M any](
 			res.sutPanicStack = trimStack(string(debug.Stack()))
 		}
 	}()
-	synctest.Test(outerT, func(_ *testing.T) {
-		fn()
+	synctest.Test(outerT, func(st *testing.T) {
+		fn(st.Context())
 	})
 }
 
@@ -200,27 +211,47 @@ func runParallelReplayAttempt[S any, M any](
 	prefixPlan []drawnStep[S, M],
 	workerPlans [][]drawnStep[S, M],
 	inSyncTest bool,
+	bubbleCtx context.Context,
 	activeState **workerRunState[M],
 	res *parallelAttempt[M],
 ) {
 	if cfg.Init != nil {
-		evalRes, err := testhook.EvalStrictReplay(parallelInitPropName, func(initT *homun.T) {
+		evalRes, err := testhook.EvalStrictReplayWithLimits(parallelInitPropName, func(initT *homun.T) {
 			runParallelReplayAttemptBody(cfg, vc, attemptTimeout, initT, prefixPlan, workerPlans, inSyncTest, activeState, res)
-		}, initTape.replayToken)
+		}, initTape.replayToken, initTape.maxDraws, bubbleCtx)
 		if err != nil {
 			res.rebindFailed = true
 			return
 		}
-		if hasAttemptFailure(res) || res.prefixIndeterminate || res.rebindFailed {
+		hasPrimaryFailure := res.bubbleDeadlock != "" ||
+			res.workerTimeout != "" ||
+			res.modelPanic != nil ||
+			res.workerGoexit ||
+			res.sutPanic != nil ||
+			res.initInvErr != nil ||
+			res.prefixSpecErr != nil ||
+			res.prefixInvErr != nil
+		if hasPrimaryFailure || res.prefixIndeterminate || res.rebindFailed {
+			return
+		}
+		if evalRes.Outcome == tape.OutcomeFail {
+			res.initFailID = evalRes.Sig.ID
+			if evalRes.PanicVal != nil {
+				res.initFailPanic = evalRes.PanicVal
+				res.initFailStack = evalRes.PanicStack
+			}
+			if len(evalRes.FailMsgs) > 0 {
+				res.initFailMsg = strings.Join(evalRes.FailMsgs, "\n")
+			} else if evalRes.PanicVal == nil {
+				res.initFailMsg = fmt.Sprintf("Config.Init failed during parallel retry (%s)", evalRes.Sig)
+			}
+			return
+		}
+		if hasAttemptFailure(res) {
 			return
 		}
 		if evalRes.Outcome == tape.OutcomeOverrun || evalRes.Outcome == tape.OutcomeDiscard || evalRes.SchemaStatus != tape.OutcomePass {
 			res.rebindFailed = true
-			return
-		}
-		if evalRes.Outcome == tape.OutcomeFail {
-			res.modelPanic = fmt.Sprintf("Config.Init failed during parallel retry (%s)", evalRes.Sig)
-			res.modelPanicWhere = "Config.Init"
 			return
 		}
 		return

@@ -97,8 +97,34 @@ var (
 	bubbleIDFn           atomic.Pointer[func() uint64]
 	bubbleTeardownMu     sync.Mutex
 	bubbleTeardownNextID uint64
+	managedBubbles       = make(map[uint64]int)
 	bubbleTeardowns      = make(map[uint64][]bubbleTeardownEntry)
 )
+
+// BeginSyncTestBubble marks bubbleID as actively managed by homun.SyncTest so that
+// RegisterBubbleTeardown accepts hooks for it. Calls are reference-counted per bubbleID.
+func BeginSyncTestBubble(bubbleID uint64) {
+	if bubbleID == 0 {
+		return
+	}
+	bubbleTeardownMu.Lock()
+	managedBubbles[bubbleID]++
+	bubbleTeardownMu.Unlock()
+}
+
+// EndSyncTestBubble releases one active homun.SyncTest management count for bubbleID.
+func EndSyncTestBubble(bubbleID uint64) {
+	if bubbleID == 0 {
+		return
+	}
+	bubbleTeardownMu.Lock()
+	if n := managedBubbles[bubbleID]; n <= 1 {
+		delete(managedBubbles, bubbleID)
+	} else {
+		managedBubbles[bubbleID] = n - 1
+	}
+	bubbleTeardownMu.Unlock()
+}
 
 // RegisterBubbleIDFunc installs a provider that returns the calling goroutine's synctest
 // bubble ID (0 when outside a bubble). Called by sim init so root homun.SyncTest can query
@@ -123,12 +149,17 @@ func CurrentBubbleID() uint64 {
 // RegisterBubbleTeardown registers fn to run deterministically (in LIFO order) when the
 // homun.SyncTest bubble identified by bubbleID exits cleanly, before synctest.Test verifies
 // bubble quiescence. Returns an idempotent unregister function (intended to be called on
-// explicit Close to prevent map retention). If bubbleID == 0 or fn == nil, returns a no-op.
+// explicit Close to prevent map retention). If bubbleID == 0, fn == nil, or bubbleID is not
+// actively managed by homun.SyncTest (BeginSyncTestBubble), returns a no-op without storing fn.
 func RegisterBubbleTeardown(bubbleID uint64, fn func()) func() {
 	if bubbleID == 0 || fn == nil {
 		return func() {}
 	}
 	bubbleTeardownMu.Lock()
+	if managedBubbles[bubbleID] <= 0 {
+		bubbleTeardownMu.Unlock()
+		return func() {}
+	}
 	bubbleTeardownNextID++
 	id := bubbleTeardownNextID
 	bubbleTeardowns[bubbleID] = append(bubbleTeardowns[bubbleID], bubbleTeardownEntry{id: id, fn: fn})
@@ -156,35 +187,60 @@ func RegisterBubbleTeardown(bubbleID uint64, fn func()) func() {
 }
 
 // DiscardBubbleTeardowns drops any registered teardown hooks for bubbleID without invoking
-// them (used when a synctest bubble deadlocks and its bubbled channels cannot be touched
-// from outside the bubble).
+// them and releases bubbleID's active SyncTest management count (used when a synctest bubble
+// deadlocks and its bubbled channels cannot be touched from outside the bubble).
 func DiscardBubbleTeardowns(bubbleID uint64) {
 	if bubbleID == 0 {
 		return
 	}
 	bubbleTeardownMu.Lock()
 	delete(bubbleTeardowns, bubbleID)
+	if n := managedBubbles[bubbleID]; n <= 1 {
+		delete(managedBubbles, bubbleID)
+	} else {
+		managedBubbles[bubbleID] = n - 1
+	}
 	bubbleTeardownMu.Unlock()
 }
 
-// RunBubbleTeardowns pops and runs all teardown hooks registered for bubbleID in LIFO order.
+// RunBubbleTeardowns pops and runs all teardown hooks registered for bubbleID in LIFO order
+// and releases bubbleID's active SyncTest management count. Every registered hook runs even
+// if an earlier hook panics; if any hook panics, the first panic value is re-panicked after
+// all remaining hooks complete.
 func RunBubbleTeardowns(bubbleID uint64) {
 	if bubbleID == 0 {
 		return
 	}
+	defer EndSyncTestBubble(bubbleID)
+
+	var (
+		hasPanic   bool
+		firstPanic any
+	)
 	for {
 		bubbleTeardownMu.Lock()
 		list := bubbleTeardowns[bubbleID]
 		if len(list) == 0 {
 			delete(bubbleTeardowns, bubbleID)
 			bubbleTeardownMu.Unlock()
-			return
+			break
 		}
 		delete(bubbleTeardowns, bubbleID)
 		bubbleTeardownMu.Unlock()
 
 		for i := len(list) - 1; i >= 0; i-- {
-			list[i].fn()
+			func(f func()) {
+				defer func() {
+					if r := recover(); r != nil && !hasPanic {
+						hasPanic = true
+						firstPanic = r
+					}
+				}()
+				f()
+			}(list[i].fn)
 		}
+	}
+	if hasPanic {
+		panic(firstPanic)
 	}
 }

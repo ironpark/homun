@@ -430,24 +430,22 @@ func (d *Disk) gcVolatileIfUnlinkedLocked(id uint64) {
 	if in == nil {
 		return
 	}
-	// Check if id is still linked anywhere in volatile dir tree or under an open directory.
-	if d.isVolatileReachableLocked(id) {
-		return
-	}
 	if !in.isDir {
+		// Check if id is still linked anywhere in volatile dir tree or under an open directory.
+		if d.isVolatileReachableLocked(id) {
+			return
+		}
 		delete(d.volatile.inodes, id)
 		return
 	}
-	// Unlinked directory whose last open reference was released: reclaim its entire
-	// unreachable volatile subtree (preserving inodes with open handles or reachable
-	// from rootInodeID or another still-open directory inode).
-	var subtree []uint64
-	walkReachableInodes(&d.volatile, id, func(subID uint64) bool {
-		subtree = append(subtree, subID)
-		return true
-	})
+	// Directory inode: build the reachable set ONCE (from rootInodeID + open dir inodes).
+	// Return early if id is still reachable; otherwise reclaim its unreachable volatile
+	// subtree using that exact reachable set.
 	reachable := make(map[uint64]struct{})
 	markReachable := func(startID uint64) {
+		if _, already := reachable[startID]; already {
+			return
+		}
 		walkReachableInodes(&d.volatile, startID, func(cur uint64) bool {
 			reachable[cur] = struct{}{}
 			return true
@@ -462,6 +460,14 @@ func (d *Disk) gcVolatileIfUnlinkedLocked(id uint64) {
 			markReachable(openID)
 		}
 	}
+	if _, ok := reachable[id]; ok {
+		return
+	}
+	var subtree []uint64
+	walkReachableInodes(&d.volatile, id, func(subID uint64) bool {
+		subtree = append(subtree, subID)
+		return true
+	})
 	for _, subID := range subtree {
 		if subID == rootInodeID || d.openCount[subID] > 0 {
 			continue

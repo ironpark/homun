@@ -15,7 +15,10 @@ import "testing"
 //   - Under parallel execution (WithWorkers(n > 1)): each worker goroutine invokes setup(t)
 //     once before entering the work loop to obtain its own private fixture F, reuses it across
 //     all attempts on that worker, and invokes its returned cleanup (if non-nil) via defer
-//     when the worker exits.
+//     when the worker exits. Because setup runs on worker goroutines under WithWorkers(n > 1),
+//     avoid calling tb.Fatal/tb.FailNow inside setup (Go's testing package forbids FailNow on
+//     non-test goroutines); return errors or panic on setup failure, or use goroutine-safe
+//     helpers such as tb.TempDir() and tb.Helper().
 //
 // Panics immediately if t, setup, or prop is nil.
 func CheckWithFixture[F any](
@@ -36,9 +39,11 @@ func CheckWithFixture[F any](
 	t.Helper()
 
 	var (
-		seqInit    bool
-		seqFixture F
-		seqCleanup func()
+		seqInit     bool
+		seqPanicked bool
+		seqPanic    any
+		seqFixture  F
+		seqCleanup  func()
 	)
 	defer func() {
 		if seqCleanup != nil {
@@ -48,8 +53,19 @@ func CheckWithFixture[F any](
 
 	seqProp := func(ht *T) {
 		if !seqInit {
-			seqFixture, seqCleanup = setup(t)
 			seqInit = true
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						seqPanicked = true
+						seqPanic = r
+					}
+				}()
+				seqFixture, seqCleanup = setup(t)
+			}()
+		}
+		if seqPanicked {
+			panic(seqPanic)
 		}
 		prop(ht, seqFixture)
 	}
@@ -82,9 +98,11 @@ func RunWithFixture[F any](
 	}
 
 	var (
-		seqInit    bool
-		seqFixture F
-		seqCleanup func()
+		seqInit     bool
+		seqPanicked bool
+		seqPanic    any
+		seqFixture  F
+		seqCleanup  func()
 	)
 	defer func() {
 		if seqCleanup != nil {
@@ -94,8 +112,19 @@ func RunWithFixture[F any](
 
 	seqProp := func(ht *T) {
 		if !seqInit {
-			seqFixture, seqCleanup = setup()
 			seqInit = true
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						seqPanicked = true
+						seqPanic = r
+					}
+				}()
+				seqFixture, seqCleanup = setup()
+			}()
+		}
+		if seqPanicked {
+			panic(seqPanic)
 		}
 		prop(ht, seqFixture)
 	}

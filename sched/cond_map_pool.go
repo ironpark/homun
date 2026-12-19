@@ -69,7 +69,25 @@ func (c *Cond) initStd() {
 	})
 }
 
-func (c *Cond) enterOutside(op string) func() {
+// recordOutsideUntracked records FailureUntracked on s from a goroutine running outside
+// s's synctest bubble. Unlike recordUntracked, it must NOT call s.signalArrivalLocked()
+// because s.anyArrival is a synctest-bubble channel and sending on it from outside the
+// bubble triggers a Go runtime fatal error.
+func (s *Scheduler) recordOutsideUntracked(pc uintptr, op string) {
+	s.mu.Lock()
+	if s.untrackedMsg == "" {
+		s.untrackedFailID = FailureUntracked
+		msg := fmt.Sprintf("sched: untracked goroutine inside controlled bubble called %s (spawn goroutines via sched.Go / sched.WaitGroup.Go / sched.Tracked)", op)
+		if loc := symbolizePC(pc); loc != "" {
+			s.untrackedMsg = fmt.Sprintf("%s at %s", msg, loc)
+		} else {
+			s.untrackedMsg = msg
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (c *Cond) enterOutside(op string) (cleanup func(), conflict bool) {
 	c.outsideActive.Add(1)
 	if activeBubbleCount.Load() > 0 {
 		globalLockMu.Lock()
@@ -82,14 +100,16 @@ func (c *Cond) enterOutside(op string) func() {
 		}
 		globalLockMu.Unlock()
 		if ownerBubble != 0 {
-			if ownerSched, ok := lookupSchedulerForBubble(ownerBubble); ok {
-				ownerSched.recordUntracked(captureUserPC(), op+" (used concurrently outside sched.Run)")
+			if ownerSched, ok := lookupSchedulerForBubble(ownerBubble); ok && ownerSched != nil {
+				ownerSched.recordOutsideUntracked(captureUserPC(), op+" (used concurrently outside sched.Run)")
+				c.outsideActive.Add(-1)
+				return nil, true
 			}
 		}
 	}
 	return func() {
 		c.outsideActive.Add(-1)
-	}
+	}, false
 }
 
 // claimCondLocked claims bubble ownership of c in globalLockOwners while preserving the
@@ -140,7 +160,11 @@ func (c *Cond) Wait() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Wait")
 	if !active {
-		defer c.enterOutside("Cond.Wait")()
+		cleanup, conflict := c.enterOutside("Cond.Wait")
+		if conflict {
+			panic("sched: Cond.Wait called outside sched.Run while Cond is owned by an active bubble")
+		}
+		defer cleanup()
 		c.initStd()
 		c.stdCond.Wait()
 		return
@@ -236,7 +260,11 @@ func (c *Cond) Signal() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Signal")
 	if !active {
-		defer c.enterOutside("Cond.Signal")()
+		cleanup, conflict := c.enterOutside("Cond.Signal")
+		if conflict {
+			panic("sched: Cond.Signal called outside sched.Run while Cond is owned by an active bubble")
+		}
+		defer cleanup()
 		c.initStd()
 		c.stdCond.Signal()
 		return
@@ -295,7 +323,11 @@ func (c *Cond) Broadcast() {
 	c.checker.check()
 	s, w, active := lookupCurrent("Cond.Broadcast")
 	if !active {
-		defer c.enterOutside("Cond.Broadcast")()
+		cleanup, conflict := c.enterOutside("Cond.Broadcast")
+		if conflict {
+			panic("sched: Cond.Broadcast called outside sched.Run while Cond is owned by an active bubble")
+		}
+		defer cleanup()
 		c.initStd()
 		c.stdCond.Broadcast()
 		return

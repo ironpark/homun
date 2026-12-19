@@ -467,6 +467,11 @@ func Map2[A, B, R any](a homun.Gen[A], b homun.Gen[B], fn func(A, B) R) homun.Ge
 
 // DistinctPair generates a pair of values from g such that eq(a, b) is false,
 // retrying the second draw up to maxUniqueRetries times before discarding.
+//
+// Caveat: because DistinctPair uses rejection sampling on the second draw, an all-zero tape
+// draws the same minimal value twice and discards (unlike constructive generators). For
+// integer ranges or finite domains where rejection-free generation and all-zero-tape
+// termination are desired, prefer Excluding (with FlatMap) or DistinctIndexPair / Sample.
 func DistinctPair[T any](g homun.Gen[T], eq func(a, b T) bool) homun.Gen[Tuple2[T, T]] {
 	requireNonZeroGen("gen.DistinctPair", g)
 	if eq == nil {
@@ -645,15 +650,17 @@ func DurationStep(minDur, maxDur, step time.Duration) homun.Gen[time.Duration] {
 }
 
 // TimeStep generates UTC time.Time values in [minTime, maxTime] aligned to step increments
-// from minTime.UTC(), using arbitrary-precision nanosecond arithmetic so spans exceeding
-// 292 years never overflow. An all-zero tape produces minTime.UTC().
+// from minTime.UTC().Round(0), using arbitrary-precision nanosecond arithmetic so spans
+// exceeding 292 years never overflow. Monotonic clock readings are stripped so generated
+// values compare consistently under == and reflect.DeepEqual. An all-zero tape produces
+// minTime.UTC().Round(0).
 // Panics if step <= 0 or minTime.After(maxTime).
 func TimeStep(minTime, maxTime time.Time, step time.Duration) homun.Gen[time.Time] {
 	if step <= 0 {
 		panic(fmt.Sprintf("gen.TimeStep: step (%s) must be > 0", step))
 	}
-	lo := minTime.UTC()
-	hi := maxTime.UTC()
+	lo := minTime.UTC().Round(0)
+	hi := maxTime.UTC().Round(0)
 	if lo.After(hi) {
 		panic(fmt.Sprintf("gen.TimeStep: min (%s) > max (%s)", lo, hi))
 	}

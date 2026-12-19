@@ -1,6 +1,7 @@
 package stateful
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -108,15 +109,20 @@ func applyBundleRuleOpts[M any, T comparable, A any](opts []BundleRuleOpt[M, T, 
 	return cfg
 }
 
+type indeterminateError interface {
+	error
+	IndeterminateResult
+}
+
 func isErrorIndeterminate(err error) bool {
 	if err == nil {
 		return false
 	}
-	ir, ok := err.(IndeterminateResult)
+	ir, ok := errors.AsType[indeterminateError](err)
 	if !ok || ir == nil {
 		return false
 	}
-	rv := reflect.ValueOf(err)
+	rv := reflect.ValueOf(ir)
 	if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
 		return false
 	}
@@ -545,6 +551,10 @@ func MixedBundleRule[S, M any, T comparable, A, R any](
 	}
 }
 
+type seqDirectAction[S any, M any] interface {
+	execDirect(sut S, m *M) error
+}
+
 type seqRuleAction[S any, M any, A any] struct {
 	displayName string
 	isEmptyArgs bool
@@ -570,6 +580,14 @@ func (a seqRuleAction[S, M, A]) Pre(m M) bool {
 		return true
 	}
 	return a.pre(m, a.args)
+}
+
+func (a seqRuleAction[S, M, A]) execDirect(sut S, m *M) error {
+	callArgs := a.args
+	if a.cloneArgs != nil {
+		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
+	}
+	return a.exec(sut, m, callArgs)
 }
 
 func (a seqRuleAction[S, M, A]) Invoke(sut S) Observation[M] {
