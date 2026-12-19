@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-19
+
+### Fixed
+- **Windows `homun.SyncTest` + `WithWorkers(n > 1)` Data Race (`homun`)**: Added a one-time `sync.Once` warm-up on Windows before concurrent `synctest.Test` bubbles execute, working around Go 1.27's non-atomic lazy initialization of `testing.queryPerformanceFrequency` in `testing/testing_windows.go`.
+- **Windows Path Portability (`sim`, `cmd/homun/internal/explore`)**: Normalized `homun explore` `$(cat ...)` replay paths with `filepath.ToSlash`, replaced hardcoded Unix `sim.MountDisk("/mnt/override", ...)` in `sim/node_env_test.go` with a platform-absolute temp path, and normalized `go.mod` `replace` paths in `explore` E2E fixtures.
+
 ## [0.12.0] - 2026-12-19
 
 ### Added
