@@ -361,7 +361,7 @@ func writeTempGoModule(t *testing.T, files map[string]string) string {
 	t.Helper()
 	root := repoRootDir(t)
 	dir := t.TempDir()
-	goMod := fmt.Sprintf("module example.com/exploree2e\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %s\n", root)
+	goMod := fmt.Sprintf("module example.com/exploree2e\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %s\n", filepath.ToSlash(root))
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +776,7 @@ func TestSubFailsQuickly(t *testing.T) {
 }
 
 func TestSubSlowAfterFail(t *testing.T) {
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(3 * time.Second)
 }
 `,
 		"testmain/main_test.go": `package testmain
@@ -816,7 +816,7 @@ func TestNeverReached(t *testing.T) {}
 	rep1, err1 := Run(context.Background(), Options{
 		Dir:          modDir,
 		Packages:     []string{"./sub"},
-		Duration:     450 * time.Millisecond,
+		Duration:     1200 * time.Millisecond,
 		RoundTimeout: 10 * time.Second,
 		Mode:         ModeDefault,
 		Stdout:       &stdout,

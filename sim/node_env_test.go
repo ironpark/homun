@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -571,7 +572,8 @@ func TestResolutionPrecedenceAndGlobalBindings(t *testing.T) {
 	nodeDisk := sim.NewDisk(sim.DiskConfig{})
 	boundDisk := sim.NewDisk(sim.DiskConfig{})
 
-	unmount := sim.MountDisk("/mnt/override", mountDisk)
+	mountRoot := filepath.Join(t.TempDir(), "mnt-override")
+	unmount := sim.MountDisk(mountRoot, mountDisk)
 	defer unmount()
 	unbindDisk := sim.BindDisk(boundDisk)
 	defer unbindDisk()
@@ -595,7 +597,7 @@ func TestResolutionPrecedenceAndGlobalBindings(t *testing.T) {
 
 	// Inside WithNode: MountDisk still beats NodeEnv.Disk; unmounted paths hit NodeEnv.Disk (beating BoundDisk).
 	sim.WithNode(env, func() {
-		if err := injectos.WriteFile("/mnt/override/mounted.txt", []byte("mount"), 0o644); err != nil {
+		if err := injectos.WriteFile(filepath.Join(mountRoot, "mounted.txt"), []byte("mount"), 0o644); err != nil {
 			t.Fatalf("mount write: %v", err)
 		}
 		if err := injectos.WriteFile("node.txt", []byte("node"), 0o644); err != nil {

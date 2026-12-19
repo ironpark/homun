@@ -32,7 +32,7 @@ func FormatReproduceCmd(f *Finding, opts Options, resolvedInjectPkgs []string, m
 		if len(tok) > maxInlineReplayChars && f.ReplayFile != "" {
 			replayPath := f.ReplayFile
 			if opts.OutDir != "" && !filepath.IsAbs(replayPath) {
-				replayPath = filepath.Join(opts.OutDir, filepath.FromSlash(replayPath))
+				replayPath = filepath.ToSlash(filepath.Join(opts.OutDir, filepath.FromSlash(replayPath)))
 			}
 			envParts = append(envParts, `HOMUN_REPLAY="$(cat `+shellQuote(replayPath)+`)"`)
 		} else {
