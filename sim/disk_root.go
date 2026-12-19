@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -721,7 +722,9 @@ func (r *Root) RemoveAll(name string) error {
 	}
 	tid, _, parentID, parentIn, base, err := r.resolveWalkLocked("RemoveAll", trimmed, rootIn)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		// On Windows, syscall.ENOTDIR == ERROR_PATH_NOT_FOUND so errors.Is(errNotDirectory, fs.ErrNotExist)
+		// is true; never swallow ENOTDIR as a missing path.
+		if !errors.Is(err, errNotDirectory) && errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -832,8 +835,20 @@ var (
 	_ fs.ReadLinkFS = simRootFS{}
 )
 
-func (s simRootFS) Open(name string) (fs.File, error) {
+func isValidSimRootFSPath(name string) bool {
 	if !fs.ValidPath(name) {
+		return false
+	}
+	// Match Go 1.27 stdlib os.isValidRootFSPath: fs.FS paths are always '/'-separated,
+	// so on Windows reject '\' before filepath.ToSlash inside Root translates it to '/'.
+	if runtime.GOOS == "windows" && strings.ContainsRune(name, '\\') {
+		return false
+	}
+	return true
+}
+
+func (s simRootFS) Open(name string) (fs.File, error) {
+	if !isValidSimRootFSPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
 	f, err := s.r.Open(name)
@@ -844,21 +859,21 @@ func (s simRootFS) Open(name string) (fs.File, error) {
 }
 
 func (s simRootFS) Stat(name string) (fs.FileInfo, error) {
-	if !fs.ValidPath(name) {
+	if !isValidSimRootFSPath(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
 	}
 	return s.r.Stat(name)
 }
 
 func (s simRootFS) Lstat(name string) (fs.FileInfo, error) {
-	if !fs.ValidPath(name) {
+	if !isValidSimRootFSPath(name) {
 		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrInvalid}
 	}
 	return s.r.Lstat(name)
 }
 
 func (s simRootFS) ReadLink(name string) (string, error) {
-	if !fs.ValidPath(name) {
+	if !isValidSimRootFSPath(name) {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
 	}
 	if err := checkNilRoot(s.r, "readlink", name); err != nil {
@@ -877,14 +892,14 @@ func (s simRootFS) ReadLink(name string) (string, error) {
 }
 
 func (s simRootFS) ReadFile(name string) ([]byte, error) {
-	if !fs.ValidPath(name) {
+	if !isValidSimRootFSPath(name) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: fs.ErrInvalid}
 	}
 	return s.r.ReadFile(name)
 }
 
 func (s simRootFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !fs.ValidPath(name) {
+	if !isValidSimRootFSPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
 	}
 	if err := checkNilRoot(s.r, "readdir", name); err != nil {

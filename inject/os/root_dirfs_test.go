@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	stdos "os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -408,11 +409,24 @@ func TestInjectOS_RootFullDelegationSimHostAndNilZero(t *testing.T) {
 			}
 
 			// Stat, Lstat, Chmod.
-			if err := r.Chmod("created.txt", 0o600); err != nil {
-				t.Fatalf("Chmod: %v", err)
-			}
-			if info, err := r.Stat("created.txt"); err != nil || info.Mode().Perm() != 0o600 {
-				t.Fatalf("Stat after Chmod = (%v, %v)", info, err)
+			if tc.name == "host" && runtime.GOOS == "windows" {
+				// Windows only honors the read-only attribute (0o444 vs 0o666), not Unix 0o600.
+				if err := r.Chmod("created.txt", 0o444); err != nil {
+					t.Fatalf("Chmod(0o444): %v", err)
+				}
+				if info, err := r.Stat("created.txt"); err != nil || info.Mode().Perm()&0o222 != 0 {
+					t.Fatalf("Stat after Chmod(0o444) = (%v, %v)", info, err)
+				}
+				if err := r.Chmod("created.txt", 0o666); err != nil {
+					t.Fatalf("Chmod(0o666): %v", err)
+				}
+			} else {
+				if err := r.Chmod("created.txt", 0o600); err != nil {
+					t.Fatalf("Chmod: %v", err)
+				}
+				if info, err := r.Stat("created.txt"); err != nil || info.Mode().Perm() != 0o600 {
+					t.Fatalf("Stat after Chmod = (%v, %v)", info, err)
+				}
 			}
 			if info, err := r.Lstat("created.txt"); err != nil || info.Name() != "created.txt" {
 				t.Fatalf("Lstat = (%v, %v)", info, err)
@@ -452,11 +466,20 @@ func TestInjectOS_RootFullDelegationSimHostAndNilZero(t *testing.T) {
 					t.Fatalf("sim Chtimes err = %v, want ErrUnsupported", err)
 				}
 			} else {
-				if err := r.Chown("renamed.txt", -1, -1); err != nil {
-					t.Fatalf("host Chown(-1,-1): %v", err)
-				}
-				if err := r.Lchown("renamed.txt", -1, -1); err != nil {
-					t.Fatalf("host Lchown(-1,-1): %v", err)
+				if runtime.GOOS == "windows" {
+					if err := r.Chown("renamed.txt", -1, -1); !errors.Is(err, errors.ErrUnsupported) {
+						t.Fatalf("windows host Chown(-1,-1) err = %v, want ErrUnsupported", err)
+					}
+					if err := r.Lchown("renamed.txt", -1, -1); !errors.Is(err, errors.ErrUnsupported) {
+						t.Fatalf("windows host Lchown(-1,-1) err = %v, want ErrUnsupported", err)
+					}
+				} else {
+					if err := r.Chown("renamed.txt", -1, -1); err != nil {
+						t.Fatalf("host Chown(-1,-1): %v", err)
+					}
+					if err := r.Lchown("renamed.txt", -1, -1); err != nil {
+						t.Fatalf("host Lchown(-1,-1): %v", err)
+					}
 				}
 				if err := r.Chtimes("renamed.txt", ts, ts); err != nil {
 					t.Fatalf("host Chtimes: %v", err)
@@ -465,9 +488,10 @@ func TestInjectOS_RootFullDelegationSimHostAndNilZero(t *testing.T) {
 					t.Fatalf("host Link: %v", err)
 				}
 				if err := r.Symlink("renamed.txt", "sym.txt"); err != nil {
-					t.Fatalf("host Symlink: %v", err)
-				}
-				if target, err := r.Readlink("sym.txt"); err != nil || target != "renamed.txt" {
+					if runtime.GOOS != "windows" {
+						t.Fatalf("host Symlink: %v", err)
+					}
+				} else if target, err := r.Readlink("sym.txt"); err != nil || target != "renamed.txt" {
 					t.Fatalf("host Readlink = (%q, %v), want renamed.txt", target, err)
 				}
 			}
@@ -656,6 +680,9 @@ func TestInjectOS_DirFSEdgeCasesHostSymlinkDeadDiskAndRemap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := stdos.Symlink("real.txt", filepath.Join(hostDir, "link.txt")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unavailable on windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	hostFS := injectos.DirFS(hostDir).(fs.ReadLinkFS)

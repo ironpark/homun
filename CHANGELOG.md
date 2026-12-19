@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-19
+
+### Fixed
+- **Windows `sim.Root` Parity (`sim`)**:
+  - Rejected `\` in `sim.Root.FS()` paths on Windows (matching Go 1.27 `os.isValidRootFSPath`) so `io/fs` operations do not translate literal backslashes into directory separators.
+  - Preserved `syscall.ENOTDIR` in `(*sim.Root).RemoveAll` on Windows (where `syscall.ENOTDIR == ERROR_PATH_NOT_FOUND` matches `fs.ErrNotExist`).
+- **CI & Windows Test Portability (`cmd/homun`, `inject/os`)**:
+  - Cleared `CI` in `TestCorpusPruneStaleProtectDupPropIDDryRunAndSymlink` seeding subprocesses and aligned Windows host `Chmod`/`Chown`/`Lchown`/`Symlink` test expectations.
+
 ## [0.15.0] - 2026-12-19
 
 ### Added

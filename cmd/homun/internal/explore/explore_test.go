@@ -1481,21 +1481,23 @@ func TestWriteArtifactsSymlinkRefusalAndWriteSummary(t *testing.T) {
 	// 1. Refuse symlinked -out directory.
 	realTarget := t.TempDir()
 	symOut := filepath.Join(t.TempDir(), "out-link")
-	if err := os.Symlink(realTarget, symOut); err != nil {
+	if err := os.Symlink(realTarget, symOut); err == nil {
+		if err := WriteArtifacts(symOut, rep, Options{}, nil, ""); err == nil {
+			t.Fatal("expected WriteArtifacts to refuse symlink -out path")
+		}
+	} else if runtime.GOOS != "windows" {
 		t.Fatal(err)
-	}
-	if err := WriteArtifacts(symOut, rep, Options{}, nil, ""); err == nil {
-		t.Fatal("expected WriteArtifacts to refuse symlink -out path")
 	}
 
 	// 2. Refuse symlinked -out/findings directory.
 	outDir := t.TempDir()
 	symFindings := filepath.Join(outDir, "findings")
-	if err := os.Symlink(realTarget, symFindings); err != nil {
+	if err := os.Symlink(realTarget, symFindings); err == nil {
+		if err := WriteArtifacts(outDir, rep, Options{}, nil, ""); err == nil {
+			t.Fatal("expected WriteArtifacts to refuse symlink -out/findings path")
+		}
+	} else if runtime.GOOS != "windows" {
 		t.Fatal(err)
-	}
-	if err := WriteArtifacts(outDir, rep, Options{}, nil, ""); err == nil {
-		t.Fatal("expected WriteArtifacts to refuse symlink -out/findings path")
 	}
 
 	// 3. WriteSummary to a regular file.
@@ -1614,8 +1616,12 @@ func TestPromoteCorpusRejections(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	hasSymTarget := true
 	if err := os.Symlink(outsideFile, filepath.Join(symPropDir, targetName)); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		hasSymTarget = false
 	}
 
 	findings := []*Finding{
@@ -1625,7 +1631,9 @@ func TestPromoteCorpusRejections(t *testing.T) {
 		{Kind: "failure", Package: "example.com/pkg", PropID: "Unverified", ValidToken: true, Verified: false, ReplayToken: tok, CorpusSubdir: "Unver_12345678"},
 		{Kind: "failure", Package: "example.com/pkg", PropID: "BadSubdir", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: "bad subdir!"},
 		{Kind: "failure", Package: "example.com/pkg", PropID: "LongSubdir", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: strings.Repeat("a", 81)},
-		{Kind: "failure", Package: "example.com/pkg", PropID: "SymTarget", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: symSubdir},
+	}
+	if hasSymTarget {
+		findings = append(findings, &Finding{Kind: "failure", Package: "example.com/pkg", PropID: "SymTarget", ValidToken: true, Verified: true, ReplayToken: tok, CorpusSubdir: symSubdir})
 	}
 
 	warns := promoteCorpus(modRoot, pkgDirs, findings)

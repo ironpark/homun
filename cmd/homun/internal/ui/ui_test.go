@@ -1118,10 +1118,10 @@ func TestLoadBytesErrorsLoadFileMissingAndLoadCorpusDirFiltering(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(propDir, "ignored.txt"), []byte(validTok), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Symlink to valid .replay file must be ignored.
+	// Symlink to valid .replay file must be ignored (best-effort on Windows without symlink privileges).
 	symPath := filepath.Join(propDir, "symlink.replay")
-	if err := os.Symlink(validPath, symPath); err != nil {
-		t.Fatalf("symlink: %v", err)
+	if err := os.Symlink(validPath, symPath); err != nil && !os.IsPermission(err) {
+		t.Logf("symlink skipped: %v", err)
 	}
 
 	entries := LoadCorpusDir(root)

@@ -212,12 +212,19 @@ func TestProtectGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Seed real corpus .replay files for all 3 scenarios.
+	// Seed real corpus .replay files for all 3 scenarios (clear CI so WithSaveCorpus writes in CI runners).
 	seedTest := func(runPat string) {
 		t.Helper()
 		cmd := exec.Command("go", "test", "-count=1", "-run", runPat, ".")
 		cmd.Dir = modDir
-		cmd.Env = append(os.Environ(), "SEED_FAIL=1")
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "CI=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, "CI=", "SEED_FAIL=1")
 		_ = cmd.Run() // Expected to fail while saving corpus entries.
 	}
 	seedTest("^TestStaleProp$")
