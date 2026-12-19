@@ -592,13 +592,7 @@ func (fl *File) Close() error {
 
 	if d != nil {
 		d.mu.Lock()
-		if gen == d.bootGen && d.openCount[id] > 0 {
-			d.openCount[id]--
-			if d.openCount[id] == 0 {
-				delete(d.openCount, id)
-				d.gcVolatileIfUnlinkedLocked(id)
-			}
-		}
+		d.releaseInodeRefLocked(id, gen)
 		d.mu.Unlock()
 	}
 	return nil

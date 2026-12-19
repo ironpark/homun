@@ -2,7 +2,6 @@ package sim
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -122,16 +121,26 @@ func (r *Root) Close() error {
 	r.mu.Unlock()
 
 	d.mu.Lock()
-	if d.bootGen == bg {
-		if n := d.openCount[ino]; n <= 1 {
-			delete(d.openCount, ino)
-		} else {
-			d.openCount[ino] = n - 1
-		}
-		d.gcVolatileIfUnlinkedLocked(ino)
-	}
+	d.releaseInodeRefLocked(ino, bg)
 	d.mu.Unlock()
 	return nil
+}
+
+func (r *Root) withRootLocked(op, rawPath string, fn func(d *Disk, rootIn *diskInode) error) error {
+	if err := checkNilRoot(r, op, rawPath); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d := r.disk
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	rootIn, err := r.checkRootLocked(op, rawPath)
+	if err != nil {
+		return err
+	}
+	return fn(d, rootIn)
 }
 
 func checkNilRoot(r *Root, op, rawPath string) error {
@@ -200,6 +209,39 @@ func splitLocalRootComponents(op, rawName string) (parts []string, trailingSlash
 	return parts, trailingSlash, trailingDot, nil
 }
 
+type rootWalkFrame struct {
+	id uint64
+	in *diskInode
+}
+
+func (r *Root) walkComponentsLocked(op, rawName string, rootIn *diskInode, parts []string) (stack []rootWalkFrame, parentID uint64, parentIn *diskInode, base string, err error) {
+	stack = []rootWalkFrame{{id: r.inodeID, in: rootIn}}
+	for _, seg := range parts {
+		cur := stack[len(stack)-1]
+		if !cur.in.isDir {
+			return nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
+		}
+		if seg == ".." {
+			if len(stack) <= 1 {
+				return nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		cid, ok := cur.in.entries[seg]
+		if !ok {
+			return nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
+		}
+		cin := r.disk.volatile.inodes[cid]
+		if cin == nil {
+			return nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
+		}
+		stack = append(stack, rootWalkFrame{id: cid, in: cin})
+		parentID, parentIn, base = cur.id, cur.in, seg
+	}
+	return stack, parentID, parentIn, base, nil
+}
+
 // resolveWalkLocked walks components step-by-step from rootIn using a stack so "missing/../x"
 // properly returns ENOENT and "file/" or "file/." returns ENOTDIR.
 func (r *Root) resolveWalkLocked(op, rawName string, rootIn *diskInode) (targetID uint64, targetIn *diskInode, parentID uint64, parentIn *diskInode, base string, err error) {
@@ -207,33 +249,9 @@ func (r *Root) resolveWalkLocked(op, rawName string, rootIn *diskInode) (targetI
 	if err != nil {
 		return 0, nil, 0, nil, "", err
 	}
-	type frame struct {
-		id uint64
-		in *diskInode
-	}
-	stack := []frame{{id: r.inodeID, in: rootIn}}
-	for _, seg := range parts {
-		cur := stack[len(stack)-1]
-		if !cur.in.isDir {
-			return 0, nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
-		}
-		if seg == ".." {
-			if len(stack) <= 1 {
-				return 0, nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
-			}
-			stack = stack[:len(stack)-1]
-			continue
-		}
-		cid, ok := cur.in.entries[seg]
-		if !ok {
-			return 0, nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
-		}
-		cin := r.disk.volatile.inodes[cid]
-		if cin == nil {
-			return 0, nil, 0, nil, "", &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
-		}
-		stack = append(stack, frame{id: cid, in: cin})
-		parentID, parentIn, base = cur.id, cur.in, seg
+	stack, parentID, parentIn, base, err := r.walkComponentsLocked(op, rawName, rootIn, parts)
+	if err != nil {
+		return 0, nil, 0, nil, "", err
 	}
 	top := stack[len(stack)-1]
 	if (trailingSlash || trailingDot) && !top.in.isDir {
@@ -259,32 +277,9 @@ func (r *Root) resolveForCreateLocked(op, rawName string, rootIn *diskInode) (pa
 		tid, tin, _, _, _, werr := r.resolveWalkLocked(op, rawName, rootIn)
 		return 0, nil, "", tid, tin, trailing, dot, werr
 	}
-	type frame struct {
-		id uint64
-		in *diskInode
-	}
-	stack := []frame{{id: r.inodeID, in: rootIn}}
-	for _, seg := range parts[:len(parts)-1] {
-		cur := stack[len(stack)-1]
-		if !cur.in.isDir {
-			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errNotDirectory}
-		}
-		if seg == ".." {
-			if len(stack) <= 1 {
-				return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: errPathEscapes}
-			}
-			stack = stack[:len(stack)-1]
-			continue
-		}
-		cid, ok := cur.in.entries[seg]
-		if !ok {
-			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
-		}
-		cin := r.disk.volatile.inodes[cid]
-		if cin == nil {
-			return 0, nil, "", 0, nil, false, false, &fs.PathError{Op: op, Path: rawName, Err: fs.ErrNotExist}
-		}
-		stack = append(stack, frame{id: cid, in: cin})
+	stack, _, _, _, err := r.walkComponentsLocked(op, rawName, rootIn, parts[:len(parts)-1])
+	if err != nil {
+		return 0, nil, "", 0, nil, false, false, err
 	}
 	par := stack[len(stack)-1]
 	if !par.in.isDir {
@@ -401,43 +396,8 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 	if err := d.checkArmedPowerLossLocked("openat", name); err != nil {
 		return nil, err
 	}
-	mode := perm.Perm()
-	if mode == 0 {
-		mode = 0o644
-	}
-	seq := d.nextSeqLocked()
-	newID := d.nextInodeID
-	d.nextInodeID++
-	d.volatile.inodes[newID] = &diskInode{
-		id:      newID,
-		mode:    mode,
-		modSeq:  seq,
-		modeSeq: seq,
-	}
-	if parentIn.entries == nil {
-		parentIn.entries = make(map[string]uint64)
-	}
-	parentIn.entries[base] = newID
-	parentIn.modSeq = seq
-	d.journal = append(d.journal, journalRec{
-		seq:        seq,
-		kind:       jCreate,
-		parentID:   parentID,
-		name:       base,
-		targetID:   newID,
-		targetMode: mode,
-	})
-	d.recordTraceLocked(DiskEventCreate, name, fmt.Sprintf("ino=%d", newID))
-	d.openCount[newID]++
-	return &File{
-		disk:     d,
-		inodeID:  newID,
-		path:     name,
-		bootGen:  d.bootGen,
-		canRead:  canRead,
-		canWrite: canWrite,
-		append:   flag&os.O_APPEND != 0,
-	}, nil
+	f := d.createFileInodeLocked(parentID, parentIn, base, name, flag, perm)
+	return f, nil
 }
 
 // OpenRoot opens a nested subdirectory inside r and returns an independent inode-pinned *Root.
@@ -788,75 +748,26 @@ func (r *Root) Rename(oldname, newname string) error {
 	if err := d.checkArmedPowerLossLocked("renameat", oldname); err != nil {
 		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: err.(*fs.PathError).Err}
 	}
-	seq := d.nextSeqLocked()
-	delete(srcParentIn.entries, srcBase)
-	if dstParentIn.entries == nil {
-		dstParentIn.entries = make(map[string]uint64)
-	}
-	dstParentIn.entries[dstBase] = srcID
-	srcParentIn.modSeq = seq
-	dstParentIn.modSeq = seq
-	d.journal = append(d.journal, journalRec{
-		seq:         seq,
-		kind:        jRename,
-		parentID:    srcParentID,
-		name:        srcBase,
-		dstParentID: dstParentID,
-		dstName:     dstBase,
-		targetID:    srcID,
-		victimID:    victimID,
-		targetMode:  srcIn.mode,
-		targetIsDir: srcIn.isDir,
-	})
-	if victimID != 0 && victimID != srcID {
-		d.gcVolatileIfUnlinkedLocked(victimID)
-	}
-	d.recordTraceLocked(DiskEventRename, oldname, fmt.Sprintf("-> %s (ino=%d)", newname, srcID))
+	d.renameEntryLocked(srcParentID, srcParentIn, srcBase, srcID, srcIn, dstParentID, dstParentIn, dstBase, victimID, oldname, newname)
 	return nil
 }
 
 // Chmod updates permission bits for the named file or directory inside r.
 func (r *Root) Chmod(name string, mode fs.FileMode) error {
-	if err := checkNilRoot(r, "chmodat", name); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	d := r.disk
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	rootIn, err := r.checkRootLocked("chmodat", name)
-	if err != nil {
-		return err
-	}
-	if err := d.checkWritableLocked("chmodat", name); err != nil {
-		return err
-	}
-	_, tin, _, _, _, err := r.resolveWalkLocked("chmodat", name, rootIn)
-	if err != nil {
-		return err
-	}
-	if err := d.checkArmedPowerLossLocked("chmodat", name); err != nil {
-		return err
-	}
-	perm := mode & chmodModeMask
-	if tin.isDir {
-		tin.mode = fs.ModeDir | perm
-	} else {
-		tin.mode = perm
-	}
-	seq := d.nextSeqLocked()
-	tin.modSeq = seq
-	tin.modeSeq = seq
-	d.journal = append(d.journal, journalRec{
-		seq:         seq,
-		kind:        jChmod,
-		inodeID:     tin.id,
-		targetMode:  tin.mode,
-		targetIsDir: tin.isDir,
+	return r.withRootLocked("chmodat", name, func(d *Disk, rootIn *diskInode) error {
+		if err := d.checkWritableLocked("chmodat", name); err != nil {
+			return err
+		}
+		_, tin, _, _, _, err := r.resolveWalkLocked("chmodat", name, rootIn)
+		if err != nil {
+			return err
+		}
+		if err := d.checkArmedPowerLossLocked("chmodat", name); err != nil {
+			return err
+		}
+		d.chmodInodeLocked(tin, mode)
+		return nil
 	})
-	return nil
 }
 
 // FS returns an fs.FS rooted at r implementing fs.StatFS, fs.ReadFileFS, fs.ReadDirFS, and fs.ReadLinkFS.

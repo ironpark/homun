@@ -538,7 +538,24 @@ func (d *Disk) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 	if err := d.checkArmedPowerLossLocked("open", name); err != nil {
 		return nil, err
 	}
+	return d.createFileInodeLocked(parentID, parentIn, base, cleaned, flag, perm), nil
+}
 
+func (d *Disk) releaseInodeRefLocked(id, bootGen uint64) {
+	if bootGen != d.bootGen || d.openCount[id] <= 0 {
+		return
+	}
+	d.openCount[id]--
+	if d.openCount[id] == 0 {
+		delete(d.openCount, id)
+		d.gcVolatileIfUnlinkedLocked(id)
+	}
+}
+
+func (d *Disk) createFileInodeLocked(parentID uint64, parentIn *diskInode, base, tracePath string, flag int, perm fs.FileMode) *File {
+	access := flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	canRead := access == os.O_RDONLY || access == os.O_RDWR
+	canWrite := access == os.O_WRONLY || access == os.O_RDWR
 	mode := perm.Perm()
 	if mode == 0 {
 		mode = 0o644
@@ -546,13 +563,12 @@ func (d *Disk) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 	seq := d.nextSeqLocked()
 	newID := d.nextInodeID
 	d.nextInodeID++
-	newIn := &diskInode{
+	d.volatile.inodes[newID] = &diskInode{
 		id:      newID,
 		mode:    mode,
 		modSeq:  seq,
 		modeSeq: seq,
 	}
-	d.volatile.inodes[newID] = newIn
 	if parentIn.entries == nil {
 		parentIn.entries = make(map[string]uint64)
 	}
@@ -566,17 +582,67 @@ func (d *Disk) OpenFile(name string, flag int, perm fs.FileMode) (*File, error) 
 		targetID:   newID,
 		targetMode: mode,
 	})
-	d.recordTraceLocked(DiskEventCreate, cleaned, fmt.Sprintf("ino=%d", newID))
+	d.recordTraceLocked(DiskEventCreate, tracePath, fmt.Sprintf("ino=%d", newID))
 	d.openCount[newID]++
 	return &File{
 		disk:     d,
 		inodeID:  newID,
-		path:     cleaned,
+		path:     tracePath,
 		bootGen:  d.bootGen,
 		canRead:  canRead,
 		canWrite: canWrite,
 		append:   flag&os.O_APPEND != 0,
-	}, nil
+	}
+}
+
+func (d *Disk) renameEntryLocked(
+	srcParentID uint64, srcParentIn *diskInode, srcBase string, srcID uint64, srcIn *diskInode,
+	dstParentID uint64, dstParentIn *diskInode, dstBase string, victimID uint64,
+	oldTrace, newTrace string,
+) {
+	seq := d.nextSeqLocked()
+	delete(srcParentIn.entries, srcBase)
+	if dstParentIn.entries == nil {
+		dstParentIn.entries = make(map[string]uint64)
+	}
+	dstParentIn.entries[dstBase] = srcID
+	srcParentIn.modSeq = seq
+	dstParentIn.modSeq = seq
+	d.journal = append(d.journal, journalRec{
+		seq:         seq,
+		kind:        jRename,
+		parentID:    srcParentID,
+		name:        srcBase,
+		dstParentID: dstParentID,
+		dstName:     dstBase,
+		targetID:    srcID,
+		victimID:    victimID,
+		targetMode:  srcIn.mode,
+		targetIsDir: srcIn.isDir,
+	})
+	if victimID != 0 && victimID != srcID {
+		d.gcVolatileIfUnlinkedLocked(victimID)
+	}
+	d.recordTraceLocked(DiskEventRename, oldTrace, fmt.Sprintf("-> %s (ino=%d)", newTrace, srcID))
+}
+
+func (d *Disk) chmodInodeLocked(in *diskInode, mode fs.FileMode) {
+	perm := mode & chmodModeMask
+	if in.isDir {
+		in.mode = fs.ModeDir | perm
+	} else {
+		in.mode = perm
+	}
+	seq := d.nextSeqLocked()
+	in.modSeq = seq
+	in.modeSeq = seq
+	d.journal = append(d.journal, journalRec{
+		seq:         seq,
+		kind:        jChmod,
+		inodeID:     in.id,
+		targetMode:  in.mode,
+		targetIsDir: in.isDir,
+	})
 }
 
 // ReadFile reads the entire contents of the named file.
@@ -871,31 +937,7 @@ func (d *Disk) Rename(oldpath, newpath string) error {
 	if err := d.checkArmedPowerLossLocked("rename", oldpath); err != nil {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: ErrPowerLoss}
 	}
-
-	seq := d.nextSeqLocked()
-	delete(srcParentIn.entries, srcBase)
-	if dstParentIn.entries == nil {
-		dstParentIn.entries = make(map[string]uint64)
-	}
-	dstParentIn.entries[dstBase] = srcID
-	srcParentIn.modSeq = seq
-	dstParentIn.modSeq = seq
-	d.journal = append(d.journal, journalRec{
-		seq:         seq,
-		kind:        jRename,
-		parentID:    srcParentID,
-		name:        srcBase,
-		dstParentID: dstParentID,
-		dstName:     dstBase,
-		targetID:    srcID,
-		victimID:    victimID,
-		targetMode:  srcIn.mode,
-		targetIsDir: srcIn.isDir,
-	})
-	if victimID != 0 && victimID != srcID {
-		d.gcVolatileIfUnlinkedLocked(victimID)
-	}
-	d.recordTraceLocked(DiskEventRename, oldClean, fmt.Sprintf("-> %s (ino=%d)", newClean, srcID))
+	d.renameEntryLocked(srcParentID, srcParentIn, srcBase, srcID, srcIn, dstParentID, dstParentIn, dstBase, victimID, oldClean, newClean)
 	return nil
 }
 
@@ -973,22 +1015,7 @@ func (d *Disk) Chmod(name string, mode fs.FileMode) error {
 	if err := d.checkArmedPowerLossLocked("chmod", name); err != nil {
 		return err
 	}
-	perm := mode & chmodModeMask
-	if in.isDir {
-		in.mode = fs.ModeDir | perm
-	} else {
-		in.mode = perm
-	}
-	seq := d.nextSeqLocked()
-	in.modSeq = seq
-	in.modeSeq = seq
-	d.journal = append(d.journal, journalRec{
-		seq:         seq,
-		kind:        jChmod,
-		inodeID:     in.id,
-		targetMode:  in.mode,
-		targetIsDir: in.isDir,
-	})
+	d.chmodInodeLocked(in, mode)
 	return nil
 }
 
