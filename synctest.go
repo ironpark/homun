@@ -2,14 +2,18 @@ package homun
 
 import (
 	"fmt"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ironpark/homun/internal/tape"
 )
+
+var syncTestWindowsInitOnce sync.Once
 
 const (
 	syncTestDeadlockFailureID  = "homun:synctest:deadlock"
@@ -151,6 +155,16 @@ func SyncTest(t *T, fn func(t *T)) {
 				panic(r)
 			}
 		}()
+
+		// Work around an upstream Go 1.27 Windows stdlib race in testing/testing_windows.go
+		// where queryPerformanceFrequency is lazily initialized without atomics on the first
+		// tRunner exit. Running a single empty synctest.Test inside sync.Once establishes a
+		// happens-before edge before concurrent WithWorkers(n > 1) bubbles execute.
+		if runtime.GOOS == "windows" {
+			syncTestWindowsInitOnce.Do(func() {
+				synctest.Test(realT, func(*testing.T) {})
+			})
+		}
 
 		synctest.Test(realT, func(st *testing.T) {
 			t.mu.Lock()
