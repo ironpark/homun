@@ -983,15 +983,14 @@ func rewriteFile(
 			if start >= 0 && end <= len(src) && start < end {
 				// Wrap preserved newlines in a block comment so Go's automatic semicolon
 				// insertion after `_` never turns a multiline import spec into `_ ; "os"`.
-				nlCount := bytes.Count(src[start:end], []byte("\n"))
-				repl := "_ " + imp.Path.Value
-				if nlCount > 0 {
-					repl = "_ /*" + strings.Repeat("\n", nlCount) + "*/ " + imp.Path.Value
+				sep := " "
+				if comment := preserveNewlinesComment(src[start:end]); comment != "" {
+					sep = " " + comment + " "
 				}
 				patches = append(patches, bytePatch{
 					start: start,
 					end:   end,
-					repl:  repl,
+					repl:  "_" + sep + imp.Path.Value,
 				})
 			}
 		}
@@ -1000,32 +999,24 @@ func rewriteFile(
 	// Inject aliased shim imports right after `package <name>` on the exact same line so
 	// every subsequent line number in the file remains 100% identical to the original source.
 	var importStmts strings.Builder
-	if usedOSImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", osAlias, injectOSImportPath)
-	}
-	if usedFilepathImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", filepathAlias, injectFilepathImportPath)
-	}
-	if usedTimeImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", timeAlias, injectTimeImportPath)
-	}
-	if usedSyncImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", syncAlias, injectSyncImportPath)
-	}
-	if usedNetImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", netAlias, injectNetImportPath)
-	}
-	if usedRandV1Import {
-		fmt.Fprintf(&importStmts, "; import %s %q", randV1Alias, injectRandV1ImportPath)
-	}
-	if usedRandV2Import {
-		fmt.Fprintf(&importStmts, "; import %s %q", randV2Alias, injectRandV2ImportPath)
-	}
-	if usedSchedImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", schedAlias, schedImportPath)
-	}
-	if usedSimImport {
-		fmt.Fprintf(&importStmts, "; import %s %q", simAlias, simImportPath)
+	for _, spec := range []struct {
+		used  bool
+		alias string
+		path  string
+	}{
+		{usedOSImport, osAlias, injectOSImportPath},
+		{usedFilepathImport, filepathAlias, injectFilepathImportPath},
+		{usedTimeImport, timeAlias, injectTimeImportPath},
+		{usedSyncImport, syncAlias, injectSyncImportPath},
+		{usedNetImport, netAlias, injectNetImportPath},
+		{usedRandV1Import, randV1Alias, injectRandV1ImportPath},
+		{usedRandV2Import, randV2Alias, injectRandV2ImportPath},
+		{usedSchedImport, schedAlias, schedImportPath},
+		{usedSimImport, simAlias, simImportPath},
+	} {
+		if spec.used {
+			fmt.Fprintf(&importStmts, "; import %s %q", spec.alias, spec.path)
+		}
 	}
 	pkgEnd := tf.Offset(file.Name.End())
 	patches = append(patches, bytePatch{

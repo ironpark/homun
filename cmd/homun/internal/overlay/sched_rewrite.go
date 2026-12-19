@@ -172,65 +172,17 @@ func collectSchedRewrites(
 						}
 					case "runtime":
 						if sym == "Gosched" {
-							start := tf.Offset(node.Pos())
-							end := tf.Offset(node.End())
-							if start >= 0 && end <= len(src) && start < end {
-								nlCount := bytes.Count(src[start:end], []byte("\n"))
-								repl := schedAlias + ".Yield"
-								if nlCount > 0 {
-									repl = schedAlias + "./*" + strings.Repeat("\n", nlCount) + "*/Yield"
-								}
-								patches = append(patches, bytePatch{
-									start: start,
-									end:   end,
-									order: patchOrderDefault,
-									repl:  repl,
-								})
-								rewrittenIdents[id] = true
-								usedSched = true
-							}
+							patches, usedSched = appendSelectorRewrite(patches, tf, src, node, id, schedAlias, "Yield", rewrittenIdents, usedSched)
 							return
 						}
 					case "context":
 						if sym == "AfterFunc" {
-							start := tf.Offset(node.Pos())
-							end := tf.Offset(node.End())
-							if start >= 0 && end <= len(src) && start < end {
-								nlCount := bytes.Count(src[start:end], []byte("\n"))
-								repl := schedAlias + ".AfterFunc"
-								if nlCount > 0 {
-									repl = schedAlias + "./*" + strings.Repeat("\n", nlCount) + "*/AfterFunc"
-								}
-								patches = append(patches, bytePatch{
-									start: start,
-									end:   end,
-									order: patchOrderDefault,
-									repl:  repl,
-								})
-								rewrittenIdents[id] = true
-								usedSched = true
-							}
+							patches, usedSched = appendSelectorRewrite(patches, tf, src, node, id, schedAlias, "AfterFunc", rewrittenIdents, usedSched)
 							return
 						}
 					case "time":
 						if !opts.InjectTime && sym == "AfterFunc" {
-							start := tf.Offset(node.Pos())
-							end := tf.Offset(node.End())
-							if start >= 0 && end <= len(src) && start < end {
-								nlCount := bytes.Count(src[start:end], []byte("\n"))
-								repl := schedAlias + ".TimeAfterFunc"
-								if nlCount > 0 {
-									repl = schedAlias + "./*" + strings.Repeat("\n", nlCount) + "*/TimeAfterFunc"
-								}
-								patches = append(patches, bytePatch{
-									start: start,
-									end:   end,
-									order: patchOrderDefault,
-									repl:  repl,
-								})
-								rewrittenIdents[id] = true
-								usedSched = true
-							}
+							patches, usedSched = appendSelectorRewrite(patches, tf, src, node, id, schedAlias, "TimeAfterFunc", rewrittenIdents, usedSched)
 							return
 						}
 					}
@@ -530,43 +482,11 @@ func collectNodeEnvRewrites(
 				if pkgName, ok := info.Uses[id].(*types.PkgName); ok && pkgName != nil && pkgName.Imported() != nil {
 					impPath := pkgName.Imported().Path()
 					if impPath == "context" && node.Sel.Name == "AfterFunc" {
-						start := tf.Offset(node.Pos())
-						end := tf.Offset(node.End())
-						if start >= 0 && end <= len(src) && start < end {
-							nlCount := bytes.Count(src[start:end], []byte("\n"))
-							repl := simAlias + ".AfterFunc"
-							if nlCount > 0 {
-								repl = simAlias + "./*" + strings.Repeat("\n", nlCount) + "*/AfterFunc"
-							}
-							patches = append(patches, bytePatch{
-								start: start,
-								end:   end,
-								order: patchOrderDefault,
-								repl:  repl,
-							})
-							rewrittenIdents[id] = true
-							usedSim = true
-						}
+						patches, usedSim = appendSelectorRewrite(patches, tf, src, node, id, simAlias, "AfterFunc", rewrittenIdents, usedSim)
 						return
 					}
 					if !opts.InjectTime && impPath == "time" && node.Sel.Name == "AfterFunc" {
-						start := tf.Offset(node.Pos())
-						end := tf.Offset(node.End())
-						if start >= 0 && end <= len(src) && start < end {
-							nlCount := bytes.Count(src[start:end], []byte("\n"))
-							repl := simAlias + ".TimeAfterFunc"
-							if nlCount > 0 {
-								repl = simAlias + "./*" + strings.Repeat("\n", nlCount) + "*/TimeAfterFunc"
-							}
-							patches = append(patches, bytePatch{
-								start: start,
-								end:   end,
-								order: patchOrderDefault,
-								repl:  repl,
-							})
-							rewrittenIdents[id] = true
-							usedSim = true
-						}
+						patches, usedSim = appendSelectorRewrite(patches, tf, src, node, id, simAlias, "TimeAfterFunc", rewrittenIdents, usedSim)
 						return
 					}
 				}
@@ -661,6 +581,39 @@ func syncWaitGroupGoArgIndex(call *ast.CallExpr, info *types.Info) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func appendSelectorRewrite(
+	patches []bytePatch,
+	tf *token.File,
+	src []byte,
+	node *ast.SelectorExpr,
+	id *ast.Ident,
+	alias, sym string,
+	rewrittenIdents map[*ast.Ident]bool,
+	used bool,
+) ([]bytePatch, bool) {
+	start := tf.Offset(node.Pos())
+	end := tf.Offset(node.End())
+	if start < 0 || end > len(src) || start >= end {
+		return patches, used
+	}
+	repl := alias + "." + preserveNewlinesComment(src[start:end]) + sym
+	patches = append(patches, bytePatch{
+		start: start,
+		end:   end,
+		order: patchOrderDefault,
+		repl:  repl,
+	})
+	rewrittenIdents[id] = true
+	return patches, true
+}
+
+func preserveNewlinesComment(span []byte) string {
+	if nlCount := bytes.Count(span, []byte("\n")); nlCount > 0 {
+		return "/*" + strings.Repeat("\n", nlCount) + "*/"
+	}
+	return ""
 }
 
 func needsLeadingSpace(src []byte, pos int) bool {
