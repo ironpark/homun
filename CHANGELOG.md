@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-23
+
+### Fixed
+- **`sim.PipeHTTP.RoundTrip` fast-handler `select` race (`sim`)**:
+  - Prioritized an already-closed `rw.headerReady` over `reqCtx.Done()` when a fast handler returns or panics (`http.ErrAbortHandler`) and invokes its deferred `cancel()` before `RoundTrip` enters `select`, eliminating intermittent `context canceled` failures under `-race`.
+
+### Changed
+- Surfaced `v0.16.0` APIs (`CheckDiffWithFixture`, `homun/oracle`, `ObserveNovelty`, `Config.CheckOnError`, `Config.HashModel`, `homun replay -emit-go`, `HOMUN_SHRINK_TIMEOUT`) in `.agents/skills/homun/SKILL.md` and `.agents/skills/homun/references/migration-triage.md`.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

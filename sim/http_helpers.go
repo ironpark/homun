@@ -208,8 +208,7 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	})
 	p.mu.Unlock()
 
-	select {
-	case <-rw.headerReady:
+	buildResponse := func() (*http.Response, error) {
 		if rw.handlerErr != nil {
 			cancel()
 			_ = pr.CloseWithError(rw.handlerErr)
@@ -233,7 +232,23 @@ func (p *PipeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 			Request:       req,
 			Trailer:       rw.respTrailer,
 		}, nil
+	}
+
+	select {
+	case <-rw.headerReady:
+		return buildResponse()
 	case <-reqCtx.Done():
+		// The handler goroutine's defer closes rw.headerReady and then calls cancel(),
+		// so both channels can be ready simultaneously when a fast handler returns or
+		// panics before RoundTrip enters select. Prefer the committed header/error
+		// unless the caller's own context was canceled or PipeHTTP was closed.
+		select {
+		case <-rw.headerReady:
+			if req.Context().Err() == nil && !p.closed.Load() {
+				return buildResponse()
+			}
+		default:
+		}
 		err := reqCtx.Err()
 		if p.closed.Load() {
 			err = net.ErrClosed
