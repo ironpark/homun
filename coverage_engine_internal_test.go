@@ -182,3 +182,77 @@ func TestCoverageEngine_FullCorpusEvictionPreservesBreakthroughAndHotIdx(t *test
 		t.Fatalf("non-breakthrough eviction clobbered active hotIdx slot %d", hotSlot)
 	}
 }
+
+func TestCovCounterTable_LazyMidSlabInsertionAndOverflow(t *testing.T) {
+	var tb covCounterTable
+	// Baseline: pkg 0 func 0 block 0 = 2, pkg 0 func 2 block 0 = 5 (func 1 not yet executed).
+	tb.setBaseline(covBlockKey{pkgID: 0, funcID: 0, block: 0}, 2)
+	tb.setBaseline(covBlockKey{pkgID: 0, funcID: 2, block: 0}, 5)
+
+	// New function (func 1) executes for the first time mid-slab; func 2 stays at 5 (no fake delta!).
+	nc0, nb0 := tb.observe(covBlockKey{pkgID: 0, funcID: 0, block: 0}, 2)
+	nc1, nb1 := tb.observe(covBlockKey{pkgID: 0, funcID: 1, block: 0}, 1)
+	nc2, nb2 := tb.observe(covBlockKey{pkgID: 0, funcID: 2, block: 0}, 5)
+	if nc0 != 0 || nb0 != 0 {
+		t.Fatalf("func 0 unchanged should produce (0,0), got (%d,%d)", nc0, nb0)
+	}
+	if nc1 != 1 || nb1 != 0 {
+		t.Fatalf("newly executed func 1 should produce (1,0), got (%d,%d)", nc1, nb1)
+	}
+	if nc2 != 0 || nb2 != 0 {
+		t.Fatalf("func 2 unchanged after mid-slab insertion should produce (0,0), got (%d,%d)", nc2, nb2)
+	}
+
+	// Next iteration: func 1 runs 4 times (delta=4, bucket 4..7 is new vs initial bucket 1).
+	nc1b, nb1b := tb.observe(covBlockKey{pkgID: 0, funcID: 1, block: 0}, 5)
+	if nc1b != 0 || nb1b != 1 {
+		t.Fatalf("expected new AFL bucket (0,1), got (%d,%d)", nc1b, nb1b)
+	}
+
+	// Overflow key initialized via setBaseline then observed MUST NOT panic on nil overflowBuckets.
+	bigKey := covBlockKey{pkgID: maxCovTablePkgID + 10, funcID: 1, block: 0}
+	tb.setBaseline(bigKey, 2)
+	ncO, nbO := tb.observe(bigKey, 5)
+	if ncO != 0 || nbO != 1 {
+		t.Fatalf("expected overflow delta bucket (0,1), got (%d,%d)", ncO, nbO)
+	}
+	bigKeyNew := covBlockKey{pkgID: maxCovTablePkgID + 11, funcID: 1, block: 0}
+	ncO2, nbO2 := tb.observe(bigKeyNew, 3)
+	if ncO2 != 1 || nbO2 != 0 {
+		t.Fatalf("expected overflow first hit (1,0), got (%d,%d)", ncO2, nbO2)
+	}
+}
+
+func TestCoverageEngine_NoisyNoveltyDoesNotStarveSplicing(t *testing.T) {
+	ce := newCoverageEngine(99, 500, 1000)
+	ce.runtimeKind = covRuntimeNone
+
+	// Simulate a noisy HashModel emitting unique hashes on every iteration past the low-card cutoff.
+	for i := range 200 {
+		ch := []tape.Choice{{Value: uint64(i % 7), Max: 10}, {Value: uint64((i * 3) % 11), Max: 20}}
+		out := runOutcome{
+			choices:   ch,
+			canonical: []uint64{ch[0].Value, ch[1].Value},
+			payload:   runPayload{novelty: []noveltyObs{{kind: "stateful:state", hash: uint64(i + 1)}}},
+		}
+		ce.observePass(out, i >= 20, 0)
+		// Drain hot focus periodically by proposing so we verify hotIdx is not hijacked forever.
+		if i >= 80 {
+			_, _, _ = ce.propose()
+		}
+	}
+	// Once cardinality exceeds covNoveltyLowCardCutoff (64), hotIdx must not reset on every observation,
+	// allowing selections to rise and SpliceTape / tournament selection to engage.
+	if ce.hotRemaining == covHotFocusBudget {
+		// Run a few more noisy observations while hotRemaining > 0 and ensure it does NOT reset.
+		ce.hotRemaining = 5
+		ce.observePass(runOutcome{
+			choices:   []tape.Choice{{Value: 1, Max: 10}},
+			canonical: []uint64{1},
+			payload:   runPayload{novelty: []noveltyObs{{kind: "stateful:state", hash: 999999}}},
+		}, true, 0)
+		if ce.hotRemaining != 5 {
+			t.Fatalf("noisy high-cardinality novelty hijacked active hotRemaining: got %d, want 5", ce.hotRemaining)
+		}
+	}
+}

@@ -9,6 +9,24 @@ type ShrinkHint struct {
 	Cand  []uint64
 }
 
+// StatefulRunMeta carries per-iteration stateful execution metadata for HOMUN_STATS=1
+// blind-spot diagnostics (never-executed actions and action transition coverage).
+type StatefulRunMeta struct {
+	Actions        []string
+	Executed       []bool
+	Transitions    []uint64 // packed (uint64(prevIdx)<<32 | uint64(curIdx))
+	HasTransitions bool
+}
+
+// ReplayStep records a single executed stateful step during `homun replay -emit-go`
+// trace capture (HOMUN_REPLAY_TRACE).
+type ReplayStep struct {
+	Step   int    `json:"step"`
+	Action string `json:"action"`
+	Desc   string `json:"desc"`
+	Obs    string `json:"obs,omitempty"`
+}
+
 // Internal runtime bridge callbacks registered by package homun's init() so sibling
 // packages in this module (gen, stateful, sim) can coordinate shrink hints, strict
 // sub-tape replay, and trace metadata without expanding homun's public API.
@@ -36,4 +54,12 @@ var (
 	// homun emits its flat homun.trace.v1 JSON directly; when multiple sections or any "disk:*"
 	// section are registered, homun composes a homun.trace.v1 kind="bundle" document automatically.
 	AttachTraceSection func(t any, key string, render func(title, replayToken, failure string) ([]byte, error))
+
+	// RecordStatefulMeta records per-iteration stateful action/transition coverage on *homun.T
+	// for HOMUN_STATS=1 blind-spot diagnostics.
+	RecordStatefulMeta func(t any, meta StatefulRunMeta)
+
+	// RecordReplayStep appends a structured executed stateful step on *homun.T when
+	// HOMUN_REPLAY_TRACE capture is active (no-op otherwise).
+	RecordReplayStep func(t any, step ReplayStep)
 )

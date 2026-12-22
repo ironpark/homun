@@ -1,15 +1,136 @@
 package homun
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ironpark/homun/internal/tape"
+	"github.com/ironpark/homun/internal/valfmt"
 )
+
+type replayTraceDraw struct {
+	Label string `json:"label"`
+	Type  string `json:"type"`
+	GoLit string `json:"go_lit"`
+	Exact bool   `json:"exact"`
+	Text  string `json:"text"`
+}
+
+type replayTraceRecord struct {
+	PropID     string            `json:"prop_id"`
+	TestName   string            `json:"test_name"`
+	PkgName    string            `json:"pkg_name,omitempty"`
+	Token      string            `json:"token"`
+	Outcome    string            `json:"outcome"`
+	FailureSig string            `json:"failure_sig,omitempty"`
+	FailureMsg string            `json:"failure_msg,omitempty"`
+	Draws      []replayTraceDraw `json:"draws,omitempty"`
+	Steps      []tape.ReplayStep `json:"steps,omitempty"`
+	Logs       []string          `json:"logs,omitempty"`
+}
+
+func detectCallerPackageName(fallback string) string {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if !isIgnoredFrame(fr.Function, nil) {
+			if pkg := readGoFilePackageClause(fr.File); pkg != "" {
+				return pkg
+			}
+			if pkg := packageNameFromFunc(fr.Function); pkg != "" {
+				return pkg
+			}
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	return fallback
+}
+
+func readGoFilePackageClause(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	for lines := 0; lines < 200 && sc.Scan(); lines++ {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "package ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				return strings.TrimRight(fields[1], ";")
+			}
+		}
+	}
+	return ""
+}
+
+func packageNameFromFunc(fn string) string {
+	if slash := strings.LastIndexByte(fn, '/'); slash >= 0 {
+		fn = fn[slash+1:]
+	}
+	if dot := strings.IndexByte(fn, '.'); dot > 0 {
+		return fn[:dot]
+	}
+	return ""
+}
+
+func emitReplayTrace(t *testing.T, tracePath, localPkg, propID, encoded string, out runOutcome) {
+	if tracePath == "" {
+		return
+	}
+	pkgName := detectCallerPackageName(localPkg)
+	draws := make([]replayTraceDraw, 0, len(out.payload.drawn))
+	for _, d := range out.payload.drawn {
+		typStr := "any"
+		if d.val != nil {
+			typStr = reflect.TypeOf(d.val).String()
+		}
+		goLit, exact := valfmt.GoLiteral(d.val, pkgName)
+		draws = append(draws, replayTraceDraw{
+			Label: d.label,
+			Type:  typStr,
+			GoLit: goLit,
+			Exact: exact,
+			Text:  valfmt.Format(d.val),
+		})
+	}
+	rec := replayTraceRecord{
+		PropID:     propID,
+		TestName:   t.Name(),
+		PkgName:    pkgName,
+		Token:      strings.TrimSpace(encoded),
+		Outcome:    out.outcome.String(),
+		FailureMsg: payloadFailureSummary(out.payload),
+		Draws:      draws,
+		Steps:      out.payload.replaySteps,
+		Logs:       out.payload.logs,
+	}
+	if out.outcome == tape.OutcomeFail {
+		rec.FailureSig = out.sig.String()
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	appendPruneReport(tracePath, string(b))
+}
 
 func matchReplayOverride(cfg config, propID string) (bool, error) {
 	if cfg.replayOverride == "" {
@@ -59,8 +180,18 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 		}
 	}
 
+	tracePath := ""
+	if fromEnv || (cfg.replayOverride != "" && strings.TrimSpace(encoded) == strings.TrimSpace(cfg.replayOverride)) {
+		tracePath = strings.TrimSpace(os.Getenv("HOMUN_REPLAY_TRACE"))
+	}
+	localPkg := strings.TrimSpace(os.Getenv("HOMUN_REPLAY_LOCAL_PKG"))
+
 	src := tape.NewReplaySource(rd.Values, tape.Limits{MaxDraws: cfg.maxDraws})
-	out := runSingle(t, propID, src, prop, nil)
+	out := runSingleWithOpts(t, propID, src, prop, nil, runSingleOpts{
+		recordReplayTrace: tracePath != "",
+	})
+
+	emitReplayTrace(t, tracePath, localPkg, propID, encoded, out)
 
 	if out.outcome == tape.OutcomeOverrun {
 		t.Fatalf("homun: replay overrun (generator schema likely changed): %s", strings.Join(out.payload.failMsgs, "; "))

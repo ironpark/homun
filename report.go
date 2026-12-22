@@ -164,6 +164,9 @@ func formatFailureReport(propID, testName string, seed uint64, origLen int, orig
 
 	fmt.Fprintf(&b, "homun: property failed after shrinking (%s, status=%s, runs=%d, choices=%d->%d)\n",
 		sRes.BestSig, sRes.Status, sRes.Runs, origLen, len(sRes.Best))
+	if sRes.Status == tape.ShrinkFlaky && sRes.FlakyDetail != "" {
+		fmt.Fprintf(&b, "flaky diagnosis:\n  %s\n", sRes.FlakyDetail)
+	}
 	b.WriteString(formatPayloadDetails(payload))
 	fmt.Fprintf(&b, "\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s", replayStr, runPat)
 	if seed != 0 {

@@ -3,9 +3,10 @@
 ## 1. Replay, Corpus, Visual Trace & SVG CLI
 
 ```bash
-homun replay <token-or-file>                                  # Inspect metadata & decoded choices
-homun replay -snippet=TestSortRegression <token-or-file>      # Emit copy-pasteable homun.Replay test
-homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated strict replay via go test
+homun replay [-limit=16] <token-or-file>                                  # Inspect metadata & decoded choices
+homun replay -snippet=TestSortRegression <token-or-file>                  # Emit copy-pasteable homun.Replay test
+homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file>             # Run isolated strict replay via go test
+homun replay -emit-go=TestRepro -run='^TestMyProp$' [-pkg=./...] [-out=repro_test.go] <token-or-file> # Export zero-homun standalone Go test
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay entries
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
@@ -36,13 +37,13 @@ homun explore -rounds=10 -save-corpus -fail-on=new ./...
 | Env Var / Option | Effect |
 | --- | --- |
 | `HOMUN_CHECKS=<n>` / `WithChecks(n)` | Passing checks per property (default `100`) |
-| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` workers (identical across parallel `n >= 2`; pin `WithWorkers(1)` for shared state) |
+| `HOMUN_WORKERS=<n>` / `WithWorkers(n)` | Deterministic multi-core `ModeCheck` and speculative batch-parallel shrinking (identical across parallel `n >= 2`; pin `WithWorkers(1)` for shared state) |
 | `HOMUN_SEED=<u64>` / `WithSeed(s)` | Pin PRNG seed |
 | `HOMUN_REPLAY=<token>` | Strictly replay one `v1:` token |
 | `HOMUN_SAVE_CORPUS=1` / `WithSaveCorpus(true)` | Save shrunk tapes under `testdata/homun/` (ignored in `CI=true`) |
 | `HOMUN_CORPUS_STRICT=1` / `WithStrictCorpus()` | Fail on corrupt, mismatched, or stale corpus entries (CI recommended) |
 | `HOMUN_CORPUS_PRUNE=1\|dry-run` | Prune or preview confirmed stale entries (ignored in `CI=true`) |
-| `HOMUN_STATS=1` / `WithStats()` | Log `Label`/`Classify`/`Cover`/`Target` table (incl. `action:<name>`) |
+| `HOMUN_STATS=1` / `WithStats()` | Log `Label`/`Classify`/`Cover`/`Target` table plus stateful blind-spot diagnostics (never-executed actions & active transition pair coverage) |
 | `HOMUN_HTML_TIMELINE=1\|<dir>` | Export HTML timeline once on final shrunk parallel or DST (`sim.Network.AttachTrace`) failure |
 | `HOMUN_TRACE_JSON=1\|<dir>\|<file.json>` | Export `homun.trace.v1` on final shrunk failure; enable before constructing Network, Disk, or History to record `location` fields for `homun ui -source-root=.` |
 | `HOMUN_NO_CACHE=1` / `WithNoCache()` | Bypass local failure cache (`os.UserCacheDir()/homun/`) |
@@ -50,6 +51,7 @@ homun explore -rounds=10 -save-corpus -fail-on=new ./...
 | `HOMUN_SWARM=1` / `WithSwarm()` | Deterministic per-attempt Swarm Testing (varied branch subsets, sequence lengths, edge bias; zero schema drift) |
 | `HOMUN_COVERAGE_GUIDED=1` / `WithCoverageGuided()` | Coverage-guided Choice-Tape exploration (`testing.Coverage()` + structural/label novelty + `SpliceTape`; forces sequential execution overriding `WithWorkers`) |
 | `HOMUN_MAX_SHRINKS=<n>` / `WithMaxShrinks(n)` | Max shrink evaluations (default `1000`) |
+| `HOMUN_SHRINK_TIMEOUT=<dur>` / `WithShrinkTimeout(d)` | Wall-clock cap for shrinking (Go duration e.g. `30s`, `0` disables timeout; default `10s`) |
 | `HOMUN_MAX_DRAWS=<n>` / `WithMaxDraws(n)` | Max choices per iteration (default `100000`) |
 | `HOMUN_MAX_FAILURES=<n>` / `WithMaxFailures(n)` | Collect & independently shrink up to `n` distinct failure signatures per run (default `1`) |
 | `HOMUN_SHRINK=any` / `WithShrinkAnyFailure()` | Allow shrinking across different failure signatures |

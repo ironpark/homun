@@ -16,7 +16,9 @@ func Const[T any](v T) homun.Gen[T] {
 	})
 }
 
-// OneOf selects one of vals uniformly in Check mode, shrinking toward vals[0].
+// OneOf selects one of concrete values vals uniformly in Check mode, shrinking toward vals[0].
+// For selecting among generators (homun.Gen[T]) instead of fixed values, use OneOfGen
+// (passing generators to OneOf produces Gen[Gen[T]], not Gen[T]).
 func OneOf[T any](vals ...T) homun.Gen[T] {
 	if len(vals) == 0 {
 		panic("gen.OneOf: requires at least one value")
@@ -28,7 +30,8 @@ func OneOf[T any](vals ...T) homun.Gen[T] {
 	})
 }
 
-// OneOfGen selects one of gens uniformly in Check mode, shrinking toward gens[0].
+// OneOfGen selects one of generators gens uniformly in Check mode and draws a value from it,
+// shrinking toward gens[0]. For selecting among fixed concrete values, use OneOf.
 func OneOfGen[T any](gens ...homun.Gen[T]) homun.Gen[T] {
 	if len(gens) == 0 {
 		panic("gen.OneOfGen: requires at least one generator")

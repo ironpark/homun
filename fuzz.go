@@ -69,7 +69,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 					out.sig, formatPayloadDetails(out.payload), htmlNote, jsonNote, replayStr, formatGoTestRunPattern(fuzzTestName))
 				return
 			}
-			sRes := shrinkFailure(t, propID, fuzzTestName, 0, cfg, out, prop)
+			sRes := shrinkFailure(t, propID, fuzzTestName, 0, cfg, out, prop, nil, nil)
 			bestReplay := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
 			if cfg.saveCorpus && !isCIEnv() && sRes.Status != tape.ShrinkFlaky {
 				wantSchema := tape.SchemaHash(sRes.BestChoices, sRes.BestSpans)

@@ -13,17 +13,145 @@ import (
 )
 
 const (
-	covMaxCorpusSize   = 128
-	covMaxTapeLen      = 16_384
-	covRandomProb      = 0.20
-	covCoverRandomProb = 0.30
-	covHotFocusBudget  = 32
+	covMaxCorpusSize        = 128
+	covMaxTapeLen           = 16_384
+	covRandomProb           = 0.20
+	covCoverRandomProb      = 0.30
+	covHotFocusBudget       = 32
+	covMaxNoveltyKinds      = 32
+	covMaxNoveltyPerKind    = 16_384
+	covNoveltyLowCardCutoff = 64
+
+	maxCovTablePkgID  = 4096
+	maxCovTableFuncID = 65536
+	maxCovTableBlock  = 65536
 )
 
 type covBlockKey struct {
 	pkgID  uint32
 	funcID uint32
 	block  uint32
+}
+
+type covFuncCounters struct {
+	prev    []uint32
+	buckets []uint8
+}
+
+type covPkgCounters struct {
+	funcs []covFuncCounters
+}
+
+// covCounterTable indexes WriteCounters entries by (pkgID, funcID, block) using
+// dynamically grown 3D slices (O(1), zero map hashing after initial growth) while
+// preserving exact identity even as Go lazily emits newly executed functions mid-slab.
+type covCounterTable struct {
+	pkgs            []covPkgCounters
+	overflowPrev    map[covBlockKey]uint32
+	overflowBuckets map[covBlockKey]uint8
+}
+
+func (tb *covCounterTable) slot(k covBlockKey) (*uint32, *uint8, bool) {
+	if k.pkgID >= maxCovTablePkgID || k.funcID >= maxCovTableFuncID || k.block >= maxCovTableBlock {
+		return nil, nil, false
+	}
+	if int(k.pkgID) >= len(tb.pkgs) {
+		newLen := int(k.pkgID) + 1
+		if cap(tb.pkgs) >= newLen {
+			tb.pkgs = tb.pkgs[:newLen]
+		} else {
+			grown := make([]covPkgCounters, newLen, max(newLen, len(tb.pkgs)*2))
+			copy(grown, tb.pkgs)
+			tb.pkgs = grown
+		}
+	}
+	pkg := &tb.pkgs[k.pkgID]
+	if int(k.funcID) >= len(pkg.funcs) {
+		newLen := int(k.funcID) + 1
+		if cap(pkg.funcs) >= newLen {
+			pkg.funcs = pkg.funcs[:newLen]
+		} else {
+			grown := make([]covFuncCounters, newLen, max(newLen, len(pkg.funcs)*2))
+			copy(grown, pkg.funcs)
+			pkg.funcs = grown
+		}
+	}
+	fn := &pkg.funcs[k.funcID]
+	if int(k.block) >= len(fn.prev) {
+		newLen := int(k.block) + 1
+		if cap(fn.prev) >= newLen {
+			fn.prev = fn.prev[:newLen]
+		} else {
+			grownPrev := make([]uint32, newLen, max(newLen, len(fn.prev)*2))
+			copy(grownPrev, fn.prev)
+			fn.prev = grownPrev
+		}
+		if cap(fn.buckets) >= newLen {
+			fn.buckets = fn.buckets[:newLen]
+		} else {
+			grownBkts := make([]uint8, newLen, max(newLen, len(fn.buckets)*2))
+			copy(grownBkts, fn.buckets)
+			fn.buckets = grownBkts
+		}
+	}
+	return &fn.prev[k.block], &fn.buckets[k.block], true
+}
+
+func (tb *covCounterTable) setBaseline(k covBlockKey, val uint32) {
+	if prev, _, ok := tb.slot(k); ok {
+		*prev = val
+		return
+	}
+	if tb.overflowPrev == nil {
+		tb.overflowPrev = make(map[covBlockKey]uint32)
+	}
+	if tb.overflowBuckets == nil {
+		tb.overflowBuckets = make(map[covBlockKey]uint8)
+	}
+	tb.overflowPrev[k] = val
+}
+
+func (tb *covCounterTable) observe(k covBlockKey, val uint32) (newCode, newBucket int) {
+	if prev, bkt, ok := tb.slot(k); ok {
+		p := *prev
+		if p == 0 {
+			*prev = val
+			*bkt |= aflBucketBit(val)
+			return 1, 0
+		}
+		if val > p {
+			delta := val - p
+			*prev = val
+			bit := aflBucketBit(delta)
+			if (*bkt)&bit == 0 {
+				*bkt |= bit
+				return 0, 1
+			}
+		}
+		return 0, 0
+	}
+	if tb.overflowPrev == nil {
+		tb.overflowPrev = make(map[covBlockKey]uint32)
+	}
+	if tb.overflowBuckets == nil {
+		tb.overflowBuckets = make(map[covBlockKey]uint8)
+	}
+	p := tb.overflowPrev[k]
+	if p == 0 {
+		tb.overflowPrev[k] = val
+		tb.overflowBuckets[k] |= aflBucketBit(val)
+		return 1, 0
+	}
+	if val > p {
+		delta := val - p
+		tb.overflowPrev[k] = val
+		bit := aflBucketBit(delta)
+		if tb.overflowBuckets[k]&bit == 0 {
+			tb.overflowBuckets[k] |= bit
+			return 0, 1
+		}
+	}
+	return 0, 0
 }
 
 type covSeed struct {
@@ -56,17 +184,18 @@ type coverageEngine struct {
 	runtimeKind    covRuntimeKind
 	prevCovFrac    float64
 	covBuf         bytes.Buffer
-	prevCounters   map[covBlockKey]uint32
-	seenBuckets    map[covBlockKey]uint8
+	counterTable   covCounterTable
 	discoveredCov  int // count of iterations that increased code coverage (or new blocks)
 	discoveredBkts int // new AFL hit-count buckets (WriteCounters atomic mode)
 
-	// Always-on structural & label novelty tracking (active even without -cover).
+	// Always-on structural, label & domain novelty tracking (active even without -cover).
 	seenLabels        map[string]bool
 	seenLabelCombos   map[uint64]bool
 	seenSchemas       map[uint64]bool
 	seenCoverHits     map[string]bool
 	seenSometimesHits map[string]bool
+	seenNovelty       map[string]map[uint64]struct{}
+	discoveredNovelty int
 
 	corpus       []covSeed
 	nextBorn     int
@@ -101,20 +230,15 @@ func newCoverageEngine(seed uint64, checks, maxDraws int) *coverageEngine {
 	} else {
 		// Outside `go test -cover`, check if running inside a `go build -cover -covermode=atomic`
 		// binary where runtime/coverage.WriteCounters is already initialized.
-		ce.prevCounters = make(map[covBlockKey]uint32, 256)
-		ce.seenBuckets = make(map[covBlockKey]uint8, 256)
 		if ce.syncCountersBaseline() {
 			ce.runtimeKind = covRuntimeWriteCounters
 			ce.coverMode = "atomic"
-		} else {
-			ce.prevCounters = nil
-			ce.seenBuckets = nil
 		}
 	}
 	return ce
 }
 
-// syncCountersBaseline refreshes prevCounters to the current cumulative runtime counts
+// syncCountersBaseline refreshes baseline counts to the current cumulative runtime counts
 // WITHOUT touching seenBuckets (so per-iteration AFL delta buckets are never poisoned by
 // cumulative process-wide counts).
 func (ce *coverageEngine) syncCountersBaseline() bool {
@@ -124,7 +248,7 @@ func (ce *coverageEngine) syncCountersBaseline() bool {
 	}
 	return parseCovCounters(ce.covBuf.Bytes(), func(k covBlockKey, val uint32) {
 		if val > 0 {
-			ce.prevCounters[k] = val
+			ce.counterTable.setBaseline(k, val)
 		}
 	})
 }
@@ -166,22 +290,9 @@ func (ce *coverageEngine) observeRuntimeCoverage() (newCode, newBuckets int) {
 			if val == 0 {
 				return
 			}
-			prev := ce.prevCounters[k]
-			if prev == 0 {
-				ce.prevCounters[k] = val
-				ce.seenBuckets[k] |= aflBucketBit(val)
-				newCode++
-				return
-			}
-			if val > prev {
-				delta := val - prev
-				ce.prevCounters[k] = val
-				bit := aflBucketBit(delta)
-				if ce.seenBuckets[k]&bit == 0 {
-					ce.seenBuckets[k] |= bit
-					newBuckets++
-				}
-			}
+			nc, nb := ce.counterTable.observe(k, val)
+			newCode += nc
+			newBuckets += nb
 		})
 		if !ok {
 			ce.runtimeKind = covRuntimeNone
@@ -335,6 +446,35 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		}
 	}
 
+	newNovelty := 0
+	noveltyLowCard := false
+	if len(out.payload.novelty) > 0 {
+		if ce.seenNovelty == nil {
+			ce.seenNovelty = make(map[string]map[uint64]struct{})
+		}
+		for _, obs := range out.payload.novelty {
+			set, ok := ce.seenNovelty[obs.kind]
+			if !ok {
+				if len(ce.seenNovelty) >= covMaxNoveltyKinds {
+					continue
+				}
+				set = make(map[uint64]struct{})
+				ce.seenNovelty[obs.kind] = set
+			}
+			if len(set) >= covMaxNoveltyPerKind {
+				continue
+			}
+			if _, exists := set[obs.hash]; !exists {
+				set[obs.hash] = struct{}{}
+				newNovelty++
+				if len(set) <= covNoveltyLowCardCutoff {
+					noveltyLowCard = true
+				}
+			}
+		}
+		ce.discoveredNovelty += newNovelty
+	}
+
 	newSchema := 0
 	if len(out.choices) > 0 {
 		sh := tape.SchemaHash(out.choices, out.spans)
@@ -344,7 +484,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		}
 	}
 
-	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + newBuckets*2 + newLabelCombo*2 + newSchema
+	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + min(newNovelty, 4)*4 + newBuckets*2 + newLabelCombo*2 + newSchema
 	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
 		return
 	}
@@ -359,7 +499,8 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		novelty: novelty,
 		born:    born,
 	}
-	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0
+	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0 ||
+		(newNovelty > 0 && (noveltyLowCard || ce.hotRemaining == 0))
 	var insertedIdx int
 	if len(ce.corpus) < covMaxCorpusSize {
 		insertedIdx = len(ce.corpus)
@@ -412,6 +553,10 @@ func (ce *coverageEngine) formatSummary() string {
 	mode := "structural"
 	if ce.runtimeKind != covRuntimeNone && ce.coverMode != "" {
 		mode = ce.coverMode
+	}
+	if ce.discoveredNovelty > 0 {
+		return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, novelty=+%d, schemas=%d, labels=%d)",
+			mode, len(ce.corpus), ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, ce.discoveredNovelty, len(ce.seenSchemas), len(ce.seenLabels))
 	}
 	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, schemas=%d, labels=%d)",
 		mode, len(ce.corpus), ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, len(ce.seenSchemas), len(ce.seenLabels))

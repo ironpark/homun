@@ -108,8 +108,62 @@ type checkStats struct {
 	sometimesCounts        map[string]int
 	sometimesFalseHits     map[string]int
 	passiveTargetBest      map[string]float64
+	statefulMachines       []statefulMachineStats
 	preTargetingPassed     int
 	unbiasedPostWarmup     int
+}
+
+type statefulMachineStats struct {
+	actions        []string
+	execCounts     []int
+	transitions    map[uint64]int
+	hasTransitions bool
+}
+
+func (s *checkStats) recordStatefulMetas(metas []tape.StatefulRunMeta) {
+	if len(metas) == 0 {
+		return
+	}
+	const maxStatefulSchemas = 8
+	for _, meta := range metas {
+		if len(meta.Actions) == 0 {
+			continue
+		}
+		idx := -1
+		for i := range s.statefulMachines {
+			if slices.Equal(s.statefulMachines[i].actions, meta.Actions) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			if len(s.statefulMachines) >= maxStatefulSchemas {
+				continue
+			}
+			idx = len(s.statefulMachines)
+			s.statefulMachines = append(s.statefulMachines, statefulMachineStats{
+				actions:    slices.Clone(meta.Actions),
+				execCounts: make([]int, len(meta.Actions)),
+			})
+		}
+		m := &s.statefulMachines[idx]
+		for i := 0; i < len(meta.Executed) && i < len(m.execCounts); i++ {
+			if meta.Executed[i] {
+				m.execCounts[i]++
+			}
+		}
+		if meta.HasTransitions {
+			m.hasTransitions = true
+			if len(meta.Transitions) > 0 {
+				if m.transitions == nil {
+					m.transitions = make(map[uint64]int)
+				}
+				for _, tr := range meta.Transitions {
+					m.transitions[tr]++
+				}
+			}
+		}
+	}
 }
 
 func cloneIntMap(m map[string]int) map[string]int {
@@ -343,6 +397,9 @@ func (s *checkStats) buildStatsReport(enabled bool, passed int, te *targetEngine
 	if cs := ce.formatSummary(); cs != "" {
 		parts = append(parts, cs)
 	}
+	if sd := formatStatefulDiagnostics(passed, s.statefulMachines); sd != "" {
+		parts = append(parts, sd)
+	}
 	if warnings := s.detectVacuousObservations(passed, te, ce, expectReached); len(warnings) > 0 {
 		parts = append(parts, formatVacuousWarningsReport("homun: vacuous coverage/sometimes diagnostics", warnings))
 	}
@@ -387,6 +444,8 @@ type checkRunner struct {
 	cfg               config
 	prop              func(*T)
 	workerPropFactory func() (func(*T), func())
+	shrinkPool        *shrinkWorkerPool
+	shrinkPoolTried   bool
 	limits            tape.Limits
 	rng               *rand.Rand
 	multiFail         bool
@@ -453,8 +512,33 @@ func (r *checkRunner) baseExec() checkExecution {
 	}
 }
 
+func (r *checkRunner) getShrinkPool(orig runOutcome) *shrinkWorkerPool {
+	if r.cfg.workers <= 1 || orig.sig.ID == syncTestDeadlockFailureID || orig.synctestDeadlocked {
+		return nil
+	}
+	if r.shrinkPool != nil && r.shrinkPool.aborted.Load() {
+		r.shrinkPool.close()
+		r.shrinkPool = nil
+		r.shrinkPoolTried = false
+	}
+	if !r.shrinkPoolTried {
+		r.shrinkPoolTried = true
+		if pool, ok := startShrinkWorkerPool(r.cfg.workers, r.outer, r.propID, r.limits, r.prop, r.workerPropFactory); ok {
+			r.shrinkPool = pool
+		}
+	}
+	return r.shrinkPool
+}
+
+func (r *checkRunner) closeShrinkPool() {
+	if r.shrinkPool != nil {
+		r.shrinkPool.close()
+		r.shrinkPool = nil
+	}
+}
+
 func (r *checkRunner) shrinkAndReportSingle(orig runOutcome) checkExecution {
-	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop)
+	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop, r.workerPropFactory, r.getShrinkPool(orig))
 	exec := r.baseExec()
 	exec.origOut = orig
 	exec.shrinkRes = sRes
@@ -463,7 +547,7 @@ func (r *checkRunner) shrinkAndReportSingle(orig runOutcome) checkExecution {
 }
 
 func (r *checkRunner) shrinkAndCollect(orig runOutcome) {
-	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop)
+	sRes := shrinkFailure(r.outer, r.propID, r.testName, r.cfg.seed, r.cfg, orig, r.prop, r.workerPropFactory, r.getShrinkPool(orig))
 	bestKey := sRes.BestSig.String()
 	if r.reportedSigs[bestKey] {
 		return
@@ -518,6 +602,7 @@ func (r *checkRunner) commitParallelOutcome(out runOutcome, st *parallelCommitSt
 		r.stats.recordCovers(out.payload.covers, false)
 		r.stats.recordAlways(out.payload.always)
 		r.stats.recordSometimes(out.payload.sometimes, out.payload.covers)
+		r.stats.recordStatefulMetas(out.payload.statefulMetas)
 		if len(out.payload.targets) > 0 {
 			if r.cfg.noTarget {
 				r.stats.recordPassiveTargets(out.payload.targets)
@@ -953,6 +1038,7 @@ func (r *checkRunner) recordSequentialPass(plan seqAttemptPlan, out runOutcome) 
 	}
 	r.stats.recordAlways(out.payload.always)
 	r.stats.recordSometimes(out.payload.sometimes, out.payload.covers)
+	r.stats.recordStatefulMetas(out.payload.statefulMetas)
 	if r.ce != nil {
 		r.ce.observePass(out, plan.isCovMut, plan.covParentIdx)
 	}
@@ -999,7 +1085,9 @@ func (r *checkRunner) runSequential() (checkExecution, bool) {
 		if r.ce != nil {
 			r.ce.beginIteration()
 		}
-		out := runSingle(r.outer, r.propID, plan.src, r.prop, r.goexitCheckHint)
+		out := runSingleWithOpts(r.outer, r.propID, plan.src, r.prop, r.goexitCheckHint, runSingleOpts{
+			trackNovelty: r.ce != nil,
+		})
 
 		switch out.outcome {
 		case tape.OutcomePass:
@@ -1077,6 +1165,7 @@ func (r *checkRunner) finalize() checkExecution {
 func executeCheckWithFactory(outer testing.TB, propID, testName string, cfg config, prop func(*T), workerPropFactory func() (func(*T), func())) (checkExecution, []string) {
 	r := newCheckRunner(outer, propID, testName, cfg, prop)
 	r.workerPropFactory = workerPropFactory
+	defer r.closeShrinkPool()
 	if r.cfg.workers > 1 && r.cfg.checks > 1 && !r.cfg.coverageGuided {
 		if exec, done := r.runParallel(); done {
 			return exec, r.stats.detectVacuousObservations(r.passed, r.te, r.ce, r.cfg.expectReached)
@@ -1510,7 +1599,7 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 						t.Logf("homun: cached failure signature changed for %s (%s -> %s); re-shrinking", propID, cachedSig, cOut.sig)
 					}
 					removeCachedReplay(cachePath)
-					sRes := shrinkFailure(t, propID, t.Name(), cfg.seed, cfg, cOut, prop)
+					sRes := shrinkFailure(t, propID, t.Name(), cfg.seed, cfg, cOut, prop, workerPropFactory, nil)
 					bestReplay := tape.EncodeReplay(propID, sRes.BestChoices, sRes.BestSpans)
 					if sRes.Status != tape.ShrinkFlaky {
 						saveCachedReplay(cachePath, bestReplay, sRes.BestSig.String())

@@ -198,6 +198,24 @@ func ExampleIPPrefix() {
 	// passed=true
 }
 
+func ExampleOneOfGen() {
+	// Use gen.OneOf for concrete values; use gen.OneOfGen to choose among generators.
+	methodGen := gen.OneOf("GET", "POST", "DELETE")
+	portGen := gen.OneOfGen(gen.Const(80), gen.Const(443), gen.IntRange(8000, 8080))
+
+	res := homun.Run("oneof_vs_oneofgen", func(t *homun.T) {
+		m := t.Draw("method", methodGen)
+		p := t.Draw("port", portGen)
+		if m == "" || p <= 0 {
+			t.Fatalf("invalid (%q, %d)", m, p)
+		}
+	}, homun.WithSeed(1), homun.WithChecks(50))
+
+	fmt.Printf("passed=%v\n", res.Passed)
+	// Output:
+	// passed=true
+}
+
 func ExampleRecursive() {
 	type node struct {
 		val   int

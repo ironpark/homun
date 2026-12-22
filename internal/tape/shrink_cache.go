@@ -33,6 +33,16 @@ func (c *tapeCache) add(vals []uint64) {
 	_ = c.SeenOrAdd(vals)
 }
 
+func (c *tapeCache) has(vals []uint64) bool {
+	h := hashTape(vals)
+	for _, existing := range c.buckets[h] {
+		if slices.Equal(existing, vals) {
+			return true
+		}
+	}
+	return false
+}
+
 // SeenOrAdd checks whether vals is already cached and inserts a clone if not (subject to
 // maxSize and maxBytes caps), computing the FNV-1a hash only once. Returns true if already seen.
 func (c *tapeCache) SeenOrAdd(vals []uint64) bool {

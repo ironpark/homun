@@ -83,6 +83,11 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	if n, ok := parseEnvPositiveInt("HOMUN_MAX_SHRINKS"); ok {
 		cfg.maxShrinks = n
 	}
+	if v := strings.TrimSpace(os.Getenv("HOMUN_SHRINK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			cfg.shrinkTimeout = d
+		}
+	}
 	if n, ok := parseEnvPositiveInt("HOMUN_MAX_DRAWS"); ok {
 		cfg.maxDraws = n
 	}
@@ -306,7 +311,9 @@ func WithNoTargeting() Option {
 //     t.Target/t.TargetNamed score, dispatch stops, in-flight workers are joined (discarding
 //     higher-index speculative results), and the remaining checks continue sequentially on the
 //     targeted hill-climbing engine.
-//   - Shrinking always runs sequentially after joining all workers.
+//   - Shrinking uses deterministic speculative batch-parallel evaluation across n workers
+//     (preserving per-worker fixtures in CheckWithFixture/CheckDiffWithFixture and producing
+//     identical minimal counterexamples across worker counts).
 //   - The property function must be safe for concurrent execution when n > 1 (no unsynchronized
 //     shared mutable state and no direct calls to outer *testing.T methods).
 //   - Values n <= 1 explicitly pin the standard sequential loop (taking precedence over

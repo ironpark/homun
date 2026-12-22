@@ -193,6 +193,8 @@ func (a ruleAction[S, M, A, R]) Pre(m M) bool {
 	return a.pre(m, a.args)
 }
 
+var errorInterfaceType = reflect.TypeFor[error]()
+
 func buildRuleObservation[M any, R any](isEmptyRes bool, indetMode indeterminateMode, res R, stepClosure func(*M) error) Observation[M] {
 	var obsDesc string
 	if isEmptyRes {
@@ -202,6 +204,10 @@ func buildRuleObservation[M any, R any](isEmptyRes bool, indetMode indeterminate
 	}
 	if isResultIndeterminate(indetMode, res) {
 		return ObserveIndeterminate(obsDesc, stepClosure)
+	}
+	if reflect.TypeFor[R]() == errorInterfaceType {
+		callErr, _ := any(res).(error)
+		return ObserveErr(obsDesc, callErr, stepClosure)
 	}
 	return Observe(obsDesc, stepClosure)
 }

@@ -53,10 +53,11 @@ func deleteRanges(base []uint64, ranges []spanRange) []uint64 {
 	return out
 }
 
-// runSpanDDMin runs ddmin chunk deletion over each sibling SpanElement group.
-// When a chunk deletion succeeds, it preserves granularity n = max(n-1, 2) within the
-// group before returning so long sequences compress efficiently without always restarting at n=2.
-func runSpanDDMin(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+// runSpanDDMin runs span-first coarse deletion (full group -> 0 elements) followed by
+// ddmin chunk deletion over each sibling SpanElement group.
+// Independent chunk candidates at each granularity n are evaluated via tryBatch
+// (speculatively in parallel when Workers > 1, committed strictly in index order).
+func runSpanDDMin(res *ShrinkResult, tryBatch batchTryFunc, budgetHit *bool) bool {
 	anyReduced := false
 	for !*budgetHit {
 		groups := collectSiblingElementGroups(res.BestSpans, len(res.Best))
@@ -66,9 +67,10 @@ func runSpanDDMin(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *boo
 			if m == 0 {
 				continue
 			}
-			if m == 1 {
-				cand := deleteRanges(res.Best, grp)
-				if cand != nil && tryCand(cand) {
+			// Span-first coarse pass: try deleting the entire group in 1 evaluation
+			// before bisecting (handles both m == 1 and irrelevant multi-element slices).
+			if fullCand := deleteRanges(res.Best, grp); fullCand != nil {
+				if tryBatch([][]uint64{fullCand}) {
 					anyReduced = true
 					reducedThisPass = true
 					break
@@ -76,28 +78,28 @@ func runSpanDDMin(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *boo
 				if *budgetHit {
 					return anyReduced
 				}
+			}
+			if m == 1 {
 				continue
 			}
 
 			n := 2
 			for !*budgetHit {
 				chunkSize := (m + n - 1) / n
-				chunkDeleted := false
+				cands := make([][]uint64, 0, n)
 				for start := 0; start < m; start += chunkSize {
 					end := min(start+chunkSize, m)
-					cand := deleteRanges(res.Best, grp[start:end])
-					if cand != nil && tryCand(cand) {
-						anyReduced = true
-						reducedThisPass = true
-						chunkDeleted = true
-						break
-					}
-					if *budgetHit {
-						return anyReduced
+					if cand := deleteRanges(res.Best, grp[start:end]); cand != nil {
+						cands = append(cands, cand)
 					}
 				}
-				if chunkDeleted {
+				if tryBatch(cands) {
+					anyReduced = true
+					reducedThisPass = true
 					break
+				}
+				if *budgetHit {
+					return anyReduced
 				}
 				if m <= n {
 					break
@@ -115,17 +117,23 @@ func runSpanDDMin(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *boo
 	return anyReduced
 }
 
-func runSpanPairwise(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+func runSpanPairwise(res *ShrinkResult, tryBatch batchTryFunc, budgetHit *bool) bool {
 	groups := collectSiblingElementGroups(res.BestSpans, len(res.Best))
 	for _, grp := range groups {
+		if len(grp) < 2 {
+			continue
+		}
+		cands := make([][]uint64, 0, len(grp)-1)
 		for i := 0; i+2 <= len(grp); i++ {
-			cand := deleteRanges(res.Best, grp[i:i+2])
-			if cand != nil && tryCand(cand) {
-				return true
+			if cand := deleteRanges(res.Best, grp[i:i+2]); cand != nil {
+				cands = append(cands, cand)
 			}
-			if *budgetHit {
-				return false
-			}
+		}
+		if tryBatch(cands) {
+			return true
+		}
+		if *budgetHit {
+			return false
 		}
 	}
 	return false
@@ -135,7 +143,7 @@ func runSpanPairwise(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *
 // sharing the same tag (e.g., collapsing [{"a": 500}] -> 500 in one step).
 // Uses Span.Parent chains to avoid O(N^2) pairwise scans and enforces tight per-outer (8)
 // and per-pass (64) candidate caps so large trees cannot exhaust MaxCandidates.
-func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+func runSpanUnwrap(res *ShrinkResult, tryBatch batchTryFunc, budgetHit *bool) bool {
 	const (
 		maxPerOuter = 8
 		maxPerPass  = 64
@@ -189,9 +197,9 @@ func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bo
 		return spans[a].Start - spans[b].Start
 	})
 
-	passTries := 0
+	cands := make([][]uint64, 0, min(maxPerPass, len(outerOrder)*maxPerOuter))
 	for _, outerIdx := range outerOrder {
-		if *budgetHit || passTries >= maxPerPass {
+		if len(cands) >= maxPerPass {
 			break
 		}
 		outer := spans[outerIdx]
@@ -216,7 +224,7 @@ func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bo
 		}
 
 		for _, innerIdx := range inners {
-			if *budgetHit || passTries >= maxPerPass {
+			if len(cands) >= maxPerPass {
 				break
 			}
 			inner := spans[innerIdx]
@@ -226,24 +234,19 @@ func runSpanUnwrap(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bo
 			cand = append(cand, res.Best[:outer.Start]...)
 			cand = append(cand, res.Best[inner.Start:inner.End]...)
 			cand = append(cand, res.Best[outer.End:]...)
-			passTries++
-			if tryCand(cand) {
-				return true
-			}
+			cands = append(cands, cand)
 		}
 	}
-	return false
+	return tryBatch(cands)
 }
 
-func runShrinkHints(res *ShrinkResult, hints []ShrinkHint, tryCand func([]uint64) bool, budgetHit *bool) bool {
+func runShrinkHints(res *ShrinkResult, hints []ShrinkHint, tryBatch batchTryFunc, budgetHit *bool) bool {
 	if len(hints) == 0 {
 		return false
 	}
 	tapeLen := len(res.Best)
+	cands := make([][]uint64, 0, len(hints))
 	for _, h := range hints {
-		if *budgetHit {
-			break
-		}
 		if h.Start < 0 || h.End > tapeLen || h.Start >= h.End || len(h.Cand) == 0 {
 			continue
 		}
@@ -251,14 +254,12 @@ func runShrinkHints(res *ShrinkResult, hints []ShrinkHint, tryCand func([]uint64
 		cand = append(cand, res.Best[:h.Start]...)
 		cand = append(cand, h.Cand...)
 		cand = append(cand, res.Best[h.End:]...)
-		if tryCand(cand) {
-			return true
-		}
+		cands = append(cands, cand)
 	}
-	return false
+	return tryBatch(cands)
 }
 
-func runValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+func runValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, tryBatch batchTryFunc, budgetHit *bool) bool {
 	improved := false
 	for i := 0; i < len(res.Best) && !*budgetHit; i++ {
 		if res.Best[i] == 0 {
@@ -281,27 +282,26 @@ func runValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *b
 
 		// Exponential upper-bound probes (parity-matched for zigzag signed ints) before
 		// full binary search so huge 64-bit values with small thresholds collapse in ~6-18
-		// evals instead of ~63. Failed probes never advance lo so non-monotonic sets remain safe.
+		// evals instead of ~63. Batched via tryBatch when Workers > 1 so all 3 probes run
+		// concurrently while committing strictly in ascending order [16, 256, 65536].
 		hi := res.Best[i]
 		parity := hi & 1
+		var expProbes [][]uint64
 		for _, baseProbe := range []uint64{16, 256, 65536} {
-			if *budgetHit || i >= len(res.Best) {
-				break
-			}
 			p := baseProbe | parity
-			if p >= res.Best[i] {
+			if p >= hi {
 				break
 			}
-			cand := slices.Clone(res.Best)
-			cand[i] = p
-			if tryCand(cand) {
-				improved = true
-				if i >= len(res.Best) {
-					break
-				}
-				hi = res.Best[i]
+			pc := slices.Clone(res.Best)
+			pc[i] = p
+			expProbes = append(expProbes, pc)
+		}
+		if len(expProbes) > 0 && tryBatch(expProbes) {
+			improved = true
+			if i >= len(res.Best) {
 				break
 			}
+			hi = res.Best[i]
 		}
 		if *budgetHit || i >= len(res.Best) {
 			break
@@ -403,7 +403,7 @@ type valueMaxKey struct {
 // runEqualValueShrink lowers correlated choices that share (Value, Max) simultaneously
 // using binary search, returning immediately upon adoption so the fixpoint loop refreshes
 // BestChoices before continuing.
-func runEqualValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, budgetHit *bool) bool {
+func runEqualValueShrink(res *ShrinkResult, tryCand func([]uint64) bool, _ batchTryFunc, budgetHit *bool) bool {
 	if len(res.BestChoices) != len(res.Best) {
 		return false
 	}

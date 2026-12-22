@@ -115,27 +115,31 @@ func TestSkillIntegrity(t *testing.T) {
 	}
 	allSkillText := combined.String()
 
-	// 4. Verify every public HOMUN_* env var in root homun.go is documented in the skill.
-	homunGo, err := os.ReadFile(filepath.Join("..", "..", "homun.go"))
-	if err != nil {
-		t.Fatalf("read ../../homun.go: %v", err)
-	}
+	// 4. Verify every public HOMUN_* env var in root homun runtime files is documented in the skill.
 	internalEnvs := map[string]bool{
 		"HOMUN_REPLAY_EVENTS":       true,
+		"HOMUN_REPLAY_TRACE":        true,
+		"HOMUN_REPLAY_LOCAL_PKG":    true,
 		"HOMUN_CORPUS_PRUNE_REPORT": true,
 		"HOMUN_CORPUS_PRUNE_EVENTS": true,
 		"HOMUN_EXPLORE_EVENTS":      true,
 	}
-	envRe := regexp.MustCompile(`os\.Getenv\("(HOMUN_[A-Z0-9_]+)"\)`)
+	envRe := regexp.MustCompile(`(?:os\.Getenv|parseEnvPositiveInt|applyEnvBoolOverride|resolveArtifactPath\([^,]+,\s*)\("(HOMUN_[A-Z0-9_]+)"`)
 	seenEnvs := make(map[string]bool)
-	for _, m := range envRe.FindAllStringSubmatch(string(homunGo), -1) {
-		env := m[1]
-		if internalEnvs[env] || seenEnvs[env] {
-			continue
+	for _, rootFile := range []string{"homun.go", "options.go", "replay.go", "report.go"} {
+		src, err := os.ReadFile(filepath.Join("..", "..", rootFile))
+		if err != nil {
+			t.Fatalf("read ../../%s: %v", rootFile, err)
 		}
-		seenEnvs[env] = true
-		if !strings.Contains(allSkillText, env) {
-			t.Errorf("public env var %s in homun.go is missing from .agents/skills/homun/", env)
+		for _, m := range envRe.FindAllStringSubmatch(string(src), -1) {
+			env := m[1]
+			if internalEnvs[env] || seenEnvs[env] {
+				continue
+			}
+			seenEnvs[env] = true
+			if !strings.Contains(allSkillText, env) {
+				t.Errorf("public env var %s in %s is missing from .agents/skills/homun/", env, rootFile)
+			}
 		}
 	}
 
@@ -224,6 +228,17 @@ func TestSkillIntegrity(t *testing.T) {
 		f := m[1]
 		if !strings.Contains(allSkillText, "-"+f) {
 			t.Errorf("homun svg flag -%s from svg.go is missing from .agents/skills/homun/", f)
+		}
+	}
+	// 10. Verify homun replay flags from replay.go stay documented in the skill.
+	replayGo, err := os.ReadFile("replay.go")
+	if err != nil {
+		t.Fatalf("read replay.go: %v", err)
+	}
+	for _, m := range flagDeclRe.FindAllStringSubmatch(string(replayGo), -1) {
+		f := m[1]
+		if !strings.Contains(allSkillText, "-"+f) {
+			t.Errorf("homun replay flag -%s from replay.go is missing from .agents/skills/homun/", f)
 		}
 	}
 }

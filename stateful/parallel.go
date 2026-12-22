@@ -75,6 +75,13 @@ func (cfg ParallelConfig[S, M]) useSyncTest() bool {
 	return cfg.UseSyncTest || cfg.Config.UseSyncTest
 }
 
+func (cfg ParallelConfig[S, M]) hashModel() func(M) uint64 {
+	if cfg.HashModel != nil {
+		return cfg.HashModel
+	}
+	return cfg.Config.HashModel
+}
+
 type validatedParallelConfig[S any, M any] struct {
 	vc               validatedConfig[S, M]
 	workers          int
@@ -88,6 +95,9 @@ type validatedParallelConfig[S any, M any] struct {
 func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedParallelConfig[S, M] {
 	if len(cfg.Config.Liveness) > 0 {
 		panic("stateful: ParallelConfig does not support Config.Liveness")
+	}
+	if cfg.Config.CheckOnError != nil {
+		panic("stateful: ParallelConfig does not support Config.CheckOnError")
 	}
 	vc := validateConfig(cfg.Config)
 	for i, spec := range cfg.Config.Actions {
@@ -250,7 +260,7 @@ func (c ParallelConfig[S, M]) linearizeConfig(initModel M, finalCheck func(M) er
 		InitModel:  initModel,
 		CloneModel: c.CloneModel,
 		EqualModel: c.EqualModel,
-		HashModel:  c.HashModel,
+		HashModel:  c.hashModel(),
 		MaxNodes:   c.MaxLinearizeNodes,
 		Timeout:    timeout,
 		FinalCheck: finalCheck,
@@ -703,6 +713,7 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 		}
 
 		// Record action execution labels on the main property goroutine (never from workers).
+		executed := make([]bool, len(vpc.vc.names))
 		totalSteps := len(prefixPlan)
 		for _, wp := range workerPlans {
 			totalSteps += len(wp)
@@ -714,7 +725,6 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 				t.Label("stateful:all_pre_skipped")
 			}
 		} else {
-			executed := make([]bool, len(vpc.vc.names))
 			for _, ds := range prefixPlan {
 				executed[ds.specIdx] = true
 			}
@@ -728,6 +738,13 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 					t.Label("action:" + vpc.vc.names[i])
 				}
 			}
+		}
+		if tape.RecordStatefulMeta != nil {
+			tape.RecordStatefulMeta(t, tape.StatefulRunMeta{
+				Actions:        vpc.vc.names,
+				Executed:       executed,
+				HasTransitions: false,
+			})
 		}
 	}
 }

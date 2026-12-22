@@ -193,9 +193,9 @@ func TestRunWithFixtureLifecycleFailureShrinkAndReplay(t *testing.T) {
 						setups.Load(), cleanups.Load())
 				}
 			} else {
-				// 4 parallel workers + 1 lazy sequential fixture for shrinking = 5.
-				if setups.Load() != 5 || cleanups.Load() != 5 {
-					t.Fatalf("expected 5 setups & 5 cleanups (4 workers + 1 shrink), got setups=%d cleanups=%d",
+				// 4 parallel ModeCheck workers + 4 shared parallel shrink workers = 8.
+				if setups.Load() != 8 || cleanups.Load() != 8 {
+					t.Fatalf("expected 8 setups & 8 cleanups (4 workers + 4 shrink workers), got setups=%d cleanups=%d",
 						setups.Load(), cleanups.Load())
 				}
 			}
@@ -1436,8 +1436,8 @@ func TestFixtureTargetHandoffCoverageGuidedMaxFailuresAndSeqCleanupPanic(t *test
 		if len(res.Failures) != 2 {
 			t.Fatalf("expected 2 distinct failures, got %d", len(res.Failures))
 		}
-		if setups.Load() != cleanups.Load() || setups.Load() != 5 {
-			t.Fatalf("expected setups==cleanups==5 (4 workers + 1 shrink), got setups=%d cleanups=%d",
+		if setups.Load() != cleanups.Load() || setups.Load() != 8 {
+			t.Fatalf("expected setups==cleanups==8 (4 workers + 4 shared parallel shrink workers), got setups=%d cleanups=%d",
 				setups.Load(), cleanups.Load())
 		}
 	})

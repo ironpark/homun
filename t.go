@@ -23,6 +23,13 @@ type drawnEntry struct {
 	val   any
 }
 
+type noveltyObs struct {
+	kind string
+	hash uint64
+}
+
+const maxNoveltyObsPerRun = 512
+
 type coverEntry struct {
 	minPct            float64
 	hit               bool
@@ -41,12 +48,17 @@ type coverEntry struct {
 //   - T is safe for concurrent Log/Error/Fail/Cleanup calls from goroutines spawned within
 //     a single property iteration. Draw, Repeat, and Scope must be called on the main test goroutine.
 type T struct {
-	outer    testing.TB
-	propName string
-	src      *Source
+	outer             testing.TB
+	propName          string
+	src               *Source
+	trackNovelty      bool
+	recordReplayTrace bool
 
 	mu                   sync.Mutex
 	drawn                []drawnEntry
+	novelty              []noveltyObs
+	statefulMetas        []tape.StatefulRunMeta
+	replaySteps          []tape.ReplayStep
 	logs                 []string
 	labels               map[string]int
 	covers               map[string]coverEntry
@@ -206,6 +218,30 @@ func (t *T) Classify(name string, cond bool) {
 	if cond {
 		t.Label(name)
 	}
+}
+
+// CoverageGuided reports whether coverage-guided exploration is active for this iteration.
+// Callers with expensive novelty hash computations (such as full model hashing) can guard
+// them with `if t.CoverageGuided()` to incur zero overhead during plain Check, shrinking,
+// replay, or fuzzing.
+func (t *T) CoverageGuided() bool {
+	return t.trackNovelty
+}
+
+// ObserveNovelty records a domain-specific 64-bit novelty fingerprint under kind
+// (such as a stateful model state hash or action transition n-gram) for
+// WithCoverageGuided() exploration. When coverage-guided exploration is not active,
+// ObserveNovelty is a zero-allocation, lock-free no-op.
+// Draws zero Choice-Tape values and never alters SchemaHash or Replay.
+func (t *T) ObserveNovelty(kind string, hash uint64) {
+	if !t.trackNovelty || kind == "" {
+		return
+	}
+	t.mu.Lock()
+	if len(t.novelty) < maxNoveltyObsPerRun {
+		t.novelty = append(t.novelty, noveltyObs{kind: kind, hash: hash})
+	}
+	t.mu.Unlock()
 }
 
 // Cover asserts that cond holds in at least minPct percent (0..100) of passing
@@ -860,16 +896,41 @@ func (t *T) takeBubbleCleanupErrs() []any {
 	return errs
 }
 
+func (t *T) recordStatefulMeta(meta tape.StatefulRunMeta) {
+	if len(meta.Actions) == 0 {
+		return
+	}
+	t.mu.Lock()
+	if len(t.statefulMetas) < 8 {
+		t.statefulMetas = append(t.statefulMetas, meta)
+	}
+	t.mu.Unlock()
+}
+
+func (t *T) recordReplayStep(step tape.ReplayStep) {
+	if !t.recordReplayTrace {
+		return
+	}
+	t.mu.Lock()
+	if len(t.replaySteps) < 1024 {
+		t.replaySteps = append(t.replaySteps, step)
+	}
+	t.mu.Unlock()
+}
+
 type tSnapshot struct {
-	drawn        []drawnEntry
-	logs         []string
-	failMsgs     []string
-	failed       bool
-	skipped      bool
-	failID       string
-	failLoc      string
-	htmlTimeline func(title, replayToken, failure string) string
-	traceJSON    func(title, replayToken, failure string) ([]byte, error)
+	drawn         []drawnEntry
+	novelty       []noveltyObs
+	statefulMetas []tape.StatefulRunMeta
+	replaySteps   []tape.ReplayStep
+	logs          []string
+	failMsgs      []string
+	failed        bool
+	skipped       bool
+	failID        string
+	failLoc       string
+	htmlTimeline  func(title, replayToken, failure string) string
+	traceJSON     func(title, replayToken, failure string) ([]byte, error)
 }
 
 func (t *T) status() (failed, skipped bool, failID, failLoc string) {
@@ -882,17 +943,23 @@ func (t *T) takeSnapshot() tSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	snap := tSnapshot{
-		drawn:        t.drawn,
-		logs:         t.logs,
-		failMsgs:     t.failMsgs,
-		failed:       t.failed,
-		skipped:      t.skipped,
-		failID:       t.failureID,
-		failLoc:      t.failLoc,
-		htmlTimeline: t.htmlTimeline,
-		traceJSON:    t.traces.snapshot(),
+		drawn:         t.drawn,
+		novelty:       t.novelty,
+		statefulMetas: t.statefulMetas,
+		replaySteps:   t.replaySteps,
+		logs:          t.logs,
+		failMsgs:      t.failMsgs,
+		failed:        t.failed,
+		skipped:       t.skipped,
+		failID:        t.failureID,
+		failLoc:       t.failLoc,
+		htmlTimeline:  t.htmlTimeline,
+		traceJSON:     t.traces.snapshot(),
 	}
 	t.drawn = nil
+	t.novelty = nil
+	t.statefulMetas = nil
+	t.replaySteps = nil
 	t.logs = nil
 	t.failMsgs = nil
 	return snap
@@ -969,6 +1036,7 @@ func isIgnoredFrame(fn string, helpers map[string]struct{}) bool {
 	for _, pkg := range []string{
 		"github.com/ironpark/homun.",
 		"github.com/ironpark/homun/gen.",
+		"github.com/ironpark/homun/oracle.",
 		"github.com/ironpark/homun/stateful.",
 		"github.com/ironpark/homun/sim.",
 		"github.com/ironpark/homun/sched.",

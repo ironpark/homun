@@ -9,13 +9,15 @@ import "testing"
 //
 // Lifecycle guarantees:
 //   - Under sequential execution (default single worker, HOMUN_REPLAY, regression corpus,
-//     local cache, shrinking, or targeting handoff): setup is called lazily at most once on
+//     local cache, or targeting handoff): setup is called lazily at most once on
 //     the first sequential evaluation and its returned cleanup (if non-nil) runs via defer
 //     when CheckWithFixture exits (including on failure/shrinking).
 //   - Under parallel execution (WithWorkers(n > 1)): each worker goroutine invokes setup(t)
 //     once before entering the work loop to obtain its own private fixture F, reuses it across
 //     all attempts on that worker, and invokes its returned cleanup (if non-nil) via defer
-//     when the worker exits. Because setup runs on worker goroutines under WithWorkers(n > 1),
+//     when the worker exits. Parallel shrinking likewise allocates a shared pool of n isolated
+//     worker fixtures reused across all collected failures and cleaned up on exit. Because setup
+//     runs on worker goroutines under WithWorkers(n > 1),
 //     avoid calling tb.Fatal/tb.FailNow inside setup (Go's testing package forbids FailNow on
 //     non-test goroutines); return errors or panic on setup failure, or use goroutine-safe
 //     helpers such as tb.TempDir() and tb.Helper().

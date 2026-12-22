@@ -152,3 +152,69 @@ func formatVacuousWarningsReport(header string, warnings []string) string {
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
+
+func formatStatefulDiagnostics(passed int, machines []statefulMachineStats) string {
+	if len(machines) == 0 || passed <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for mIdx, m := range machines {
+		var neverExec []string
+		var activeIdxs []int
+		for i, name := range m.actions {
+			if m.execCounts[i] == 0 {
+				neverExec = append(neverExec, name)
+			} else {
+				activeIdxs = append(activeIdxs, i)
+			}
+		}
+
+		hasTransitionInfo := m.hasTransitions && len(activeIdxs) >= 1
+		if len(neverExec) == 0 && !hasTransitionInfo {
+			continue
+		}
+
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		if len(machines) == 1 {
+			fmt.Fprintf(&sb, "homun: stateful diagnostics (%d passing checks):\n", passed)
+		} else {
+			fmt.Fprintf(&sb, "homun: stateful diagnostics #%d (%d passing checks):\n", mIdx+1, passed)
+		}
+
+		if len(neverExec) > 0 {
+			fmt.Fprintf(&sb, "  [WARN] never-executed actions (%d/%d): %s (check Pre() or Weights)\n",
+				len(neverExec), len(m.actions), strings.Join(neverExec, ", "))
+		}
+
+		if hasTransitionInfo {
+			totalPairs := len(activeIdxs) * len(activeIdxs)
+			observedPairs := 0
+			var missingSample []string
+			const maxMissingSample = 8
+			for _, a := range activeIdxs {
+				for _, b := range activeIdxs {
+					key := (uint64(uint32(a)) << 32) | uint64(uint32(b))
+					if m.transitions[key] > 0 {
+						observedPairs++
+					} else if len(activeIdxs) <= 32 && len(missingSample) < maxMissingSample {
+						missingSample = append(missingSample, m.actions[a]+"->"+m.actions[b])
+					}
+				}
+			}
+			pct := float64(observedPairs) * 100.0 / float64(totalPairs)
+			fmt.Fprintf(&sb, "  [INFO] action transitions observed (active actions): %d/%d pairs (%.1f%%)\n",
+				observedPairs, totalPairs, pct)
+			if len(missingSample) > 0 {
+				suffix := ""
+				missingTotal := totalPairs - observedPairs
+				if missingTotal > len(missingSample) {
+					suffix = fmt.Sprintf(" (+%d more)", missingTotal-len(missingSample))
+				}
+				fmt.Fprintf(&sb, "  [INFO] uncovered transition sample: %s%s\n", strings.Join(missingSample, ", "), suffix)
+			}
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}

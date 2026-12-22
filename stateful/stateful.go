@@ -38,14 +38,20 @@ type indeterminateChecker interface {
 	isIndeterminate() bool
 }
 
+type errorObserver interface {
+	observedError() error
+}
+
 type funcObservation[M any] struct {
 	desc          string
 	step          func(m *M) error
 	indeterminate bool
+	callErr       error
 }
 
 func (o funcObservation[M]) String() string        { return o.desc }
 func (o funcObservation[M]) isIndeterminate() bool { return o.indeterminate }
+func (o funcObservation[M]) observedError() error  { return o.callErr }
 
 func (o funcObservation[M]) Step(m *M) error {
 	if o.step == nil {
@@ -58,6 +64,21 @@ func (o funcObservation[M]) Step(m *M) error {
 // keeping hand-written stateful tests to a single type per action.
 func Observe[M any](desc string, step func(m *M) error) Observation[M] {
 	return funcObservation[M]{desc: desc, step: step}
+}
+
+// ObserveErr creates an Observation[M] that also records callErr returned by the SUT call
+// (which may be nil). When callErr != nil and Config.CheckOnError is set, stateful.Run
+// invokes Config.CheckOnError immediately after step succeeds to verify error-atomicity
+// / rollback guarantees.
+func ObserveErr[M any](desc string, callErr error, step func(m *M) error) Observation[M] {
+	return funcObservation[M]{desc: desc, step: step, callErr: callErr}
+}
+
+func observedCallError[M any](obs Observation[M]) error {
+	if eo, ok := obs.(errorObserver); ok {
+		return eo.observedError()
+	}
+	return nil
 }
 
 // ObserveIndeterminate creates an Observation[M] for an operation whose outcome is ambiguous
@@ -181,6 +202,25 @@ type Config[S any, M any] struct {
 	NewModel       func() M               // Constructs a fresh initial reference model (required unless Init is set).
 	Actions        []ActionSpec[S, M]     // Required: fixed list of action specifications.
 	CheckInvariant func(sut S, m M) error // Optional: global invariant checked initially and after each step.
+	// CheckOnError is an optional invariant hook invoked immediately after any executed step
+	// whose SUT call returned a non-nil error (via RuleErr, StaticRuleErr, NoArgRuleErr,
+	// single-error Rule/StaticRule/NoArgRule/BundleRule returning error, or ObserveErr) and
+	// whose model Step accepted the error as valid.
+	//
+	// Use CheckOnError to assert error-atomicity / rollback guarantees (e.g., that a failed
+	// operation or chaos-injected error left zero partial state mutations in sut relative to m).
+	// Runs before CheckInvariant so rollback violations receive a distinct FailureID
+	// ("stateful:error_atomicity:<action>", unless the returned error carries homun.WithFailureID).
+	// Fused SeqRule/StaticSeqRule callbacks do not surface domain callErr to CheckOnError.
+	// Not supported in ParallelConfig (panics).
+	CheckOnError func(sut S, m M, action string, callErr error) error
+	// HashModel optionally hashes the reference model state M (e.g., via stateful.ModelHasher).
+	// When set and homun.WithCoverageGuided() is active, stateful.Property feeds initial and
+	// per-step state hashes into t.ObserveNovelty("stateful:state", ...) to steer exploration
+	// toward previously unseen reachable model states. Ignored when coverage guidance is off.
+	// In ParallelConfig (which embeds Config), ParallelConfig.HashModel takes precedence if set;
+	// otherwise Config.HashModel is reused automatically for linearizability state memoization.
+	HashModel func(m M) uint64
 	// Liveness registers bounded or post-Final liveness obligations checked initially (step 0)
 	// and after each executed step (never skipped Pre == false steps).
 	// Not supported in ParallelConfig (panics).
@@ -458,6 +498,13 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 		if cfg.CheckInvariant != nil {
 			checkInvariant(t, 0, "init", cfg.CheckInvariant, sut, model)
 		}
+		if t.CoverageGuided() && cfg.HashModel != nil {
+			var initHash uint64
+			callModelGuard(t, "stateful:model_panic:HashModel", "Config.HashModel(init)", func() {
+				initHash = cfg.HashModel(model)
+			})
+			t.ObserveNovelty("stateful:state", initHash)
+		}
 		if len(cfg.Liveness) > 0 {
 			evalLivenessStep(0, "init")
 		}
@@ -469,7 +516,11 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 
 		plannedSteps := 0
 		execCount := 0
+		prev1 := -1
+		prev2 := -1
 		executed := make([]bool, len(vc.names))
+		var transitions []uint64
+		var seenTransition map[uint64]struct{}
 		t.Repeat(0, vc.maxSteps, func(s *homun.Source, _ int) bool {
 			ds := drawStep(t, s, cfg, vc, model, false)
 			plannedSteps++
@@ -484,7 +535,9 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			// and attributing internal Rule CloneArgs panics to stateful:model_panic.
 			var (
 				stepDesc string
+				obsDesc  string
 				stepErr  error
+				callErr  error
 			)
 			if direct, isDirect := ds.act.(seqDirectAction[S, M]); isDirect {
 				var rulePanic *ruleModelPanic
@@ -499,10 +552,26 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 								}
 								if !tape.IsControlSignal(r) {
 									t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+									if tape.RecordReplayStep != nil {
+										tape.RecordReplayStep(t, tape.ReplayStep{
+											Step:   execCount + 1,
+											Action: ds.specName,
+											Desc:   ds.actDesc,
+											Obs:    "[PANIC]",
+										})
+									}
 								}
 								panic(r)
 							}
 							t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+							if tape.RecordReplayStep != nil {
+								tape.RecordReplayStep(t, tape.ReplayStep{
+									Step:   execCount + 1,
+									Action: ds.specName,
+									Desc:   ds.actDesc,
+									Obs:    "[PANIC]",
+								})
+							}
 						}
 					}()
 					stepErr = direct.execDirect(sut, &model)
@@ -529,10 +598,28 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 									rulePanic = &rmp
 									return
 								}
-								t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+								if !tape.IsControlSignal(r) {
+									t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+									if tape.RecordReplayStep != nil {
+										tape.RecordReplayStep(t, tape.ReplayStep{
+											Step:   execCount + 1,
+											Action: ds.specName,
+											Desc:   ds.actDesc,
+											Obs:    "[PANIC]",
+										})
+									}
+								}
 								panic(r)
 							}
 							t.Logf("  %d. %s [PANIC]", execCount+1, ds.actDesc)
+							if tape.RecordReplayStep != nil {
+								tape.RecordReplayStep(t, tape.ReplayStep{
+									Step:   execCount + 1,
+									Action: ds.specName,
+									Desc:   ds.actDesc,
+									Obs:    "[PANIC]",
+								})
+							}
 						}
 					}()
 					obs = ds.act.Invoke(sut)
@@ -551,8 +638,8 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 					// Sequential execution cannot branch on ambiguous outcomes; discard cleanly.
 					t.Assume(false)
 				}
+				callErr = observedCallError(obs)
 
-				var obsDesc string
 				callModelGuard(t, fmt.Sprintf("stateful:model_panic:%s:ObsString", ds.specName), fmt.Sprintf("%s.Observation.String", ds.actDesc), func() {
 					obsDesc = obs.String()
 				})
@@ -566,6 +653,14 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 					stepErr = obs.Step(&model)
 				})
 			}
+			if tape.RecordReplayStep != nil {
+				tape.RecordReplayStep(t, tape.ReplayStep{
+					Step:   execCount,
+					Action: ds.specName,
+					Desc:   ds.actDesc,
+					Obs:    obsDesc,
+				})
+			}
 			if stepErr != nil {
 				if id, ok := homun.FailureIDOf(stepErr); ok {
 					t.FailureID(id)
@@ -575,9 +670,51 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 				t.Fatalf("stateful spec violation at step %d (%s): %v", execCount, stepDesc, stepErr)
 			}
 
+			if cfg.CheckOnError != nil && callErr != nil {
+				var errAtom error
+				callModelGuard(t, "stateful:model_panic:CheckOnError", fmt.Sprintf("CheckOnError(step %d: %s)", execCount, stepDesc), func() {
+					errAtom = cfg.CheckOnError(sut, model, ds.specName, callErr)
+				})
+				if errAtom != nil {
+					if id, ok := homun.FailureIDOf(errAtom); ok {
+						t.FailureID(id)
+					} else {
+						t.FailureID("stateful:error_atomicity:" + ds.specName)
+					}
+					t.Fatalf("stateful error-atomicity violation at step %d (%s, callErr=%v): %v", execCount, stepDesc, callErr, errAtom)
+				}
+			}
+
 			if cfg.CheckInvariant != nil {
 				checkInvariant(t, execCount, stepDesc, cfg.CheckInvariant, sut, model)
 			}
+			if prev1 >= 0 && len(transitions) < 1024 {
+				trKey := (uint64(uint32(prev1)) << 32) | uint64(uint32(ds.specIdx))
+				if seenTransition == nil {
+					seenTransition = make(map[uint64]struct{})
+				}
+				if _, exists := seenTransition[trKey]; !exists {
+					seenTransition[trKey] = struct{}{}
+					transitions = append(transitions, trKey)
+				}
+			}
+			if t.CoverageGuided() {
+				if prev1 >= 0 {
+					t.ObserveNovelty("stateful:bigram", (uint64(uint32(prev1))<<32)|uint64(uint32(ds.specIdx)))
+				}
+				if prev2 >= 0 {
+					t.ObserveNovelty("stateful:trigram", mixActionTriple(prev2, prev1, ds.specIdx))
+				}
+				if cfg.HashModel != nil {
+					var h uint64
+					callModelGuard(t, "stateful:model_panic:HashModel", fmt.Sprintf("Config.HashModel(step %d: %s)", execCount, stepDesc), func() {
+						h = cfg.HashModel(model)
+					})
+					t.ObserveNovelty("stateful:state", h)
+				}
+			}
+			prev2 = prev1
+			prev1 = ds.specIdx
 			if len(cfg.Liveness) > 0 {
 				evalLivenessStep(execCount, fmt.Sprintf("step %d: %s", execCount, stepDesc))
 			}
@@ -625,6 +762,14 @@ func Property[S any, M any](cfg Config[S, M]) func(t *homun.T) {
 			if ran {
 				t.Label("action:" + vc.names[i])
 			}
+		}
+		if tape.RecordStatefulMeta != nil {
+			tape.RecordStatefulMeta(t, tape.StatefulRunMeta{
+				Actions:        vc.names,
+				Executed:       executed,
+				Transitions:    transitions,
+				HasTransitions: execCount >= 2,
+			})
 		}
 		if plannedSteps == 0 {
 			t.Label("stateful:empty_plan")
@@ -712,4 +857,12 @@ func formatStep(actDesc, obsDesc string) string {
 		return o
 	}
 	return fmt.Sprintf("%s -> %s", a, o)
+}
+
+func mixActionTriple(a, b, c int) uint64 {
+	var h uint64 = 14695981039346656037
+	h = (h ^ uint64(uint32(a))) * 1099511628211
+	h = (h ^ uint64(uint32(b))) * 1099511628211
+	h = (h ^ uint64(uint32(c))) * 1099511628211
+	return h
 }

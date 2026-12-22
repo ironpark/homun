@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"go/format"
 	"go/token"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -28,9 +31,39 @@ type decodedReplayInfo struct {
 	Values     []uint64
 }
 
+type capturedReplayDraw struct {
+	Label string `json:"label"`
+	Type  string `json:"type"`
+	GoLit string `json:"go_lit"`
+	Exact bool   `json:"exact"`
+	Text  string `json:"text"`
+}
+
+type capturedReplayStep struct {
+	Step   int    `json:"step"`
+	Action string `json:"action"`
+	Desc   string `json:"desc"`
+	Obs    string `json:"obs,omitempty"`
+}
+
+type capturedReplayTrace struct {
+	PropID     string               `json:"prop_id"`
+	TestName   string               `json:"test_name"`
+	PkgName    string               `json:"pkg_name,omitempty"`
+	Token      string               `json:"token"`
+	Outcome    string               `json:"outcome"`
+	FailureSig string               `json:"failure_sig,omitempty"`
+	FailureMsg string               `json:"failure_msg,omitempty"`
+	Draws      []capturedReplayDraw `json:"draws,omitempty"`
+	Steps      []capturedReplayStep `json:"steps,omitempty"`
+	Logs       []string             `json:"logs,omitempty"`
+}
+
 func runReplay(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("homun replay", flag.ContinueOnError)
 	snippetFlag := fs.String("snippet", "", "emit a copy-pasteable Go regression test function with this name (e.g. TestSortRegression)")
+	emitGoFlag := fs.String("emit-go", "", "run -run with replay trace capture and emit a standalone zero-homun Go test function with this name")
+	outFlag := fs.String("out", "", "optional output file path for -emit-go (default: stdout)")
 	runFlag := fs.String("run", "", "run `go test -count=1 -v -run=<pattern>` with HOMUN_REPLAY set to the token")
 	pkgFlag := fs.String("pkg", "./...", "package pattern for -run (default \"./...\")")
 	limitFlag := fs.Int("limit", 16, "maximum number of decoded choice values to preview")
@@ -44,7 +77,7 @@ func runReplay(args []string, stdout io.Writer) error {
 	if fs.NArg() != 1 {
 		for _, a := range fs.Args()[min(1, fs.NArg()):] {
 			if strings.HasPrefix(a, "-") {
-				return errors.New("homun replay: expected exactly one replay token or .replay file path (note: flags like -snippet and -run must appear before the token/file)")
+				return errors.New("homun replay: expected exactly one replay token or .replay file path (note: flags like -snippet, -emit-go, and -run must appear before the token/file)")
 			}
 		}
 		return errors.New("homun replay: expected exactly one replay token or .replay file path")
@@ -61,8 +94,14 @@ func runReplay(args []string, stdout io.Writer) error {
 		return fmt.Errorf("homun replay: %w", err)
 	}
 
-	if *snippetFlag != "" && *runFlag != "" {
-		return errors.New("homun replay: -snippet and -run are mutually exclusive")
+	if *snippetFlag != "" && (*runFlag != "" || *emitGoFlag != "") {
+		return errors.New("homun replay: -snippet cannot be combined with -run or -emit-go")
+	}
+	if *outFlag != "" && *emitGoFlag == "" {
+		return errors.New("homun replay: -out requires -emit-go")
+	}
+	if *emitGoFlag != "" && *runFlag == "" {
+		return errors.New("homun replay: -emit-go requires -run=<pattern> to capture drawn values/steps")
 	}
 
 	if *snippetFlag != "" {
@@ -74,6 +113,14 @@ func runReplay(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "\thomun.Replay(t, %q, myProperty, homun.WithIgnorePropHash())\n", info.Raw)
 		fmt.Fprintf(stdout, "}\n")
 		return nil
+	}
+
+	if *emitGoFlag != "" {
+		fnName := strings.TrimSpace(*emitGoFlag)
+		if !isValidGoTestFuncName(fnName) {
+			return fmt.Errorf("homun replay: -emit-go %q must be a valid Go Test* function identifier", fnName)
+		}
+		return runReplayEmitGo(info, *runFlag, *pkgFlag, fnName, strings.TrimSpace(*outFlag), stdout)
 	}
 
 	if *runFlag != "" {
@@ -153,6 +200,268 @@ func runReplay(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "token:      %s\n", info.Raw)
 	return nil
+}
+
+func runReplayEmitGo(info decodedReplayInfo, runPat, rawPkgPat, fnName, outPath string, stdout io.Writer) error {
+	pkgPat, err := validatePkgPattern("homun replay", rawPkgPat)
+	if err != nil {
+		return err
+	}
+
+	evFile, err := os.CreateTemp("", "homun-replay-events-*")
+	if err != nil {
+		return fmt.Errorf("homun replay: create events file: %w", err)
+	}
+	evPath := evFile.Name()
+	_ = evFile.Close()
+	defer func() { _ = os.Remove(evPath) }()
+
+	traceFile, err := os.CreateTemp("", "homun-replay-trace-*.jsonl")
+	if err != nil {
+		return fmt.Errorf("homun replay: create trace file: %w", err)
+	}
+	tracePath := traceFile.Name()
+	_ = traceFile.Close()
+	defer func() { _ = os.Remove(tracePath) }()
+
+	localPkg := detectSinglePackageName(pkgPat)
+	env := sanitizedHomunEnv()
+	env = append(env,
+		"HOMUN_REPLAY="+info.Raw,
+		"HOMUN_REPLAY_EVENTS="+evPath,
+		"HOMUN_REPLAY_TRACE="+tracePath,
+		"HOMUN_NO_CACHE=1",
+	)
+	if localPkg != "" {
+		env = append(env, "HOMUN_REPLAY_LOCAL_PKG="+localPkg)
+	}
+
+	var captured bytes.Buffer
+	cmd := exec.Command("go", "test", "-count=1", "-v", "-run="+runPat, pkgPat)
+	cmd.Env = env
+	cmd.Stdout = &captured
+	cmd.Stderr = &captured
+	runErr := cmd.Run()
+
+	traceBytes, _ := os.ReadFile(tracePath)
+	var traces []capturedReplayTrace
+	for line := range strings.SplitSeq(string(traceBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec capturedReplayTrace
+		if uErr := json.Unmarshal([]byte(line), &rec); uErr == nil {
+			if rec.Token == info.Raw {
+				traces = append(traces, rec)
+			}
+		}
+	}
+
+	if len(traces) == 0 {
+		if runErr != nil {
+			return fmt.Errorf("homun replay -emit-go: go test failed before capturing replay trace (%v):\n%s", runErr, strings.TrimSpace(captured.String()))
+		}
+		return fmt.Errorf("homun replay -emit-go: -run %q in %s did not capture any replay trace for prop_hash %s", runPat, pkgPat, info.PropHash)
+	}
+	if len(traces) > 1 {
+		names := make([]string, len(traces))
+		for i, tr := range traces {
+			names[i] = fmt.Sprintf("%s (prop=%s)", tr.TestName, tr.PropID)
+		}
+		return fmt.Errorf("homun replay -emit-go: matched %d replay executions (%s); narrow -run '^TestExact$' or -pkg", len(traces), strings.Join(names, ", "))
+	}
+
+	rendered, err := renderStandaloneReproducer(fnName, traces[0], outPath != "")
+	if err != nil {
+		return fmt.Errorf("homun replay -emit-go: format generated Go code: %w", err)
+	}
+	if outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			return fmt.Errorf("homun replay -emit-go: create output dir: %w", err)
+		}
+		if err := os.WriteFile(outPath, []byte(rendered), 0o644); err != nil {
+			return fmt.Errorf("homun replay -emit-go: write %s: %w", outPath, err)
+		}
+		fmt.Fprintf(stdout, "wrote standalone reproducer %s to %s\n", fnName, outPath)
+		return nil
+	}
+	_, err = io.WriteString(stdout, rendered)
+	return err
+}
+
+func detectSinglePackageName(pkgPat string) string {
+	if strings.Contains(pkgPat, "...") {
+		return ""
+	}
+	cmd := exec.Command("go", "list", "-f", "{{.Name}}", pkgPat)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 1 {
+		return ""
+	}
+	return strings.TrimSpace(lines[0])
+}
+
+func sanitizeSingleLineComment(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+func renderStandaloneReproducer(fnName string, rec capturedReplayTrace, fullFile bool) (string, error) {
+	var body strings.Builder
+	fmt.Fprintf(&body, "// Standalone reproducer exported by `homun replay -emit-go` (zero homun imports).\n")
+	fmt.Fprintf(&body, "// Original test:     %s (prop=%s)\n", sanitizeSingleLineComment(rec.TestName), sanitizeSingleLineComment(rec.PropID))
+	if rec.FailureSig != "" {
+		fmt.Fprintf(&body, "// Failure signature: %s\n", sanitizeSingleLineComment(rec.FailureSig))
+	}
+	if rec.FailureMsg != "" {
+		fmt.Fprintf(&body, "// Failure summary:   %s\n", sanitizeSingleLineComment(rec.FailureMsg))
+	}
+	fmt.Fprintf(&body, "// Replay token:      %s\n", sanitizeSingleLineComment(rec.Token))
+	fmt.Fprintf(&body, "func %s(t *testing.T) {\n", fnName)
+
+	used := map[string]bool{
+		"t":    true,
+		fnName: true,
+	}
+
+	if len(rec.Draws) > 0 {
+		body.WriteString("\t// Drawn inputs:\n")
+		for _, d := range rec.Draws {
+			varName := allocateGoIdent(d.Label, used)
+			if d.Label != varName {
+				fmt.Fprintf(&body, "\t// draw %q (%s)\n", sanitizeSingleLineComment(d.Label), sanitizeSingleLineComment(d.Type))
+			}
+			lit := strings.TrimSpace(d.GoLit)
+			if lit == "" {
+				lit = "any(nil) /* unavailable */"
+			}
+			fmt.Fprintf(&body, "\t%s := %s\n", varName, lit)
+			if !d.Exact && d.Text != "" {
+				fmt.Fprintf(&body, "\t// note: non-exact Go literal; full formatted value: %s\n", sanitizeSingleLineComment(d.Text))
+			}
+			fmt.Fprintf(&body, "\t_ = %s\n", varName)
+		}
+		body.WriteByte('\n')
+	}
+
+	if len(rec.Steps) > 0 {
+		fmt.Fprintf(&body, "\t// Executed stateful sequence (%d steps):\n", len(rec.Steps))
+		for _, st := range rec.Steps {
+			desc := sanitizeSingleLineComment(st.Desc)
+			obs := sanitizeSingleLineComment(st.Obs)
+			if obs != "" && obs != desc {
+				fmt.Fprintf(&body, "\t//   %d. %s -> %s\n", st.Step, desc, obs)
+			} else {
+				fmt.Fprintf(&body, "\t//   %d. %s\n", st.Step, desc)
+			}
+		}
+		body.WriteByte('\n')
+	} else if len(rec.Draws) == 0 && len(rec.Logs) > 0 {
+		body.WriteString("\t// Captured logs:\n")
+		for _, l := range rec.Logs {
+			for line := range strings.SplitSeq(strings.TrimRight(l, "\r\n"), "\n") {
+				fmt.Fprintf(&body, "\t//   %s\n", sanitizeSingleLineComment(line))
+			}
+		}
+		body.WriteByte('\n')
+	}
+
+	if len(rec.Steps) > 0 {
+		body.WriteString("\t// TODO: replay the steps above against a fresh SUT and assert the failing invariant.\n")
+	} else {
+		body.WriteString("\t// TODO: invoke your system under test with the inputs above and assert the failing invariant.\n")
+	}
+	body.WriteString("}\n")
+
+	bodyStr := body.String()
+	if fullFile {
+		pkgName := strings.TrimSpace(rec.PkgName)
+		if pkgName == "" || !token.IsIdentifier(pkgName) {
+			pkgName = "repro_test"
+		}
+		imports := []string{"testing"}
+		for _, spec := range []struct {
+			prefix string
+			path   string
+		}{
+			{"math.", "math"},
+			{"netip.", "net/netip"},
+			{"time.", "time"},
+			{"uuid.", "uuid"},
+		} {
+			if strings.Contains(bodyStr, spec.prefix) {
+				imports = append(imports, spec.path)
+			}
+		}
+		var fileBuf strings.Builder
+		fmt.Fprintf(&fileBuf, "package %s\n\nimport (\n", pkgName)
+		for _, imp := range imports {
+			fmt.Fprintf(&fileBuf, "\t%q\n", imp)
+		}
+		fileBuf.WriteString(")\n\n")
+		fileBuf.WriteString(bodyStr)
+		formatted, err := format.Source([]byte(fileBuf.String()))
+		if err != nil {
+			return "", err
+		}
+		return string(formatted), nil
+	}
+
+	// Format through go/format.Source wrapped in a temporary package header to guarantee
+	// syntactically valid, gofmt-clean Go code.
+	wrapped := "package repro\n\n" + bodyStr
+	formatted, err := format.Source([]byte(wrapped))
+	if err != nil {
+		return "", err
+	}
+	out := strings.TrimPrefix(string(formatted), "package repro\n\n")
+	return out, nil
+}
+
+var predeclaredGoIdents = map[string]bool{
+	"any": true, "append": true, "bool": true, "byte": true, "cap": true, "clear": true,
+	"close": true, "comparable": true, "complex": true, "complex64": true, "complex128": true,
+	"copy": true, "delete": true, "error": true, "false": true, "float32": true, "float64": true,
+	"imag": true, "int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"iota": true, "len": true, "make": true, "max": true, "min": true, "new": true,
+	"nil": true, "panic": true, "print": true, "println": true, "real": true, "recover": true,
+	"rune": true, "string": true, "true": true, "uint": true, "uint8": true, "uint16": true,
+	"uint32": true, "uint64": true, "uintptr": true,
+}
+
+func allocateGoIdent(label string, used map[string]bool) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(label) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	base := strings.Trim(b.String(), "_")
+	if base == "" {
+		base = "val"
+	}
+	first, _ := utf8.DecodeRuneInString(base)
+	if !unicode.IsLetter(first) && first != '_' {
+		base = "v_" + base
+	}
+	if !token.IsIdentifier(base) || token.IsKeyword(base) || predeclaredGoIdents[base] {
+		base = "v_" + base
+	}
+	cand := base
+	for n := 2; used[cand]; n++ {
+		cand = fmt.Sprintf("%s%d", base, n)
+	}
+	used[cand] = true
+	return cand
 }
 
 func isValidGoTestFuncName(name string) bool {

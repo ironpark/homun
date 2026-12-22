@@ -151,7 +151,7 @@ func buildRuleErrObservation[M any, R any](
 	if isResultIndeterminate(indetMode, res) || isErrorIndeterminate(err) {
 		return ObserveIndeterminate(obsDesc, stepClosure)
 	}
-	return Observe(obsDesc, stepClosure)
+	return ObserveErr(obsDesc, err, stepClosure)
 }
 
 type ruleErrAction[S any, M any, A any, R any] struct {

@@ -538,3 +538,122 @@ func TestDiffFormatErrorTypedNilPanicAndLongTruncation(t *testing.T) {
 		}
 	})
 }
+
+type fakeInfraErr struct {
+	err error
+}
+
+func (e fakeInfraErr) Error() string      { return e.err.Error() }
+func (e fakeInfraErr) Unwrap() error      { return e.err }
+func (e fakeInfraErr) IsInfraError() bool { return true }
+
+func TestDiffFormatDiffAndInfraErrorAndFixture(t *testing.T) {
+	t.Run("custom_FormatDiff_replaces_valfmt_diff", func(t *testing.T) {
+		res := homun.Run("diff_custom_fmt", homun.DiffProperty(homun.DiffSpec[int, int]{
+			Gen:       gen.IntRange(1, 20),
+			Reference: func(x int) (int, error) { return x * 2, nil },
+			Candidate: func(x int) (int, error) { return x * 3, nil },
+			Equal:     func(a, b int) bool { return a == b },
+			FormatDiff: func(ref, cand int) string {
+				return "CUSTOM_DOMAIN_DIFF: delta=" + strings.Repeat("!", cand-ref)
+			},
+		}), homun.WithChecks(20), homun.WithSeed(1))
+		if res.Passed {
+			t.Fatal("expected value mismatch")
+		}
+		if !strings.Contains(res.FailureReport, "CUSTOM_DOMAIN_DIFF: delta=!") {
+			t.Fatalf("expected custom FormatDiff in report, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("panicking_FormatDiff_falls_back_to_valfmt", func(t *testing.T) {
+		res := homun.Run("diff_panic_fmt", homun.DiffProperty(homun.DiffSpec[int, []int]{
+			Gen:       gen.IntRange(1, 10),
+			Reference: func(x int) ([]int, error) { return []int{x, 1}, nil },
+			Candidate: func(x int) ([]int, error) { return []int{x, 2}, nil },
+			Equal:     slices.Equal[[]int],
+			FormatDiff: func(ref, cand []int) string {
+				panic("formatter bug")
+			},
+		}), homun.WithChecks(10), homun.WithSeed(1))
+		if res.Passed {
+			t.Fatal("expected value mismatch")
+		}
+		if res.FailureSig != "id=diff:value_mismatch" {
+			t.Fatalf("expected id=diff:value_mismatch, got %q", res.FailureSig)
+		}
+		if !strings.Contains(res.FailureReport, "[1]:") {
+			t.Fatalf("expected valfmt.Diff fallback output, got:\n%s", res.FailureReport)
+		}
+	})
+
+	t.Run("domain_WithFailureID_keeps_both_err_parity_while_infra_err_always_fails", func(t *testing.T) {
+		domRef := homun.WithFailureID("tx:bad_nonce", errors.New("bad nonce"))
+		domCand := homun.WithFailureID("tx:bad_nonce", errors.New("nonce mismatch"))
+		okRes := homun.Run("diff_domain_both_err", homun.DiffProperty(homun.DiffSpec[int, int]{
+			Gen:       gen.IntRange(0, 5),
+			Reference: func(int) (int, error) { return 0, domRef },
+			Candidate: func(int) (int, error) { return 0, domCand },
+			Equal:     func(a, b int) bool { return a == b },
+		}), homun.WithChecks(10), homun.WithSeed(1))
+		if !okRes.Passed {
+			t.Fatalf("expected domain WithFailureID both_err parity to pass, got:\n%s", okRes.FailureReport)
+		}
+
+		infraErr := fakeInfraErr{err: homun.WithFailureID("oracle:timeout", errors.New("timed out"))}
+		failRes := homun.Run("diff_infra_both_err", homun.DiffProperty(homun.DiffSpec[int, int]{
+			Gen:       gen.IntRange(0, 5),
+			Reference: func(int) (int, error) { return 0, infraErr },
+			Candidate: func(int) (int, error) { return 0, errors.New("domain err") },
+			Equal:     func(a, b int) bool { return a == b },
+		}), homun.WithChecks(10), homun.WithSeed(1))
+		if failRes.Passed {
+			t.Fatal("expected infra error not to be masked as both_err")
+		}
+		if failRes.FailureSig != "id=oracle:timeout" {
+			t.Fatalf("expected id=oracle:timeout, got %q", failRes.FailureSig)
+		}
+	})
+
+	t.Run("CheckDiffWithFixture_and_RunDiffWithFixture", func(t *testing.T) {
+		homun.CheckDiffWithFixture(
+			t,
+			func(testing.TB) (int, func()) { return 10, func() {} },
+			homun.DiffFixtureSpec[int, int, int]{
+				Gen:       gen.IntRange(0, 20),
+				Reference: func(base, x int) (int, error) { return base + x, nil },
+				Candidate: func(base, x int) (int, error) { return x + base, nil },
+				Equal:     func(a, b int) bool { return a == b },
+			},
+			homun.WithChecks(40),
+			homun.WithWorkers(4),
+			homun.WithSeed(9),
+			homun.WithNoCache(),
+		)
+
+		res := homun.RunDiffWithFixture(
+			"run_diff_fixture_fail",
+			func() (int, func()) { return 5, func() {} },
+			homun.DiffFixtureSpec[int, int, int]{
+				Gen:       gen.IntRange(0, 30),
+				Reference: func(base, x int) (int, error) { return base + x, nil },
+				Candidate: func(base, x int) (int, error) {
+					if x >= 12 {
+						return base + x + 1, nil
+					}
+					return base + x, nil
+				},
+				Equal: func(a, b int) bool { return a == b },
+			},
+			homun.WithChecks(100),
+			homun.WithWorkers(4),
+			homun.WithSeed(3),
+		)
+		if res.Passed {
+			t.Fatal("expected RunDiffWithFixture to fail")
+		}
+		if !strings.Contains(res.FailureReport, "in = 12") {
+			t.Fatalf("expected minimal counterexample in = 12, got:\n%s", res.FailureReport)
+		}
+	})
+}

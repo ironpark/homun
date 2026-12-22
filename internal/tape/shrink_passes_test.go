@@ -498,4 +498,67 @@ func TestNewShrinkPasses(t *testing.T) {
 			t.Fatalf("boolean run exceeded MaxRuns: %d", resBool.Runs)
 		}
 	})
+
+	t.Run("span_first_full_group_delete_collapses_irrelevant_slice_in_one_step", func(t *testing.T) {
+		// Irrelevant 16-element slice followed by a single failing flag:
+		// full-group deletion collapses all 16 elements to 0 in a single shrink evaluation.
+		var raw []uint64
+		for range 16 {
+			raw = append(raw, 1, 7)
+		}
+		raw = append(raw, 0, 1) // stop bit + failing flag
+
+		evalFn := evalWithSource(func(s *Source) bool {
+			for range 20 {
+				sp := s.BeginSpan(SpanElement, "")
+				if !s.DrawBool(0.5) {
+					s.CancelSpan(sp)
+					break
+				}
+				_ = s.Draw(10)
+				s.EndSpan(sp)
+			}
+			return s.DrawBool(0.5)
+		})
+		res := Shrink(evalFn(raw), ShrinkConfig{MaxRuns: 50}, evalFn)
+		if res.Status != ShrinkConverged {
+			t.Fatalf("expected converged, got %s", res.Status)
+		}
+		if !slices.Equal(res.Best, []uint64{0, 1}) {
+			t.Fatalf("expected full-group deletion to reach [0 1], got %v", res.Best)
+		}
+		// Step 0 verify (1) + full-group delete (1) + final checks (<= 4).
+		if res.Runs > 8 {
+			t.Fatalf("expected span-first full-group delete in <= 8 runs, took %d", res.Runs)
+		}
+	})
+
+	t.Run("parallel_batch_matches_sequential_shortlex_exactly", func(t *testing.T) {
+		// Regression for non-prefix shortlex trap: a*a + b >= 90 from [10, 80] MUST reach [4, 74],
+		// never trapped at [10, 0], and w=4 must match w=1 identically.
+		evalQuad := evalWithSource(func(s *Source) bool {
+			a := s.Draw(20)
+			b := s.Draw(80)
+			return a*a+b >= 90
+		})
+		initQuad := evalQuad([]uint64{10, 80})
+		seqQuad := Shrink(initQuad, ShrinkConfig{MaxRuns: 200}, evalQuad)
+		parQuad := Shrink(initQuad, ShrinkConfig{
+			MaxRuns: 200,
+			Workers: 4,
+			EvalBatch: func(cands [][]uint64) []EvalResult {
+				out := make([]EvalResult, len(cands))
+				for i, c := range cands {
+					out[i] = evalQuad(c)
+				}
+				return out
+			},
+		}, evalQuad)
+		if !slices.Equal(seqQuad.Best, []uint64{4, 74}) || !slices.Equal(parQuad.Best, []uint64{4, 74}) {
+			t.Fatalf("shortlex minimality mismatch: seq=%v par=%v (want [4 74])", seqQuad.Best, parQuad.Best)
+		}
+		if seqQuad.Runs != parQuad.Runs {
+			t.Fatalf("expected identical committed runs across w=1 and w=4: seq=%d par=%d", seqQuad.Runs, parQuad.Runs)
+		}
+	})
 }

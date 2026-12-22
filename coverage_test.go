@@ -165,3 +165,65 @@ func TestCoverageGuided_EnvOverrideAndPassiveTargetAndWorkersFallback(t *testing
 		}, homun.WithSeed(7), homun.WithChecks(20), homun.WithCoverageGuided(), homun.WithNoCache())
 	})
 }
+
+func TestCoverageGuided_ObserveNoveltyCracksMultiStageWithoutLabels(t *testing.T) {
+	// Zero t.Label and zero t.Target: uses ONLY t.ObserveNovelty to crack a 4-stage gate.
+	prop := func(ht *homun.T) {
+		a := ht.Draw("a", gen.IntRange(0, 15))
+		b := ht.Draw("b", gen.IntRange(0, 15))
+		c := ht.Draw("c", gen.IntRange(0, 15))
+		d := ht.Draw("d", gen.IntRange(0, 15))
+		stage := uint64(0)
+		if a == 5 {
+			stage = 1
+			if b == 9 {
+				stage = 2
+				if c == 12 {
+					stage = 3
+					if d == 14 {
+						ht.Fatalf("cracked novelty maze: (%d,%d,%d,%d)", a, b, c, d)
+					}
+				}
+			}
+		}
+		if ht.CoverageGuided() {
+			ht.ObserveNovelty("maze:stage", stage)
+		}
+	}
+
+	plain := homun.Run("novelty_plain", prop, homun.WithSeed(2026), homun.WithChecks(500))
+	if !plain.Passed {
+		t.Fatal("sanity check: expected plain random run not to crack 1-in-65k maze")
+	}
+
+	guided := homun.Run("novelty_guided", prop,
+		homun.WithSeed(2026),
+		homun.WithChecks(2000),
+		homun.WithCoverageGuided(),
+		homun.WithStats(),
+	)
+	if guided.Passed {
+		t.Fatalf("expected ObserveNovelty guidance to crack 4-stage maze, stats:\n%s", guided.StatsReport)
+	}
+	if !strings.Contains(guided.FailureReport, "cracked novelty maze: (5,9,12,14)") {
+		t.Fatalf("unexpected failure report:\n%s", guided.FailureReport)
+	}
+	if !strings.Contains(guided.StatsReport, "novelty=+") {
+		t.Fatalf("expected novelty=+N in coverage-guided summary, got:\n%s", guided.StatsReport)
+	}
+
+	// Verify CoverageGuided() is false during shrinking/replay even if WithCoverageGuided was passed.
+	guidedSeenDuringReplay := false
+	homun.Replay(t, guided.Replay, func(ht *homun.T) {
+		if ht.CoverageGuided() {
+			guidedSeenDuringReplay = true
+		}
+		_ = ht.Draw("a", gen.IntRange(0, 15))
+		_ = ht.Draw("b", gen.IntRange(0, 15))
+		_ = ht.Draw("c", gen.IntRange(0, 15))
+		_ = ht.Draw("d", gen.IntRange(0, 15))
+	}, homun.WithIgnorePropHash(), homun.WithCoverageGuided())
+	if guidedSeenDuringReplay {
+		t.Fatal("expected CoverageGuided() == false during Replay")
+	}
+}

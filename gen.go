@@ -49,6 +49,16 @@ func init() {
 			ht.attachTraceSection(key, render)
 		}
 	}
+	tape.RecordStatefulMeta = func(t any, meta tape.StatefulRunMeta) {
+		if ht, ok := t.(*T); ok && ht != nil {
+			ht.recordStatefulMeta(meta)
+		}
+	}
+	tape.RecordReplayStep = func(t any, step tape.ReplayStep) {
+		if ht, ok := t.(*T); ok && ht != nil {
+			ht.recordReplayStep(step)
+		}
+	}
 }
 
 // Source is the restricted primitive drawing interface passed to generators.
@@ -190,6 +200,14 @@ func (g Gen[T]) IsZero() bool {
 }
 
 // Custom defines a generator backed by imperative Source.Draw, Source.Repeat, and Source.Assume calls.
+// Inside fn, draw from child generators with s.Draw(childGen) (not t.Draw):
+//
+//	pairGen := homun.Custom(func(s *homun.Source) Pair {
+//		return Pair{
+//			A: s.Draw(gen.IntRange(0, 100)),
+//			B: s.Draw(gen.String(0, 16)),
+//		}
+//	})
 func Custom[T any](fn func(s *Source) T) Gen[T] {
 	if fn == nil {
 		panic("homun: Custom requires a non-nil function")
