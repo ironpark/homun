@@ -6,7 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-23
+
 ### Added
+- **Fixture-Backed Differential Testing & External Process Oracle (`homun`, `homun/oracle`)**:
+  - Added `homun.DiffSpec.FormatDiff` (panic-safe, UTF-8-bounded custom mismatch diff hook with `valfmt.Diff` fallback) and `homun.DiffFixtureSpec[F, In, Out]` with `homun.CheckDiffWithFixture` / `homun.RunDiffWithFixture` for multi-worker fixture-backed differential testing.
+  - Added infrastructure-error isolation in `DiffProperty` so external oracle faults are never silently masked as `diff:both_err` parity or passed to user `EqualErr` callbacks, while preserving `WithFailureID` propagation on directional error mismatches.
+  - Added stdlib-only `github.com/ironpark/homun/oracle` (`Process[Req, Resp]`, `ProcessConfig`, `Start`, `Fixture`, `RunFixture`) managing persistent JSONL external oracle subprocesses with per-call timeouts, `ReadyLine` startup handshakes, bounded stderr tail capture, process-group cleanup, lazy auto-restart across shrinking, and distinct `oracle:{timeout,crash,decode,encode,closed}` failure IDs.
+- **Stateful Novelty Guidance, Error-Atomicity & Blind-Spot Diagnostics (`homun`, `homun/stateful`)**:
+  - Added `(*T).ObserveNovelty(kind, hash)` and `(*T).CoverageGuided()` for domain-specific novelty feedback into `WithCoverageGuided()` (zero-alloc no-op when disabled), bounded per-kind novelty tracking with low-cardinality hot-focus gating, and O(1) 3D slice indexing for `runtime/coverage.WriteCounters` in standalone `-covermode=atomic` binaries.
+  - Added `stateful.Config.HashModel` (feeding model state hashes alongside automatic action bigram/trigram transitions into `WithCoverageGuided()`, and inherited by `ParallelConfig` when `ParallelConfig.HashModel` is nil).
+  - Added `stateful.Config.CheckOnError` and `stateful.ObserveErr` to assert rollback/error-atomicity immediately after failed SUT calls (automatically wired for `RuleErr`/`StaticRuleErr`/`NoArgRuleErr` and single-`error` `Rule`/`StaticRule`/`NoArgRule`/`BundleRule`, reporting `stateful:error_atomicity:<action>`).
+  - Added `HOMUN_STATS=1` stateful diagnostics reporting `[WARN] never-executed actions` (for both `Run` and `RunParallel`) and active action transition pair coverage (`A->B`).
+- **Deterministic Parallel & Span-First Shrinking, `HOMUN_SHRINK_TIMEOUT`, & Flaky Diagnosis (`homun`, `internal/tape`)**:
+  - Enabled deterministic speculative batch-parallel shrinking when `WithWorkers(n > 1)` is active (reusing a shared per-worker fixture pool across failures, committing strictly in lowest-index order to preserve identical minimal counterexamples across worker counts).
+  - Added span-first full-group deletion in Pass 1 (`runSpanDDMin`) to collapse irrelevant slices/sequences in a single evaluation.
+  - Added `HOMUN_SHRINK_TIMEOUT` environment variable support and actionable `flaky diagnosis:` details in failure reports distinguishing initial non-reproduction, signature drift, choice/schema divergence, and final-verification flakes.
+- **Standalone Zero-`homun` Go Reproducer Export (`homun replay -emit-go`, `internal/valfmt`)**:
+  - Added `homun replay -emit-go=<TestFunc> -run=<pattern> [-pkg=./...] [-out=<file>] <token-or-file>` to capture drawn values (`valfmt.GoLiteral`) and executed stateful steps via append-only JSONL replay traces and emit a `gofmt`-formatted standalone Go test function with zero `homun` imports.
 - **Static SVG Bug Visualization (`homun svg`, `cmd/homun/internal/ui`)**:
   - Added pure-stdlib SVG 1.1 renderer (`RenderSVG`, `WriteSVG`, `DefaultSVGExportPath`) covering all five `homun.trace.v1` trace kinds (`dst`, `linearize`, `sched`, `disk`, and multi-section `bundle`) with zero external URLs, strict XML 1.0 escaping, hover `<title>` tooltips, event windowing banners, and `auto` (`prefers-color-scheme: dark`), `dark`, and `light` themes.
   - Added `homun svg [-o out.svg] [-theme=auto|dark|light] [-section=all|dst|linearize|disk|sched] [-width=1120] [-max-events=60] [-title=...] [-demo] [trace.json]` CLI subcommand for GitHub PRs, Issues, Markdown docs, and CI summaries.
