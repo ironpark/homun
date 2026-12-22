@@ -1,6 +1,6 @@
-# homun CLI (`replay`, `corpus`, `ui`, `explore`) & Environment Variables
+# homun CLI (`replay`, `corpus`, `ui`, `svg`, `explore`) & Environment Variables
 
-## 1. Replay, Corpus & Visual Trace CLI
+## 1. Replay, Corpus, Visual Trace & SVG CLI
 
 ```bash
 homun replay <token-or-file>                                  # Inspect metadata & decoded choices
@@ -9,10 +9,11 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay entries
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Remove corrupt v1 / duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Prune schema-stale entries across subtests
-homun ui [-corpus=testdata/homun] [trace.json]                # GPU inspector (Ctrl+1..5: DST, Linearize, Corpus, Disk, Concurrency)
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU inspector (Ctrl+1..5 tabs, Ctrl+E Export SVG)
 homun ui -demo -lang=ko                                       # -lang=auto matches system preferences to en, ko, or ja (en fallback)
 homun ui -source-root=. trace.json                            # K plays/pauses the trace; load Go source snippets at recorded locations
 homun ui -demo -render-png=/tmp/shots                         # Render all 5 tabs offscreen to PNG files and exit (CI/visual verification)
+homun svg [-o out.svg] [-theme=auto|dark|light] [-section=all|dst|linearize|disk|sched] [-width=1120] [-max-events=60] [-title=...] [-demo] [trace.json] # Self-contained GitHub-safe SVG diagram
 ```
 
 ## 2. Continuous Simulation & Exploration (`homun explore`)

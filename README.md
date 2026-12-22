@@ -301,7 +301,7 @@ homun.Check(t, func(t *homun.T) {
 | `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` | Unwrap `*T` or `sql.Null[T]` so any constraint applies to the inner element |
 | `spec.Skip` / `CustomArgs` / `Bundle` (`Bind`, `BindMixed`) | Stateful method exclusion, custom arg hooks (`Prepare<M>`), and strict / mixed `Bundle.GenOr` handle pools |
 
-#### Replay, Corpus & Visual Inspector CLI (`homun replay`, `homun corpus`, `homun ui`)
+#### Replay, Corpus, Visual Inspector & SVG CLI (`homun replay`, `homun corpus`, `homun ui`, `homun svg`)
 
 ```bash
 homun replay <token-or-file>                                  # Decode & inspect replay metadata and choice values
@@ -310,9 +310,10 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # Run isolated str
 homun corpus list [-dir=testdata/homun]                       # Inspect committed .replay files
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # Safely remove corrupt v1 or duplicate entries
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # Run tests with HOMUN_CORPUS_PRUNE to prune schema-stale entries
-homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk / Concurrency inspector
+homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU interactive DST / Linearize / Corpus / Disk / Concurrency inspector (Ctrl+E exports SVG)
 homun ui -demo -lang=ko                                       # Override the system language with en, ko, or ja. English is the fallback.
 homun ui -source-root=. trace.json                            # Play or pause with K and highlight recorded Go locations
+homun svg [-o bug.svg] [-theme=auto|dark|light] trace.json    # Render self-contained GitHub-safe SVG diagrams for DST, Linearize, Concurrency & Disk traces (or -demo)
 homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # Run unmodified stdlib code against sim & sched via -overlay
 homun explore -duration=15m -out=artifacts -summary=github ./...        # Compile-once continuous exploration with dedup, replay verify & CI report
 ```

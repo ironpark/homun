@@ -172,7 +172,8 @@ h.Record(clientID, stateful.Observe("Get(k1)->1", checkGet))
 Calling `net.AttachTrace(t, ...)`, `disk.AttachTrace(t, node)`, and `h.Check(t, ...)` / `h.AttachTrace(t, ...)` registers keyed lazy trace sections (`"dst"`, `"disk:<node>"`, `"linearize"`) on `*homun.T`:
 - Single `"dst"` or `"linearize"` sections still emit flat `homun.trace.v1` JSON (100% backward compatible).
 - Multiple sections or any disk section automatically compose a **`kind: "bundle"`** JSON document containing `dst`, `linearize` (with `"clock": "virtual"`, `call_at`, `return_at` when `Now` is set), and sorted `disks`. A late `net.AttachTrace` never overwrites `linearize` or `disks`.
-- Open the exported file in `homun ui trace.json` to inspect all five tabs (`Ctrl+1` DST Sequence, `Ctrl+2` Linearize Timeline, `Ctrl+3` Corpus Explorer, `Ctrl+4` Disk Trace, `Ctrl+5` Concurrency) with bidirectional virtual-time cross-linking (`Inspect DST Window` ↔ coincident `LinearizeOp` pills).
+- Open the exported file in `homun ui trace.json` to inspect all five tabs (`Ctrl+1` DST Sequence, `Ctrl+2` Linearize Timeline, `Ctrl+3` Corpus Explorer, `Ctrl+4` Disk Trace, `Ctrl+5` Concurrency) with bidirectional virtual-time cross-linking (`Inspect DST Window` ↔ coincident `LinearizeOp` pills), or press `Ctrl+E` (**Export SVG**) to save a static vector diagram.
+- For headless CI artifacts, PR comments, and documentation, render any `HOMUN_TRACE_JSON` file directly with `homun svg [-o bug.svg] [-theme=auto|dark|light] [-section=all|dst|linearize|disk|sched] trace.json` (self-contained SVG 1.1 with zero external URLs, XML-escaped tooltips, and `@media (prefers-color-scheme: dark)` support under `-theme=auto`).
 
 ### Runnable Full-Stack Bundle Showcase
 

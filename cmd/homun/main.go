@@ -49,6 +49,8 @@ func run(args []string) error {
 		return runReplay(args[1:], os.Stdout)
 	case "ui":
 		return runUI(args[1:])
+	case "svg":
+		return runSVG(args[1:], os.Stdout, os.Stderr)
 	case "test":
 		return runTest(args[1:], os.Stdout, os.Stderr)
 	case "explore":
@@ -60,7 +62,7 @@ func run(args []string) error {
 		printUsage()
 		return nil
 	default:
-		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", \"test\", \"explore\", or \"version\")", args[0])
+		return fmt.Errorf("homun: unknown subcommand %q (expected \"gen\", \"corpus\", \"replay\", \"ui\", \"svg\", \"test\", \"explore\", or \"version\")", args[0])
 	}
 }
 
@@ -110,6 +112,7 @@ Usage:
   homun corpus <list|prune> [flags]
   homun replay [flags] <token-or-file>
   homun ui [flags] [trace.json]
+  homun svg [flags] <trace.json | -demo>
   homun test -inject=os,time,sched,net,rand [flags] [go test args...]
   homun explore [flags] [packages...]
   homun version
@@ -139,6 +142,15 @@ ui Flags:
   -source-root=<dir>         Show Go source at recorded file:line locations
   -corpus=<dir>              Corpus directory to scan for *.replay files (default: "testdata/homun")
   -render-png=<dir>          Render all tabs offscreen to PNG files in <dir> and exit
+
+svg Flags:
+  -o=<path>                  Output SVG file path (default or "-" writes to stdout)
+  -theme=<auto|dark|light>   Color theme (default: auto via prefers-color-scheme)
+  -section=<name>            Section to render: all (default), dst, linearize, disk, sched
+  -width=<px>                SVG width in pixels (default: 1120, range: 640..2400)
+  -max-events=<n>            Max events shown per timeline section (default: 60, range: 10..500)
+  -title=<text>              Optional diagram title override
+  -demo                      Render built-in demo traces across all trace kinds
 
 test Flags:
   -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time, sched, net, rand, all

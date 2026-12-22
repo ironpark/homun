@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Static SVG Bug Visualization (`homun svg`, `cmd/homun/internal/ui`)**:
+  - Added pure-stdlib SVG 1.1 renderer (`RenderSVG`, `WriteSVG`, `DefaultSVGExportPath`) covering all five `homun.trace.v1` trace kinds (`dst`, `linearize`, `sched`, `disk`, and multi-section `bundle`) with zero external URLs, strict XML 1.0 escaping, hover `<title>` tooltips, event windowing banners, and `auto` (`prefers-color-scheme: dark`), `dark`, and `light` themes.
+  - Added `homun svg [-o out.svg] [-theme=auto|dark|light] [-section=all|dst|linearize|disk|sched] [-width=1120] [-max-events=60] [-title=...] [-demo] [trace.json]` CLI subcommand for GitHub PRs, Issues, Markdown docs, and CI summaries.
+  - Added **Export SVG** (`Ctrl+E`) header action and footer status feedback in `homun ui` (with English, Korean, and Japanese localization).
+
 ## [0.15.1] - 2026-12-19
 
 ### Fixed

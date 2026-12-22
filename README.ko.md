@@ -301,7 +301,7 @@ homun.Check(t, func(t *homun.T) {
 | `spec.Elem(&x.Ptr)` / `spec.NullElem(&x.Null)` | `*T` 또는 `sql.Null[T]` 내부 요소 언래핑 (모든 제약·`Custom`과 조합 가능) |
 | `spec.Skip` / `CustomArgs` / `Bundle` (`Bind`, `BindMixed`) | 상태 메서드 제외, 커스텀 인자 훅(`Prepare<M>`), strict/혼합 `Bundle.GenOr` 핸들 풀 |
 
-#### 리플레이, 코퍼스 & 시각화 인스펙터 CLI (`homun replay`, `homun corpus`, `homun ui`)
+#### 리플레이, 코퍼스, 시각화 인스펙터 & SVG CLI (`homun replay`, `homun corpus`, `homun ui`, `homun svg`)
 
 ```bash
 homun replay <token-or-file>                                  # 리플레이 토큰/파일 메타데이터 및 선택 값 조회
@@ -310,9 +310,10 @@ homun replay -run='^TestMyProp$' [-pkg=./...] <token-or-file> # 격리된 환경
 homun corpus list [-dir=testdata/homun]                       # 커밋된 .replay 파일 상태 조회
 homun corpus prune [-dir=testdata/homun] [-dry-run]           # 손상된 v1 파일·중복 항목 안전 정리
 homun corpus prune -stale [-pkg=./...] [-dry-run]             # HOMUN_CORPUS_PRUNE으로 스키마 만료(stale) 항목까지 검증·정리
-homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 / 코퍼스 / 디스크 / Concurrency 인스펙터 실행
+homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티브 DST / 선형화 / 코퍼스 / 디스크 / Concurrency 인스펙터 실행 (Ctrl+E로 SVG 내보내기)
 homun ui -demo -lang=ko                                       # 기본은 시스템 언어이며 en, ko, ja 중 지정 가능. 미지원 언어는 영어로 표시
 homun ui -source-root=. trace.json                            # K로 재생·일시정지하고 기록된 위치의 Go 소스 확인
+homun svg [-o bug.svg] [-theme=auto|dark|light] trace.json    # DST·선형화·동시성·디스크 트레이스를 GitHub 안전한 단일 SVG 다이어그램으로 렌더링 (-demo 지원)
 homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # 무수정 stdlib 코드를 -overlay로 sim·sched에 연결 실행
 homun explore -duration=15m -out=artifacts -summary=github ./...        # 1회 컴파일 연속 탐색(중복 제거·리플레이 검증·CI 리포트·코퍼스 승격)
 ```

@@ -48,6 +48,8 @@ func buildLocalizedView(m *model) ggui.Widget {
 		header = append(header, ui.Button(m.tr(name), func(u ggui.UI) { u.Set(m.Tab, i) }).BindVariant(variant).Shortcut(fmt.Sprintf("ctrl+%d", i+1)))
 	}
 	header = append(header, widget.Spacer())
+	exportBtn := ui.Button(m.tr("Export SVG"), m.exportSVG).Outline().Pad(6, 10).Shortcut("ctrl+e")
+	header = append(header, ui.Tooltip(exportBtn, m.tr("Export current trace as SVG")))
 	for _, lang := range []struct {
 		code  locale
 		label string
@@ -80,7 +82,13 @@ func buildLocalizedView(m *model) ggui.Widget {
 	if m.doc.demo {
 		source = m.tr(source)
 	}
-	footer := widget.Row(widget.Expanded(ui.Caption(source).MaxLines(1).Ellipsis()), hint("Ctrl 1..5", "Switch view"), hint("K", "Play / pause"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
+	statusText := ggui.Map(m.ExportStatus, func(st string) string {
+		if st != "" {
+			return st
+		}
+		return source
+	})
+	footer := widget.Row(widget.Expanded(ui.CaptionOf(statusText).MaxLines(1).Ellipsis()), hint("Ctrl 1..5", "Switch view"), hint("Ctrl E", "Export SVG"), hint("K", "Play / pause"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
 	return widget.Column(widget.Padding(widget.Row(header...).Gap(8).Align(widget.AlignCenter), 8, 16), ui.Divider(), widget.Expanded(content), ui.Divider(), widget.Padding(footer, 8, 16)).Stretch()
 }
 

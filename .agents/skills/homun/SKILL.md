@@ -28,7 +28,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 | Controlled concurrency scheduling | `sched.Run`, `sched.Config`, `Mutex`/`RWMutex`/`Cond`/`Map`/`Pool` | [references/sched.md](references/sched.md) |
 | Zero-leak stdlib overlay injection | `homun test -inject=os,time,net,rand,sched`, `sim.WithNode`, `MountDisk` | [references/inject-overlay.md](references/inject-overlay.md) |
 | Zero-leak struct & interface codegen | `//go:generate homun gen` + `github.com/ironpark/homun/spec` in `*_test.go` | [references/codegen-spec.md](references/codegen-spec.md) |
-| Replay, corpus, UI, soak runs & env vars | `homun replay`/`corpus`/`ui`/`explore`, `HOMUN_*` | [references/cli-debug-env.md](references/cli-debug-env.md) |
+| Replay, corpus, UI, SVG, soak runs & env vars | `homun replay`/`corpus`/`ui`/`svg`/`explore`, `HOMUN_*` | [references/cli-debug-env.md](references/cli-debug-env.md) |
 | Migrate from `rapid` or triage failures | Migration table & Symptom → Fix playbook | [references/migration-triage.md](references/migration-triage.md) |
 
 ## 2. Non-Negotiable Rules
@@ -62,7 +62,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 - [references/sched.md](references/sched.md) — `sched.Run`, `Config`, `Mutex`/`RWMutex`/`Cond`/`Map`/`Pool`/`WaitGroup`/`Once`, `FailureID`s.
 - [references/inject-overlay.md](references/inject-overlay.md) — `homun test -inject`, `sim.WithNode`, `MountDisk`/`Bind*`, closed-world shim policy.
 - [references/codegen-spec.md](references/codegen-spec.md) — `homun gen` + `homun/spec` (`Struct`, `PtrStruct`, `Stateful`, `Bundle`, rules, pitfalls).
-- [references/cli-debug-env.md](references/cli-debug-env.md) — `homun replay`, `corpus`, `ui`, `explore`, and `HOMUN_*` env vars.
+- [references/cli-debug-env.md](references/cli-debug-env.md) — `homun replay`, `corpus`, `ui`, `svg`, `explore`, and `HOMUN_*` env vars.
 - [references/migration-triage.md](references/migration-triage.md) — `rapid`/`testing/quick` migration map and failure symptom → fix playbook.
 
 ## 4. Mandatory Verification Loop
@@ -72,5 +72,5 @@ go test -count=1 -race ./...                                     # 1. Race-clean
 HOMUN_STATS=1 go test -v -count=1 -run '^TestTarget$' ./...      # 2. Non-vacuous Cover & action:<name>
 go generate ./... && homun gen -check                            # 3. Zero drift if using homun gen
 HOMUN_REPLAY='v1:...' go test -count=1 -run '^TestTarget$' ./... # 4. Strict single-token reproduction
-HOMUN_TRACE_JSON=1 go test -run '^TestTarget$' ./...             # 5. Export JSON trace -> homun ui <file.json>
+HOMUN_TRACE_JSON=1 go test -run '^TestTarget$' ./...             # 5. Export JSON trace -> homun ui / homun svg <file.json>
 ```

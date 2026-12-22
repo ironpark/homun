@@ -200,17 +200,18 @@ type CorpusEntry struct {
 	Path       string
 }
 
-// Document bundles all trace data rendered by `homun ui`.
+// Document bundles all trace data rendered by `homun ui` and `homun svg`.
 type Document struct {
-	Language  string
-	sources   map[string][]string
-	demo      bool
-	Source    string
-	DST       *DSTTrace
-	Linearize *LinearizeTrace
-	Disks     []DiskTrace
-	Sched     *SchedTrace
-	Corpus    []CorpusEntry
+	Language   string
+	sources    map[string][]string
+	demo       bool
+	Source     string
+	SourcePath string
+	DST        *DSTTrace
+	Linearize  *LinearizeTrace
+	Disks      []DiskTrace
+	Sched      *SchedTrace
+	Corpus     []CorpusEntry
 }
 
 // TopologySnapshot captures the reconstructed network state at a given DST event index.
@@ -299,7 +300,12 @@ func LoadFile(path string) (*Document, error) {
 	if len(data) > maxTraceFileBytes {
 		return nil, fmt.Errorf("homun ui: %s exceeds %d byte limit", path, maxTraceFileBytes)
 	}
-	return LoadBytes(data, filepath.Base(path))
+	doc, err := LoadBytes(data, filepath.Base(path))
+	if err != nil {
+		return nil, err
+	}
+	doc.SourcePath = path
+	return doc, nil
 }
 
 // LoadBytes parses a homun.trace.v1 JSON payload ("dst", "linearize", "sched", or "bundle").

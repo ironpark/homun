@@ -215,6 +215,17 @@ func TestSkillIntegrity(t *testing.T) {
 			t.Errorf("homun explore flag -%s from explore.go is missing from .agents/skills/homun/", f)
 		}
 	}
+	// 9. Verify homun svg flags from svg.go stay documented in the skill.
+	svgGo, err := os.ReadFile("svg.go")
+	if err != nil {
+		t.Fatalf("read svg.go: %v", err)
+	}
+	for _, m := range flagDeclRe.FindAllStringSubmatch(string(svgGo), -1) {
+		f := m[1]
+		if !strings.Contains(allSkillText, "-"+f) {
+			t.Errorf("homun svg flag -%s from svg.go is missing from .agents/skills/homun/", f)
+		}
+	}
 }
 
 func sortedKeys(m map[string]bool) []string {

@@ -38,6 +38,7 @@ type model struct {
 	SelectedDiskEvent  *ggui.StateValue[int]
 	SchedFilter        *ggui.StateValue[string]
 	SelectedSchedEvent *ggui.StateValue[int]
+	ExportStatus       *ggui.StateValue[string]
 
 	VisibleDSTIndices   ggui.Source[[]int]
 	VisibleCorpus       ggui.Source[[]CorpusEntry]
@@ -113,6 +114,7 @@ func newModel(doc *Document) *model {
 		SelectedDiskEvent:  ggui.State(0),
 		SchedFilter:        ggui.State("All"),
 		SelectedSchedEvent: ggui.State(initSchedEvent),
+		ExportStatus:       ggui.State(""),
 	}
 
 	if doc.Linearize != nil {
@@ -191,6 +193,19 @@ func newModel(doc *Document) *model {
 
 func (m *model) canCrossLink() bool {
 	return m.doc.DST != nil && m.doc.Linearize != nil && m.doc.Linearize.Clock == "virtual"
+}
+
+func (m *model) exportSVG(u ggui.UI) {
+	theme := SVGThemeLight
+	if u.Peek(m.Dark) {
+		theme = SVGThemeDark
+	}
+	outPath := DefaultSVGExportPath(m.doc, "")
+	if err := WriteSVG(outPath, m.doc, SVGOptions{Theme: theme, Section: SVGSectionAll}); err != nil {
+		u.Set(m.ExportStatus, fmt.Sprintf(m.tr("SVG export failed: %v"), err))
+		return
+	}
+	u.Set(m.ExportStatus, fmt.Sprintf(m.tr("Exported %s"), outPath))
 }
 
 func (m *model) jumpToDSTWindow(u ggui.UI, op LinearizeOp) {
