@@ -27,15 +27,18 @@ type findingKey struct {
 
 // FindingStore deduplicates and ranks findings across exploration rounds.
 type FindingStore struct {
-	maxFindings int
-	maxDraws    int
-	stagingDir  string
-	byKey       map[findingKey]*Finding
-	dupPropIDs  map[string]bool // key: pkg+"\x00"+propID
-	truncated   bool
-	droppedAny  int
-	droppedNew  int
-	totalHits   int
+	maxFindings        int
+	maxDraws           int
+	stagingDir         string
+	byKey              map[findingKey]*Finding
+	dupPropIDs         map[string]bool // key: pkg+"\x00"+propID
+	baselineKeys       map[findingKey]bool
+	addedBaselineNew   int
+	droppedBaselineNew int
+	truncated          bool
+	droppedAny         int
+	droppedNew         int
+	totalHits          int
 }
 
 func newFindingStore(maxFindings, maxDraws int, stagingDir string) *FindingStore {
@@ -51,10 +54,21 @@ func newFindingStore(maxFindings, maxDraws int, stagingDir string) *FindingStore
 	}
 }
 
-func (s *FindingStore) Truncated() bool { return s.truncated }
-func (s *FindingStore) DroppedAny() int { return s.droppedAny }
-func (s *FindingStore) DroppedNew() int { return s.droppedNew }
-func (s *FindingStore) TotalHits() int  { return s.totalHits }
+func (s *FindingStore) Truncated() bool         { return s.truncated }
+func (s *FindingStore) DroppedAny() int         { return s.droppedAny }
+func (s *FindingStore) DroppedNew() int         { return s.droppedNew }
+func (s *FindingStore) AddedBaselineNew() int   { return s.addedBaselineNew }
+func (s *FindingStore) DroppedBaselineNew() int { return s.droppedBaselineNew }
+func (s *FindingStore) TotalHits() int          { return s.totalHits }
+
+// SetBaselineKeys installs the baseline finding key set for tracking new-vs-baseline hits.
+func (s *FindingStore) SetBaselineKeys(keys map[findingKey]bool) {
+	if keys == nil {
+		s.baselineKeys = make(map[findingKey]bool)
+		return
+	}
+	s.baselineKeys = keys
+}
 
 // MarkDuplicatePropID records that (pkg, propID) was observed as a duplicate explicit WithPropID
 // (including on passing checks) and propagates the flag to all stored findings for that propID.
@@ -196,6 +210,9 @@ func (s *FindingStore) merge(cand *Finding, roundTraceDir, traceBasename string)
 			if !cand.Known {
 				s.droppedNew++
 			}
+			if s.baselineKeys != nil && !s.baselineKeys[key] {
+				s.droppedBaselineNew++
+			}
 			return false
 		}
 		if traceBasename != "" && roundTraceDir != "" {
@@ -204,6 +221,9 @@ func (s *FindingStore) merge(cand *Finding, roundTraceDir, traceBasename string)
 			}
 		}
 		s.byKey[key] = cand
+		if s.baselineKeys != nil && !s.baselineKeys[key] {
+			s.addedBaselineNew++
+		}
 		return true
 	}
 

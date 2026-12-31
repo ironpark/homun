@@ -79,6 +79,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, &ExitError{Code: 2, Msg: err.Error()}
 	}
 
+	var (
+		baseRep   *Report
+		baseByKey map[findingKey]*Finding
+	)
+	if opts.BaselinePath != "" {
+		baseRep, baseByKey, err = loadBaselineReport(opts.BaselinePath)
+		if err != nil {
+			return nil, &ExitError{Code: 2, Msg: err.Error()}
+		}
+	}
+
 	// Set up graceful cancellation on SIGINT/SIGTERM (second signal exits immediately).
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -214,6 +225,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	compiled := make([]compiledPkg, 0, len(runnablePkgs))
 	pkgDirs := make(map[string]string, len(runnablePkgs))
 	pkgBins := make(map[string]compiledPkg, len(runnablePkgs))
+	pkgInfoByPath := make(map[string]pkgInfo, len(runnablePkgs))
 	for idx, p := range runnablePkgs {
 		if runCtx.Err() != nil {
 			break
@@ -236,6 +248,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		compiled = append(compiled, cp)
 		pkgDirs[p.ImportPath] = p.Dir
 		pkgBins[p.ImportPath] = cp
+		pkgInfoByPath[p.ImportPath] = p
 	}
 	if interrupted.Load() {
 		return nil, &ExitError{Code: signalExitCode(loadSigName(&interruptSig)), Msg: "homun explore: interrupted during test compilation"}
@@ -257,6 +270,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	stagingDir := filepath.Join(tmpDir, "staged-traces")
 	store := newFindingStore(opts.MaxFindings, maxDrawsLimit, stagingDir)
+	if baseRep != nil {
+		bKeys := make(map[findingKey]bool, len(baseByKey))
+		for k := range baseByKey {
+			bKeys[k] = true
+		}
+		store.SetBaselineKeys(bKeys)
+	}
 
 	var deadline time.Time
 	var durationCtx context.Context
@@ -306,31 +326,46 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 		// Rotate starting package offset each round so late packages are never starved.
 		startIdx := round % len(compiled)
+		type roundJob struct {
+			offset    int
+			cp        compiledPkg
+			roundSeed uint64
+		}
+		jobs := make([]roundJob, len(compiled))
 		for offset := range len(compiled) {
-			if durationCtx.Err() != nil {
-				roundTruncated = true
-				break
-			}
 			cp := compiled[(startIdx+offset)%len(compiled)]
-			roundSeed := deriveRoundSeed(masterSeed, cp.info.ImportPath, round)
-
-			if opts.Verbose {
-				fmt.Fprintf(opts.Stderr, "homun explore: round=%d mode=%s pkg=%s seed=%d\n",
-					round+1, roundMode, cp.info.ImportPath, roundSeed)
+			jobs[offset] = roundJob{
+				offset:    offset,
+				cp:        cp,
+				roundSeed: deriveRoundSeed(masterSeed, cp.info.ImportPath, round),
 			}
+		}
 
-			res := executePackageRound(durationCtx, opts, t2jBin, cp, round, roundMode, roundSeed, effectiveCover, tmpDir)
+		var stderrMu sync.Mutex
+		logRound := func(pkg string, seed uint64) {
+			if !opts.Verbose {
+				return
+			}
+			stderrMu.Lock()
+			fmt.Fprintf(opts.Stderr, "homun explore: round=%d mode=%s pkg=%s seed=%d\n",
+				round+1, roundMode, pkg, seed)
+			stderrMu.Unlock()
+		}
+
+		reconcileSlot := func(job roundJob, res pkgRoundResult) {
 			totalRuns++
 			roundTestsStarted += res.testsStarted
-
-			// Merge events (always keep complete events flushed before truncation/interrupt).
 			if len(res.events) > 0 {
 				anyHomunEvents = true
 			}
-			rec := reconcilePackageRound(store, cp.info.ImportPath, round+1, roundMode, roundSeed, res, &totalChecks, &totalDiscards)
+			rec := reconcilePackageRound(store, job.cp.info.ImportPath, round+1, roundMode, job.roundSeed, res, &totalChecks, &totalDiscards)
 			switch opts.FailOn {
 			case FailOnNew:
-				if rec.addedNewNonKnown {
+				if baseRep != nil {
+					if rec.addedNewVsBaseline {
+						failFastHitThisRound = true
+					}
+				} else if rec.addedNewNonKnown {
 					failFastHitThisRound = true
 				}
 			default:
@@ -338,15 +373,61 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					failFastHitThisRound = true
 				}
 			}
-
-			// Clean up per-round temp dir now that winning traces are staged.
 			if res.roundDir != "" {
 				_ = os.RemoveAll(res.roundDir)
 			}
+		}
 
-			if res.truncated {
-				roundTruncated = true
-				break
+		if opts.Parallel > 1 && len(jobs) > 1 {
+			results := make([]pkgRoundResult, len(jobs))
+			ran := make([]bool, len(jobs))
+			jobsCh := make(chan roundJob, len(jobs))
+			for _, job := range jobs {
+				jobsCh <- job
+			}
+			close(jobsCh)
+
+			numWorkers := min(opts.Parallel, len(jobs))
+			var wg sync.WaitGroup
+			for range numWorkers {
+				wg.Go(func() {
+					for job := range jobsCh {
+						if durationCtx.Err() != nil {
+							continue
+						}
+						logRound(job.cp.info.ImportPath, job.roundSeed)
+						results[job.offset] = executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, tmpDir)
+						ran[job.offset] = true
+					}
+				})
+			}
+			wg.Wait()
+
+			// Reconcile strictly in deterministic ascending offset order.
+			for _, job := range jobs {
+				if !ran[job.offset] {
+					roundTruncated = true
+					continue
+				}
+				res := results[job.offset]
+				if res.truncated {
+					roundTruncated = true
+				}
+				reconcileSlot(job, res)
+			}
+		} else {
+			for _, job := range jobs {
+				if durationCtx.Err() != nil {
+					roundTruncated = true
+					break
+				}
+				logRound(job.cp.info.ImportPath, job.roundSeed)
+				res := executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, tmpDir)
+				reconcileSlot(job, res)
+				if res.truncated {
+					roundTruncated = true
+					break
+				}
 			}
 		}
 
@@ -424,13 +505,20 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	baselineSummary := applyBaselineDiff(opts.BaselinePath, baseRep, baseByKey, findings)
+
 	finishedAt := time.Now()
+	repParallel := 0
+	if opts.Parallel > 1 {
+		repParallel = opts.Parallel
+	}
 	rep := &Report{
 		Schema:            "homun.explore.v1",
 		MasterSeed:        masterSeed,
 		MasterSeedHex:     formatSeedHex(masterSeed),
 		Mode:              string(opts.Mode),
 		CoverEnabled:      effectiveCover,
+		Parallel:          repParallel,
 		StartedAt:         startedAt.UTC(),
 		FinishedAt:        finishedAt.UTC(),
 		DurationMS:        finishedAt.Sub(startedAt).Milliseconds(),
@@ -447,6 +535,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		KnownFindings:     knownCount,
 		TotalOccurrences:  store.TotalHits(),
 		FindingsTruncated: store.Truncated(),
+		Baseline:          baselineSummary,
 		Inject:            injectSummary,
 		Warnings:          warnings,
 		Findings:          findings,
@@ -454,6 +543,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	if opts.OutDir != "" {
 		if err := WriteArtifacts(opts.OutDir, rep, opts, resolvedInjectPkgs, maxDrawsEnv); err != nil {
+			return rep, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: %v", err)}
+		}
+	}
+
+	if opts.SARIFPath != "" {
+		sarifData, err := RenderSARIF(rep, opts, modRoot, pkgInfoByPath)
+		if err != nil {
+			return rep, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: %v", err)}
+		}
+		if err := WriteSARIF(opts.SARIFPath, sarifData); err != nil {
 			return rep, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: %v", err)}
 		}
 	}
@@ -466,6 +565,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	_, _ = io.WriteString(opts.Stdout, FormatConsoleSummary(rep, opts.OutDir))
+	if opts.SARIFPath != "" {
+		_, _ = fmt.Fprintf(opts.Stdout, "  sarif: %s\n", stripANSI(opts.SARIFPath))
+	}
 
 	if interrupted.Load() {
 		code := signalExitCode(loadSigName(&interruptSig))
@@ -475,7 +577,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	shouldFail := false
 	switch opts.FailOn {
 	case FailOnNew:
-		shouldFail = rep.NewFindings > 0 || store.DroppedNew() > 0
+		if rep.Baseline != nil {
+			shouldFail = rep.Baseline.NewFindings > 0 || store.DroppedBaselineNew() > 0
+		} else {
+			shouldFail = rep.NewFindings > 0 || store.DroppedNew() > 0
+		}
 	default:
 		shouldFail = rep.UniqueFindings > 0 || store.DroppedAny() > 0
 	}

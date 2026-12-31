@@ -203,6 +203,9 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 	fmt.Fprintf(&b, "# homun explore Report — %s\n\n", status)
 	b.WriteString("| Metric | Value |\n|---|---|\n")
 	fmt.Fprintf(&b, "| Mode | `%s` (cover=%t) |\n", escapeMDCell(rep.Mode), rep.CoverEnabled)
+	if rep.Parallel > 1 {
+		fmt.Fprintf(&b, "| Parallel | `%d` packages/round |\n", rep.Parallel)
+	}
 	fmt.Fprintf(&b, "| Master Seed | `%d` (`%s`) |\n", rep.MasterSeed, rep.MasterSeedHex)
 	fmt.Fprintf(&b, "| Stop Reason | `%s` (interrupted=%t) |\n", escapeMDCell(rep.StopReason), rep.Interrupted)
 	fmt.Fprintf(&b, "| Rounds / Runs | `%d` rounds / `%d` package runs |\n", rep.RoundsCompleted, rep.TotalRuns)
@@ -210,6 +213,10 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 	fmt.Fprintf(&b, "| Duration | `%dms` |\n", rep.DurationMS)
 	fmt.Fprintf(&b, "| Findings | `%d` unique (`%d` new, `%d` known, `%d` total hits) |\n",
 		rep.UniqueFindings, rep.NewFindings, rep.KnownFindings, rep.TotalOccurrences)
+	if rep.Baseline != nil {
+		fmt.Fprintf(&b, "| Baseline Diff | `+%d` new, `%d` existing, `%d` resolved (`%s`) |\n",
+			rep.Baseline.NewFindings, rep.Baseline.ExistingFindings, rep.Baseline.ResolvedFindings, escapeMDCell(rep.Baseline.Path))
+	}
 	if rep.Inject != nil {
 		fmt.Fprintf(&b, "| Inject | `%s` (granularity=`%s`, deps=%t) |\n",
 			escapeMDCell(strings.Join(rep.Inject.Targets, ",")),
@@ -232,6 +239,9 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 
 	if len(rep.Findings) == 0 {
 		b.WriteString("No failures discovered.\n")
+		if rep.Baseline != nil && len(rep.Baseline.Resolved) > 0 {
+			writeResolvedBaselineMD(&b, rep.Baseline.Resolved)
+		}
 		return b.String()
 	}
 
@@ -248,6 +258,9 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 			flags = append(flags, "known")
 		} else {
 			flags = append(flags, "new")
+		}
+		if f.BaselineStatus != "" {
+			flags = append(flags, "baseline:"+f.BaselineStatus)
 		}
 		if f.Verified {
 			flags = append(flags, "verified")
@@ -301,7 +314,22 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 		b.WriteString("\n" + fence + "\n\n</details>\n\n")
 	}
 
+	if rep.Baseline != nil && len(rep.Baseline.Resolved) > 0 {
+		writeResolvedBaselineMD(&b, rep.Baseline.Resolved)
+	}
+
 	return b.String()
+}
+
+func writeResolvedBaselineMD(b *strings.Builder, resolved []BaselineFindingRef) {
+	b.WriteString("\n## Resolved Since Baseline\n\n")
+	b.WriteString("| # | Package | Property | Signature | Kind |\n")
+	b.WriteString("|---|---|---|---|---|\n")
+	for i, r := range resolved {
+		fmt.Fprintf(b, "| %d | `%s` | `%s` | `%s` | `%s` |\n",
+			i+1, escapeMDCell(r.Package), escapeMDCell(r.PropID), escapeMDCell(r.FailureSig), escapeMDCell(r.Kind))
+	}
+	b.WriteString("\n")
 }
 
 // WriteSummary writes or appends the Markdown report to the requested summary target.
@@ -343,6 +371,10 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 	if outDir != "" {
 		fmt.Fprintf(&b, "  artifacts: %s\n", outDir)
 	}
+	if rep.Baseline != nil {
+		fmt.Fprintf(&b, "  baseline: +%d new, %d existing, %d resolved (%s)\n",
+			rep.Baseline.NewFindings, rep.Baseline.ExistingFindings, rep.Baseline.ResolvedFindings, stripANSI(rep.Baseline.Path))
+	}
 	for _, w := range rep.Warnings {
 		fmt.Fprintf(&b, "  warning: %s\n", stripANSI(w))
 	}
@@ -350,6 +382,9 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 		tag := "new"
 		if f.Known {
 			tag = "known"
+		}
+		if f.BaselineStatus != "" {
+			tag += ",baseline:" + f.BaselineStatus
 		}
 		if f.Verified {
 			tag += ",verified"

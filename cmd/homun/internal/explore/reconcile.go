@@ -18,8 +18,9 @@ import (
 )
 
 type reconcileResult struct {
-	addedAny         bool
-	addedNewNonKnown bool
+	addedAny           bool
+	addedNewNonKnown   bool
+	addedNewVsBaseline bool
 }
 
 func reconcilePackageRound(
@@ -34,12 +35,17 @@ func reconcilePackageRound(
 ) reconcileResult {
 	var out reconcileResult
 	recordedAnyInRun := false
+	prevBaselineNew := store.AddedBaselineNew()
 	record := func(added, known bool) {
 		recordedAnyInRun = true
 		if added {
 			out.addedAny = true
 			if !known {
 				out.addedNewNonKnown = true
+			}
+			if cur := store.AddedBaselineNew(); cur > prevBaselineNew {
+				out.addedNewVsBaseline = true
+				prevBaselineNew = cur
 			}
 		}
 	}

@@ -50,6 +50,12 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 	if opts.Workers < 0 {
 		return parsedInject{}, false, opts, errors.New("homun explore: -workers must be >= 0")
 	}
+	if opts.Parallel < 0 {
+		return parsedInject{}, false, opts, errors.New("homun explore: -p must be >= 0")
+	}
+	if opts.Parallel == 0 {
+		opts.Parallel = 1
+	}
 	if opts.MaxFailures < 0 {
 		return parsedInject{}, false, opts, errors.New("homun explore: -max-failures must be >= 0")
 	}

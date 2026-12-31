@@ -24,6 +24,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 	roundsFlag := fs.Int("rounds", 0, "maximum exploration rounds (default 10 when -duration=0; 0 = unlimited with -duration)")
 	checksFlag := fs.Int("checks", 0, "per-property HOMUN_CHECKS override (0 = preserve test default)")
 	workersFlag := fs.Int("workers", 0, "per-property HOMUN_WORKERS override for non-coverage rounds (0 = unset)")
+	parallelFlag := fs.Int("p", 1, "number of packages executed concurrently per round (default 1)")
 	maxFailuresFlag := fs.Int("max-failures", 5, "HOMUN_MAX_FAILURES per property per round")
 	maxFindingsFlag := fs.Int("max-findings", 100, "maximum unique deduplicated findings retained")
 	modeFlag := fs.String("mode", string(explore.ModeMixed), "exploration mode schedule: mixed, default, swarm, coverage")
@@ -33,7 +34,9 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 	roundTimeoutFlag := fs.Duration("round-timeout", 2*time.Minute, "per-package per-round timeout (-test.timeout; never clamped to -duration)")
 	failFastFlag := fs.Bool("fail-fast", false, "stop after the first round that discovers a new finding")
 	failOnFlag := fs.String("fail-on", string(explore.FailOnAny), "exit-1 trigger policy: any or new")
+	baselineFlag := fs.String("baseline", "", "previous homun.explore.v1 report.json for baseline regression diff")
 	outFlag := fs.String("out", "", "artifact output directory for report.json, report.md, and findings/*")
+	sarifFlag := fs.String("sarif", "", "write SARIF 2.1.0 report to path (works with or without -out)")
 	summaryFlag := fs.String("summary", "", "Markdown report sink: \"github\" ($GITHUB_STEP_SUMMARY) or a file path")
 	saveCorpusFlag := fs.Bool("save-corpus", false, "promote verified primary non-flaky v1: tokens into testdata/homun/")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags")
@@ -67,6 +70,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 		Rounds:            *roundsFlag,
 		Checks:            *checksFlag,
 		Workers:           *workersFlag,
+		Parallel:          *parallelFlag,
 		MaxFailures:       *maxFailuresFlag,
 		MaxFindings:       *maxFindingsFlag,
 		Mode:              explore.Mode(strings.TrimSpace(*modeFlag)),
@@ -76,7 +80,9 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 		RoundTimeout:      *roundTimeoutFlag,
 		FailFast:          *failFastFlag,
 		FailOn:            explore.FailOn(strings.TrimSpace(*failOnFlag)),
+		BaselinePath:      strings.TrimSpace(*baselineFlag),
 		OutDir:            strings.TrimSpace(*outFlag),
+		SARIFPath:         strings.TrimSpace(*sarifFlag),
 		Summary:           strings.TrimSpace(*summaryFlag),
 		SaveCorpus:        *saveCorpusFlag,
 		Tags:              strings.TrimSpace(*tagsFlag),
@@ -89,6 +95,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 		InjectDeps:        *injectDepsFlag,
 		InjectGranularity: strings.TrimSpace(*injectGranFlag),
 		Verbose:           *verboseFlag,
+		Version:           resolvedVersion(),
 		Stdout:            stdout,
 		Stderr:            stderr,
 	}

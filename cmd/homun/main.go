@@ -167,6 +167,7 @@ explore Flags:
   -rounds=<n>                Max rounds (default 10 when -duration=0; 0 = unlimited with -duration)
   -checks=<n>                Per-property HOMUN_CHECKS override (0 = test default)
   -workers=<n>               Per-property HOMUN_WORKERS override for non-coverage rounds
+  -p=<n>                     Packages executed concurrently per round (default 1)
   -max-failures=<n>          HOMUN_MAX_FAILURES per property per round (default 5)
   -max-findings=<n>          Max unique deduplicated findings retained (default 100)
   -mode=<mode>               Strategy schedule: mixed (default), default, swarm, coverage
@@ -175,8 +176,10 @@ explore Flags:
   -skip=<regex>              Skip tests via -test.skip
   -round-timeout=<dur>       Per-package per-round timeout (default 2m; never clamped to -duration)
   -fail-fast                 Stop after the first round that discovers a new finding
-  -fail-on=<any|new>         Exit-1 policy: any (default) or new (ignore known corpus failures)
+  -fail-on=<any|new>         Exit-1 policy: any (default) or new (vs baseline or known corpus)
+  -baseline=<report.json>    Previous homun.explore.v1 report.json for baseline regression diff
   -out=<dir>                 Write report.json, report.md, and findings/* artifacts
+  -sarif=<path>              Write SARIF 2.1.0 JSON report (works with or without -out)
   -summary=<github|path>     Append Markdown report to $GITHUB_STEP_SUMMARY or write to file
   -save-corpus               Promote verified primary non-flaky tokens into testdata/homun/
   -tags=<tags>               Build tags for compilation and overlay

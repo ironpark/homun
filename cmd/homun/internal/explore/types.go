@@ -41,6 +41,7 @@ type Options struct {
 	Rounds            int
 	Checks            int
 	Workers           int
+	Parallel          int
 	MaxFailures       int
 	MaxFindings       int
 	Mode              Mode
@@ -50,7 +51,9 @@ type Options struct {
 	RoundTimeout      time.Duration
 	FailFast          bool
 	FailOn            FailOn
+	BaselinePath      string
 	OutDir            string
+	SARIFPath         string
 	Summary           string
 	SaveCorpus        bool
 	Tags              string
@@ -63,9 +66,31 @@ type Options struct {
 	InjectDeps        bool
 	InjectGranularity string
 	Verbose           bool
+	Version           string
 
 	Stdout io.Writer
 	Stderr io.Writer
+}
+
+// BaselineFindingRef summarizes a finding from the baseline report that was not reproduced.
+type BaselineFindingRef struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Package    string `json:"package"`
+	PropID     string `json:"prop_id"`
+	TestName   string `json:"test_name"`
+	FailureSig string `json:"failure_sig"`
+	Summary    string `json:"summary,omitempty"`
+}
+
+// BaselineSummary records comparison results against a previous homun.explore.v1 report.
+type BaselineSummary struct {
+	Path             string               `json:"path"`
+	TotalFindings    int                  `json:"total_findings"`
+	NewFindings      int                  `json:"new_findings"`
+	ExistingFindings int                  `json:"existing_findings"`
+	ResolvedFindings int                  `json:"resolved_findings"`
+	Resolved         []BaselineFindingRef `json:"resolved,omitempty"`
 }
 
 // InjectSummary records active -inject settings in report.json.
@@ -78,30 +103,32 @@ type InjectSummary struct {
 
 // Report is the machine-readable homun.explore.v1 JSON schema.
 type Report struct {
-	Schema            string         `json:"schema"`
-	MasterSeed        uint64         `json:"master_seed"`
-	MasterSeedHex     string         `json:"master_seed_hex"`
-	Mode              string         `json:"mode"`
-	CoverEnabled      bool           `json:"cover_enabled"`
-	StartedAt         time.Time      `json:"started_at"`
-	FinishedAt        time.Time      `json:"finished_at"`
-	DurationMS        int64          `json:"duration_ms"`
-	Interrupted       bool           `json:"interrupted"`
-	StopReason        string         `json:"stop_reason"`
-	RoundsCompleted   int            `json:"rounds_completed"`
-	Packages          []string       `json:"packages"`
-	SkippedPackages   []string       `json:"skipped_packages,omitempty"`
-	TotalChecks       int64          `json:"total_checks"`
-	TotalDiscards     int64          `json:"total_discards"`
-	TotalRuns         int            `json:"total_runs"`
-	UniqueFindings    int            `json:"unique_findings"`
-	NewFindings       int            `json:"new_findings"`
-	KnownFindings     int            `json:"known_findings"`
-	TotalOccurrences  int            `json:"total_occurrences"`
-	FindingsTruncated bool           `json:"findings_truncated,omitempty"`
-	Inject            *InjectSummary `json:"inject,omitempty"`
-	Warnings          []string       `json:"warnings,omitempty"`
-	Findings          []*Finding     `json:"findings"`
+	Schema            string           `json:"schema"`
+	MasterSeed        uint64           `json:"master_seed"`
+	MasterSeedHex     string           `json:"master_seed_hex"`
+	Mode              string           `json:"mode"`
+	CoverEnabled      bool             `json:"cover_enabled"`
+	Parallel          int              `json:"parallel,omitempty"`
+	StartedAt         time.Time        `json:"started_at"`
+	FinishedAt        time.Time        `json:"finished_at"`
+	DurationMS        int64            `json:"duration_ms"`
+	Interrupted       bool             `json:"interrupted"`
+	StopReason        string           `json:"stop_reason"`
+	RoundsCompleted   int              `json:"rounds_completed"`
+	Packages          []string         `json:"packages"`
+	SkippedPackages   []string         `json:"skipped_packages,omitempty"`
+	TotalChecks       int64            `json:"total_checks"`
+	TotalDiscards     int64            `json:"total_discards"`
+	TotalRuns         int              `json:"total_runs"`
+	UniqueFindings    int              `json:"unique_findings"`
+	NewFindings       int              `json:"new_findings"`
+	KnownFindings     int              `json:"known_findings"`
+	TotalOccurrences  int              `json:"total_occurrences"`
+	FindingsTruncated bool             `json:"findings_truncated,omitempty"`
+	Baseline          *BaselineSummary `json:"baseline,omitempty"`
+	Inject            *InjectSummary   `json:"inject,omitempty"`
+	Warnings          []string         `json:"warnings,omitempty"`
+	Findings          []*Finding       `json:"findings"`
 }
 
 // Finding represents one deduplicated counterexample or test failure.
@@ -114,6 +141,7 @@ type Finding struct {
 	FailureSig      string   `json:"failure_sig"`
 	Summary         string   `json:"summary,omitempty"`
 	Known           bool     `json:"known,omitempty"`
+	BaselineStatus  string   `json:"baseline_status,omitempty"`
 	AlsoFound       bool     `json:"also_found,omitempty"`
 	Verified        bool     `json:"verified,omitempty"`
 	Flaky           bool     `json:"flaky,omitempty"`
