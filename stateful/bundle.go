@@ -210,7 +210,7 @@ func BundleSpec[S any, M any, T comparable, A Action[S, M]](
 		Weight: weight,
 		Gen: func(m M) homun.Gen[Action[S, M]] {
 			b := extract(m)
-			items := b.Items()
+			items := b.items
 			return homun.Custom(func(s *homun.Source) Action[S, M] {
 				if len(items) == 0 {
 					_ = s.DrawUint64(0)

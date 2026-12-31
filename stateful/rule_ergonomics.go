@@ -591,14 +591,7 @@ func (a seqRuleAction[S, M, A]) execDirect(sut S, m *M) error {
 }
 
 func (a seqRuleAction[S, M, A]) Invoke(sut S) Observation[M] {
-	callArgs := a.args
-	if a.cloneArgs != nil {
-		callArgs = callRuleClone(a.displayName, a.cloneArgs, a.args)
-	}
-	execFn := a.exec
-	return Observe("ok", func(m *M) error {
-		return execFn(sut, m, callArgs)
-	})
+	panic(fmt.Sprintf("stateful: %s is sequential-only (SeqRule/StaticSeqRule) and cannot run in RunParallel; preserve the ActionSpec returned by SeqRule/StaticSeqRule", a.displayName))
 }
 
 // StaticSeqRule constructs a lightweight sequential-only ActionSpec that combines SUT

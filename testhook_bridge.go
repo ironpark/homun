@@ -2,7 +2,9 @@ package homun
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"testing/synctest"
 
 	"github.com/ironpark/homun/internal/tape"
 	"github.com/ironpark/homun/internal/testhook"
@@ -40,6 +42,25 @@ func init() {
 	}
 	testhook.EvalStrictReplay = func(propName string, propAny any, encoded string) (testhook.TapeEvalResult, error) {
 		return testhook.EvalStrictReplayWithLimits(propName, propAny, encoded, 0, nil)
+	}
+	testhook.WarmupSyncTestWindows = func(outer *testing.T) {
+		if runtime.GOOS == "windows" {
+			syncTestWindowsInitOnce.Do(func() {
+				synctest.Test(outer, func(*testing.T) {})
+			})
+		}
+	}
+	testhook.CancelContext = func(tAny any) {
+		h, ok := tAny.(*T)
+		if !ok || h == nil {
+			return
+		}
+		h.mu.Lock()
+		cancel := h.cancelCtx
+		h.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 	}
 	testhook.EnterAttemptScope = func(tAny any, baseCtx context.Context) (
 		finish func() (cleanupErrs []any, panicked bool, panicVal any, panicLoc string, panicStack string),

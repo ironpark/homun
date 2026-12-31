@@ -2,6 +2,7 @@ package linearize
 
 import (
 	"encoding/json"
+	"math"
 	"slices"
 	"time"
 )
@@ -68,25 +69,45 @@ func MarshalTraceJSONWithOptions[M any](title, replayToken, failure string, ops 
 	stats := computeHistoryStats(ops)
 	minSeq, maxSeq := stats.minSeq, stats.maxSeq
 	maxWorker := stats.maxWorker
-	if maxSeq <= minSeq {
-		maxSeq = minSeq + 1
+	spanU := uint64(maxSeq) - uint64(minSeq)
+	if spanU == 0 {
+		spanU = 1
+	}
+	saturateDuration := func(ticks uint64) time.Duration {
+		const maxTicks = uint64(math.MaxInt64 / int64(time.Millisecond))
+		if ticks >= maxTicks {
+			return time.Duration(maxTicks) * time.Millisecond
+		}
+		return time.Duration(ticks) * time.Millisecond
 	}
 
 	jOps := make([]jsonOp, len(ops))
 	for i, op := range ops {
-		callTick := op.CallSeq - minSeq
-		retTick := op.ReturnSeq - minSeq
+		var callTick uint64
+		if op.CallSeq > minSeq {
+			callTick = uint64(op.CallSeq) - uint64(minSeq)
+		}
+		var retTick uint64
+		if op.ReturnSeq > minSeq {
+			retTick = uint64(op.ReturnSeq) - uint64(minSeq)
+		}
 		if op.Incomplete {
-			retTick = maxSeq - minSeq + 1
+			retTick = spanU + 1
+			if retTick < spanU {
+				retTick = ^uint64(0)
+			}
 		} else if retTick <= callTick {
 			retTick = callTick + 1
+			if retTick < callTick {
+				retTick = ^uint64(0)
+			}
 		}
 		jo := jsonOp{
 			Location:   op.Location,
 			Idx:        i,
 			Worker:     op.Worker,
-			Call:       time.Duration(callTick) * time.Millisecond,
-			Return:     time.Duration(retTick) * time.Millisecond,
+			Call:       saturateDuration(callTick),
+			Return:     saturateDuration(retTick),
 			Label:      sanitizeASCIIInline(op.Desc),
 			Incomplete: op.Incomplete,
 		}
@@ -125,7 +146,7 @@ func MarshalTraceJSONWithOptions[M any](title, replayToken, failure string, ops 
 		Reason:        reason,
 		Failure:       failure,
 		ReplayToken:   replayToken,
-		Workers:       maxWorker + 1,
+		Workers:       max(maxWorker+1, 0),
 		Operations:    jOps,
 		BestPrefix:    bestPrefix,
 		Blocked:       blocked,

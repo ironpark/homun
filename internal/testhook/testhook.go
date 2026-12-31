@@ -37,6 +37,14 @@ var EvalStrictReplay func(propName string, prop any, encoded string) (TapeEvalRe
 // maxDraws cap (<= 0 uses tape.DefaultMaxDraws) and optional baseCtx for T.Context().
 var EvalStrictReplayWithLimits func(propName string, prop any, encoded string, maxDraws int, baseCtx context.Context) (TapeEvalResult, error)
 
+// WarmupSyncTestWindows establishes the happens-before edge for Go 1.27's Windows
+// testing.queryPerformanceFrequency lazy initialization before concurrent synctest.Test bubbles run.
+var WarmupSyncTestWindows func(outer *testing.T)
+
+// CancelContext cancels the current context derived from t (*homun.T).Context() without running
+// cleanups yet, allowing SUT teardown (CloseSUT) to observe cancellation before t.Cleanup runs.
+var CancelContext func(t any)
+
 // EnterAttemptScope scopes T.Context() and T.Cleanup() on t (*homun.T) to a single attempt.
 //
 // Call finish() inside the attempt scope after SUT teardown (and before synctest.Test exits)

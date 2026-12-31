@@ -326,6 +326,9 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			}()
 			defer func() {
 				if sutReady {
+					if finishScope != nil && testhook.CancelContext != nil {
+						testhook.CancelContext(t)
+					}
 					closeSUTSafe(cfg.CloseSUT, cfg.CloseSUTErr, sut, inSyncTest, attempt0.workerTimeout != "", vpc.attemptTimeout, &attempt0)
 				}
 			}()
@@ -647,6 +650,10 @@ func parallelProperty[S any, M any](outerT *testing.T, cfg ParallelConfig[S, M],
 			if res.linRes.ModelPanic != nil {
 				attachTimeline(res)
 				t.FailureID("stateful:parallel:model_panic")
+				if res.linRes.ModelPanicOp < 0 && res.linRes.Reason != "" {
+					t.Fatalf("stateful parallel %s\ntimeline:\n%s",
+						res.linRes.Reason, linearize.FormatTimeline(res.ops))
+				}
 				t.Fatalf("stateful parallel model panic during linearizability check (op %d): %v\ntimeline:\n%s",
 					res.linRes.ModelPanicOp, res.linRes.ModelPanic, linearize.FormatTimeline(res.ops))
 			}

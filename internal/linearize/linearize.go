@@ -336,7 +336,7 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 
 	var dfs func(state M, doneCompleted int) bool
 	dfs = func(state M, doneCompleted int) bool {
-		if isTimedOut() {
+		if nodes&255 == 0 && isTimedOut() {
 			timedOut = true
 			return false
 		}
@@ -394,13 +394,17 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		}
 		nodes++
 
+		var (
+			cacheKey        uint64
+			cacheBucketFull bool
+		)
 		if cache != nil {
 			var hit, panicked bool
 			var pval any
 			if singleWord {
-				hit, panicked, pval = cache.hasSingle(completed0, state)
+				hit, cacheKey, cacheBucketFull, panicked, pval = cache.hasSingle(completed0, state)
 			} else {
-				hit, panicked, pval = cache.has(completed, state)
+				hit, cacheKey, cacheBucketFull, panicked, pval = cache.has(completed, state)
 			}
 			if panicked {
 				modelPanicked = true
@@ -435,7 +439,7 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				modelPanicAt = fmt.Sprintf("op %d Step", idx)
 				return false, true
 			}
-			if isTimedOut() {
+			if nodes&255 == 0 && isTimedOut() {
 				timedOut = true
 				return false, true
 			}
@@ -555,21 +559,15 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		}
 
 		// Soundness: only cache states exhaustively proven to have no valid completion.
-		if !aborted() && cache != nil && !cache.isFull() {
-			cloned, panicked, pval := runClone(cfg.CloneModel, state)
-			if panicked {
-				modelPanicked = true
-				modelPanicVal = pval
-				modelPanicOp = -1
-				modelPanicAt = "CloneModel"
-				return false
-			}
+		// state is uniquely owned by this dfs frame and never mutated after backtracking,
+		// so we store it directly using the key already computed by cache.has*.
+		if !aborted() && cache != nil && !cache.isFull() && !cacheBucketFull {
 			var cp bool
 			var cpv any
 			if singleWord {
-				cp, cpv = cache.addSingle(completed0, cloned)
+				cp, cpv = cache.addSingleWithKey(cacheKey, completed0, state)
 			} else {
-				cp, cpv = cache.add(completed, cloned)
+				cp, cpv = cache.addWithKey(cacheKey, completed, state)
 			}
 			if cp {
 				modelPanicked = true

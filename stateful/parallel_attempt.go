@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/internal/injectrt"
 	"github.com/ironpark/homun/internal/tape"
 	"github.com/ironpark/homun/internal/testhook"
 )
@@ -100,8 +101,15 @@ func runInSyncTestBubble[M any](
 	res *parallelAttempt[M],
 	fn func(bubbleCtx context.Context),
 ) {
+	var (
+		bubbleID         uint64
+		innerTeardownRan bool
+	)
 	defer func() {
 		if r := recover(); r != nil {
+			if !innerTeardownRan && bubbleID != 0 {
+				injectrt.DiscardBubbleTeardowns(bubbleID)
+			}
 			if isBubbleDeadlock(r) {
 				res.bubbleDeadlock = fmt.Sprint(r)
 				if activeState != nil && *activeState != nil {
@@ -114,7 +122,25 @@ func runInSyncTestBubble[M any](
 			res.sutPanicStack = trimStack(string(debug.Stack()))
 		}
 	}()
+	if testhook.WarmupSyncTestWindows != nil {
+		testhook.WarmupSyncTestWindows(outerT)
+	}
 	synctest.Test(outerT, func(st *testing.T) {
+		bubbleID = injectrt.CurrentBubbleID()
+		injectrt.BeginSyncTestBubble(bubbleID)
+		defer func() {
+			defer func() {
+				innerTeardownRan = true
+				if r := recover(); r != nil {
+					res.cleanupErrs = append(res.cleanupErrs, r)
+					if res.cleanupPanic == nil {
+						res.cleanupPanic = r
+						res.cleanupPanicStack = trimStack(string(debug.Stack()))
+					}
+				}
+			}()
+			injectrt.RunBubbleTeardowns(bubbleID)
+		}()
 		fn(st.Context())
 	})
 }
@@ -176,7 +202,18 @@ func closeSUTSafe[S any, M any](
 		closeFn(sut)
 		return nil
 	}
-	if inSyncTest || attemptTimeout <= 0 {
+	if inSyncTest {
+		out := <-runHookErrAsync(runClose)
+		if out.goexit {
+			res.closeGoexit = true
+		} else if out.panicVal != nil {
+			res.closePanic = out.panicVal
+		} else if out.err != nil {
+			res.closeErr = out.err
+		}
+		return
+	}
+	if attemptTimeout <= 0 {
 		var err error
 		if pval, _, ok := guardRecover(func() { err = runClose() }); ok {
 			res.closePanic = pval
@@ -272,6 +309,9 @@ func runParallelReplayAttemptBody[S any, M any](
 	)
 	defer func() {
 		if sutReady {
+			if initT != nil && testhook.CancelContext != nil {
+				testhook.CancelContext(initT)
+			}
 			closeSUTSafe(cfg.CloseSUT, cfg.CloseSUTErr, sut, inSyncTest, res.workerTimeout != "", attemptTimeout, res)
 		}
 	}()

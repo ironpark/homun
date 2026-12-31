@@ -297,7 +297,7 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 	return id
 }
 
-func (h *History[M]) verifyLocked(final func(M) error) ([]linearize.Op[M], linearize.Result[M], string, time.Duration) {
+func (h *History[M]) verifyLocked(final func(M) error, wantTimeline bool) ([]linearize.Op[M], linearize.Result[M], string, time.Duration) {
 	horizon := max(h.sampleNow(), h.horizon)
 
 	fullOps := make([]linearize.Op[M], len(h.ops))
@@ -332,10 +332,11 @@ func (h *History[M]) verifyLocked(final func(M) error) ([]linearize.Op[M], linea
 		res.Blocked = remapped
 	}
 	if res.ModelPanicOp >= 0 && res.ModelPanicOp < proj.Len() {
-		res.ModelPanicOp = proj.OriginalIndex(res.ModelPanicOp)
+		origIdx := res.ModelPanicOp
+		res.ModelPanicOp = proj.OriginalIndex(origIdx)
 		if res.ModelPanic != nil {
 			where := "Step"
-			if strings.Contains(res.Reason, "error.Error") {
+			if strings.HasPrefix(res.Reason, fmt.Sprintf("model panic in op %d Step error.Error:", origIdx)) {
 				where = "Step error.Error"
 			}
 			res.Reason = fmt.Sprintf("model panic in op %d (%s) %s: %v",
@@ -343,7 +344,10 @@ func (h *History[M]) verifyLocked(final func(M) error) ([]linearize.Op[M], linea
 		}
 	}
 
-	timeline := linearize.FormatTimelineWithResult(fullOps, res)
+	var timeline string
+	if wantTimeline || res.Verdict == linearize.NonLinearizable {
+		timeline = linearize.FormatTimelineWithResult(fullOps, res)
+	}
 
 	h.hasChecked = true
 	h.checkedGen = h.gen
@@ -371,7 +375,7 @@ func mapVerdict(v linearize.Verdict) HistoryVerdict {
 func (h *History[M]) Verify(final func(M) error) HistoryResult {
 	defer h.enterDriver("Verify")()
 	h.mu.Lock()
-	_, res, timeline, _ := h.verifyLocked(final)
+	_, res, timeline, _ := h.verifyLocked(final, true)
 	h.mu.Unlock()
 	return HistoryResult{
 		Verdict:    mapVerdict(res.Verdict),
@@ -565,7 +569,7 @@ func (h *History[M]) Check(t *homun.T, final func(M) error) {
 	func() {
 		defer h.enterDriver("Check")()
 		h.mu.Lock()
-		fullOps, res, timeline, horizon = h.verifyLocked(final)
+		fullOps, res, timeline, horizon = h.verifyLocked(final, false)
 		hasClock = h.now != nil
 		title = h.title
 		h.mu.Unlock()

@@ -41,12 +41,16 @@ func formatTimeline[M any](ops []Op[M], bestPrefix []int, blocked []BlockedOp) s
 	workers := stats.workers
 
 	const width = 48
-	span := maxSeq - minSeq
-	if span <= 0 {
+	span := uint64(maxSeq) - uint64(minSeq)
+	if span == 0 {
 		span = 1
 	}
 	col := func(seq int64) int {
-		pos := int(((seq - minSeq) * (width - 1)) / span)
+		delta := uint64(seq) - uint64(minSeq)
+		if seq < minSeq {
+			return 0
+		}
+		pos := int(float64(delta) * float64(width-1) / float64(span))
 		if pos < 0 {
 			return 0
 		}

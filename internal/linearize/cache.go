@@ -83,10 +83,14 @@ func (c *stateCache[M]) bucketKey(bits []uint64, m M) (key uint64, panicked bool
 	return h, false, nil
 }
 
-func (c *stateCache[M]) hasSingle(bits0 uint64, m M) (hit bool, panicked bool, panicVal any) {
+func (c *stateCache[M]) hasSingle(bits0 uint64, m M) (hit bool, key uint64, bucketFull bool, panicked bool, panicVal any) {
 	k, p, pv := c.bucketKeySingle(bits0, m)
 	if p {
-		return false, true, pv
+		return false, 0, false, true, pv
+	}
+	bucket := c.buckets[k]
+	if len(bucket) >= maxBucketLen {
+		bucketFull = true
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -94,30 +98,26 @@ func (c *stateCache[M]) hasSingle(bits0 uint64, m M) (hit bool, panicked bool, p
 			panicVal = r
 		}
 	}()
-	for _, entry := range c.buckets[k] {
+	for _, entry := range bucket {
 		if entry.bits0 == bits0 && c.equal(entry.model, m) {
-			return true, false, nil
+			return true, k, bucketFull, false, nil
 		}
 	}
-	return false, false, nil
+	return false, k, bucketFull, false, nil
 }
 
-const maxUnhashedBucketLen = 64
+const maxBucketLen = 64
 
 func (c *stateCache[M]) isFull() bool {
 	return c.count >= c.maxSize
 }
 
-func (c *stateCache[M]) addSingle(bits0 uint64, m M) (panicked bool, panicVal any) {
+func (c *stateCache[M]) addSingleWithKey(k, bits0 uint64, m M) (panicked bool, panicVal any) {
 	if c.count >= c.maxSize {
 		return false, nil
 	}
-	k, p, pv := c.bucketKeySingle(bits0, m)
-	if p {
-		return true, pv
-	}
 	bucket := c.buckets[k]
-	if c.hash == nil && len(bucket) >= maxUnhashedBucketLen {
+	if len(bucket) >= maxBucketLen {
 		return false, nil
 	}
 	defer func() {
@@ -139,10 +139,14 @@ func (c *stateCache[M]) addSingle(bits0 uint64, m M) (panicked bool, panicVal an
 	return false, nil
 }
 
-func (c *stateCache[M]) has(bits []uint64, m M) (hit bool, panicked bool, panicVal any) {
+func (c *stateCache[M]) has(bits []uint64, m M) (hit bool, key uint64, bucketFull bool, panicked bool, panicVal any) {
 	k, p, pv := c.bucketKey(bits, m)
 	if p {
-		return false, true, pv
+		return false, 0, false, true, pv
+	}
+	bucket := c.buckets[k]
+	if len(bucket) >= maxBucketLen {
+		bucketFull = true
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -150,24 +154,20 @@ func (c *stateCache[M]) has(bits []uint64, m M) (hit bool, panicked bool, panicV
 			panicVal = r
 		}
 	}()
-	for _, entry := range c.buckets[k] {
+	for _, entry := range bucket {
 		if slices.Equal(entry.bits, bits) && c.equal(entry.model, m) {
-			return true, false, nil
+			return true, k, bucketFull, false, nil
 		}
 	}
-	return false, false, nil
+	return false, k, bucketFull, false, nil
 }
 
-func (c *stateCache[M]) add(bits []uint64, m M) (panicked bool, panicVal any) {
+func (c *stateCache[M]) addWithKey(k uint64, bits []uint64, m M) (panicked bool, panicVal any) {
 	if c.count >= c.maxSize {
 		return false, nil
 	}
-	k, p, pv := c.bucketKey(bits, m)
-	if p {
-		return true, pv
-	}
 	bucket := c.buckets[k]
-	if c.hash == nil && len(bucket) >= maxUnhashedBucketLen {
+	if len(bucket) >= maxBucketLen {
 		return false, nil
 	}
 	defer func() {

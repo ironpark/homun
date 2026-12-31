@@ -60,11 +60,13 @@ func FormatHTMLTimeline[M any](title string, prefixLogs []string, ops []Op[M], c
 	completedCount := stats.completedCount
 	incompleteCount := stats.incompleteCount
 	minSeq, maxSeq := stats.minSeq, stats.maxSeq
+	span := uint64(maxSeq) - uint64(minSeq)
 	if incompleteCount > 0 {
-		maxSeq++ // Leave visual headroom on the right for open-ended incomplete bars.
+		if span < ^uint64(0) {
+			span++ // Leave visual headroom on the right for open-ended incomplete bars.
+		}
 	}
-	span := maxSeq - minSeq
-	if span <= 0 {
+	if span == 0 {
 		span = 1
 	}
 	workers := stats.workers
@@ -191,7 +193,15 @@ th{color:var(--muted);border-top:none}
 			fmt.Fprintf(&b, "<div class=\"lane\"><div class=\"lane-label\">W%d</div><div class=\"tracks\">\n", w)
 			for _, idx := range wIndices {
 				op := ops[idx]
-				leftPct := float64(op.CallSeq-minSeq) * 100.0 / float64(span)
+				leftPct := 0.0
+				if op.CallSeq > minSeq {
+					leftPct = float64(uint64(op.CallSeq)-uint64(minSeq)) * 100.0 / float64(span)
+				}
+				if leftPct < 0 {
+					leftPct = 0
+				} else if leftPct > 99.0 {
+					leftPct = 99.0
+				}
 				var widthPct float64
 				var interval string
 				opClass := "op-complete"
@@ -205,7 +215,7 @@ th{color:var(--muted);border-top:none}
 					}
 				} else {
 					end := max(op.ReturnSeq, op.CallSeq)
-					widthPct = float64(end-op.CallSeq) * 100.0 / float64(span)
+					widthPct = float64(uint64(end)-uint64(op.CallSeq)) * 100.0 / float64(span)
 					interval = fmt.Sprintf("[%d..%d]", op.CallSeq, op.ReturnSeq)
 					if prefixPos[idx] > 0 {
 						opClass = "op-prefix-ok"

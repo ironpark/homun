@@ -319,20 +319,22 @@ func TestQuiescentFinalCheckAndTimeline(t *testing.T) {
 	}); r.Verdict != linearize.Unknown || r.ModelPanic == nil {
 		t.Fatalf("expected Unknown+ModelPanic on CloneModel panic, got %+v", r)
 	}
-	if r := linearize.Check(ops, linearize.Config[regModel]{
+	// Construct two overlapping ops that both succeed at depth 1 (same completed bitmask {0,1}
+	// reached in order 0,1 and 1,0) so the second arrival hits a non-empty cache bucket and
+	// invokes EqualModel (which panics).
+	noop := func(m *regModel) error { return nil }
+	cacheCollide := []linearize.Op[regModel]{
+		{Worker: 0, CallSeq: 1, ReturnSeq: 4, Desc: "a", Step: noop},
+		{Worker: 1, CallSeq: 1, ReturnSeq: 4, Desc: "b", Step: noop},
+		{Worker: 2, CallSeq: 5, ReturnSeq: 6, Desc: "fail", Step: func(*regModel) error { return errors.New("boom") }},
+	}
+	if r := linearize.Check(cacheCollide, linearize.Config[regModel]{
 		InitModel:  0,
 		CloneModel: cloneReg,
 		EqualModel: func(a, b regModel) bool { panic("equal boom") },
 		HashModel:  constHashReg,
 	}); r.Verdict != linearize.Unknown || r.ModelPanic == nil {
-		// Force a cache lookup via non-linearizable ops to trigger EqualModel:
-		r2 := linearize.Check(tieIllegal, linearize.Config[regModel]{
-			InitModel:  0,
-			CloneModel: cloneReg,
-			EqualModel: func(a, b regModel) bool { panic("equal boom") },
-			HashModel:  constHashReg,
-		})
-		_ = r2
+		t.Fatalf("expected Unknown+ModelPanic on EqualModel panic, got %+v", r)
 	}
 	if r := linearize.Check(ops, linearize.Config[regModel]{
 		InitModel:  0,
@@ -851,5 +853,47 @@ func TestFormatTimelineIncompleteFirstOpAndControlChars(t *testing.T) {
 	// Because ops[0] is incomplete, ReturnSeq=9999 must be ignored so ops[1] [2..5] spans to the right edge (not collapsed to col 0).
 	if !strings.Contains(out, "===]") {
 		t.Fatalf("expected ops[1] bar to span across [1..5] scale (not collapsed by incomplete ops[0].ReturnSeq=9999):\n%s", out)
+	}
+}
+
+func TestStateCacheBucketCapWithCollidingHash(t *testing.T) {
+	// Six overlapping ops each append their unique digit (1..6), yielding 6! = 720 distinct
+	// states sharing the exact same completed bitmask (0b111111) and colliding HashModel == 0.
+	// With maxBucketLen = 64, EqualModel checks at the full-mask depth must stay bounded.
+	const n = 6
+	ops := make([]linearize.Op[regModel], n+1)
+	for i := range n {
+		digit := regModel(i + 1)
+		ops[i] = linearize.Op[regModel]{
+			ID: i, Worker: i, CallSeq: 1, ReturnSeq: 10,
+			Desc: fmt.Sprintf("D%d", i+1),
+			Step: func(m *regModel) error { *m = *m*10 + digit; return nil },
+		}
+	}
+	ops[n] = linearize.Op[regModel]{
+		ID: n, Worker: n, CallSeq: 11, ReturnSeq: 12,
+		Desc: "Fail",
+		Step: func(*regModel) error { return errors.New("unreachable") },
+	}
+	var fullDepthEqualCalls int
+	r := linearize.Check(ops, linearize.Config[regModel]{
+		InitModel:  0,
+		CloneModel: cloneReg,
+		EqualModel: func(a, b regModel) bool {
+			if a >= 100000 && b >= 100000 {
+				fullDepthEqualCalls++
+			}
+			return a == b
+		},
+		HashModel: func(regModel) uint64 { return 0 },
+		Timeout:   -1,
+	})
+	if r.Verdict != linearize.NonLinearizable {
+		t.Fatalf("expected NonLinearizable, got %+v", r)
+	}
+	// Uncapped bucket would do 720*719/2 = 258,840 comparisons at depth 6;
+	// capped at 64 entries, hasSingle executes at most 64*720 = 46,080 comparisons.
+	if fullDepthEqualCalls > 64*720 {
+		t.Fatalf("expected bucket cap to bound depth-6 EqualModel calls <= %d, got %d", 64*720, fullDepthEqualCalls)
 	}
 }

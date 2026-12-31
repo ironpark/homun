@@ -205,6 +205,9 @@ func buildRuleObservation[M any, R any](isEmptyRes bool, indetMode indeterminate
 	if isResultIndeterminate(indetMode, res) {
 		return ObserveIndeterminate(obsDesc, stepClosure)
 	}
+	if callErr, ok := any(res).(error); ok && isErrorIndeterminate(callErr) {
+		return ObserveIndeterminate(obsDesc, stepClosure)
+	}
 	if reflect.TypeFor[R]() == errorInterfaceType {
 		callErr, _ := any(res).(error)
 		return ObserveErr(obsDesc, callErr, stepClosure)
@@ -458,7 +461,7 @@ func BundleRule[S any, M any, T comparable, A any, R any](
 		Name:   name,
 		Weight: weight,
 		Gen: func(m M) homun.Gen[Action[S, M]] {
-			items := extract(m).Items()
+			items := extract(m).items
 			return homun.Custom(func(s *homun.Source) Action[S, M] {
 				if len(items) == 0 {
 					_ = s.DrawUint64(0)
