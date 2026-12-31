@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Parallel execution, baseline diff, and SARIF 2.1.0 (`cmd/homun/internal/explore`, `cmd/homun`)**:
+  - Added `-p <n>` to execute up to `n` packages concurrently per round in isolated temp dirs while reconciling findings in deterministic package order.
+  - Added `-baseline=<report.json>` (validated regular non-symlink `homun.explore.v1` JSON) to classify findings as `new`, `existing`, or `resolved`, display diff tables in Console/Markdown output, and scope `-fail-on=new` against the baseline.
+  - Added `-sarif=<path>` pure-stdlib SARIF 2.1.0 exporter with rule definitions, severity levels, `partialFingerprints`, relative POSIX locations, and atomic non-symlink writes (usable with or without `-out`).
+- **Persistent coverage-guided frontier corpus (`homun`, `cmd/homun/internal/explore`, `cmd/homun`)**:
+  - Added `homun.WithFrontierDir(dir)`, `HOMUN_FRONTIER_DIR`, and `homun explore -frontier-dir=<dir>` to persist and reload bounded `os.Root`-confined `v1:` `*.frontier` replay tokens (up to 64 files / 64 KiB each per property) across runs without modifying `testdata/homun`.
+- **Overlay-level coverage instrumentation for `-inject` (`inject/cov`, `internal/injectrt`, `homun`, `cmd/homun/internal/overlay`, `cmd/homun`)**:
+  - Added stdlib-only lock-free `github.com/ironpark/homun/inject/cov` (`NumSlots = 65536`, `Enable`, `Hit`) bridged through `internal/injectrt.OverlayCovHooks` into `coverageEngine` (`mode=overlay` with new block hits and AFL hit-count buckets).
+  - Added `-inject-cover` to `homun test` and automatic overlay coverage in `homun explore -inject=...` (`mixed`/`coverage` modes or explicit `-cover=true`) while preserving exact line numbers and skipping `init()`, `//go:nosplit`, `//go:noescape`, and synthetic `_testmain` cache artifacts.
+
 ### Fixed
 - **Windows process-tree cleanup (`oracle`)**:
   - Added stdlib-only Windows Job Object management (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) in `oracle/proc_windows.go` so timed-out or closed external oracle subprocesses terminate their full descendant tree cleanly.

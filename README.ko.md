@@ -314,8 +314,8 @@ homun ui [-corpus=testdata/homun] [trace.json]                # GPU 인터랙티
 homun ui -demo -lang=ko                                       # 기본은 시스템 언어이며 en, ko, ja 중 지정 가능. 미지원 언어는 영어로 표시
 homun ui -source-root=. trace.json                            # K로 재생·일시정지하고 기록된 위치의 Go 소스 확인
 homun svg [-o bug.svg] [-theme=auto|dark|light] trace.json    # DST·선형화·동시성·디스크 트레이스를 GitHub 안전한 단일 SVG 다이어그램으로 렌더링 (-demo 지원)
-homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # 무수정 stdlib 코드를 -overlay로 sim·sched에 연결 실행
-homun explore -duration=15m -out=artifacts -summary=github ./...        # 1회 컴파일 연속 탐색(중복 제거·리플레이 검증·CI 리포트·코퍼스 승격)
+homun test -inject=os,time,sched,net,rand [-inject-cover] [-inject-deps] -v -race ./... # 무수정 stdlib 코드를 -overlay로 sim·sched에 연결 실행
+homun explore -duration=15m -p=4 -frontier-dir=.homun-frontier -baseline=prev.json -sarif=explore.sarif -out=artifacts -summary=github ./... # 병렬 연속 탐색(베이스라인 비교·SARIF·영속 프론티어 코퍼스·CI 리포트)
 ```
 
 ---

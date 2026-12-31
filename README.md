@@ -314,8 +314,8 @@ homun ui [-corpus=testdata/homun] [trace.json]                # Launch GPU inter
 homun ui -demo -lang=ko                                       # Override the system language with en, ko, or ja. English is the fallback.
 homun ui -source-root=. trace.json                            # Play or pause with K and highlight recorded Go locations
 homun svg [-o bug.svg] [-theme=auto|dark|light] trace.json    # Render self-contained GitHub-safe SVG diagrams for DST, Linearize, Concurrency & Disk traces (or -demo)
-homun test -inject=os,time,sched,net,rand [-inject-deps] -v -race ./... # Run unmodified stdlib code against sim & sched via -overlay
-homun explore -duration=15m -out=artifacts -summary=github ./...        # Compile-once continuous exploration with dedup, replay verify & CI report
+homun test -inject=os,time,sched,net,rand [-inject-cover] [-inject-deps] -v -race ./... # Run unmodified stdlib code against sim & sched via -overlay
+homun explore -duration=15m -p=4 -frontier-dir=.homun-frontier -baseline=prev.json -sarif=explore.sarif -out=artifacts -summary=github ./... # Parallel continuous exploration with baseline diff, SARIF & persistent frontier
 ```
 
 ---
