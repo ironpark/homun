@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-01
+
 ### Added
 - **Parallel execution, baseline diff, and SARIF 2.1.0 (`cmd/homun/internal/explore`, `cmd/homun`)**:
   - Added `-p <n>` to execute up to `n` packages concurrently per round in isolated temp dirs while reconciling findings in deterministic package order.
