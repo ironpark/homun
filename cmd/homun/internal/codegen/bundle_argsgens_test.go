@@ -450,9 +450,9 @@ func TestWithArgsConflictValidateAndPanic(t *testing.T) {
 	})
 	err := badSuite.Validate()
 	if err == nil {
-		t.Fatal("expected Validate error when combining WithTransferArgs with -bundle")
+		t.Fatal("expected Validate error when combining WithTransferArgs with spec.Bundle")
 	}
-	wantSub := "WithTransferArgs cannot be combined with -bundle on Bank.Transfer; remove it from -bundle and use DefaultBankTransferArgsGens() inside WithTransferArgs instead"
+	wantSub := "WithTransferArgs cannot be combined with spec.Bundle on Bank.Transfer; remove it from spec.Bundle and use DefaultBankTransferArgsGens() inside WithTransferArgs instead"
 	if !strings.Contains(err.Error(), wantSub) {
 		t.Fatalf("unexpected Validate error:\ngot:  %v\nwant: %s", err, wantSub)
 	}
@@ -669,32 +669,32 @@ func TestGenericBundleValidateAcceptsSafeAndRejectsUnsafe(t *testing.T) {
 	}
 	stateful.Run(t, okSuite.Config(), homun.WithChecks(20), homun.WithNoCache())
 
-	// Unsafe instantiations MUST be rejected by Validate() with a -bundle error (even without NoCloneK).
-	if err := NewKVSuite[any, int, kvModel[any, int]](kvSpec[any, int]{}, gen.Const[any]("x"), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Keys") {
-		t.Fatalf("expected -bundle error for K=any, got: %v", err)
+	// Unsafe instantiations MUST be rejected by Validate() with a spec.Bundle error (even without NoCloneK).
+	if err := NewKVSuite[any, int, kvModel[any, int]](kvSpec[any, int]{}, gen.Const[any]("x"), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Keys") {
+		t.Fatalf("expected spec.Bundle error for K=any, got: %v", err)
 	}
-	if err := NewKVSuite[boxWithAny, int, kvModel[boxWithAny, int]](kvSpec[boxWithAny, int]{}, gen.Const(boxWithAny{}), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Keys") {
-		t.Fatalf("expected -bundle error for K=struct{V any}, got: %v", err)
+	if err := NewKVSuite[boxWithAny, int, kvModel[boxWithAny, int]](kvSpec[boxWithAny, int]{}, gen.Const(boxWithAny{}), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Keys") {
+		t.Fatalf("expected spec.Bundle error for K=struct{V any}, got: %v", err)
 	}
-	if err := NewKVSuite[float64, int, kvModel[float64, int]](kvSpec[float64, int]{}, gen.Float64(), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Keys") {
-		t.Fatalf("expected -bundle error for K=float64, got: %v", err)
+	if err := NewKVSuite[float64, int, kvModel[float64, int]](kvSpec[float64, int]{}, gen.Float64(), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Keys") {
+		t.Fatalf("expected spec.Bundle error for K=float64, got: %v", err)
 	}
-	if err := NewKVSuite[complex128, int, kvModel[complex128, int]](kvSpec[complex128, int]{}, gen.Const(complex(1, 2)), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Keys") {
-		t.Fatalf("expected -bundle error for K=complex128, got: %v", err)
+	if err := NewKVSuite[complex128, int, kvModel[complex128, int]](kvSpec[complex128, int]{}, gen.Const(complex(1, 2)), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Keys") {
+		t.Fatalf("expected spec.Bundle error for K=complex128, got: %v", err)
 	}
-	if err := NewKVSuite[[2]float32, int, kvModel[[2]float32, int]](kvSpec[[2]float32, int]{}, gen.Const([2]float32{}), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Keys") {
-		t.Fatalf("expected -bundle error for K=[2]float32, got: %v", err)
+	if err := NewKVSuite[[2]float32, int, kvModel[[2]float32, int]](kvSpec[[2]float32, int]{}, gen.Const([2]float32{}), gen.IntRange(0, 5)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Keys") {
+		t.Fatalf("expected spec.Bundle error for K=[2]float32, got: %v", err)
 	}
 
 	// Composite generic bundle handle Wrap[K] rejects K=any and K=float64, accepts K=int.
 	if err := NewWrappedKVSuite[int, stateful.Bundle[Wrap[int]]](wrappedSpec[int]{}, gen.IntRange(0, 10)).Validate(); err != nil {
 		t.Fatalf("expected Wrap[int] to validate, got: %v", err)
 	}
-	if err := NewWrappedKVSuite[any, stateful.Bundle[Wrap[any]]](wrappedSpec[any]{}, gen.Const[any](1)).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Wraps") {
-		t.Fatalf("expected -bundle error for Wrap[any], got: %v", err)
+	if err := NewWrappedKVSuite[any, stateful.Bundle[Wrap[any]]](wrappedSpec[any]{}, gen.Const[any](1)).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Wraps") {
+		t.Fatalf("expected spec.Bundle error for Wrap[any], got: %v", err)
 	}
-	if err := NewWrappedKVSuite[float64, stateful.Bundle[Wrap[float64]]](wrappedSpec[float64]{}, gen.Float64()).Validate(); err == nil || !strings.Contains(err.Error(), "-bundle pool Wraps") {
-		t.Fatalf("expected -bundle error for Wrap[float64], got: %v", err)
+	if err := NewWrappedKVSuite[float64, stateful.Bundle[Wrap[float64]]](wrappedSpec[float64]{}, gen.Float64()).Validate(); err == nil || !strings.Contains(err.Error(), "spec.Bundle pool Wraps") {
+		t.Fatalf("expected spec.Bundle error for Wrap[float64], got: %v", err)
 	}
 }
 `,

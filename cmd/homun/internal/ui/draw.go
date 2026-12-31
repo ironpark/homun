@@ -40,17 +40,20 @@ func fit(c *ggui.Canvas, t *theme.Theme, size float64, label string, w float64) 
 	return ""
 }
 
-// A duplicate can itself be duplicated. Keep the entire family highlighted.
-func messageFamily(events []TraceEvent, focus int) map[uint64]bool {
-	if focus < 0 || focus >= len(events) || events[focus].ID == 0 {
-		return nil
-	}
-	links := map[uint64][]uint64{}
+func buildDupLinks(events []TraceEvent) map[uint64][]uint64 {
+	links := make(map[uint64][]uint64)
 	for _, e := range events {
 		if e.ID != 0 && e.DupOf != 0 {
 			links[e.ID] = append(links[e.ID], e.DupOf)
 			links[e.DupOf] = append(links[e.DupOf], e.ID)
 		}
+	}
+	return links
+}
+
+func messageFamilyWithLinks(events []TraceEvent, focus int, links map[uint64][]uint64) map[uint64]bool {
+	if focus < 0 || focus >= len(events) || events[focus].ID == 0 {
+		return nil
 	}
 	ids := map[uint64]bool{}
 	queue := []uint64{events[focus].ID}
@@ -63,6 +66,14 @@ func messageFamily(events []TraceEvent, focus int) map[uint64]bool {
 		}
 	}
 	return ids
+}
+
+// A duplicate can itself be duplicated. Keep the entire family highlighted.
+func messageFamily(events []TraceEvent, focus int) map[uint64]bool {
+	if focus < 0 || focus >= len(events) || events[focus].ID == 0 {
+		return nil
+	}
+	return messageFamilyWithLinks(events, focus, buildDupLinks(events))
 }
 
 // Draw from the sender toward the receiver, including right-to-left links.

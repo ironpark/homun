@@ -106,24 +106,24 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]b
 	switch x := u.Underlying().(type) {
 	case *types.Basic:
 		if x.Info()&types.IsFloat != 0 {
-			return false, fmt.Errorf("float type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
+			return false, fmt.Errorf("float type %s is not safe as a spec.Bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
 		}
 		if x.Info()&types.IsComplex != 0 {
-			return false, fmt.Errorf("complex type %s is not safe as a -bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
+			return false, fmt.Errorf("complex type %s is not safe as a spec.Bundle handle (NaN violates reflexive equality)", g.formatTypeForError(t))
 		}
 		return false, nil
 	case *types.Pointer:
 		return false, nil
 	case *types.Interface:
-		return false, fmt.Errorf("interface type %s is not safe as a -bundle handle (runtime == can panic on uncomparable dynamic values)", g.formatTypeForError(t))
+		return false, fmt.Errorf("interface type %s is not safe as a spec.Bundle handle (runtime == can panic on uncomparable dynamic values)", g.formatTypeForError(t))
 	case *types.Slice:
-		return false, fmt.Errorf("slice type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
+		return false, fmt.Errorf("slice type %s is not comparable and cannot be used as a spec.Bundle handle", g.formatTypeForError(t))
 	case *types.Map:
-		return false, fmt.Errorf("map type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
+		return false, fmt.Errorf("map type %s is not comparable and cannot be used as a spec.Bundle handle", g.formatTypeForError(t))
 	case *types.Signature:
-		return false, fmt.Errorf("function type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
+		return false, fmt.Errorf("function type %s is not comparable and cannot be used as a spec.Bundle handle", g.formatTypeForError(t))
 	case *types.Chan:
-		return false, fmt.Errorf("channel type %s is not supported as a -bundle handle", g.formatTypeForError(t))
+		return false, fmt.Errorf("channel type %s is not supported as a spec.Bundle handle", g.formatTypeForError(t))
 	case *types.Array:
 		return g.validateBundleHandleType(x.Elem(), visiting, depth+1)
 	case *types.Struct:
@@ -140,7 +140,7 @@ func (g *generator) validateBundleHandleType(t types.Type, visiting map[string]b
 		return hasTP, nil
 	default:
 		if !types.Comparable(u) {
-			return false, fmt.Errorf("type %s is not comparable and cannot be used as a -bundle handle", g.formatTypeForError(t))
+			return false, fmt.Errorf("type %s is not comparable and cannot be used as a spec.Bundle handle", g.formatTypeForError(t))
 		}
 		return false, nil
 	}
@@ -296,30 +296,65 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 	if isNoCopyType(u) {
 		return fmt.Errorf("type %s contains a non-copyable lock/sync value and cannot be safely snapshotted", g.formatTypeForError(t))
 	}
-	if reason, bad := hasNoCopyLock(u, map[string]bool{}); bad {
+	if g.noCopyLockCache == nil {
+		g.noCopyLockCache = make(map[types.Type]noCopyLockResult)
+		g.ptrOnlyLockCache = make(map[types.Type]bool)
+	}
+	if reason, bad := hasNoCopyLockMemo(u, map[string]bool{}, g.noCopyLockCache, g.ptrOnlyLockCache); bad {
 		return fmt.Errorf("type %s contains a non-copyable lock/sync value (%s) and cannot be safely snapshotted", g.formatTypeForError(t), reason)
 	}
 	visitKey := types.TypeString(u, nil)
+	if g.cloneableClean != nil {
+		if bestDepth, ok := g.cloneableClean[visitKey]; ok && depth <= bestDepth {
+			return nil
+		}
+	}
 	if visiting[visitKey] {
 		return fmt.Errorf("recursive type %s cannot be deeply snapshotted automatically", g.formatTypeForError(t))
 	}
 	visiting[visitKey] = true
 	defer delete(visiting, visitKey)
 
+	recordClean := func() {
+		if g.cloneableClean == nil {
+			g.cloneableClean = make(map[string]int)
+		}
+		if prev, ok := g.cloneableClean[visitKey]; !ok || depth > prev {
+			g.cloneableClean[visitKey] = depth
+		}
+	}
+
 	switch x := u.Underlying().(type) {
 	case *types.Basic:
+		recordClean()
 		return nil
 	case *types.Pointer:
-		return g.validateCloneableType(x.Elem(), visiting, depth+1)
+		if err := g.validateCloneableType(x.Elem(), visiting, depth+1); err != nil {
+			return err
+		}
+		recordClean()
+		return nil
 	case *types.Slice:
-		return g.validateCloneableType(x.Elem(), visiting, depth+1)
+		if err := g.validateCloneableType(x.Elem(), visiting, depth+1); err != nil {
+			return err
+		}
+		recordClean()
+		return nil
 	case *types.Array:
-		return g.validateCloneableType(x.Elem(), visiting, depth+1)
+		if err := g.validateCloneableType(x.Elem(), visiting, depth+1); err != nil {
+			return err
+		}
+		recordClean()
+		return nil
 	case *types.Map:
 		if g.isConcreteMutableType(x.Key(), map[types.Type]bool{}) {
 			return fmt.Errorf("map key type %s in %s is mutable and cannot be safely snapshotted", g.formatTypeForError(x.Key()), g.formatTypeForError(t))
 		}
-		return g.validateCloneableType(x.Elem(), visiting, depth+1)
+		if err := g.validateCloneableType(x.Elem(), visiting, depth+1); err != nil {
+			return err
+		}
+		recordClean()
+		return nil
 	case *types.Struct:
 		for f := range x.Fields() {
 			if f.Name() == "_" {
@@ -328,7 +363,7 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 			if isNoCopyType(f.Type()) {
 				return fmt.Errorf("field %s.%s (%s) is a non-copyable lock/sync value", g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()))
 			}
-			if reason, bad := hasNoCopyLock(f.Type(), map[string]bool{}); bad {
+			if reason, bad := hasNoCopyLockMemo(f.Type(), map[string]bool{}, g.noCopyLockCache, g.ptrOnlyLockCache); bad {
 				return fmt.Errorf("field %s.%s (%s) contains a non-copyable lock/sync value (%s)", g.formatTypeForError(t), f.Name(), g.formatTypeForError(f.Type()), reason)
 			}
 			if !g.isFieldAccessible(f) {
@@ -342,10 +377,12 @@ func (g *generator) validateCloneableType(t types.Type, visiting map[string]bool
 				return err
 			}
 		}
+		recordClean()
 		return nil
 	case *types.Interface, *types.Signature, *types.Chan:
 		return fmt.Errorf("nested %s in %s cannot be deeply snapshotted", u.String(), g.formatTypeForError(t))
 	default:
+		recordClean()
 		return nil
 	}
 }
@@ -402,28 +439,46 @@ func (g *generator) isMutableTypeInternal(t types.Type, seen map[types.Type]bool
 	if _, isTP := u.(*types.TypeParam); isTP {
 		return includeTypeParams
 	}
+	var cache map[types.Type]bool
+	if includeTypeParams {
+		if g.mutableCache == nil {
+			g.mutableCache = make(map[types.Type]bool)
+		}
+		cache = g.mutableCache
+	} else {
+		if g.mutableNoTPCache == nil {
+			g.mutableNoTPCache = make(map[types.Type]bool)
+		}
+		cache = g.mutableNoTPCache
+	}
+	if v, ok := cache[u]; ok {
+		return v
+	}
 	if seen[u] {
 		return false
 	}
 	seen[u] = true
+	var res bool
 	switch x := u.Underlying().(type) {
 	case *types.Slice, *types.Map, *types.Pointer:
-		return true
+		res = true
 	case *types.Array:
-		return g.isMutableTypeInternal(x.Elem(), seen, includeTypeParams)
+		res = g.isMutableTypeInternal(x.Elem(), seen, includeTypeParams)
 	case *types.Struct:
 		for f := range x.Fields() {
 			if f.Name() == "_" || !g.isFieldAccessible(f) {
 				continue
 			}
 			if g.isMutableTypeInternal(f.Type(), seen, includeTypeParams) {
-				return true
+				res = true
+				break
 			}
 		}
-		return false
-	default:
-		return false
 	}
+	if res || len(seen) == 1 {
+		cache[u] = res
+	}
+	return res
 }
 
 func (g *generator) deepCloneExpr(expr string, t types.Type, depth int, actRecv string, tpCloneFields map[string]string) string {

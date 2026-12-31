@@ -168,6 +168,13 @@ func RenderSVG(doc *Document, opts SVGOptions) (string, error) {
 
 // WriteSVG renders doc and writes the resulting SVG atomically to path.
 func WriteSVG(path string, doc *Document, opts SVGOptions) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("homun svg: refusing to overwrite symlink or non-regular file %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("homun svg: stat %s: %w", path, err)
+	}
 	svg, err := RenderSVG(doc, opts)
 	if err != nil {
 		return err
@@ -520,7 +527,11 @@ func svgWrap(s string, maxCols, maxLines int) []string {
 			lines = append(lines, cur.String())
 			cur.Reset()
 			if len(lines) >= maxLines {
-				break
+				last := lines[maxLines-1]
+				if !strings.HasSuffix(last, "…") {
+					lines[maxLines-1] = svgTruncate(last+" …", maxCols)
+				}
+				return lines
 			}
 			if wLen > maxCols {
 				cur.WriteString(svgTruncate(w, maxCols))

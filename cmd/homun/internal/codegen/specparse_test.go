@@ -2444,7 +2444,7 @@ func _(tr *Tree) {
 }
 `,
 			},
-			wantErr: "min_len=1 > 0",
+			wantErr: "spec.MinLen=1 > 0",
 		},
 		{
 			name: "ambiguous_two_named_PtrStruct_siblings_rejected",

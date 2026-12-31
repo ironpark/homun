@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,5 +88,27 @@ func TestWriteFileAtomicNoSymlinkRejectsSymlink(t *testing.T) {
 	got, _ := os.ReadFile(target)
 	if string(got) != "keep" {
 		t.Fatalf("symlink target was modified: %q", string(got))
+	}
+}
+
+func TestRunUIArgValidationAndCorpusPruneCIRefusal(t *testing.T) {
+	if err := runUI([]string{"-lang=xx"}); err == nil || !strings.Contains(err.Error(), "homun ui:") {
+		t.Fatalf("expected invalid -lang error, got %v", err)
+	}
+	if err := runUI([]string{"a.json", "b.json"}); err == nil || !strings.Contains(err.Error(), "at most 1") {
+		t.Fatalf("expected multi-arg error, got %v", err)
+	}
+	if err := runUI([]string{"-demo", "a.json"}); err == nil || !strings.Contains(err.Error(), "-demo cannot be combined") {
+		t.Fatalf("expected -demo conflict error, got %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	if err := runUI([]string{missing}); err == nil || !strings.HasPrefix(err.Error(), "homun ui: ") {
+		t.Fatalf("expected 'homun ui: ' prefix on LoadFile error, got %v", err)
+	}
+
+	t.Setenv("CI", "true")
+	var out bytes.Buffer
+	if err := runCorpus([]string{"prune", "-stale"}, &out); err == nil || !strings.Contains(err.Error(), "refusing to delete stale corpus entries in CI") {
+		t.Fatalf("expected CI refusal for corpus prune -stale, got %v", err)
 	}
 }

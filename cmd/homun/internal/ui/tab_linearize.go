@@ -5,8 +5,18 @@ import (
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui"
+	"github.com/ironpark/ggui/ui/theme"
 	"github.com/ironpark/ggui/widget"
 )
+
+var badgeWarningVariant = ui.NewVariant("homun-warning", func(t *theme.Theme) ui.BadgeStyle {
+	_, _, amber, _, _, _ := palette(t)
+	return ui.BadgeStyle{
+		Fill:   withAlpha(amber, 38),
+		Label:  amber,
+		Border: withAlpha(amber, 140),
+	}
+})
 
 func buildLinearizeTab(m *model) ggui.Widget {
 	if m.doc.Linearize == nil {
@@ -14,8 +24,13 @@ func buildLinearizeTab(m *model) ggui.Widget {
 	}
 	lin := m.doc.Linearize
 
-	var status ggui.Widget = ui.Badge(m.tr(lin.Verdict)).Radius(0).Secondary()
-	if lin.Verdict != "linearizable" {
+	var status ggui.Widget
+	switch lin.Verdict {
+	case "linearizable":
+		status = ui.Badge(m.tr(lin.Verdict)).Radius(0).Secondary()
+	case "unknown":
+		status = ui.Badge(m.tr(lin.Verdict)).Radius(0).Variant(badgeWarningVariant)
+	default:
 		status = ui.Badge(m.tr(lin.Verdict)).Radius(0).Destructive()
 	}
 	clock := newLinearClock(m)

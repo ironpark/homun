@@ -52,6 +52,16 @@ type generator struct {
 	mutableReflectHelperName       string
 	needsUnsafeBundleReflectHelper bool
 	unsafeBundleReflectHelperName  string
+	mutableCache                   map[types.Type]bool
+	mutableNoTPCache               map[types.Type]bool
+	noCopyLockCache                map[types.Type]noCopyLockResult
+	ptrOnlyLockCache               map[types.Type]bool
+	cloneableClean                 map[string]int
+}
+
+type noCopyLockResult struct {
+	reason string
+	bad    bool
 }
 
 func (g *generator) isInOutPkg(pkg *types.Package) bool {

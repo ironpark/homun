@@ -21,7 +21,7 @@ const (
 
 func validateLinearizeTrace(lin *LinearizeTrace, source string) error {
 	if lin.Workers < 0 || lin.Workers > maxLinearizeWorkers {
-		return fmt.Errorf("homun ui: invalid linearize workers %d in %s (must be 0..%d)", lin.Workers, source, maxLinearizeWorkers)
+		return fmt.Errorf("invalid linearize workers %d in %s (must be 0..%d)", lin.Workers, source, maxLinearizeWorkers)
 	}
 	return nil
 }
@@ -288,17 +288,34 @@ type rawTraceEnvelope struct {
 
 // LoadFile loads a homun.trace.v1 JSON file ("dst", "linearize", "sched", or "bundle").
 func LoadFile(path string) (*Document, error) {
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to follow symlink %s", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("homun ui: read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxTraceFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("homun ui: read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	if len(data) > maxTraceFileBytes {
-		return nil, fmt.Errorf("homun ui: %s exceeds %d byte limit", path, maxTraceFileBytes)
+		return nil, fmt.Errorf("%s exceeds %d byte limit", path, maxTraceFileBytes)
 	}
 	doc, err := LoadBytes(data, filepath.Base(path))
 	if err != nil {
@@ -312,14 +329,17 @@ func LoadFile(path string) (*Document, error) {
 func LoadBytes(data []byte, source string) (*Document, error) {
 	var env rawTraceEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
-		return nil, fmt.Errorf("homun ui: parse %s: %w", source, err)
+		return nil, fmt.Errorf("parse %s: %w", source, err)
+	}
+	if env.SchemaVersion != 0 && env.SchemaVersion != 1 {
+		return nil, fmt.Errorf("unsupported schema_version %d in %s (expected 0 or 1)", env.SchemaVersion, source)
 	}
 	doc := &Document{Source: source}
 	switch env.Kind {
 	case "dst", "":
 		var dst DSTTrace
 		if err := json.Unmarshal(data, &dst); err != nil {
-			return nil, fmt.Errorf("homun ui: parse dst trace %s: %w", source, err)
+			return nil, fmt.Errorf("parse dst trace %s: %w", source, err)
 		}
 		if dst.Title == "" {
 			dst.Title = source
@@ -328,7 +348,7 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 	case "linearize":
 		var lin LinearizeTrace
 		if err := json.Unmarshal(data, &lin); err != nil {
-			return nil, fmt.Errorf("homun ui: parse linearize trace %s: %w", source, err)
+			return nil, fmt.Errorf("parse linearize trace %s: %w", source, err)
 		}
 		if err := validateLinearizeTrace(&lin, source); err != nil {
 			return nil, err
@@ -340,7 +360,7 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 	case "sched":
 		var sched SchedTrace
 		if err := json.Unmarshal(data, &sched); err != nil {
-			return nil, fmt.Errorf("homun ui: parse sched trace %s: %w", source, err)
+			return nil, fmt.Errorf("parse sched trace %s: %w", source, err)
 		}
 		if sched.Title == "" {
 			sched.Title = source
@@ -353,7 +373,7 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 		if trimmed := bytes.TrimSpace(env.Sched); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var sched SchedTrace
 			if err := json.Unmarshal(trimmed, &sched); err != nil {
-				return nil, fmt.Errorf("homun ui: parse sched trace in bundle %s: %w", source, err)
+				return nil, fmt.Errorf("parse sched trace in bundle %s: %w", source, err)
 			}
 			doc.Sched = &sched
 		}
@@ -409,7 +429,7 @@ func LoadBytes(data []byte, source string) (*Document, error) {
 			}
 		}
 	default:
-		return nil, fmt.Errorf("homun ui: unsupported trace kind %q in %s", env.Kind, source)
+		return nil, fmt.Errorf("unsupported trace kind %q in %s", env.Kind, source)
 	}
 	return doc, nil
 }

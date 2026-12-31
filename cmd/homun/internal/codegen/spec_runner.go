@@ -337,7 +337,15 @@ func runSpecMode(opts Options) (string, []byte, error) {
 }
 
 func isSyntheticTestMain(p *packages.Package) bool {
-	return p.Name == "main" && strings.HasSuffix(p.ID, ".test") && p.ForTest == ""
+	if p == nil || p.Name != "main" || !strings.HasSuffix(p.ID, ".test") || p.ForTest != "" {
+		return false
+	}
+	for _, gf := range p.GoFiles {
+		if filepath.Base(gf) != "_testmain.go" {
+			return false
+		}
+	}
+	return true
 }
 
 func emitSpecUnit(u *specUnit, buildExpr string) ([]byte, error) {

@@ -44,7 +44,7 @@ func runSVG(args []string, stdout, stderr io.Writer) error {
 		var err error
 		doc, err = homunui.LoadFile(fs.Arg(0))
 		if err != nil {
-			return err
+			return fmt.Errorf("homun svg: %w", err)
 		}
 	}
 

@@ -137,35 +137,80 @@ func lockRequest(kind string) bool {
 	return false
 }
 
+func applySchedBlockEvent(blocked map[string]string, ev SchedEvent, cloned *bool) map[string]string {
+	k := strings.ToLower(ev.Kind)
+	worker := ev.Worker
+	if worker == "" {
+		return blocked
+	}
+	target := blocked[worker]
+	switch {
+	case lockRequest(k) || isSchedBlockKind(k):
+		target = ev.LockID
+		if target == "" {
+			target = ev.Kind
+		}
+	case k == "switch" || strings.HasPrefix(k, "deadlock"):
+	default:
+		target = ""
+	}
+	if target != blocked[worker] {
+		if cloned != nil && !*cloned {
+			blocked = maps.Clone(blocked)
+			*cloned = true
+		}
+		if target == "" {
+			delete(blocked, worker)
+		} else {
+			blocked[worker] = target
+		}
+	}
+	return blocked
+}
+
+func computeSchedBlockedCheckpoints(events []SchedEvent) []map[string]string {
+	if len(events) == 0 {
+		return nil
+	}
+	ckpts := make([]map[string]string, 0, (len(events)-1)/stateCheckpointInterval+1)
+	blocked := map[string]string{}
+	for i, ev := range events {
+		if i%stateCheckpointInterval == 0 {
+			ckpts = append(ckpts, maps.Clone(blocked))
+		}
+		blocked = applySchedBlockEvent(blocked, ev, nil)
+	}
+	return ckpts
+}
+
+func (s *schedCanvas) blockedStateAt(origIdx int) map[string]string {
+	if origIdx < 0 || s.sched == nil || origIdx >= len(s.sched.Events) {
+		return nil
+	}
+	if origIdx < len(s.blockedAt) {
+		return s.blockedAt[origIdx]
+	}
+	ckptIdx := origIdx / stateCheckpointInterval
+	if ckptIdx >= len(s.blockedCheckpoints) {
+		return nil
+	}
+	base := ckptIdx * stateCheckpointInterval
+	state := s.blockedCheckpoints[ckptIdx]
+	cloned := false
+	for i := base; i <= origIdx; i++ {
+		state = applySchedBlockEvent(state, s.sched.Events[i], &cloned)
+	}
+	return state
+}
+
 // Track requests before filtering. A switch back to a waiting worker does
 // not imply acquisition. Keep its marker through the switch until the result.
 func computeSchedBlockedAt(events []SchedEvent) []map[string]string {
 	out := make([]map[string]string, len(events))
 	blocked := map[string]string{}
 	for i, ev := range events {
-		k := strings.ToLower(ev.Kind)
-		worker := ev.Worker
-		if worker != "" {
-			target := blocked[worker]
-			switch {
-			case lockRequest(k) || isSchedBlockKind(k):
-				target = ev.LockID
-				if target == "" {
-					target = ev.Kind
-				}
-			case k == "switch" || strings.HasPrefix(k, "deadlock"):
-			default:
-				target = ""
-			}
-			if target != blocked[worker] {
-				blocked = maps.Clone(blocked)
-				if target == "" {
-					delete(blocked, worker)
-				} else {
-					blocked[worker] = target
-				}
-			}
-		}
+		cloned := false
+		blocked = applySchedBlockEvent(blocked, ev, &cloned)
 		out[i] = blocked
 	}
 	return out
@@ -226,26 +271,27 @@ type schedCanvas struct {
 	ggui.Interactive
 	anim *reveal
 
-	headerBottom float64
-	model        *model
-	sched        *SchedTrace
-	indices      ggui.Source[[]int]
-	selected     *ggui.StateValue[int]
-	hovered      int
-	env          ggui.Env
-	theme        theme.Theme
-	rect         ggui.Rect
-	rows         []int
-	lanes        []schedLane
-	laneIdxMap   map[string]int
-	blockedAt    []map[string]string
-	held         []lockSpan
-	changeSteps  map[int]bool
+	headerBottom       float64
+	model              *model
+	sched              *SchedTrace
+	indices            ggui.Source[[]int]
+	selected           *ggui.StateValue[int]
+	hovered            int
+	env                ggui.Env
+	theme              theme.Theme
+	rect               ggui.Rect
+	rows               []int
+	lanes              []schedLane
+	laneIdxMap         map[string]int
+	blockedAt          []map[string]string
+	blockedCheckpoints []map[string]string
+	held               []lockSpan
+	changeSteps        map[int]bool
 }
 
 func newSchedCanvas(model *model, anim *reveal) ggui.Widget {
 	tr, visibleIndices, selected := model.doc.Sched, anim.rows(model.VisibleSchedIndices), model.SelectedSchedEvent
-	blocked := computeSchedBlockedAt(tr.Events)
+	ckpts := computeSchedBlockedCheckpoints(tr.Events)
 	return ggui.Custom(func(m *ggui.Mount) *schedCanvas {
 		lanes, laneIdxMap := deriveSchedLanes(tr)
 		changeSteps := make(map[int]bool, len(tr.ChangeSteps))
@@ -253,15 +299,15 @@ func newSchedCanvas(model *model, anim *reveal) ggui.Widget {
 			changeSteps[cs] = true
 		}
 		sc := &schedCanvas{anim: anim,
-			model:      model,
-			sched:      tr,
-			indices:    visibleIndices,
-			selected:   selected,
-			hovered:    -1,
-			lanes:      lanes,
-			laneIdxMap: laneIdxMap,
-			blockedAt:  blocked,
-			held:       heldLocks(tr.Events),
+			model:              model,
+			sched:              tr,
+			indices:            visibleIndices,
+			selected:           selected,
+			hovered:            -1,
+			lanes:              lanes,
+			laneIdxMap:         laneIdxMap,
+			blockedCheckpoints: ckpts,
+			held:               heldLocks(tr.Events),
 
 			changeSteps: changeSteps,
 		}
@@ -508,8 +554,8 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 	clipped.DrawText(s.model.tr("Step / ID"), t.Text.Font, 12, ggui.Pt(r.Origin.X+14, headY+18), t.MutedFg)
 	var waiting map[string]string
 	var current SchedEvent
-	if selectedOrig >= 0 && selectedOrig < len(s.blockedAt) {
-		waiting = s.blockedAt[selectedOrig]
+	if selectedOrig >= 0 && selectedOrig < len(s.sched.Events) {
+		waiting = s.blockedStateAt(selectedOrig)
 		current = s.sched.Events[selectedOrig]
 	}
 	// A real scheduler snapshot can end at block_lock, with the cycle
@@ -611,8 +657,7 @@ func (s *schedCanvas) Paint(pc *ggui.Paint) {
 			)
 
 			// Wait-interval shading derived BEFORE filtering.
-			if origIdx >= 0 && origIdx < len(s.blockedAt) {
-				blocked := s.blockedAt[origIdx]
+			if blocked := s.blockedStateAt(origIdx); len(blocked) > 0 {
 				for li, lane := range s.lanes {
 					if blocked[lane.Path] != "" {
 						lx := s.laneX(r, li)

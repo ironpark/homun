@@ -2397,7 +2397,7 @@ func _(b *Bad) {
 	spec.Len(&b.Kids, 1, 3)
 }
 `,
-			want: "min_len=1 > 0",
+			want: "spec.MinLen=1 > 0",
 		},
 		{
 			name: "slice_of_ptr_min_len_gt_zero",
@@ -2413,7 +2413,7 @@ func _(b *Bad) {
 	spec.Len(&b.Kids, 1, 3)
 }
 `,
-			want: "min_len=1 > 0",
+			want: "spec.MinLen=1 > 0",
 		},
 		{
 			name: "map_min_len_gt_zero",
@@ -2429,7 +2429,7 @@ func _(b *Bad) {
 	spec.Len(&b.Kids, 1, 3)
 }
 `,
-			want: "min_len=1 > 0",
+			want: "spec.MinLen=1 > 0",
 		},
 		{
 			name: "non_uniform_generic_recursion",
@@ -2471,7 +2471,7 @@ func _(a *A) {
 }
 func _(b *B) { spec.Struct(b) }
 `,
-			want: "min_len=1 > 0",
+			want: "spec.MinLen=1 > 0",
 		},
 		{
 			name: "generic_mutual_cycle_rejected",

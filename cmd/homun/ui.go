@@ -42,7 +42,7 @@ func runUI(args []string) error {
 		var err error
 		doc, err = homunui.LoadFile(fs.Arg(0))
 		if err != nil {
-			return err
+			return fmt.Errorf("homun ui: %w", err)
 		}
 		doc.Corpus = homunui.LoadCorpusDir(*corpusDir)
 	} else {

@@ -66,12 +66,25 @@ func (b *svgBuilder) renderHeader(doc *Document, opts SVGOptions, sections []str
 	b.y = y0 + h
 }
 
+const (
+	maxSVGDSTNodes   = 32
+	maxSVGLinOps     = 200
+	maxSVGSchedLanes = 24
+	maxSVGDisks      = 16
+)
+
 func (b *svgBuilder) renderDSTSection(dst *DSTTrace) {
 	x := float64(svgPadX)
 	w := b.innerWidth()
 	y0 := b.y
 
-	nodes := collectDSTNodes(dst)
+	allNodes := collectDSTNodes(dst)
+	omittedNodes := 0
+	nodes := allNodes
+	if len(nodes) > maxSVGDSTNodes {
+		omittedNodes = len(nodes) - maxSVGDSTNodes
+		nodes = nodes[:maxSVGDSTNodes]
+	}
 	totalEv := len(dst.Events)
 	startIdx := 0
 	if totalEv > b.maxEvents {
@@ -90,7 +103,7 @@ func (b *svgBuilder) renderDSTSection(dst *DSTTrace) {
 	)
 
 	cardH := headerH + nodeHdrH + bottomPad
-	if omittedBefore > 0 {
+	if omittedBefore > 0 || omittedNodes > 0 {
 		cardH += omitH
 	}
 	if len(nodes) == 0 || len(visible) == 0 {
@@ -141,10 +154,16 @@ func (b *svgBuilder) renderDSTSection(dst *DSTTrace) {
 	b.line(x, y0+headerH, x+w, y0+headerH, "grid", 1, "", "")
 
 	cy := y0 + headerH
-	if omittedBefore > 0 {
+	if omittedBefore > 0 || omittedNodes > 0 {
 		b.rect(x+12, cy+3, w-24, omitH-6, 4, "callout-amber")
-		msg := fmt.Sprintf("… %d earlier events omitted (showing last %d of %d retained)", omittedBefore, len(visible), totalEv)
-		b.text(x+w/2, cy+15.5, msg, "mono c-amber", 10.5, "middle", "")
+		var parts []string
+		if omittedBefore > 0 {
+			parts = append(parts, fmt.Sprintf("%d earlier events omitted (showing last %d of %d retained)", omittedBefore, len(visible), totalEv))
+		}
+		if omittedNodes > 0 {
+			parts = append(parts, fmt.Sprintf("%d nodes omitted (showing first %d of %d)", omittedNodes, len(nodes), len(allNodes)))
+		}
+		b.text(x+w/2, cy+15.5, "… "+strings.Join(parts, " · "), "mono c-amber", 10.5, "middle", "")
 		cy += omitH
 	}
 
@@ -352,6 +371,14 @@ func (b *svgBuilder) renderLinearizeSection(lin *LinearizeTrace) {
 	w := b.innerWidth()
 	y0 := b.y
 
+	omittedOps := 0
+	if len(lin.Operations) > maxSVGLinOps {
+		omittedOps = len(lin.Operations) - maxSVGLinOps
+		copied := *lin
+		copied.Operations = lin.Operations[:maxSVGLinOps]
+		lin = &copied
+	}
+
 	layout := layoutLinear(lin)
 	prefixStep := make(map[int]int, len(lin.BestPrefix))
 	for i, opIdx := range lin.BestPrefix {
@@ -376,6 +403,9 @@ func (b *svgBuilder) renderLinearizeSection(lin *LinearizeTrace) {
 
 	// Prepare diagnostic callout lines below the timeline.
 	var diagLines []string
+	if omittedOps > 0 {
+		diagLines = append(diagLines, fmt.Sprintf("… %d operations omitted (showing first %d of %d)", omittedOps, len(lin.Operations), len(lin.Operations)+omittedOps))
+	}
 	if lin.Reason != "" {
 		diagLines = append(diagLines, lin.Reason)
 	}
@@ -447,7 +477,7 @@ func (b *svgBuilder) renderLinearizeSection(lin *LinearizeTrace) {
 	for i := 0; i <= ticks; i++ {
 		frac := float64(i) / float64(ticks)
 		tx := plotX + frac*plotW
-		tVal := layout.end * time.Duration(i) / time.Duration(ticks)
+		tVal := (layout.end/time.Duration(ticks))*time.Duration(i) + (layout.end%time.Duration(ticks))*time.Duration(i)/time.Duration(ticks)
 		anchor := "middle"
 		if i == 0 {
 			anchor = "start"
@@ -554,7 +584,17 @@ func (b *svgBuilder) renderSchedSection(sched *SchedTrace) {
 	w := b.innerWidth()
 	y0 := b.y
 
-	lanes, laneIdx := deriveSchedLanes(sched)
+	allLanes, laneIdx := deriveSchedLanes(sched)
+	omittedLanes := 0
+	lanes := allLanes
+	if len(lanes) > maxSVGSchedLanes {
+		omittedLanes = len(lanes) - maxSVGSchedLanes
+		lanes = lanes[:maxSVGSchedLanes]
+		laneIdx = make(map[string]int, len(lanes))
+		for i, lane := range lanes {
+			laneIdx[lane.Path] = i
+		}
+	}
 	totalEv := len(sched.Events)
 	startIdx := 0
 	if totalEv > b.maxEvents {
@@ -585,7 +625,7 @@ func (b *svgBuilder) renderSchedSection(sched *SchedTrace) {
 	if maxWarns > 0 {
 		cardH += float64(maxWarns)*warnRowH + 14
 	}
-	if omittedBefore > 0 {
+	if omittedBefore > 0 || omittedLanes > 0 {
 		cardH += omitH
 	}
 	if len(lanes) > 0 && len(visible) > 0 {
@@ -660,10 +700,16 @@ func (b *svgBuilder) renderSchedSection(sched *SchedTrace) {
 		cy += boxH
 	}
 
-	if omittedBefore > 0 {
+	if omittedBefore > 0 || omittedLanes > 0 {
 		b.rect(x+14, cy+3, w-28, omitH-6, 4, "callout-amber")
-		msg := fmt.Sprintf("… %d earlier schedule events omitted (showing last %d of %d retained)", omittedBefore, len(visible), totalEv)
-		b.text(x+w/2, cy+15.5, msg, "mono c-amber", 10.5, "middle", "")
+		var parts []string
+		if omittedBefore > 0 {
+			parts = append(parts, fmt.Sprintf("%d earlier schedule events omitted (showing last %d of %d retained)", omittedBefore, len(visible), totalEv))
+		}
+		if omittedLanes > 0 {
+			parts = append(parts, fmt.Sprintf("%d goroutine lanes omitted (showing first %d of %d)", omittedLanes, len(lanes), len(allLanes)))
+		}
+		b.text(x+w/2, cy+15.5, "… "+strings.Join(parts, " · "), "mono c-amber", 10.5, "middle", "")
 		cy += omitH
 	}
 
@@ -817,11 +863,20 @@ func formatSchedTooltip(ev SchedEvent) string {
 }
 
 func (b *svgBuilder) renderDiskSection(disks []DiskTrace) {
-	for i := range disks {
+	limit := min(len(disks), maxSVGDisks)
+	for i := range limit {
 		if i > 0 {
 			b.y += 14
 		}
 		b.renderSingleDisk(&disks[i])
+	}
+	if len(disks) > limit {
+		b.y += 10
+		x := float64(svgPadX)
+		w := b.innerWidth()
+		b.rect(x+14, b.y, w-28, 24, 4, "callout-amber")
+		b.text(x+w/2, b.y+15.5, fmt.Sprintf("… %d additional disk traces omitted (showing first %d of %d)", len(disks)-limit, limit, len(disks)), "mono c-amber", 10.5, "middle", "")
+		b.y += 24
 	}
 }
 

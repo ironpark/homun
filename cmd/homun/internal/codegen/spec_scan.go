@@ -198,9 +198,12 @@ func extractFileBuildConstraint(src []byte) (constraint.Expr, string, error) {
 	var plusRaw []string
 
 	rest := src
+	inBlockComment := false
 	for len(rest) > 0 {
 		line, after, found := bytes.Cut(rest, []byte("\n"))
-		trimmed := strings.TrimSpace(string(line))
+		rawLine := string(line)
+		cleaned := stripLineBlockComments(rawLine, &inBlockComment)
+		trimmed := strings.TrimSpace(cleaned)
 		if strings.HasPrefix(trimmed, "package ") {
 			break
 		}
@@ -235,6 +238,34 @@ func extractFileBuildConstraint(src []byte) (constraint.Expr, string, error) {
 		combined = &constraint.AndExpr{X: combined, Y: next}
 	}
 	return combined, strings.Join(plusRaw, "; "), nil
+}
+
+func stripLineBlockComments(line string, inBlock *bool) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if *inBlock {
+			end := strings.Index(line[i:], "*/")
+			if end < 0 {
+				break
+			}
+			*inBlock = false
+			i += end + 2
+			continue
+		}
+		if i+1 < len(line) && line[i] == '/' && line[i+1] == '/' {
+			b.WriteString(line[i:])
+			break
+		}
+		if i+1 < len(line) && line[i] == '/' && line[i+1] == '*' {
+			*inBlock = true
+			i += 2
+			continue
+		}
+		b.WriteByte(line[i])
+		i++
+	}
+	return b.String()
 }
 
 // canonicalConstraintKey normalizes conjunctions of build tags (sorting terms and

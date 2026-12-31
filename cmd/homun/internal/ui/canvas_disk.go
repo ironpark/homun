@@ -118,7 +118,7 @@ func (d *diskStrip) summarize(shown []diskRow, width, selected int) (int, [diskG
 		}
 		group := diskGroup(row.Event.Kind)
 		counts[group]++
-		b := i * n / len(d.rows)
+		b := int(int64(i) * int64(n) / int64(len(d.rows)))
 		if prev := d.bins[b]; prev < 0 || group > diskGroup(shown[prev].Event.Kind) {
 			d.bins[b] = i
 		}
@@ -180,7 +180,7 @@ func (d *diskStrip) Paint(pc *ggui.Paint) {
 		if i < 0 || (j == 1 && active == focus) {
 			continue
 		}
-		left := x + float64(i*len(d.bins)/len(d.rows))*stride
+		left := x + float64(int64(i)*int64(len(d.bins))/int64(len(d.rows)))*stride
 		col := t.Fg
 		if i == active {
 			col = diskColor(shown[i].Event.Kind, &t)

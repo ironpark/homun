@@ -12,32 +12,35 @@ import (
 )
 
 const (
-	dstLegendH = 32.0
-	dstHeaderH = 40.0
-	dstTopH    = dstLegendH + dstHeaderH
-	dstRowH    = 35.0
-	dstTimeW   = 152.0
-	dstPadX    = 20.0
+	dstLegendH              = 32.0
+	dstHeaderH              = 40.0
+	dstTopH                 = dstLegendH + dstHeaderH
+	dstRowH                 = 35.0
+	dstTimeW                = 152.0
+	dstPadX                 = 20.0
+	stateCheckpointInterval = 256
 )
 
 // dstCanvas renders a GPU-accelerated swimlane sequence diagram for sim.Network traces.
 type dstCanvas struct {
 	ggui.Interactive
-	anim        *reveal
-	model       *model
-	dst         *DSTTrace
-	indices     ggui.Source[[]int]
-	selected    *ggui.StateValue[int]
-	hovered     int
-	env         ggui.Env
-	theme       theme.Theme
-	rect        ggui.Rect
-	rows        []int
-	crashedAt   []map[string]bool
-	nodeIdxMap  map[string]int
-	familyFocus int
-	familyValid bool
-	family      map[uint64]bool
+	anim               *reveal
+	model              *model
+	dst                *DSTTrace
+	indices            ggui.Source[[]int]
+	selected           *ggui.StateValue[int]
+	hovered            int
+	env                ggui.Env
+	theme              theme.Theme
+	rect               ggui.Rect
+	rows               []int
+	crashedAt          []map[string]bool
+	crashedCheckpoints []map[string]bool
+	nodeIdxMap         map[string]int
+	dupLinks           map[uint64][]uint64
+	familyFocus        int
+	familyValid        bool
+	family             map[uint64]bool
 }
 
 func newDSTCanvas(model *model, anim *reveal) ggui.Widget {
@@ -53,18 +56,18 @@ func newDSTCanvas(model *model, anim *reveal) ggui.Widget {
 		for i, node := range dst.Nodes {
 			d.nodeIdxMap[node] = i
 		}
-		// Trace data is immutable. Share snapshots between lifecycle transitions.
+		d.dupLinks = buildDupLinks(dst.Events)
+		// Store periodic checkpoints (before event i) to avoid O(E*N) per-transition map clones.
 		down := map[string]bool{}
-		for _, ev := range dst.Events {
-			if ev.Kind == "CRASH" || ev.Kind == "RESTART" {
-				down = maps.Clone(down)
-				if ev.Kind == "CRASH" {
-					down[ev.From] = true
-				} else {
-					delete(down, ev.From)
-				}
+		for i, ev := range dst.Events {
+			if i%stateCheckpointInterval == 0 {
+				d.crashedCheckpoints = append(d.crashedCheckpoints, maps.Clone(down))
 			}
-			d.crashedAt = append(d.crashedAt, down)
+			if ev.Kind == "CRASH" {
+				down[ev.From] = true
+			} else if ev.Kind == "RESTART" {
+				delete(down, ev.From)
+			}
 		}
 		d.SetName(model.tr("DST Sequence Diagram"))
 		m.Handle(ggui.Handlers{
@@ -102,6 +105,38 @@ func (d *dstCanvas) nodeX(r ggui.Rect, idx int) float64 {
 	}
 	step := usable / float64(n-1)
 	return r.Origin.X + dstTimeW + dstPadX + 38 + float64(idx)*step
+}
+
+func (d *dstCanvas) crashedStateAt(origIdx int) map[string]bool {
+	if origIdx < 0 || d.dst == nil || origIdx >= len(d.dst.Events) {
+		return nil
+	}
+	if origIdx < len(d.crashedAt) {
+		return d.crashedAt[origIdx]
+	}
+	ckptIdx := origIdx / stateCheckpointInterval
+	if ckptIdx >= len(d.crashedCheckpoints) {
+		return nil
+	}
+	base := ckptIdx * stateCheckpointInterval
+	state := d.crashedCheckpoints[ckptIdx]
+	cloned := false
+	for i := base; i <= origIdx; i++ {
+		ev := d.dst.Events[i]
+		if ev.Kind != "CRASH" && ev.Kind != "RESTART" {
+			continue
+		}
+		if !cloned {
+			state = maps.Clone(state)
+			cloned = true
+		}
+		if ev.Kind == "CRASH" {
+			state[ev.From] = true
+		} else {
+			delete(state, ev.From)
+		}
+	}
+	return state
 }
 
 func (d *dstCanvas) nodeIndex(id string) int {
@@ -194,11 +229,7 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 	)
 	clipped.DrawText(d.model.tr("STEP / TIME"), t.Mono.Font, 12, ggui.Pt(r.Origin.X+16, headY+14), t.MutedFg)
 
-	crashedAt := d.crashedAt
-	selectedCrashed := map[string]bool{}
-	if selectedOrig >= 0 && selectedOrig < len(crashedAt) {
-		selectedCrashed = crashedAt[selectedOrig]
-	}
+	selectedCrashed := d.crashedStateAt(selectedOrig)
 
 	// Node pills + lifelines.
 	for i, node := range d.dst.Nodes {
@@ -235,7 +266,11 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		focus = rows[d.hovered]
 	}
 	if !d.familyValid || d.familyFocus != focus {
-		d.family = messageFamily(d.dst.Events, focus)
+		if d.dupLinks != nil {
+			d.family = messageFamilyWithLinks(d.dst.Events, focus, d.dupLinks)
+		} else {
+			d.family = messageFamily(d.dst.Events, focus)
+		}
 		d.familyFocus = focus
 		d.familyValid = true
 	}
@@ -286,8 +321,9 @@ func (d *dstCanvas) Paint(pc *ggui.Paint) {
 		)
 
 		// Crash shading along crashed node lifelines.
+		rowCrashed := d.crashedStateAt(origIdx)
 		for ni, node := range d.dst.Nodes {
-			if crashedAt[origIdx][node] {
+			if rowCrashed[node] {
 				nx := d.nodeX(r, ni)
 				clipped.FillRect(ggui.Rct(ggui.Pt(nx-7, y0), ggui.Sz(14, dstRowH)), withAlpha(colCrimson, 42))
 			}

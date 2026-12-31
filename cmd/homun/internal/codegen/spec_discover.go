@@ -723,6 +723,99 @@ func substituteTypeParams(t types.Type, tpMap map[*types.TypeParam]types.Type) t
 			return inst
 		}
 		return x
+	case *types.Struct:
+		fields := make([]*types.Var, x.NumFields())
+		tags := make([]string, x.NumFields())
+		changed := false
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			ft := substituteTypeParams(f.Type(), tpMap)
+			tags[i] = x.Tag(i)
+			if ft != f.Type() {
+				changed = true
+				fields[i] = types.NewField(f.Pos(), f.Pkg(), f.Name(), ft, f.Embedded())
+			} else {
+				fields[i] = f
+			}
+		}
+		if !changed {
+			return x
+		}
+		return types.NewStruct(fields, tags)
+	case *types.Tuple:
+		vars := make([]*types.Var, x.Len())
+		changed := false
+		for i := range x.Len() {
+			v := x.At(i)
+			vt := substituteTypeParams(v.Type(), tpMap)
+			if vt != v.Type() {
+				changed = true
+				vars[i] = types.NewVar(v.Pos(), v.Pkg(), v.Name(), vt)
+			} else {
+				vars[i] = v
+			}
+		}
+		if !changed {
+			return x
+		}
+		return types.NewTuple(vars...)
+	case *types.Signature:
+		params, _ := substituteTypeParams(x.Params(), tpMap).(*types.Tuple)
+		results, _ := substituteTypeParams(x.Results(), tpMap).(*types.Tuple)
+		if params == x.Params() && results == x.Results() {
+			return x
+		}
+		return types.NewSignatureType(x.Recv(), nil, nil, params, results, x.Variadic())
+	case *types.Interface:
+		changed := false
+		methods := make([]*types.Func, x.NumExplicitMethods())
+		for i := range x.NumExplicitMethods() {
+			m := x.ExplicitMethod(i)
+			sig, _ := m.Type().(*types.Signature)
+			ns, _ := substituteTypeParams(sig, tpMap).(*types.Signature)
+			if ns != sig {
+				changed = true
+				methods[i] = types.NewFunc(m.Pos(), m.Pkg(), m.Name(), ns)
+			} else {
+				methods[i] = m
+			}
+		}
+		embeddeds := make([]types.Type, x.NumEmbeddeds())
+		for i := range x.NumEmbeddeds() {
+			et := x.EmbeddedType(i)
+			if union, ok := et.(*types.Union); ok {
+				terms := make([]*types.Term, union.Len())
+				uChanged := false
+				for j := range union.Len() {
+					tm := union.Term(j)
+					nt := substituteTypeParams(tm.Type(), tpMap)
+					if nt != tm.Type() {
+						uChanged = true
+						changed = true
+						terms[j] = types.NewTerm(tm.Tilde(), nt)
+					} else {
+						terms[j] = tm
+					}
+				}
+				if uChanged {
+					embeddeds[i] = types.NewUnion(terms)
+				} else {
+					embeddeds[i] = et
+				}
+				continue
+			}
+			nt := substituteTypeParams(et, tpMap)
+			if nt != et {
+				changed = true
+			}
+			embeddeds[i] = nt
+		}
+		if !changed {
+			return x
+		}
+		iface := types.NewInterfaceType(methods, embeddeds)
+		iface.Complete()
+		return iface
 	default:
 		return t
 	}

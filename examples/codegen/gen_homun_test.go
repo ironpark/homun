@@ -1381,7 +1381,7 @@ func (b *SessionStoreSuiteBuilder[M]) WithTouchArgs(fn func(M) homun.Gen[Session
 	return b
 }
 
-// WithTouchUnboundArgs customizes the unbound argument generators for Touch while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).
+// WithTouchUnboundArgs customizes the unbound argument generators for Touch while keeping spec.Bundle handles strictly bound (edits to bound fields on gens are ignored).
 func (b *SessionStoreSuiteBuilder[M]) WithTouchUnboundArgs(fn func(M, *SessionStoreTouchArgsGens)) *SessionStoreSuiteBuilder[M] {
 	b.unboundTouch = fn
 	return b
@@ -1398,13 +1398,13 @@ func (b *SessionStoreSuiteBuilder[M]) WeightTouch(w int) *SessionStoreSuiteBuild
 // Validate checks that all required custom argument generators, bundle bindings, and mutable generic type cloners are valid.
 func (b *SessionStoreSuiteBuilder[M]) Validate() error {
 	if b.customGenSetGet {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithGetArgs cannot be combined with -bundle on SessionStore.Get; remove it from -bundle and use DefaultSessionStoreGetArgsGens() inside WithGetArgs instead")
+		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithGetArgs cannot be combined with spec.Bundle on SessionStore.Get; remove it from spec.Bundle and use DefaultSessionStoreGetArgsGens() inside WithGetArgs instead")
 	}
 	if b.customGenSetRevoke {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithRevokeArgs cannot be combined with -bundle on SessionStore.Revoke; remove it from -bundle and use DefaultSessionStoreRevokeArgsGens() inside WithRevokeArgs instead")
+		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithRevokeArgs cannot be combined with spec.Bundle on SessionStore.Revoke; remove it from spec.Bundle and use DefaultSessionStoreRevokeArgsGens() inside WithRevokeArgs instead")
 	}
 	if b.customGenSetTouch {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithTouchArgs cannot be combined with -bundle on SessionStore.Touch; remove it from -bundle and use DefaultSessionStoreTouchArgsGens() inside WithTouchArgs instead, or use WithTouchUnboundArgs to customize unbound params")
+		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithTouchArgs cannot be combined with spec.Bundle on SessionStore.Touch; remove it from spec.Bundle and use DefaultSessionStoreTouchArgsGens() inside WithTouchArgs instead, or use WithTouchUnboundArgs to customize unbound params")
 	}
 	return nil
 }

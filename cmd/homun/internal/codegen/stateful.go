@@ -227,25 +227,25 @@ func (g *generator) prepareStatefulCtx(tgt *statefulTarget) (*statefulCtx, *type
 		ctx.tpNoCloneMethods[tp.name] = uniqueIdent("NoClone"+exportIdent(tp.name), usedCloneMethods)
 	}
 
-	// Validate -skip-methods, -custom-args, and -bundle entries against the actual interface method set.
+	// Validate spec.Skip, spec.CustomArgs, and spec.Bundle entries against the actual interface method set.
 	ifaceMethodNames := make(map[string]bool, iface.NumMethods())
 	for fn := range iface.Methods() {
 		ifaceMethodNames[fn.Name()] = true
 	}
 	for _, mname := range slices.Sorted(maps.Keys(tgt.skipMethods)) {
 		if !ifaceMethodNames[mname] {
-			return nil, nil, fmt.Errorf("homun gen: -skip-methods: method %s.%s does not exist", ifaceName, mname)
+			return nil, nil, fmt.Errorf("homun gen: spec.Skip: method %s.%s does not exist", ifaceName, mname)
 		}
 	}
 	for _, mname := range slices.Sorted(maps.Keys(tgt.customArgs)) {
 		if !ifaceMethodNames[mname] {
-			return nil, nil, fmt.Errorf("homun gen: -custom-args: method %s.%s does not exist", ifaceName, mname)
+			return nil, nil, fmt.Errorf("homun gen: spec.CustomArgs: method %s.%s does not exist", ifaceName, mname)
 		}
 	}
 	for _, pool := range tgt.bundles {
 		for _, sel := range pool.selectors {
 			if !ifaceMethodNames[sel.method] {
-				return nil, nil, fmt.Errorf("homun gen: -bundle pool %q: method %s.%s does not exist", pool.rawName, ifaceName, sel.method)
+				return nil, nil, fmt.Errorf("homun gen: spec.Bundle pool %q: method %s.%s does not exist", pool.rawName, ifaceName, sel.method)
 			}
 		}
 	}
@@ -379,7 +379,7 @@ func (g *generator) analyzeStatefulMethods(ctx *statefulCtx, iface *types.Interf
 				unaliasedRes := types.Unalias(v.Type())
 				if _, isTP := unaliasedRes.(*types.TypeParam); !isTP {
 					if _, isIface := unaliasedRes.Underlying().(*types.Interface); isIface {
-						return fmt.Errorf("homun gen: %s.%s result %d (%s): interface/handle return types are not supported (skip with -skip-methods=%s)",
+						return fmt.Errorf("homun gen: %s.%s result %d (%s): interface/handle return types are not supported (skip with spec.Skip(%q))",
 							ctx.ifaceName, fn.Name(), r, v.Type(), fn.Name())
 					}
 				}
@@ -408,15 +408,15 @@ func (g *generator) analyzeStatefulMethods(ctx *statefulCtx, iface *types.Interf
 		methods = append(methods, mir)
 	}
 	if len(methods) == 0 {
-		return fmt.Errorf("homun gen: interface %q has no remaining methods after -skip-methods", ctx.ifaceName)
+		return fmt.Errorf("homun gen: interface %q has no remaining methods after spec.Skip", ctx.ifaceName)
 	}
 	ctx.methods = methods
 	return nil
 }
 
-// resolveStatefulBundles resolves and validates -bundle pools before parameter generator
+// resolveStatefulBundles resolves and validates spec.Bundle pools before parameter generator
 // synthesis so invalid bundle handle types (e.g. any, struct{ V any }, float64) report
-// clear -bundle errors.
+// clear spec.Bundle errors.
 func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundlePoolSpec) error {
 	methodIdxByName := make(map[string]int, len(ctx.methods))
 	modelMethodNames := map[string]bool{"InitSUT": true, "InitModel": true}
@@ -428,7 +428,7 @@ func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundle
 	for _, poolSpec := range rawBundles {
 		methodName := "Bundle" + poolSpec.exportedName
 		if modelMethodNames[methodName] {
-			return fmt.Errorf("homun gen: -bundle pool %q method %s collides with existing %sModel method", poolSpec.rawName, methodName, ctx.ifaceName)
+			return fmt.Errorf("homun gen: spec.Bundle pool %q method %s collides with existing %sModel method", poolSpec.rawName, methodName, ctx.ifaceName)
 		}
 		modelMethodNames[methodName] = true
 
@@ -445,14 +445,14 @@ func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundle
 		for _, sel := range poolSpec.selectors {
 			mi, ok := methodIdxByName[sel.method]
 			if !ok {
-				return fmt.Errorf("homun gen: -bundle pool %q: method %s.%s is not available", poolSpec.rawName, ctx.ifaceName, sel.method)
+				return fmt.Errorf("homun gen: spec.Bundle pool %q: method %s.%s is not available", poolSpec.rawName, ctx.ifaceName, sel.method)
 			}
 			m := &ctx.methods[mi]
 			if m.hasCtx && m.ctxParam != "" && sel.param == m.ctxParam {
-				return fmt.Errorf("homun gen: -bundle pool %q: cannot bind leading context.Context parameter %s.%s.%s", poolSpec.rawName, ctx.ifaceName, m.name, sel.param)
+				return fmt.Errorf("homun gen: spec.Bundle pool %q: cannot bind leading context.Context parameter %s.%s.%s", poolSpec.rawName, ctx.ifaceName, m.name, sel.param)
 			}
 			if posIdx, amb := m.ambiguousPositional[sel.param]; amb {
-				return fmt.Errorf("homun gen: -bundle pool %q: parameter selector %q on %s.%s is ambiguous (parameter %d is unnamed while another parameter is explicitly named %q); give all parameters explicit names",
+				return fmt.Errorf("homun gen: spec.Bundle pool %q: parameter selector %q on %s.%s is ambiguous (parameter %d is unnamed while another parameter is explicitly named %q); give all parameters explicit names",
 					poolSpec.rawName, sel.param, ctx.ifaceName, m.name, posIdx, sel.param)
 			}
 			pi := -1
@@ -464,16 +464,16 @@ func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundle
 			}
 			if pi < 0 {
 				if m.hasCtx && len(m.params) == 0 {
-					return fmt.Errorf("homun gen: -bundle pool %q: %s.%s has no bindable parameters (leading context.Context cannot be bound)", poolSpec.rawName, ctx.ifaceName, m.name)
+					return fmt.Errorf("homun gen: spec.Bundle pool %q: %s.%s has no bindable parameters (leading context.Context cannot be bound)", poolSpec.rawName, ctx.ifaceName, m.name)
 				}
 				if len(m.params) == 0 {
-					return fmt.Errorf("homun gen: -bundle pool %q: %s.%s has no parameters (cannot bind %q)", poolSpec.rawName, ctx.ifaceName, m.name, sel.param)
+					return fmt.Errorf("homun gen: spec.Bundle pool %q: %s.%s has no parameters (cannot bind %q)", poolSpec.rawName, ctx.ifaceName, m.name, sel.param)
 				}
 				avail := make([]string, len(m.params))
 				for idx, p := range m.params {
 					avail[idx] = p.name
 				}
-				return fmt.Errorf("homun gen: -bundle pool %q: parameter %q not found on %s.%s (available: %s)", poolSpec.rawName, sel.param, ctx.ifaceName, m.name, strings.Join(avail, ", "))
+				return fmt.Errorf("homun gen: spec.Bundle pool %q: parameter %q not found on %s.%s (available: %s)", poolSpec.rawName, sel.param, ctx.ifaceName, m.name, strings.Join(avail, ", "))
 			}
 
 			pType := m.params[pi].rawType
@@ -482,7 +482,7 @@ func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundle
 				firstTypeExpr = m.params[pi].typeExpr
 				firstSel = sel
 			} else if !types.Identical(types.Unalias(firstType), types.Unalias(pType)) {
-				return fmt.Errorf("homun gen: -bundle pool %q: mismatched parameter types: %s.%s.%s has type %s, %s.%s.%s has type %s",
+				return fmt.Errorf("homun gen: spec.Bundle pool %q: mismatched parameter types: %s.%s.%s has type %s, %s.%s.%s has type %s",
 					poolSpec.rawName, ctx.ifaceName, firstSel.method, firstSel.param, g.formatTypeForError(firstType), ctx.ifaceName, sel.method, sel.param, g.formatTypeForError(pType))
 			}
 			refs = append(refs, boundRef{mi: mi, pi: pi, mixed: sel.mixed})
@@ -490,7 +490,7 @@ func (g *generator) resolveStatefulBundles(ctx *statefulCtx, rawBundles []bundle
 
 		hasTP, err := g.validateBundleHandleType(firstType, map[string]bool{}, 0)
 		if err != nil {
-			return fmt.Errorf("homun gen: -bundle pool %q (%s.%s.%s): %w", poolSpec.rawName, ctx.ifaceName, firstSel.method, firstSel.param, err)
+			return fmt.Errorf("homun gen: spec.Bundle pool %q (%s.%s.%s): %w", poolSpec.rawName, ctx.ifaceName, firstSel.method, firstSel.param, err)
 		}
 		if hasTP {
 			ctx.hasGenericBundlePool = true
@@ -536,7 +536,7 @@ func (g *generator) prepareStatefulParamGens(ctx *statefulCtx) error {
 					paramPos++
 				}
 				if err := validateStatefulParamType(p.rawType, map[string]bool{}, 0); err != nil {
-					return fmt.Errorf("homun gen: %s.%s param %d: %w (or use -custom-args=%s / -skip-methods=%s)",
+					return fmt.Errorf("homun gen: %s.%s param %d: %w (or use spec.CustomArgs(%q) / spec.Skip(%q))",
 						ctx.ifaceName, m.name, paramPos, err, m.name, m.name)
 				}
 				// Preserve exact `==` identity (e.g. pointer handles like *int / *Session) for
@@ -551,12 +551,12 @@ func (g *generator) prepareStatefulParamGens(ctx *statefulCtx) error {
 				var err error
 				p.genExpr, err = g.genExprForType(p.rawType, FieldConstraint{}, map[types.Type]bool{}, false)
 				if err != nil {
-					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use -custom-args=%s / -skip-methods=%s)",
+					return fmt.Errorf("homun gen: %s.%s param %s: %w (or use spec.CustomArgs(%q) / spec.Skip(%q))",
 						ctx.ifaceName, m.name, p.name, err, m.name, m.name)
 				}
 			}
 		}
-		// Preserve exact `==` identity on producer results whose type matches a declared -bundle
+		// Preserve exact `==` identity on producer results whose type matches a declared spec.Bundle
 		// pool on this interface (so pointer handles returned by Create() stay identical in Bundle).
 		if len(ctx.bundlePools) > 0 {
 			for ri := range m.results {
@@ -993,16 +993,16 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 				argsGensExpr := ctx.ifaceName + m.name + "ArgsGens" + ctx.tpArgs
 				uName := ctx.unboundMethodName[m.name]
 				if m.hasMixedBundles() {
-					fmt.Fprintf(b, "// %s customizes unbound parameter generators and fallback synthetic generators for mixed (`?`) -bundle parameters on %s (edits to strict bound fields on gens are ignored).\n", uName, m.name)
+					fmt.Fprintf(b, "// %s customizes unbound parameter generators and fallback synthetic generators for mixed (`?`) spec.Bundle parameters on %s (edits to strict bound fields on gens are ignored).\n", uName, m.name)
 				} else {
-					fmt.Fprintf(b, "// %s customizes the unbound argument generators for %s while keeping -bundle handles strictly bound (edits to bound fields on gens are ignored).\n", uName, m.name)
+					fmt.Fprintf(b, "// %s customizes the unbound argument generators for %s while keeping spec.Bundle handles strictly bound (edits to bound fields on gens are ignored).\n", uName, m.name)
 				}
 				fmt.Fprintf(b, "func (%s *%s%s) %s(fn func(%s, *%s)) *%s%s { %s.unbound%s = fn; return %s }\n",
 					ctx.bRecv, ctx.builderType, ctx.allArgs, uName, ctx.modelTP, argsGensExpr, ctx.builderType, ctx.allArgs, ctx.bRecv, m.name, ctx.bRecv)
 			}
 			if m.hasMixedBundles() {
 				pName := ctx.mixedProbMethodName[m.name]
-				fmt.Fprintf(b, "// %s sets the probability (in [0, 1], default 0.75) of drawing a live handle from the bundle vs. a synthetic fallback value for mixed (`?`) -bundle parameters on %s.\n", pName, m.name)
+				fmt.Fprintf(b, "// %s sets the probability (in [0, 1], default 0.75) of drawing a live handle from the bundle vs. a synthetic fallback value for mixed (`?`) spec.Bundle parameters on %s.\n", pName, m.name)
 				fmt.Fprintf(b, "func (%s *%s%s) %s(p float64) *%s%s { %s.mixedProb%s = p; return %s }\n",
 					ctx.bRecv, ctx.builderType, ctx.allArgs, pName, ctx.builderType, ctx.allArgs, ctx.bRecv, m.name, ctx.bRecv)
 			}
@@ -1033,12 +1033,13 @@ func (g *generator) emitStatefulValidate(b *bytes.Buffer, ctx *statefulCtx) {
 	}
 	for _, m := range ctx.methods {
 		if m.hasBundles() {
+			hintArgs := strings.Join(ctx.tpGenCallArgs, ", ")
 			if m.hasFallbackArgsGens() {
-				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead, or use %s to customize unbound params\")\n\t}\n",
-					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, m.name, ctx.unboundMethodName[m.name])
+				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with spec.Bundle on %s.%s; remove it from spec.Bundle and use Default%s%sArgsGens(%s) inside With%sArgs instead, or use %s to customize unbound params\")\n\t}\n",
+					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, hintArgs, m.name, ctx.unboundMethodName[m.name])
 			} else {
-				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with -bundle on %s.%s; remove it from -bundle and use Default%s%sArgsGens() inside With%sArgs instead\")\n\t}\n",
-					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, m.name)
+				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with spec.Bundle on %s.%s; remove it from spec.Bundle and use Default%s%sArgsGens(%s) inside With%sArgs instead\")\n\t}\n",
+					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, hintArgs, m.name)
 			}
 		}
 		if m.hasMixedBundles() {
@@ -1050,7 +1051,7 @@ func (g *generator) emitStatefulValidate(b *bytes.Buffer, ctx *statefulCtx) {
 		if pool.hasTypeParam {
 			fmt.Fprintf(b, "\tif %s(%s.TypeFor[%s](), map[%s.Type]bool{}) {\n",
 				ctx.unsafeBundleHelperName, ctx.reflectAlias, pool.typeExpr, ctx.reflectAlias)
-			fmt.Fprintf(b, "\t\treturn %s.Errorf(\"homun: %s: -bundle pool %s handle type (%%v) is not safe for value equality (contains interface, float, complex, or uncomparable type)\", %s.TypeFor[%s]())\n\t}\n",
+			fmt.Fprintf(b, "\t\treturn %s.Errorf(\"homun: %s: spec.Bundle pool %s handle type (%%v) is not safe for value equality (contains interface, float, complex, or uncomparable type)\", %s.TypeFor[%s]())\n\t}\n",
 				ctx.fmtAlias, ctx.builderType, pool.rawName, ctx.reflectAlias, pool.typeExpr)
 		}
 	}

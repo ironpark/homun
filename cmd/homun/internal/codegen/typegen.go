@@ -190,7 +190,7 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 				return "", fmt.Errorf("recursive type %s: %s; use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t), selfRec.blockReason)
 			}
 			if !selfRec.guarded {
-				return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with min_len=0 or use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
+				return "", fmt.Errorf("unguarded recursive type %s cannot terminate at leaf depth; wrap in pointer/slice/map with spec.MinLen(0) or use spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
 			}
 			if !selfRec.matchesUniformSelf(unaliased) {
 				return "", fmt.Errorf("non-uniform recursive type %s requires spec.Custom(&x.<Field>, fn) or spec.Ignore(&x.<Field>)", g.typeString(t))
@@ -337,7 +337,7 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 			maxLen = fc.MaxLen
 		}
 		if !fc.HasMaxLen && minLen > maxLen {
-			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit spec.MaxLen", minLen, maxLen, typeExpr)
+			return "", fmt.Errorf("spec.MinLen (%d) exceeds default spec.MaxLen (%d) on %s; specify an explicit spec.MaxLen", minLen, maxLen, typeExpr)
 		}
 
 		genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
@@ -352,7 +352,7 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 				} else if selfRec.guarded {
 					childSelf = selfRec.child(true, "")
 				} else {
-					childSelf = selfRec.child(false, fmt.Sprintf("slice min_len=%d > 0 cannot terminate at leaf depth (set min_len=0)", minLen))
+					childSelf = selfRec.child(false, fmt.Sprintf("slice spec.MinLen=%d > 0 cannot terminate at leaf depth (set spec.MinLen(0))", minLen))
 				}
 			}
 			elemExpr, err := g.genExprForTypeRec(u.Elem(), FieldConstraint{}, visiting, isStructField, childSelf)
@@ -382,7 +382,7 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 			maxLen = fc.MaxLen
 		}
 		if !fc.HasMaxLen && minLen > maxLen {
-			return "", fmt.Errorf("min_len (%d) exceeds default max_len (%d) on %s; specify an explicit spec.MaxLen", minLen, maxLen, typeExpr)
+			return "", fmt.Errorf("spec.MinLen (%d) exceeds default spec.MaxLen (%d) on %s; specify an explicit spec.MaxLen", minLen, maxLen, typeExpr)
 		}
 		var childSelfK, childSelfV *selfRecCtx
 		if selfRec != nil {
@@ -390,7 +390,7 @@ func (g *generator) genExprForTypeRec(t types.Type, fc FieldConstraint, visiting
 				childSelfK = selfRec.child(true, "")
 				childSelfV = selfRec.child(true, "")
 			} else {
-				reason := fmt.Sprintf("map min_len=%d > 0 cannot terminate at leaf depth (set min_len=0)", minLen)
+				reason := fmt.Sprintf("map spec.MinLen=%d > 0 cannot terminate at leaf depth (set spec.MinLen(0))", minLen)
 				childSelfK = selfRec.child(false, reason)
 				childSelfV = selfRec.child(false, reason)
 			}
@@ -888,7 +888,7 @@ func (g *generator) genExprForBasic(unaliased types.Type, b *types.Basic, typeEx
 			maxLen := fc.MaxLen
 			if !fc.HasMaxLen {
 				if minLen > 16 {
-					return "", fmt.Errorf("min_len (%d) exceeds default max_len (16) on %s; specify an explicit spec.MaxLen", minLen, typeExpr)
+					return "", fmt.Errorf("spec.MinLen (%d) exceeds default spec.MaxLen (16) on %s; specify an explicit spec.MaxLen", minLen, typeExpr)
 				}
 				maxLen = 16
 			}
