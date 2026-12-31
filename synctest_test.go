@@ -99,9 +99,9 @@ func TestSyncTestShrinksFailureAndDeadlock(t *testing.T) {
 	if execRes.passed {
 		t.Fatal("expected SyncTest failure to be caught")
 	}
-	if !strings.Contains(formatFailureReport("synctest_shrink_fail", t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes), "timeout exceeded: 10s") {
+	if !strings.Contains(formatFailureReport("synctest_shrink_fail", t.Name(), execRes.seed, true, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes), "timeout exceeded: 10s") {
 		t.Fatalf("expected SyncTest failure to shrink to 10s, got:\n%s",
-			formatFailureReport("synctest_shrink_fail", t.Name(), execRes.seed, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
+			formatFailureReport("synctest_shrink_fail", t.Name(), execRes.seed, true, len(execRes.origOut.canonical), execRes.origOut, &execRes.shrinkRes))
 	}
 
 	// 2. Bubble deadlock (leaked blocked goroutine) is captured and shrunk cleanly.
@@ -217,7 +217,7 @@ func TestSyncTestPreservesInnerPanicLocationAndStack(t *testing.T) {
 		t.Fatalf("expected panic(\"A\") to shrink to [5] without drifting to [0]/panic(\"B\"), got %v (sig=%s)",
 			res.shrinkRes.Best, res.shrinkRes.BestSig)
 	}
-	report := formatFailureReport("synctest_panic_location", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
+	report := formatFailureReport("synctest_panic_location", t.Name(), res.seed, true, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
 	if !strings.Contains(report, "panic: A") {
 		t.Fatalf("expected panic: A in report, got:\n%s", report)
 	}
@@ -251,7 +251,7 @@ func TestTContextDerivesFromParentTB(t *testing.T) {
 	})
 	if !res.passed {
 		t.Fatalf("expected pass, got failure:\n%s",
-			formatFailureReport("t_context_parent", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes))
+			formatFailureReport("t_context_parent", t.Name(), res.seed, true, len(res.origOut.canonical), res.origOut, &res.shrinkRes))
 	}
 }
 
@@ -329,7 +329,7 @@ func TestSyncTestCleanupContractAndTeardownIsolation(t *testing.T) {
 		if res.shrinkRes.BestSig.Kind == tape.FailurePanic {
 			t.Fatalf("expected primary assertion failure kind, got FailurePanic (sig=%s)", res.shrinkRes.BestSig)
 		}
-		report := formatFailureReport("synctest_nonfatal_and_cleanup_panic", t.Name(), res.seed, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
+		report := formatFailureReport("synctest_nonfatal_and_cleanup_panic", t.Name(), res.seed, true, len(res.origOut.canonical), res.origOut, &res.shrinkRes)
 		if !strings.Contains(report, "primary bug") {
 			t.Fatalf("expected primary error in report:\n%s", report)
 		}

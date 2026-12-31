@@ -204,35 +204,45 @@ func formatFloatExpr(f float64, bitSize int) string {
 
 func (st *goLitState) quoteGoStringLiteral(s string) string {
 	const maxQuotedBytes = maxOutputBytes / 2
-	q := strconv.Quote(s)
-	if len(q) <= maxQuotedBytes {
+	prefix := s
+	if len(prefix) > maxQuotedBytes {
+		st.exact = false
+		cut := maxQuotedBytes
+		for cut > 0 && !utf8.RuneStart(prefix[cut]) {
+			cut--
+		}
+		prefix = prefix[:cut]
+	} else if q := strconv.Quote(prefix); len(q) <= maxQuotedBytes {
 		return q
 	}
 	st.exact = false
-	// Binary search the longest valid UTF-8 prefix of s whose strconv.Quote fits in maxQuotedBytes.
-	lo, hi := 0, len(s)
+	if len(prefix) == 0 {
+		return fmt.Sprintf(`"" /* +%d bytes omitted */`, len(s))
+	}
+	// Binary search the longest valid UTF-8 prefix of prefix whose strconv.Quote fits in maxQuotedBytes.
+	lo, hi := 0, len(prefix)-1
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
 		n := mid
-		for n > lo && !utf8.RuneStart(s[n]) {
+		for n > lo && n < len(prefix) && !utf8.RuneStart(prefix[n]) {
 			n--
 		}
-		if n == lo && mid < len(s) {
+		if n == lo && mid < len(prefix) {
 			// Advance past a single multi-byte rune only if it still fits.
-			_, sz := utf8.DecodeRuneInString(s[lo:])
-			if lo+sz <= hi && len(strconv.Quote(s[:lo+sz])) <= maxQuotedBytes {
+			_, sz := utf8.DecodeRuneInString(prefix[lo:])
+			if lo+sz <= hi && len(strconv.Quote(prefix[:lo+sz])) <= maxQuotedBytes {
 				lo += sz
 				continue
 			}
 			break
 		}
-		if len(strconv.Quote(s[:n])) <= maxQuotedBytes {
+		if len(strconv.Quote(prefix[:n])) <= maxQuotedBytes {
 			lo = n
 		} else {
 			hi = n - 1
 		}
 	}
-	return fmt.Sprintf("%s /* +%d bytes omitted */", strconv.Quote(s[:lo]), len(s)-lo)
+	return fmt.Sprintf("%s /* +%d bytes omitted */", strconv.Quote(prefix[:lo]), len(s)-lo)
 }
 
 func (st *goLitState) format(rv reflect.Value, depth int) string {
@@ -401,29 +411,55 @@ func (st *goLitState) format(rv reflect.Value, depth int) string {
 			kStr string
 			vStr string
 		}
-		keys := rv.MapKeys()
-		entries := make([]mapKV, 0, min(len(keys), maxCollectionElems))
+		const maxSortScan = maxCollectionElems * 2
+		total := rv.Len()
+		if total > maxSortScan {
+			st.exact = false
+			return st.charge(fmt.Sprintf("%s{/* +%d entries omitted */}", typeName, total))
+		}
 		type keyedVal struct {
 			sortKey string
+			sortVal string
 			k       reflect.Value
+			v       reflect.Value
 		}
-		sortedKeys := make([]keyedVal, len(keys))
-		for i, k := range keys {
-			sortedKeys[i] = keyedVal{sortKey: formatValue(k), k: k}
+		sortedKeys := make([]keyedVal, 0, total)
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			v := iter.Value()
+			sortedKeys = append(sortedKeys, keyedVal{
+				sortKey: formatValue(k),
+				k:       k,
+				v:       v,
+			})
+		}
+		// Tie-break colliding formatted keys (e.g. distinct pointers or NaN floats) by value.
+		keyCounts := make(map[string]int, len(sortedKeys))
+		for _, kv := range sortedKeys {
+			keyCounts[kv.sortKey]++
+		}
+		for i := range sortedKeys {
+			if keyCounts[sortedKeys[i].sortKey] > 1 {
+				sortedKeys[i].sortVal = formatValue(sortedKeys[i].v)
+			}
 		}
 		slices.SortFunc(sortedKeys, func(a, b keyedVal) int {
-			return cmp.Compare(a.sortKey, b.sortKey)
+			if d := cmp.Compare(a.sortKey, b.sortKey); d != 0 {
+				return d
+			}
+			return cmp.Compare(a.sortVal, b.sortVal)
 		})
 
+		entries := make([]mapKV, 0, min(len(sortedKeys), maxCollectionElems))
 		limit := min(len(sortedKeys), maxCollectionElems)
 		for i := range limit {
 			if st.budgetExceeded() {
 				limit = i
 				break
 			}
-			k := sortedKeys[i].k
-			kLit := st.format(k, depth+1)
-			vLit := st.format(rv.MapIndex(k), depth+1)
+			kLit := st.format(sortedKeys[i].k, depth+1)
+			vLit := st.format(sortedKeys[i].v, depth+1)
 			entries = append(entries, mapKV{kStr: kLit, vStr: vLit})
 		}
 		var b strings.Builder
@@ -468,8 +504,8 @@ func (st *goLitState) format(rv reflect.Value, depth int) string {
 				continue
 			}
 			if st.budgetExceeded() {
-				omittedBudget++
-				continue
+				omittedBudget = rt.NumField() - i
+				break
 			}
 			if written > 0 {
 				b.WriteString(", ")

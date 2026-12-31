@@ -141,13 +141,18 @@ func DecodeReplay(encoded string, maxDraws int) (ReplayData, error) {
 	if err != nil {
 		return ReplayData{}, fmt.Errorf("homun: invalid replay schema hash: %w", err)
 	}
-	maxHexLen := int64(count) * binary.MaxVarintLen64 * 2
-	if int64(len(parts[4])) > maxHexLen {
-		return ReplayData{}, fmt.Errorf("homun: replay payload too large for %d choices (%d hex chars > max %d)", count, len(parts[4]), maxHexLen)
+	if int64(count) <= math.MaxInt64/(binary.MaxVarintLen64*2) {
+		maxHexLen := int64(count) * binary.MaxVarintLen64 * 2
+		if int64(len(parts[4])) > maxHexLen {
+			return ReplayData{}, fmt.Errorf("homun: replay payload too large for %d choices (%d hex chars > max %d)", count, len(parts[4]), maxHexLen)
+		}
 	}
 	raw, err := hex.DecodeString(parts[4])
 	if err != nil {
 		return ReplayData{}, fmt.Errorf("homun: invalid replay payload hex: %w", err)
+	}
+	if len(raw) < count {
+		return ReplayData{}, fmt.Errorf("homun: truncated replay payload (got %d bytes for %d choices)", len(raw), count)
 	}
 
 	vals := make([]uint64, 0, min(count, 1024))

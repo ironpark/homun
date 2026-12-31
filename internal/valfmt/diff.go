@@ -544,7 +544,8 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int, unexpor
 			})
 			for _, res := range results {
 				for _, ln := range res.lines {
-					if st.limitReached() {
+					if len(st.lines) >= maxDiffLines || (len(st.lines) > 0 && st.bytes+len(ln) > maxDiffBytes) {
+						st.truncated = true
 						return
 					}
 					st.addLine(ln)
@@ -571,6 +572,11 @@ func (st *diffState) diffMap(path string, r, c reflect.Value, depth int, unexpor
 }
 
 func (st *diffState) largeMapsEqual(r, c reflect.Value, depth int, unexported bool) bool {
+	origNodes := st.nodes
+	chargeUnequal := func() {
+		// Charge a map-order-independent budget so downstream field truncation is deterministic.
+		st.nodes = min(maxDiffNodes, origNodes+r.Len())
+	}
 	iter := r.MapRange()
 	for iter.Next() {
 		if st.nodes >= maxDiffNodes {
@@ -579,11 +585,13 @@ func (st *diffState) largeMapsEqual(r, c reflect.Value, depth int, unexported bo
 		st.nodes++
 		cv := c.MapIndex(iter.Key())
 		if !cv.IsValid() {
+			chargeUnequal()
 			return false
 		}
 		rv := iter.Value()
 		if eq, ok := safeEqualValues(rv, cv); ok {
 			if !eq {
+				chargeUnequal()
 				return false
 			}
 			continue
@@ -596,6 +604,9 @@ func (st *diffState) largeMapsEqual(r, c reflect.Value, depth int, unexported bo
 		sub.diff("", rv, cv, depth+1, unexported)
 		st.nodes = sub.nodes
 		if len(sub.lines) > 0 || sub.truncated || st.nodes >= maxDiffNodes {
+			if st.nodes < maxDiffNodes {
+				chargeUnequal()
+			}
 			return false
 		}
 	}

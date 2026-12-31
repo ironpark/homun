@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ironpark/homun/internal/atomicfile"
 	"github.com/ironpark/homun/internal/tape"
@@ -17,13 +18,13 @@ import (
 func formatMultiFailureReport(propID, testName string, seed uint64, failures []collectedFailure) string {
 	if len(failures) == 1 {
 		f := failures[0]
-		return formatFailureReport(propID, testName, seed, len(f.origOut.canonical), f.origOut, &f.shrinkRes)
+		return formatFailureReport(propID, testName, seed, true, len(f.origOut.canonical), f.origOut, &f.shrinkRes)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "homun: collected %d distinct failures for %s (seed=%d)\n", len(failures), testName, seed)
 	for i, f := range failures {
 		fmt.Fprintf(&b, "\n--- failure %d/%d (%s) ---\n", i+1, len(failures), f.shrinkRes.BestSig)
-		b.WriteString(formatFailureReport(propID, testName, seed, len(f.origOut.canonical), f.origOut, &f.shrinkRes))
+		b.WriteString(formatFailureReport(propID, testName, seed, true, len(f.origOut.canonical), f.origOut, &f.shrinkRes))
 		if i+1 < len(failures) {
 			b.WriteByte('\n')
 		}
@@ -92,10 +93,10 @@ func payloadFailureSummary(p runPayload) string {
 		return firstLineSummary(p.failMsgs[0])
 	}
 	if p.panicVal != nil {
-		return firstLineSummary(fmt.Sprintf("panic: %v", p.panicVal))
+		return firstLineSummary(fmt.Sprintf("panic: %s", formatPanicOrErr(p.panicVal)))
 	}
 	if len(p.cleanupErrs) > 0 {
-		return firstLineSummary(fmt.Sprintf("cleanup error: %v", p.cleanupErrs[0]))
+		return firstLineSummary(fmt.Sprintf("cleanup error: %s", formatPanicOrErr(p.cleanupErrs[0])))
 	}
 	return ""
 }
@@ -147,12 +148,12 @@ func formatGoTestRunPattern(testName string) string {
 	return "^" + strings.Join(parts, "/") + "$"
 }
 
-func formatFailureReport(propID, testName string, seed uint64, origLen int, orig runOutcome, sRes *tape.ShrinkResult) string {
+func formatFailureReport(propID, testName string, seed uint64, hasSeed bool, origLen int, orig runOutcome, sRes *tape.ShrinkResult) string {
 	var b strings.Builder
 	if sRes == nil {
 		fmt.Fprintf(&b, "homun: property failed (%s)\n", orig.sig)
 		b.WriteString(formatPayloadDetails(orig.payload))
-		if seed != 0 {
+		if hasSeed {
 			fmt.Fprintf(&b, "\nseed: HOMUN_NO_CACHE=1 HOMUN_SEED=%d", seed)
 		}
 		return b.String()
@@ -169,7 +170,7 @@ func formatFailureReport(propID, testName string, seed uint64, origLen int, orig
 	}
 	b.WriteString(formatPayloadDetails(payload))
 	fmt.Fprintf(&b, "\nreproduce:\n  HOMUN_REPLAY=%s go test -run=%s", replayStr, runPat)
-	if seed != 0 {
+	if hasSeed {
 		fmt.Fprintf(&b, "\n  HOMUN_NO_CACHE=1 HOMUN_SEED=%d go test -run=%s", seed, runPat)
 	}
 
@@ -201,7 +202,7 @@ func formatPayloadDetails(p runPayload) string {
 		}
 	}
 	if p.panicVal != nil {
-		fmt.Fprintf(&b, "panic: %v\n", p.panicVal)
+		fmt.Fprintf(&b, "panic: %s\n", formatPanicOrErr(p.panicVal))
 		if p.panicStack != "" {
 			lines := strings.Split(p.panicStack, "\n")
 			limit := min(len(lines), 12)
@@ -221,10 +222,28 @@ func formatPayloadDetails(p runPayload) string {
 	if len(p.cleanupErrs) > 0 {
 		b.WriteString("cleanup errors:\n")
 		for _, ce := range p.cleanupErrs {
-			fmt.Fprintf(&b, "  %v\n", ce)
+			fmt.Fprintf(&b, "  %s\n", formatPanicOrErr(ce))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatPanicOrErr(v any) string {
+	if s, ok := v.(string); ok {
+		const maxLen = 4096
+		if len(s) <= maxLen {
+			return s
+		}
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = maxLen
+		}
+		return s[:cut] + "..."
+	}
+	return valfmt.Format(v)
 }
 
 func formatDrawnValue(v any) string {

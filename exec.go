@@ -301,6 +301,12 @@ func startShrinkWorkerPool(
 			var workerCleanup func()
 			if workerPropFactory != nil {
 				setupOK := false
+				setupDone := false
+				defer func() {
+					if !setupDone {
+						readyCh <- false
+					}
+				}()
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
@@ -310,6 +316,7 @@ func startShrinkWorkerPool(
 					workerProp, workerCleanup = workerPropFactory()
 					setupOK = true
 				}()
+				setupDone = true
 				if !setupOK {
 					readyCh <- false
 					return
@@ -491,7 +498,9 @@ func shrinkFailure(
 			}
 			var deadlockCount atomic.Int32
 			sCfg.Workers = cfg.workers
-			sCfg.Aborted = func() bool { return pool.aborted.Load() }
+			sCfg.Aborted = func() bool {
+				return pool.aborted.Load() || deadlockCount.Load() >= maxSyncTestDeadlockShrinks
+			}
 			sCfg.EvalBatch = func(cands [][]uint64) []tape.EvalResult {
 				if pool.aborted.Load() || deadlockCount.Load() >= maxSyncTestDeadlockShrinks {
 					out := make([]tape.EvalResult, len(cands))

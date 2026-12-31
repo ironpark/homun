@@ -154,6 +154,12 @@ func matchReplayOverride(cfg config, propID string) (bool, error) {
 //   - If schema matches and prop passes: PASSES with a log note (suitable for fix verification
 //     and regression tests).
 func Replay(t *testing.T, encoded string, prop func(t *T), opts ...Option) {
+	if t == nil {
+		panic("homun.Replay: nil *testing.T")
+	}
+	if prop == nil {
+		panic("homun.Replay: nil property function")
+	}
 	t.Helper()
 	cfg := resolveConfig(opts, true)
 	propID := t.Name()

@@ -25,6 +25,10 @@ type Source struct {
 	replayVals       []uint64
 	replayPos        int
 	noReplayBoundary bool
+	nextRepeatID     int
+	activeRepeats    []int
+	boundaryActive   bool
+	boundaryRepeats  []int
 
 	// Recorded canonical trace
 	choices   []Choice
@@ -252,15 +256,18 @@ func (s *Source) SubSchemaHash(startChoice, startSpan int) uint64 {
 	subChoices := s.choices[startChoice:]
 	var subSpans []Span
 	if startSpan < len(s.spans) {
+		remap := make([]int, len(s.spans)-startSpan)
 		subSpans = make([]Span, 0, len(s.spans)-startSpan)
-		for _, sp := range s.spans[startSpan:] {
+		for i, sp := range s.spans[startSpan:] {
 			if sp.Start < startChoice {
+				remap[i] = -1
 				continue
 			}
 			relParent := -1
 			if sp.Parent >= startSpan {
-				relParent = sp.Parent - startSpan
+				relParent = remap[sp.Parent-startSpan]
 			}
+			remap[i] = len(subSpans)
 			end := max(sp.End-startChoice, 0)
 			subSpans = append(subSpans, Span{
 				Start:  sp.Start - startChoice,
@@ -306,13 +313,48 @@ func NewShrinkSource(values []uint64, limits Limits) *Source {
 // Mode returns the source's execution mode.
 func (s *Source) Mode() Mode { return s.mode }
 
+// EnterRepeat pushes a unique frame identifier onto the active Repeat stack for replay-boundary scoping.
+func (s *Source) EnterRepeat() int {
+	s.nextRepeatID++
+	id := s.nextRepeatID
+	s.activeRepeats = append(s.activeRepeats, id)
+	return id
+}
+
+// ExitRepeat pops the active Repeat frame identifier.
+func (s *Source) ExitRepeat() {
+	if n := len(s.activeRepeats); n > 0 {
+		s.activeRepeats = s.activeRepeats[:n-1]
+	}
+}
+
 // AtReplayBoundary reports whether a strict ModeReplay source has consumed its exact
 // recorded tape at a clean loop-iteration boundary (e.g., after an early-abort failure
 // inside Repeat has since been fixed). It is NEVER true in ModeCheck/ModeFuzz/ModeShrink
 // and is checked only between completed Repeat iterations, so mid-step truncation still
 // triggers OverrunSignal.
 func (s *Source) AtReplayBoundary() bool {
-	return !s.noReplayBoundary && s.mode == ModeReplay && s.replayPos == len(s.replayVals)
+	return !s.noReplayBoundary && !s.boundaryActive && s.mode == ModeReplay && s.replayPos == len(s.replayVals)
+}
+
+// ConsumeReplayBoundary checks whether the current Repeat frame may exit cleanly at EOF
+// in strict ModeReplay. The first triggering Repeat records its active repeat stack; only
+// enclosing ancestor Repeats unwinding strictly along that stack may also exit cleanly, so
+// newly added trailing sibling Repeats fail loudly with OverrunSignal.
+func (s *Source) ConsumeReplayBoundary() bool {
+	if s.noReplayBoundary || s.mode != ModeReplay || s.replayPos != len(s.replayVals) {
+		return false
+	}
+	if !s.boundaryActive {
+		s.boundaryActive = true
+		s.boundaryRepeats = slices.Clone(s.activeRepeats)
+		return true
+	}
+	n := len(s.activeRepeats)
+	if n == 0 || n > len(s.boundaryRepeats) {
+		return false
+	}
+	return slices.Equal(s.activeRepeats, s.boundaryRepeats[:n])
 }
 
 // ChargeStep accounts for an element/loop step even when a generator draws zero choices

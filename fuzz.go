@@ -29,6 +29,12 @@ func isFuzzingWorker() bool {
 //     counterexample is verified under strict ModeReplay before saving to the corpus.
 //   - If HOMUN_REPLAY matches propID (f.Name() or WithPropID), strict Replay runs against that recorded tape.
 func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
+	if f == nil {
+		panic("homun.Fuzz: nil *testing.F")
+	}
+	if prop == nil {
+		panic("homun.Fuzz: nil property function")
+	}
 	f.Helper()
 	cfg := resolveConfig(opts, true)
 	limits := tape.Limits{MaxDraws: cfg.maxDraws}
@@ -76,7 +82,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 				verifySrc := tape.NewReplaySource(sRes.Best, limits)
 				verifyOut := runSingle(t, propID, verifySrc, prop, nil)
 				schemaStatus := verifySrc.ValidateReplay(len(sRes.BestChoices), wantSchema)
-				sigOK := cfg.shrinkAny || verifyOut.sig == sRes.BestSig
+				sigOK := cfg.shrinkAny || sRes.BestSig.Matches(verifyOut.sig)
 				if verifyOut.outcome == tape.OutcomeFail && schemaStatus == tape.OutcomePass && sigOK {
 					if savedPath, err := saveCorpusEntry(cfg, propID, bestReplay); err != nil {
 						t.Logf("homun: failed to save regression corpus entry: %v", err)
@@ -96,7 +102,7 @@ func Fuzz(f *testing.F, prop func(t *T), opts ...Option) {
 					t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
 				}
 			}
-			t.Fatalf("%s", formatFailureReport(propID, fuzzTestName, 0, len(out.canonical), out, &sRes))
+			t.Fatalf("%s", formatFailureReport(propID, fuzzTestName, 0, false, len(out.canonical), out, &sRes))
 		default:
 			t.Fatalf("homun: unexpected fuzz outcome %s", out.outcome)
 		}

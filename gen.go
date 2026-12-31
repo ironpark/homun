@@ -152,12 +152,14 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 
 	maxExtra := maxLen - minLen
 	repID := s.inner.BeginRepeat(minLen, maxLen)
+	_ = s.inner.EnterRepeat()
+	defer s.inner.ExitRepeat()
 	for i := range maxLen {
 		// In strict ModeReplay, a failure recorded mid-Repeat stops before emitting a trailing
 		// stop bit. Once the bug is fixed, stopping cleanly at the exact step boundary allows
 		// strict Replay to validate the full schema and pass, while mid-step truncation still
 		// triggers OverrunSignal inside body.
-		if i >= minLen && s.inner.AtReplayBoundary() {
+		if i >= minLen && s.inner.ConsumeReplayBoundary() {
 			return
 		}
 		s.inner.ChargeStep()
@@ -181,7 +183,11 @@ func (s *Source) Repeat(minLen, maxLen int, body func(i int) bool) {
 			return
 		}
 	}
-	// Always emit trailing stop marker at maxLen.
+	// Always emit trailing stop marker at maxLen, unless strict ModeReplay hit a clean
+	// EOF boundary from a failure recorded inside the final element (i == maxLen - 1).
+	if s.inner.ConsumeReplayBoundary() {
+		return
+	}
 	_ = s.inner.Draw(0)
 }
 

@@ -103,3 +103,41 @@ func TestGoLiteral_ValidSyntaxAndSemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestGoLiteral_BoundaryTruncationAndDeterminism(t *testing.T) {
+	// 4093 'a' + '\n' previously panicked in quoteGoStringLiteral (hi == len(s)).
+	edge := strings.Repeat("a", 4093) + "\n"
+	lit, exact := valfmt.GoLiteral(edge, "")
+	if exact {
+		t.Fatalf("expected truncated edge string to have exact=false")
+	}
+	if strings.Contains(lit, "panic:") || !strings.Contains(lit, "bytes omitted") {
+		t.Fatalf("unexpected edge literal: %q", lit)
+	}
+	mustParseGoExpr(t, lit)
+
+	// Large map (> 128 entries) must cap deterministically without scanning all keys.
+	bigMap := make(map[int]int, 200)
+	for i := range 200 {
+		bigMap[i] = i
+	}
+	mlit, mexact := valfmt.GoLiteral(bigMap, "")
+	if mexact || !strings.Contains(mlit, "+200 entries omitted") {
+		t.Fatalf("unexpected big map literal: exact=%v lit=%s", mexact, mlit)
+	}
+	mustParseGoExpr(t, mlit)
+
+	// Distinct pointer keys with identical formatted values must sort deterministically by value.
+	k1, k2 := 1, 1
+	cm := map[*int]string{&k1: "b", &k2: "a"}
+	first, _ := valfmt.GoLiteral(cm, "")
+	for range 20 {
+		got, _ := valfmt.GoLiteral(cm, "")
+		if got != first {
+			t.Fatalf("non-deterministic colliding map literal:\nfirst=%s\ngot=%s", first, got)
+		}
+	}
+	if strings.Index(first, `"a"`) > strings.Index(first, `"b"`) {
+		t.Fatalf("expected value tie-break ordering a before b, got %s", first)
+	}
+}

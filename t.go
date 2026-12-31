@@ -90,8 +90,6 @@ func newT(outer testing.TB, propName string, src *tape.Source) *T {
 		outer:    outer,
 		propName: propName,
 		src:      &Source{inner: src},
-		labels:   make(map[string]int),
-		helpers:  make(map[string]struct{}),
 	}
 }
 
@@ -209,6 +207,9 @@ func (t *T) Label(name string) {
 		return
 	}
 	t.mu.Lock()
+	if t.labels == nil {
+		t.labels = make(map[string]int)
+	}
 	t.labels[name]++
 	t.mu.Unlock()
 }
@@ -579,6 +580,9 @@ func (t *T) registerHelper() {
 			!strings.HasSuffix(fr.Function, ".(*T).registerHelper") &&
 			!strings.HasSuffix(fr.Function, ".(*tbAdapter).Helper") {
 			t.mu.Lock()
+			if t.helpers == nil {
+				t.helpers = make(map[string]struct{})
+			}
 			t.helpers[fr.Function] = struct{}{}
 			t.mu.Unlock()
 			return
@@ -969,29 +973,38 @@ func (t *T) snapshotStats() (labels map[string]int, covers map[string]coverEntry
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.labels) > 0 {
-		labels = make(map[string]int, len(t.labels))
-		maps.Copy(labels, t.labels)
+		labels = t.labels
+		t.labels = nil
 	}
 	if len(t.covers) > 0 || len(t.sometimesSawFalse) > 0 {
-		covers = make(map[string]coverEntry, len(t.covers)+len(t.sometimesSawFalse))
-		maps.Copy(covers, t.covers)
-		for k := range t.sometimesSawFalse {
-			cur := covers[k]
-			cur.sometimesSawFalse = true
-			covers[k] = cur
+		if len(t.sometimesSawFalse) == 0 {
+			covers = t.covers
+			t.covers = nil
+		} else {
+			covers = t.covers
+			if covers == nil {
+				covers = make(map[string]coverEntry, len(t.sometimesSawFalse))
+			}
+			for k := range t.sometimesSawFalse {
+				cur := covers[k]
+				cur.sometimesSawFalse = true
+				covers[k] = cur
+			}
+			t.covers = nil
+			t.sometimesSawFalse = nil
 		}
 	}
 	if len(t.targets) > 0 {
-		targets = make(map[string]float64, len(t.targets))
-		maps.Copy(targets, t.targets)
+		targets = t.targets
+		t.targets = nil
 	}
 	if len(t.alwaysReached) > 0 {
-		always = make(map[string]int, len(t.alwaysReached))
-		maps.Copy(always, t.alwaysReached)
+		always = t.alwaysReached
+		t.alwaysReached = nil
 	}
 	if len(t.sometimes) > 0 {
-		sometimes = make(map[string]bool, len(t.sometimes))
-		maps.Copy(sometimes, t.sometimes)
+		sometimes = t.sometimes
+		t.sometimes = nil
 	}
 	return labels, covers, targets, always, sometimes
 }

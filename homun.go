@@ -1233,6 +1233,9 @@ type Result struct {
 // Unlike Check, Run is strictly deterministic from opts alone and does NOT read HOMUN_*
 // environment variables or the local failure cache.
 func Run(propName string, prop func(t *T), opts ...Option) Result {
+	if prop == nil {
+		panic("homun.Run: nil property function")
+	}
 	return runWithFactory(propName, prop, nil, opts...)
 }
 
@@ -1305,6 +1308,7 @@ func runWithFactory(propName string, prop func(t *T), workerPropFactory func() (
 			Seed:            execRes.seed,
 			Checks:          execRes.checks,
 			Discards:        execRes.discards,
+			FailureSig:      "gave_up",
 			FailureReport:   fmt.Sprintf("homun: gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
 			LabelCounts:     execRes.labelCounts,
 			CoverCounts:     execRes.coverCounts,
@@ -1325,7 +1329,7 @@ func runWithFactory(propName string, prop func(t *T), workerPropFactory func() (
 		sr := f.shrinkRes
 		sum := FailureSummary{
 			FailureSig:    sr.BestSig.String(),
-			FailureReport: formatFailureReport(propID, propName, execRes.seed, len(f.origOut.canonical), f.origOut, &sr),
+			FailureReport: formatFailureReport(propID, propName, execRes.seed, true, len(f.origOut.canonical), f.origOut, &sr),
 			ShrinkStatus:  sr.Status.String(),
 			ShrinkRuns:    sr.Runs,
 			OrigChoices:   len(f.origOut.canonical),
@@ -1370,6 +1374,12 @@ func runWithFactory(propName string, prop func(t *T), workerPropFactory func() (
 // Check runs prop repeatedly against generated inputs, shrinking any counterexample
 // using the unified Choice-Tape shortlex shrinker before reporting to t.
 func Check(t *testing.T, prop func(t *T), opts ...Option) {
+	if t == nil {
+		panic("homun.Check: nil *testing.T")
+	}
+	if prop == nil {
+		panic("homun.Check: nil property function")
+	}
 	t.Helper()
 	checkWithFactory(t, prop, nil, opts...)
 }
@@ -1617,7 +1627,7 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 							t.Logf("%s", strings.TrimPrefix(jsonNote, "\n"))
 						}
 					}
-					t.Fatalf("%s", formatFailureReport(propID, t.Name(), cfg.seed, len(cOut.canonical), cOut, &sRes))
+					t.Fatalf("%s", formatFailureReport(propID, t.Name(), cfg.seed, true, len(cOut.canonical), cOut, &sRes))
 					return
 				case cOut.outcome == tape.OutcomePass && schemaOK:
 					removeCachedReplay(cachePath)

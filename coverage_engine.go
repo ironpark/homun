@@ -21,6 +21,7 @@ const (
 	covMaxNoveltyKinds      = 32
 	covMaxNoveltyPerKind    = 16_384
 	covNoveltyLowCardCutoff = 64
+	covMaxSeenEntries       = 16_384
 
 	maxCovTablePkgID  = 4096
 	maxCovTableFuncID = 65536
@@ -414,7 +415,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		for k, cnt := range out.payload.labels {
 			if cnt > 0 {
 				keys = append(keys, k)
-				if !ce.seenLabels[k] {
+				if !ce.seenLabels[k] && len(ce.seenLabels) < covMaxSeenEntries {
 					ce.seenLabels[k] = true
 					newLabels++
 				}
@@ -423,7 +424,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		if len(keys) > 0 {
 			slices.Sort(keys)
 			comboHash := hashStringSlice(keys)
-			if !ce.seenLabelCombos[comboHash] {
+			if !ce.seenLabelCombos[comboHash] && len(ce.seenLabelCombos) < covMaxSeenEntries {
 				ce.seenLabelCombos[comboHash] = true
 				newLabelCombo = 1
 			}
@@ -432,7 +433,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 
 	newCoverHits := 0
 	for k, c := range out.payload.covers {
-		if c.hit && !ce.seenCoverHits[k] {
+		if c.hit && !ce.seenCoverHits[k] && len(ce.seenCoverHits) < covMaxSeenEntries {
 			ce.seenCoverHits[k] = true
 			newCoverHits++
 		}
@@ -440,7 +441,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 
 	newSometimesHits := 0
 	for k, hit := range out.payload.sometimes {
-		if hit && !ce.seenSometimesHits[k] {
+		if hit && !ce.seenSometimesHits[k] && len(ce.seenSometimesHits) < covMaxSeenEntries {
 			ce.seenSometimesHits[k] = true
 			newSometimesHits++
 		}
@@ -478,7 +479,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 	newSchema := 0
 	if len(out.choices) > 0 {
 		sh := tape.SchemaHash(out.choices, out.spans)
-		if !ce.seenSchemas[sh] {
+		if !ce.seenSchemas[sh] && len(ce.seenSchemas) < covMaxSeenEntries {
 			ce.seenSchemas[sh] = true
 			newSchema = 1
 		}

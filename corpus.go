@@ -13,7 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var pruneReportMu sync.Mutex
 
 func isCIEnv() bool {
 	v := strings.TrimSpace(os.Getenv("CI"))
@@ -48,7 +51,18 @@ func loadCachedReplay(path string) (replay string, sig string, ok bool) {
 	if path == "" {
 		return "", "", false
 	}
-	b, err := os.ReadFile(path)
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", "", false
+	}
+	defer root.Close()
+	fi, err := root.Lstat(base)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", "", false
+	}
+	b, err := readRootFileBounded(root, base, maxCorpusFileBytes)
 	if err != nil {
 		return "", "", false
 	}
@@ -399,6 +413,8 @@ func appendPruneReport(reportPath, line string) {
 	if reportPath == "" || line == "" {
 		return
 	}
+	pruneReportMu.Lock()
+	defer pruneReportMu.Unlock()
 	f, err := os.OpenFile(reportPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
