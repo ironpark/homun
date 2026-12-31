@@ -54,6 +54,7 @@ type Options struct {
 	BaselinePath      string
 	OutDir            string
 	SARIFPath         string
+	FrontierDir       string
 	Summary           string
 	SaveCorpus        bool
 	Tags              string
@@ -93,6 +94,14 @@ type BaselineSummary struct {
 	Resolved         []BaselineFindingRef `json:"resolved,omitempty"`
 }
 
+// FrontierSummary records persistent coverage-guided frontier corpus counts.
+type FrontierSummary struct {
+	Dir          string `json:"dir"`
+	InitialSeeds int    `json:"initial_seeds"`
+	FinalSeeds   int    `json:"final_seeds"`
+	AddedSeeds   int    `json:"added_seeds"`
+}
+
 // InjectSummary records active -inject settings in report.json.
 type InjectSummary struct {
 	Targets     []string `json:"targets"`
@@ -126,6 +135,7 @@ type Report struct {
 	TotalOccurrences  int              `json:"total_occurrences"`
 	FindingsTruncated bool             `json:"findings_truncated,omitempty"`
 	Baseline          *BaselineSummary `json:"baseline,omitempty"`
+	Frontier          *FrontierSummary `json:"frontier,omitempty"`
 	Inject            *InjectSummary   `json:"inject,omitempty"`
 	Warnings          []string         `json:"warnings,omitempty"`
 	Findings          []*Finding       `json:"findings"`

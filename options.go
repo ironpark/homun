@@ -35,6 +35,7 @@ type config struct {
 	noCache           bool
 	cacheDir          string
 	corpusDir         string
+	frontierDir       string
 	saveCorpus        bool
 	strictCorpus      bool
 	pruneMode         pruneMode
@@ -114,6 +115,11 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	applyEnvBoolOverride("HOMUN_NO_TARGET", &cfg.noTarget)
 	applyEnvBoolOverride("HOMUN_SWARM", &cfg.swarm)
 	applyEnvBoolOverride("HOMUN_COVERAGE_GUIDED", &cfg.coverageGuided)
+	if cfg.frontierDir == "" {
+		if fd := strings.TrimSpace(os.Getenv("HOMUN_FRONTIER_DIR")); fd != "" && fd != "0" && !strings.EqualFold(fd, "false") {
+			cfg.frontierDir = fd
+		}
+	}
 	if !cfg.workersSet {
 		if n, ok := parseEnvPositiveInt("HOMUN_WORKERS"); ok {
 			cfg.workers = n
@@ -263,6 +269,15 @@ func WithCacheDir(dir string) Option {
 func WithCorpusDir(dir string) Option {
 	return func(c *config) {
 		c.corpusDir = dir
+	}
+}
+
+// WithFrontierDir enables persistent coverage-guided frontier corpus loading and saving
+// in dir (storing bounded, os.Root-confined v1: *.frontier replay tokens separate from
+// testdata/homun). Can also be set for Check via HOMUN_FRONTIER_DIR.
+func WithFrontierDir(dir string) Option {
+	return func(c *config) {
+		c.frontierDir = strings.TrimSpace(dir)
 	}
 }
 

@@ -180,6 +180,7 @@ explore Flags:
   -baseline=<report.json>    Previous homun.explore.v1 report.json for baseline regression diff
   -out=<dir>                 Write report.json, report.md, and findings/* artifacts
   -sarif=<path>              Write SARIF 2.1.0 JSON report (works with or without -out)
+  -frontier-dir=<dir>        Persist coverage-guided frontier seeds across runs (HOMUN_FRONTIER_DIR)
   -summary=<github|path>     Append Markdown report to $GITHUB_STEP_SUMMARY or write to file
   -save-corpus               Promote verified primary non-flaky tokens into testdata/homun/
   -tags=<tags>               Build tags for compilation and overlay

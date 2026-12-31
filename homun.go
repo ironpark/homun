@@ -481,6 +481,7 @@ func newCheckRunner(outer testing.TB, propID, testName string, cfg config, prop 
 	}
 	if cfg.coverageGuided {
 		r.ce = newCoverageEngine(cfg.seed, cfg.checks, cfg.maxDraws)
+		r.ce.trackSpans = cfg.frontierDir != "" && cfg.pruneMode == pruneOff
 	}
 	if r.multiFail {
 		r.seenOrigSigs = make(map[string]bool, cfg.maxFailures)
@@ -1076,7 +1077,71 @@ func (r *checkRunner) handleSequentialDiscard(plan seqAttemptPlan) (gaveUp bool)
 	return r.discards > r.cfg.maxDiscards
 }
 
+func (r *checkRunner) loadFrontierSeeds() (checkExecution, bool) {
+	if r.ce == nil || r.cfg.frontierDir == "" || r.cfg.pruneMode != pruneOff {
+		return checkExecution{}, false
+	}
+	loaded := loadFrontierTokens(r.cfg.frontierDir, r.propID, r.cfg.maxDraws)
+	if len(loaded) == 0 {
+		return checkExecution{}, false
+	}
+	maxSeed := min(len(loaded), max(r.cfg.checks/2, 8))
+	if len(loaded) > maxSeed {
+		for i := range maxSeed {
+			j := i + r.ce.rng.N(len(loaded)-i)
+			loaded[i], loaded[j] = loaded[j], loaded[i]
+		}
+		loaded = loaded[:maxSeed]
+	}
+	for _, rd := range loaded {
+		src := tape.NewReplaySource(rd.Values, r.limits)
+		r.ce.beginIteration()
+		out := runSingleWithOpts(r.outer, r.propID, src, r.prop, r.goexitCheckHint, runSingleOpts{
+			trackNovelty: true,
+		})
+		switch out.outcome {
+		case tape.OutcomePass:
+			r.ce.observeFrontierSeed(out)
+		case tape.OutcomeFail:
+			if r.multiFail {
+				r.failedAttempts++
+				r.consecDiscards = 0
+				sigKey := out.sig.String()
+				if !r.seenOrigSigs[sigKey] && !r.reportedSigs[sigKey] {
+					r.seenOrigSigs[sigKey] = true
+					r.shrinkAndCollect(out)
+					if len(r.collected) >= r.cfg.maxFailures {
+						return checkExecution{}, false
+					}
+				}
+				continue
+			}
+			return r.shrinkAndReportSingle(out), true
+		}
+	}
+	if r.ce.frontierLoaded > 0 {
+		r.ce.warmupChecks = min(r.ce.warmupChecks, max(2, r.cfg.checks/20))
+	}
+	return checkExecution{}, false
+}
+
+func (r *checkRunner) saveFrontier() {
+	if r.ce == nil || r.cfg.frontierDir == "" || r.cfg.pruneMode != pruneOff {
+		return
+	}
+	tokens := r.ce.exportFrontierTokens(r.propID, maxFrontierFilesPerProp)
+	if len(tokens) > 0 {
+		saveFrontierTokens(r.cfg.frontierDir, r.propID, tokens)
+	}
+}
+
 func (r *checkRunner) runSequential() (checkExecution, bool) {
+	if exec, done := r.loadFrontierSeeds(); done {
+		return exec, true
+	}
+	if r.multiFail && len(r.collected) >= r.cfg.maxFailures {
+		return checkExecution{}, false
+	}
 	seqAttempt := 0
 	for r.passed+r.failedAttempts < r.cfg.checks {
 		seqAttempt++
@@ -1165,6 +1230,7 @@ func (r *checkRunner) finalize() checkExecution {
 func executeCheckWithFactory(outer testing.TB, propID, testName string, cfg config, prop func(*T), workerPropFactory func() (func(*T), func())) (checkExecution, []string) {
 	r := newCheckRunner(outer, propID, testName, cfg, prop)
 	r.workerPropFactory = workerPropFactory
+	defer r.saveFrontier()
 	defer r.closeShrinkPool()
 	if r.cfg.workers > 1 && r.cfg.checks > 1 && !r.cfg.coverageGuided {
 		if exec, done := r.runParallel(); done {

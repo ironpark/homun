@@ -37,6 +37,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 	baselineFlag := fs.String("baseline", "", "previous homun.explore.v1 report.json for baseline regression diff")
 	outFlag := fs.String("out", "", "artifact output directory for report.json, report.md, and findings/*")
 	sarifFlag := fs.String("sarif", "", "write SARIF 2.1.0 report to path (works with or without -out)")
+	frontierDirFlag := fs.String("frontier-dir", "", "persistent coverage-guided frontier corpus directory (sets HOMUN_FRONTIER_DIR; leaves testdata/homun read-only)")
 	summaryFlag := fs.String("summary", "", "Markdown report sink: \"github\" ($GITHUB_STEP_SUMMARY) or a file path")
 	saveCorpusFlag := fs.Bool("save-corpus", false, "promote verified primary non-flaky v1: tokens into testdata/homun/")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags")
@@ -83,6 +84,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 		BaselinePath:      strings.TrimSpace(*baselineFlag),
 		OutDir:            strings.TrimSpace(*outFlag),
 		SARIFPath:         strings.TrimSpace(*sarifFlag),
+		FrontierDir:       strings.TrimSpace(*frontierDirFlag),
 		Summary:           strings.TrimSpace(*summaryFlag),
 		SaveCorpus:        *saveCorpusFlag,
 		Tags:              strings.TrimSpace(*tagsFlag),

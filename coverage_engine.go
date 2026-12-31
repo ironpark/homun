@@ -156,11 +156,13 @@ func (tb *covCounterTable) observe(k covBlockKey, val uint32) (newCode, newBucke
 }
 
 type covSeed struct {
-	tape       tape.TargetTape
-	novelty    int
-	born       int // monotonic insertion sequence number for recency
-	selections int
-	children   int
+	tape         tape.TargetTape
+	spans        []tape.Span
+	novelty      int
+	born         int // monotonic insertion sequence number for recency
+	selections   int
+	children     int
+	fromFrontier bool
 }
 
 type covRuntimeKind uint8
@@ -198,13 +200,15 @@ type coverageEngine struct {
 	seenNovelty       map[string]map[uint64]struct{}
 	discoveredNovelty int
 
-	corpus       []covSeed
-	nextBorn     int
-	hotIdx       int // index in corpus receiving immediate focused mutation after a breakthrough
-	hotRemaining int
-	guidedRuns   int
-	mutDiscards  int
-	splices      int
+	corpus         []covSeed
+	nextBorn       int
+	hotIdx         int // index in corpus receiving immediate focused mutation after a breakthrough
+	hotRemaining   int
+	guidedRuns     int
+	mutDiscards    int
+	splices        int
+	trackSpans     bool
+	frontierLoaded int
 }
 
 func newCoverageEngine(seed uint64, checks, maxDraws int) *coverageEngine {
@@ -402,10 +406,7 @@ func (ce *coverageEngine) propose() (parentIdx int, seedVals []uint64, ok bool) 
 	return parentIdx, vals, true
 }
 
-func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int) {
-	if guided {
-		ce.guidedRuns++
-	}
+func (ce *coverageEngine) scoreNovelty(out runOutcome) (novelty int, isBreakthrough bool) {
 	newCode, newBuckets := ce.observeRuntimeCoverage()
 
 	newLabels := 0
@@ -485,23 +486,13 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 		}
 	}
 
-	novelty := newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + min(newNovelty, 4)*4 + newBuckets*2 + newLabelCombo*2 + newSchema
-	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
-		return
-	}
-	if guided && parentIdx >= 0 && parentIdx < len(ce.corpus) {
-		ce.corpus[parentIdx].children++
-	}
-
-	born := ce.nextBorn
-	ce.nextBorn++
-	seed := covSeed{
-		tape:    tape.NewTargetTape(out.choices, out.canonical, out.repeats),
-		novelty: novelty,
-		born:    born,
-	}
-	isBreakthrough := newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0 ||
+	novelty = newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + min(newNovelty, 4)*4 + newBuckets*2 + newLabelCombo*2 + newSchema
+	isBreakthrough = newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0 ||
 		(newNovelty > 0 && (noveltyLowCard || ce.hotRemaining == 0))
+	return novelty, isBreakthrough
+}
+
+func (ce *coverageEngine) insertSeed(seed covSeed, isBreakthrough bool) {
 	var insertedIdx int
 	if len(ce.corpus) < covMaxCorpusSize {
 		insertedIdx = len(ce.corpus)
@@ -539,6 +530,104 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 	}
 }
 
+func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int) {
+	if guided {
+		ce.guidedRuns++
+	}
+	novelty, isBreakthrough := ce.scoreNovelty(out)
+	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
+		return
+	}
+	if guided && parentIdx >= 0 && parentIdx < len(ce.corpus) {
+		ce.corpus[parentIdx].children++
+	}
+
+	born := ce.nextBorn
+	ce.nextBorn++
+	seed := covSeed{
+		tape:    tape.NewTargetTape(out.choices, out.canonical, out.repeats),
+		novelty: novelty,
+		born:    born,
+	}
+	if ce.trackSpans {
+		seed.spans = slices.Clone(out.spans)
+	}
+	ce.insertSeed(seed, isBreakthrough)
+}
+
+// observeFrontierSeed loads a passing frontier replay into ce.corpus unconditionally so
+// saved seeds remain available as mutation/splice parents across runs even when their
+// coverage blocks were already executed earlier in the same test binary.
+func (ce *coverageEngine) observeFrontierSeed(out runOutcome) {
+	novelty, isBreakthrough := ce.scoreNovelty(out)
+	if len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
+		return
+	}
+	born := ce.nextBorn
+	ce.nextBorn++
+	seed := covSeed{
+		tape:         tape.NewTargetTape(out.choices, out.canonical, out.repeats),
+		novelty:      max(novelty, 1),
+		born:         born,
+		fromFrontier: true,
+	}
+	if ce.trackSpans {
+		seed.spans = slices.Clone(out.spans)
+	}
+	ce.insertSeed(seed, isBreakthrough)
+	ce.frontierLoaded++
+}
+
+func (ce *coverageEngine) exportFrontierTokens(propID string, limit int) []string {
+	if ce == nil || limit <= 0 {
+		return nil
+	}
+	var idxs []int
+	for i := range ce.corpus {
+		if !ce.corpus[i].fromFrontier && len(ce.corpus[i].tape.Choices) > 0 {
+			idxs = append(idxs, i)
+		}
+	}
+	if len(idxs) == 0 {
+		return nil
+	}
+	slices.SortFunc(idxs, func(a, b int) int {
+		sa, sb := ce.corpus[a], ce.corpus[b]
+		if sa.novelty != sb.novelty {
+			if sa.novelty > sb.novelty {
+				return -1
+			}
+			return 1
+		}
+		if len(sa.tape.Raw) != len(sb.tape.Raw) {
+			if len(sa.tape.Raw) < len(sb.tape.Raw) {
+				return -1
+			}
+			return 1
+		}
+		if sa.born > sb.born {
+			return -1
+		}
+		if sa.born < sb.born {
+			return 1
+		}
+		return 0
+	})
+	tokens := make([]string, 0, min(len(idxs), limit))
+	for _, idx := range idxs {
+		if len(tokens) >= limit {
+			break
+		}
+		s := ce.corpus[idx]
+		tok := tape.EncodeReplay(propID, s.tape.Choices, s.spans)
+		if tok == "" || len(tok) > maxFrontierFileBytes {
+			continue
+		}
+		tokens = append(tokens, tok)
+	}
+	return tokens
+}
+
 func (ce *coverageEngine) observeDiscard(guided bool) {
 	if guided {
 		ce.mutDiscards++
@@ -555,12 +644,16 @@ func (ce *coverageEngine) formatSummary() string {
 	if ce.runtimeKind != covRuntimeNone && ce.coverMode != "" {
 		mode = ce.coverMode
 	}
-	if ce.discoveredNovelty > 0 {
-		return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, novelty=+%d, schemas=%d, labels=%d)",
-			mode, len(ce.corpus), ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, ce.discoveredNovelty, len(ce.seenSchemas), len(ce.seenLabels))
+	frontierPart := ""
+	if ce.frontierLoaded > 0 {
+		frontierPart = fmt.Sprintf(", frontier=%d", ce.frontierLoaded)
 	}
-	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, schemas=%d, labels=%d)",
-		mode, len(ce.corpus), ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, len(ce.seenSchemas), len(ce.seenLabels))
+	if ce.discoveredNovelty > 0 {
+		return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d%s, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, novelty=+%d, schemas=%d, labels=%d)",
+			mode, len(ce.corpus), frontierPart, ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, ce.discoveredNovelty, len(ce.seenSchemas), len(ce.seenLabels))
+	}
+	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d%s, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, schemas=%d, labels=%d)",
+		mode, len(ce.corpus), frontierPart, ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, len(ce.seenSchemas), len(ce.seenLabels))
 }
 
 func aflBucketBit(v uint32) uint8 {

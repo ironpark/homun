@@ -90,6 +90,30 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	var (
+		absFrontierDir string
+		initialSeeds   int
+	)
+	if opts.FrontierDir != "" {
+		absFrontierDir, err = filepath.Abs(opts.FrontierDir)
+		if err != nil {
+			return nil, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: resolve -frontier-dir %s: %v", opts.FrontierDir, err)}
+		}
+		if fi, lErr := os.Lstat(absFrontierDir); lErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return nil, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: -frontier-dir %s must be a real directory (not a symlink)", opts.FrontierDir)}
+			}
+		} else if os.IsNotExist(lErr) {
+			if mkErr := os.MkdirAll(absFrontierDir, 0o700); mkErr != nil {
+				return nil, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: create -frontier-dir %s: %v", opts.FrontierDir, mkErr)}
+			}
+		} else {
+			return nil, &ExitError{Code: 2, Msg: fmt.Sprintf("homun explore: stat -frontier-dir %s: %v", opts.FrontierDir, lErr)}
+		}
+		initialSeeds = countFrontierFiles(absFrontierDir)
+	}
+	opts.FrontierDir = absFrontierDir
+
 	// Set up graceful cancellation on SIGINT/SIGTERM (second signal exits immediately).
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -507,6 +531,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	baselineSummary := applyBaselineDiff(opts.BaselinePath, baseRep, baseByKey, findings)
 
+	var frontierSummary *FrontierSummary
+	if absFrontierDir != "" {
+		finalSeeds := countFrontierFiles(absFrontierDir)
+		frontierSummary = &FrontierSummary{
+			Dir:          absFrontierDir,
+			InitialSeeds: initialSeeds,
+			FinalSeeds:   finalSeeds,
+			AddedSeeds:   max(finalSeeds-initialSeeds, 0),
+		}
+	}
+
 	finishedAt := time.Now()
 	repParallel := 0
 	if opts.Parallel > 1 {
@@ -536,6 +571,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		TotalOccurrences:  store.TotalHits(),
 		FindingsTruncated: store.Truncated(),
 		Baseline:          baselineSummary,
+		Frontier:          frontierSummary,
 		Inject:            injectSummary,
 		Warnings:          warnings,
 		Findings:          findings,
@@ -780,6 +816,9 @@ func buildRoundEnv(pkgDir string, opts Options, roundMode Mode, roundSeed uint64
 	if opts.Checks > 0 {
 		env = append(env, "HOMUN_CHECKS="+strconv.Itoa(opts.Checks))
 	}
+	if opts.FrontierDir != "" {
+		env = append(env, "HOMUN_FRONTIER_DIR="+opts.FrontierDir)
+	}
 	switch roundMode {
 	case ModeDefault:
 		// Leave HOMUN_SWARM and HOMUN_COVERAGE_GUIDED unset to respect test-level options.
@@ -872,4 +911,28 @@ func loadSigName(v *atomic.Value) string {
 		return s
 	}
 	return "interrupt"
+}
+
+func countFrontierFiles(dir string) int {
+	count := 0
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasSuffix(name, ".frontier") && !strings.HasPrefix(name, ".tmp-") {
+			count++
+		}
+		return nil
+	})
+	return count
 }

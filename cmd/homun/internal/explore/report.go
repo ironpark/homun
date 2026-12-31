@@ -217,6 +217,10 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 		fmt.Fprintf(&b, "| Baseline Diff | `+%d` new, `%d` existing, `%d` resolved (`%s`) |\n",
 			rep.Baseline.NewFindings, rep.Baseline.ExistingFindings, rep.Baseline.ResolvedFindings, escapeMDCell(rep.Baseline.Path))
 	}
+	if rep.Frontier != nil {
+		fmt.Fprintf(&b, "| Frontier Corpus | `%d` -> `%d` (`+%d`, `%s`) |\n",
+			rep.Frontier.InitialSeeds, rep.Frontier.FinalSeeds, rep.Frontier.AddedSeeds, escapeMDCell(rep.Frontier.Dir))
+	}
 	if rep.Inject != nil {
 		fmt.Fprintf(&b, "| Inject | `%s` (granularity=`%s`, deps=%t) |\n",
 			escapeMDCell(strings.Join(rep.Inject.Targets, ",")),
@@ -374,6 +378,10 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 	if rep.Baseline != nil {
 		fmt.Fprintf(&b, "  baseline: +%d new, %d existing, %d resolved (%s)\n",
 			rep.Baseline.NewFindings, rep.Baseline.ExistingFindings, rep.Baseline.ResolvedFindings, stripANSI(rep.Baseline.Path))
+	}
+	if rep.Frontier != nil {
+		fmt.Fprintf(&b, "  frontier: %d -> %d (+%d) (%s)\n",
+			rep.Frontier.InitialSeeds, rep.Frontier.FinalSeeds, rep.Frontier.AddedSeeds, stripANSI(rep.Frontier.Dir))
 	}
 	for _, w := range rep.Warnings {
 		fmt.Fprintf(&b, "  warning: %s\n", stripANSI(w))
