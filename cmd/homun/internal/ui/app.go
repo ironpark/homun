@@ -6,14 +6,14 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ironpark/ggfx"
+	"github.com/ggstaxx/ggfx"
+	"github.com/ggstaxx/ggwd"
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui"
 	"github.com/ironpark/ggui/ui/icons"
 	"github.com/ironpark/ggui/ui/theme"
 	"github.com/ironpark/ggui/wdfx"
 	"github.com/ironpark/ggui/widget"
-	"github.com/ironpark/ggwd"
 )
 
 var activeTab = ui.NewVariant("active-tab", func(t *theme.Theme) ui.ButtonStyle {

@@ -17,6 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added stdlib-only lock-free `github.com/ironpark/homun/inject/cov` (`NumSlots = 65536`, `Enable`, `Hit`) bridged through `internal/injectrt.OverlayCovHooks` into `coverageEngine` (`mode=overlay` with new block hits and AFL hit-count buckets).
   - Added `-inject-cover` to `homun test` and automatic overlay coverage in `homun explore -inject=...` (`mixed`/`coverage` modes or explicit `-cover=true`) while preserving exact line numbers and skipping `init()`, `//go:nosplit`, `//go:noescape`, and synthetic `_testmain` cache artifacts.
 
+### Changed
+- **CLI UI dependency update (`cmd/homun`)**:
+  - Updated `github.com/ironpark/ggui` from `v0.33.1` to `v0.47.0` and migrated direct imports from `github.com/ironpark/{ggfx,ggwd}` to `github.com/ggstaxx/ggfx v0.24.0` and `github.com/ggstaxx/ggwd v0.12.2`.
+
 ### Fixed
 - **Windows process-tree cleanup (`oracle`)**:
   - Added stdlib-only Windows Job Object management (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) in `oracle/proc_windows.go` so timed-out or closed external oracle subprocesses terminate their full descendant tree cleanly.
