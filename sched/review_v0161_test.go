@@ -91,7 +91,7 @@ func TestWatchdogJoinsCleanlyOnReturn(t *testing.T) {
 	var watchdogFired atomic.Bool
 	homun.Check(t, func(ht *homun.T) {
 		Run(ht, Config{
-			WatchdogTimeout: 20 * time.Millisecond,
+			WatchdogTimeout: 100 * time.Millisecond,
 			onWatchdog: func(string) {
 				watchdogFired.Store(true)
 			},
@@ -99,7 +99,7 @@ func TestWatchdogJoinsCleanlyOnReturn(t *testing.T) {
 			Point()
 		})
 	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithNoCache())
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if watchdogFired.Load() {
 		t.Fatal("watchdog fired after sched.Run returned")
 	}

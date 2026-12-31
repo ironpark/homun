@@ -63,19 +63,27 @@ func TestWatchdogHookFiresOnStalledBubble(t *testing.T) {
 func TestWatchdogDoesNotFireOnHealthyProgressingRun(t *testing.T) {
 	var fired atomic.Bool
 	realStart := time.Now()
-	const wdTimeout = 50 * time.Millisecond
+	const wdTimeout = 200 * time.Millisecond
+	var stopBurn atomic.Bool
+	stopTimer := time.AfterFunc(wdTimeout+150*time.Millisecond, func() {
+		stopBurn.Store(true)
+	})
+	defer stopTimer.Stop()
+
 	homun.Check(t, func(ht *homun.T) {
 		Run(ht, Config{
 			PCTDepth:        -1,
+			MaxSteps:        500_000,
 			WatchdogTimeout: wdTimeout,
 			onWatchdog: func(msg string) {
 				fired.Store(true)
 			},
 		}, func(ctx context.Context) {
-			// Spin real CPU (~120ms total > 50ms WatchdogTimeout) while yielding frequently.
-			for range 16 {
+			// Spin in small (<1ms) CPU chunks until real wall-clock exceeds wdTimeout while
+			// yielding after every chunk so progressSeq advances continuously even on loaded CI VMs.
+			for step := 0; step < 250_000 && !stopBurn.Load(); step++ {
 				x := uint64(1)
-				for i := range uint64(15_000_000) {
+				for i := range uint64(100_000) {
 					x = x*6364136223846793005 + i
 				}
 				if x == 0 {
@@ -87,7 +95,7 @@ func TestWatchdogDoesNotFireOnHealthyProgressingRun(t *testing.T) {
 	}, homun.WithChecks(1), homun.WithSeed(1), homun.WithNoCache())
 
 	if elapsed := time.Since(realStart); elapsed < wdTimeout {
-		t.Logf("note: CPU burn completed quickly (%v < %v)", elapsed, wdTimeout)
+		t.Fatalf("expected progressing run to exceed WatchdogTimeout (%v), finished in %v", wdTimeout, elapsed)
 	}
 	if fired.Load() {
 		t.Fatalf("watchdog falsely fired on a healthy progressing run!")
