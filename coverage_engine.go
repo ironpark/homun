@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ironpark/homun/internal/injectrt"
 	"github.com/ironpark/homun/internal/tape"
 )
 
@@ -171,6 +172,7 @@ const (
 	covRuntimeNone            covRuntimeKind = iota
 	covRuntimeTestingSnapshot                // testing.Coverage() (zero-alloc, works in all `go test -cover` modes)
 	covRuntimeWriteCounters                  // runtime/coverage.WriteCounters (for `go build -cover -covermode=atomic`)
+	covRuntimeOverlayCounters                // inject/cov overlay counters (for `homun test -inject-cover` / `homun explore -inject=...`)
 )
 
 type coverageEngine struct {
@@ -185,6 +187,7 @@ type coverageEngine struct {
 	// Neither path ever calls ClearCounters(), preserving `go test -cover` reports intact.
 	coverMode      string
 	runtimeKind    covRuntimeKind
+	overlayHooks   *injectrt.OverlayCovHooks
 	prevCovFrac    float64
 	covBuf         bytes.Buffer
 	counterTable   covCounterTable
@@ -232,6 +235,12 @@ func newCoverageEngine(seed uint64, checks, maxDraws int) *coverageEngine {
 		// with zero allocations in set, count, and atomic modes.
 		ce.runtimeKind = covRuntimeTestingSnapshot
 		ce.prevCovFrac = testing.Coverage()
+	} else if h := injectrt.GetOverlayCovHooks(); h != nil && h.Active != nil && h.Active() && h.Snapshot != nil {
+		// Under `homun test -inject-cover` / `homun explore -inject=...`, read overlay counters.
+		ce.overlayHooks = h
+		ce.runtimeKind = covRuntimeOverlayCounters
+		ce.coverMode = "overlay"
+		ce.syncOverlayBaseline()
 	} else {
 		// Outside `go test -cover`, check if running inside a `go build -cover -covermode=atomic`
 		// binary where runtime/coverage.WriteCounters is already initialized.
@@ -258,6 +267,17 @@ func (ce *coverageEngine) syncCountersBaseline() bool {
 	})
 }
 
+func (ce *coverageEngine) syncOverlayBaseline() {
+	if ce.overlayHooks == nil || ce.overlayHooks.Snapshot == nil {
+		return
+	}
+	ce.overlayHooks.Snapshot(func(siteID, val uint32) {
+		if val > 0 {
+			ce.counterTable.setBaseline(covBlockKey{block: siteID}, val)
+		}
+	})
+}
+
 // beginIteration refreshes the runtime coverage baseline right before executing a single
 // property attempt so code paths inside homun's own mutation/bookkeeping loop, discarded
 // attempts, and shrinking are excluded from the iteration's coverage delta.
@@ -269,6 +289,8 @@ func (ce *coverageEngine) beginIteration() {
 		if !ce.syncCountersBaseline() {
 			ce.runtimeKind = covRuntimeNone
 		}
+	case covRuntimeOverlayCounters:
+		ce.syncOverlayBaseline()
 	}
 }
 
@@ -303,6 +325,23 @@ func (ce *coverageEngine) observeRuntimeCoverage() (newCode, newBuckets int) {
 			ce.runtimeKind = covRuntimeNone
 			return 0, 0
 		}
+		ce.discoveredCov += newCode
+		ce.discoveredBkts += newBuckets
+		return newCode, newBuckets
+
+	case covRuntimeOverlayCounters:
+		if ce.overlayHooks == nil || ce.overlayHooks.Snapshot == nil {
+			ce.runtimeKind = covRuntimeNone
+			return 0, 0
+		}
+		ce.overlayHooks.Snapshot(func(siteID, val uint32) {
+			if val == 0 {
+				return
+			}
+			nc, nb := ce.counterTable.observe(covBlockKey{block: siteID}, val)
+			newCode += nc
+			newBuckets += nb
+		})
 		ce.discoveredCov += newCode
 		ce.discoveredBkts += newBuckets
 		return newCode, newBuckets

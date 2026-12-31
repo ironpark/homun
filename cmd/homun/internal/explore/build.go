@@ -90,6 +90,10 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 	}
 
 	goflags := os.Getenv("GOFLAGS")
+	effectiveCover := opts.Cover
+	if !opts.CoverSet {
+		effectiveCover = opts.Mode == ModeMixed || opts.Mode == ModeCoverage
+	}
 	if inj.enabled {
 		if goflagsHasFlag(goflags, "overlay") {
 			return parsedInject{}, false, opts, errors.New("homun explore: GOFLAGS contains -overlay, which conflicts with -inject")
@@ -99,17 +103,13 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 				return parsedInject{}, false, opts, fmt.Errorf("homun explore: GOFLAGS contains -%s, which bypasses -inject overlays in Go", cf)
 			}
 		}
-		if (opts.CoverSet && opts.Cover) || opts.CoverPkg != "" {
-			return parsedInject{}, false, opts, errors.New("homun explore: -cover/-coverpkg cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject")
+		if opts.CoverPkg != "" {
+			return parsedInject{}, false, opts, errors.New("homun explore: -coverpkg cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject")
 		}
-		opts.Cover = false
-		return inj, false, opts, nil
+		opts.Cover = effectiveCover
+		return inj, effectiveCover, opts, nil
 	}
 
-	effectiveCover := opts.Cover
-	if !opts.CoverSet {
-		effectiveCover = opts.Mode == ModeMixed || opts.Mode == ModeCoverage
-	}
 	if opts.CoverPkg != "" && !effectiveCover {
 		return parsedInject{}, false, opts, errors.New("homun explore: -coverpkg requires -cover")
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/ironpark/homun/internal/injectrt"
 	"github.com/ironpark/homun/internal/tape"
 )
 
@@ -254,5 +255,53 @@ func TestCoverageEngine_NoisyNoveltyDoesNotStarveSplicing(t *testing.T) {
 		if ce.hotRemaining != 5 {
 			t.Fatalf("noisy high-cardinality novelty hijacked active hotRemaining: got %d, want 5", ce.hotRemaining)
 		}
+	}
+}
+
+func TestCoverageEngine_OverlayCounters(t *testing.T) {
+	prev := injectrt.GetOverlayCovHooks()
+	t.Cleanup(func() { injectrt.RegisterOverlayCovHooks(prev) })
+
+	counts := make(map[uint32]uint32)
+	active := true
+	injectrt.RegisterOverlayCovHooks(&injectrt.OverlayCovHooks{
+		Active: func() bool { return active },
+		Snapshot: func(visit func(siteID uint32, count uint32)) {
+			for k, v := range counts {
+				if v > 0 {
+					visit(k, v)
+				}
+			}
+		},
+	})
+
+	ce := newCoverageEngine(42, 100, 1000)
+	if ce.runtimeKind != covRuntimeOverlayCounters || ce.coverMode != "overlay" {
+		t.Fatalf("expected overlay counter backend, got kind=%d mode=%q", ce.runtimeKind, ce.coverMode)
+	}
+
+	// Iteration 1 hits site 7 once -> new code block.
+	ce.beginIteration()
+	counts[7] = 1
+	ce.observePass(runOutcome{
+		choices:   []tape.Choice{{Value: 1, Max: 10}},
+		canonical: []uint64{1},
+	}, false, -1)
+	if ce.discoveredCov != 1 || ce.hotRemaining != covHotFocusBudget {
+		t.Fatalf("expected 1 new block and hot focus, got cov=%d hot=%d", ce.discoveredCov, ce.hotRemaining)
+	}
+
+	// Iteration 2 hits site 7 four times (delta=4 -> new AFL bucket bit).
+	ce.beginIteration()
+	counts[7] = 5
+	ce.observePass(runOutcome{
+		choices:   []tape.Choice{{Value: 2, Max: 10}},
+		canonical: []uint64{2},
+	}, true, 0)
+	if ce.discoveredBkts != 1 {
+		t.Fatalf("expected 1 new AFL bucket, got %d", ce.discoveredBkts)
+	}
+	if sum := ce.formatSummary(); sum == "" || !bytes.Contains([]byte(sum), []byte("mode=overlay")) {
+		t.Fatalf("expected summary to report mode=overlay, got %q", sum)
 	}
 }

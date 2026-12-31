@@ -28,6 +28,7 @@ type testCLIOptions struct {
 	injectSched       bool
 	injectNet         bool
 	injectRand        bool
+	injectCover       bool
 	injectDeps        bool
 	injectGranularity string
 	injectPkgs        []string
@@ -167,11 +168,11 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		return errors.New("homun test: GOFLAGS contains -C, which is not supported; run homun test from the target directory")
 	}
 	if goflagsCoverEnabled(goflags) {
-		return errors.New("homun test: GOFLAGS contains -cover, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files")
+		return errors.New("homun test: GOFLAGS contains -cover, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files (use -inject-cover for overlay-level coverage)")
 	}
 	for _, cf := range []string{"coverpkg", "coverprofile", "covermode", "test.coverprofile"} {
 		if goflagsHasFlag(goflags, cf) {
-			return fmt.Errorf("homun test: GOFLAGS contains -%s, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files", cf)
+			return fmt.Errorf("homun test: GOFLAGS contains -%s, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files (use -inject-cover for overlay-level coverage)", cf)
 		}
 	}
 
@@ -214,6 +215,7 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		InjectSched: opts.injectSched,
 		InjectNet:   opts.injectNet,
 		InjectRand:  opts.injectRand,
+		InjectCover: opts.injectCover,
 		InjectDeps:  opts.injectDeps,
 		Granularity: opts.injectGranularity,
 		OutDir:      tmpDir,
@@ -372,11 +374,11 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 				return opts, err
 			}
 			if enabled {
-				return opts, errors.New("homun test: -cover cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject")
+				return opts, errors.New("homun test: -cover cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject (use -inject-cover for overlay-level coverage)")
 			}
 		}
 		if name == "coverpkg" || name == "coverprofile" || name == "covermode" || name == "test.coverprofile" {
-			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject", name)
+			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject (use -inject-cover for overlay-level coverage)", name)
 		}
 		if name == "C" {
 			return opts, errors.New("homun test: -C is not supported; run homun test from the target directory")
@@ -425,6 +427,12 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 				return opts, err
 			}
 			opts.injectDeps = b
+		case "inject-cover":
+			b, err := parseBoolFlag(name, val, hasEq)
+			if err != nil {
+				return opts, err
+			}
+			opts.injectCover = b
 		case "inject-granularity":
 			if !hasEq {
 				if i+1 >= len(args) {
@@ -573,9 +581,10 @@ Flags:
   -inject-granularity=<level>   Scheduling preemption granularity under -inject=sched: sync (default) or atomic
   -inject-pkg=<patterns>        Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps                  Also instrument same-module non-stdlib transitive dependencies
+  -inject-cover                 Inject overlay-level basic-block coverage counters (github.com/ironpark/homun/inject/cov)
   -keep-overlay                 Keep temporary overlay directory and print overlay.json path
   -dry-run                      Generate overlay and print instrumented files without running go test
 
 All other flags (e.g. -v, -race, -run, -count, -tags) are forwarded to go test
-(note: -cover/-coverpkg/-coverprofile are disallowed because Go's cover tool bypasses -overlay).`)
+(note: -cover/-coverpkg/-coverprofile are disallowed because Go's cover tool bypasses -overlay; use -inject-cover instead).`)
 }

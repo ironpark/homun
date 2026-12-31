@@ -45,18 +45,23 @@ func TestValidateAndNormalizeOptions(t *testing.T) {
 		t.Fatalf("expected -cover=false to be honored, got cover=%v err=%v", cover, err)
 	}
 
-	// -inject auto-disables cover even in mixed mode.
+	// -inject auto-enables overlay coverage in mixed mode and honors explicit -cover=false.
 	inj, cover, _, err := validateAndNormalizeOptions(Options{Mode: ModeMixed, Inject: "sched"})
 	if err != nil {
 		t.Fatalf("unexpected error with -inject=sched: %v", err)
 	}
-	if !inj.enabled || !inj.injectSched || cover {
-		t.Fatalf("expected inject=sched with cover=false, got inj=%+v cover=%v", inj, cover)
+	if !inj.enabled || !inj.injectSched || !cover {
+		t.Fatalf("expected inject=sched with overlay cover=true in mixed mode, got inj=%+v cover=%v", inj, cover)
+	}
+	_, cover, _, err = validateAndNormalizeOptions(Options{Mode: ModeMixed, Inject: "sched", Cover: false, CoverSet: true})
+	if err != nil || cover {
+		t.Fatalf("expected -cover=false with -inject=sched to be honored, got cover=%v err=%v", cover, err)
 	}
 
-	// Explicit -cover=true with -inject is a hard error.
-	if _, _, _, err := validateAndNormalizeOptions(Options{Inject: "sched", Cover: true, CoverSet: true}); err == nil {
-		t.Fatalf("expected error for -cover=true with -inject")
+	// Explicit -cover=true with -inject selects overlay coverage.
+	_, cover, _, err = validateAndNormalizeOptions(Options{Mode: ModeDefault, Inject: "sched", Cover: true, CoverSet: true})
+	if err != nil || !cover {
+		t.Fatalf("expected -cover=true with -inject to enable overlay coverage, got cover=%v err=%v", cover, err)
 	}
 
 	// -coverpkg with -inject is a hard error.
@@ -640,8 +645,9 @@ func TestCounterRacy(t *testing.T) {
 	if !errors.As(err, &ee) || ee.Code != 1 {
 		t.Fatalf("expected exit 1 finding lost_update under -inject=sched, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
-	if rep.CoverEnabled {
-		t.Fatalf("expected cover to be auto-disabled under -inject=sched")
+	if !rep.CoverEnabled || rep.CoverMode != "overlay" || rep.Inject == nil || !rep.Inject.OverlayCover {
+		t.Fatalf("expected overlay coverage to be auto-enabled under -inject=sched in mixed mode, got cover=%v mode=%q inject=%+v",
+			rep.CoverEnabled, rep.CoverMode, rep.Inject)
 	}
 	if rep.StopReason != "fail_fast" || rep.UniqueFindings != 1 {
 		t.Fatalf("expected fail_fast with 1 finding, got stop=%s findings=%d", rep.StopReason, rep.UniqueFindings)

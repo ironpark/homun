@@ -158,6 +158,7 @@ test Flags:
   -inject=<targets>          Comma-separated stdlib targets to inject via go test -overlay: os, time, sched, net, rand, all
   -inject-pkg=<patterns>     Comma-separated package patterns to instrument (default: go test packages or ".")
   -inject-deps               Also instrument same-module non-stdlib transitive dependencies
+  -inject-cover              Inject overlay-level basic-block coverage counters (inject/cov)
   -inject-granularity=<g>    Scheduling granularity for -inject=sched: sync (default) or atomic
   -keep-overlay              Keep temporary overlay directory and print overlay.json path
   -dry-run                   Print instrumented files without executing go test
@@ -185,7 +186,7 @@ explore Flags:
   -save-corpus               Promote verified primary non-flaky tokens into testdata/homun/
   -tags=<tags>               Build tags for compilation and overlay
   -race                      Compile test binaries with -race
-  -cover                     Compile test binaries with -cover (auto for mixed/coverage unless -inject)
+  -cover                     Enable coverage guidance (Go -cover normally; overlay inject/cov when -inject is set; auto in mixed/coverage)
   -coverpkg=<patterns>       Coverage package patterns (requires -cover; disallowed with -inject)
   -inject=<targets>          Optional stdlib injection targets (os, time, sched, net, rand, all)
   -inject-pkg=<patterns>     Packages to instrument when -inject is set

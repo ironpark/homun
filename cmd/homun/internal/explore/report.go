@@ -97,6 +97,9 @@ func FormatReproduceCmd(f *Finding, opts Options, resolvedInjectPkgs []string, m
 		if opts.InjectDeps {
 			cmdParts = append(cmdParts, "-inject-deps")
 		}
+		if !hasToken && opts.Cover {
+			cmdParts = append(cmdParts, "-inject-cover")
+		}
 		if opts.InjectGranularity != "" {
 			cmdParts = append(cmdParts, "-inject-granularity="+shellQuote(opts.InjectGranularity))
 		}

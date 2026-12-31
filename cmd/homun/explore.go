@@ -42,7 +42,7 @@ func runExploreInDir(args []string, dir string, stdout, stderr io.Writer) error 
 	saveCorpusFlag := fs.Bool("save-corpus", false, "promote verified primary non-flaky v1: tokens into testdata/homun/")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags")
 	raceFlag := fs.Bool("race", false, "build test binaries with -race")
-	coverFlag := fs.Bool("cover", false, "build test binaries with -cover (auto-enabled for mixed/coverage unless -inject is set)")
+	coverFlag := fs.Bool("cover", false, "enable coverage guidance (uses Go -cover normally, or overlay inject/cov when -inject is set; auto-enabled for mixed/coverage)")
 	coverPkgFlag := fs.String("coverpkg", "", "comma-separated packages for -coverpkg (requires -cover; disallowed with -inject)")
 	injectFlag := fs.String("inject", "", "optional stdlib injection targets: os,time,sched,net,rand,all")
 	injectPkgFlag := fs.String("inject-pkg", "", "comma-separated package patterns to instrument when -inject is set")

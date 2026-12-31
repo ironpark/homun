@@ -104,10 +104,11 @@ type FrontierSummary struct {
 
 // InjectSummary records active -inject settings in report.json.
 type InjectSummary struct {
-	Targets     []string `json:"targets"`
-	Packages    []string `json:"packages"`
-	Deps        bool     `json:"deps,omitempty"`
-	Granularity string   `json:"granularity,omitempty"`
+	Targets      []string `json:"targets"`
+	Packages     []string `json:"packages"`
+	Deps         bool     `json:"deps,omitempty"`
+	OverlayCover bool     `json:"overlay_cover,omitempty"`
+	Granularity  string   `json:"granularity,omitempty"`
 }
 
 // Report is the machine-readable homun.explore.v1 JSON schema.
@@ -117,6 +118,7 @@ type Report struct {
 	MasterSeedHex     string           `json:"master_seed_hex"`
 	Mode              string           `json:"mode"`
 	CoverEnabled      bool             `json:"cover_enabled"`
+	CoverMode         string           `json:"cover_mode,omitempty"`
 	Parallel          int              `json:"parallel,omitempty"`
 	StartedAt         time.Time        `json:"started_at"`
 	FinishedAt        time.Time        `json:"finished_at"`

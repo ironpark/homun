@@ -41,11 +41,20 @@ type NetHooks struct {
 	CurrentNet func() any
 }
 
+// OverlayCovHooks exposes overlay-level coverage counters registered by inject/cov to root homun.
+type OverlayCovHooks struct {
+	// Active reports whether at least one overlay-instrumented package has enabled coverage.
+	Active func() bool
+	// Snapshot visits all non-zero (siteID, count) counter slots without allocations.
+	Snapshot func(visit func(siteID uint32, count uint32))
+}
+
 var (
-	diskHooks  atomic.Pointer[DiskHooks]
-	clockHooks atomic.Pointer[ClockHooks]
-	randHooks  atomic.Pointer[RandHooks]
-	netHooks   atomic.Pointer[NetHooks]
+	diskHooks       atomic.Pointer[DiskHooks]
+	clockHooks      atomic.Pointer[ClockHooks]
+	randHooks       atomic.Pointer[RandHooks]
+	netHooks        atomic.Pointer[NetHooks]
+	overlayCovHooks atomic.Pointer[OverlayCovHooks]
 )
 
 // RegisterDiskHooks installs disk resolution hooks (called by sim init).
@@ -86,6 +95,16 @@ func RegisterNetHooks(h *NetHooks) {
 // GetNetHooks returns the registered NetHooks, or nil if sim has not been initialized.
 func GetNetHooks() *NetHooks {
 	return netHooks.Load()
+}
+
+// RegisterOverlayCovHooks installs overlay coverage hooks (called by inject/cov init).
+func RegisterOverlayCovHooks(h *OverlayCovHooks) {
+	overlayCovHooks.Store(h)
+}
+
+// GetOverlayCovHooks returns the registered OverlayCovHooks, or nil if inject/cov has not been imported.
+func GetOverlayCovHooks() *OverlayCovHooks {
+	return overlayCovHooks.Load()
 }
 
 type bubbleTeardownEntry struct {

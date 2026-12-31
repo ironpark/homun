@@ -32,6 +32,7 @@ type Options struct {
 	InjectSched bool     // Rewrite sync primitives, go statements, channels & runtime.Gosched -> sched.
 	InjectNet   bool     // Rewrite stdlib net Listen/Dial/DialTimeout/Dialer/ListenConfig -> inject/net.
 	InjectRand  bool     // Rewrite stdlib math/rand & math/rand/v2 top-level calls -> inject/math/rand*.
+	InjectCover bool     // Inject overlay-level basic-block coverage counters via inject/cov.
 	InjectDeps  bool     // Also instrument same-module non-stdlib transitive dependencies.
 	Granularity string   // Scheduling granularity under InjectSched: "" or "sync" (default), or "atomic".
 	OutDir      string   // Directory where rewritten files & overlay.json are written.
@@ -54,8 +55,8 @@ type Result struct {
 // `*_test` packages uninstrumented) so tests sharing `sync` types or spawning goroutines
 // inside `sched.Run` compile and stay tracked seamlessly.
 func Build(opts Options) (*Result, error) {
-	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched && !opts.InjectNet && !opts.InjectRand {
-		return nil, fmt.Errorf("overlay: at least one injection target (os, time, sched, net, or rand) must be enabled")
+	if !opts.InjectOS && !opts.InjectTime && !opts.InjectSched && !opts.InjectNet && !opts.InjectRand && !opts.InjectCover {
+		return nil, fmt.Errorf("overlay: at least one injection target (os, time, sched, net, rand, or cover) must be enabled")
 	}
 	switch opts.Granularity {
 	case "", "sync":
@@ -159,6 +160,9 @@ func Build(opts Options) (*Result, error) {
 				continue
 			}
 			origPath := tf.Name()
+			if !strings.HasSuffix(origPath, ".go") {
+				continue
+			}
 			isTestFile := strings.HasSuffix(origPath, "_test.go")
 			if onlyTestFiles != isTestFile {
 				continue
@@ -240,6 +244,7 @@ func Build(opts Options) (*Result, error) {
 			testOpts.InjectTime = false
 			testOpts.InjectNet = false
 			testOpts.InjectRand = false
+			testOpts.InjectCover = false
 			if err := processPkgFiles(tp, true, pkgUsedNames, testOpts); err != nil {
 				return nil, err
 			}
@@ -273,6 +278,7 @@ func Build(opts Options) (*Result, error) {
 			testOpts.InjectTime = false
 			testOpts.InjectNet = false
 			testOpts.InjectRand = false
+			testOpts.InjectCover = false
 			if err := processPkgFiles(tp, true, collectPackageIdentNames(tp), testOpts); err != nil {
 				return nil, err
 			}
@@ -345,7 +351,7 @@ func isProdPackage(p *packages.Package) bool {
 	// ID ending in ".test", and only a generated _testmain.go file in GoFiles (or none).
 	// Ordinary modules named e.g. `example.test` have real user .go files.
 	if p.Name == "main" && strings.HasSuffix(p.ID, ".test") {
-		if len(p.GoFiles) == 0 || (len(p.GoFiles) == 1 && filepath.Base(p.GoFiles[0]) == "_testmain.go") {
+		if len(p.GoFiles) == 0 || (len(p.GoFiles) == 1 && (filepath.Base(p.GoFiles[0]) == "_testmain.go" || !strings.HasSuffix(p.GoFiles[0], ".go"))) {
 			return false
 		}
 	}
@@ -774,6 +780,7 @@ func rewriteFile(
 	netAlias := pickHygienicAlias("__homun_net", pkgUsedNames)
 	randV1Alias := pickHygienicAlias("__homun_randv1", pkgUsedNames)
 	randV2Alias := pickHygienicAlias("__homun_randv2", pkgUsedNames)
+	covAlias := pickHygienicAlias("__homun_cov", pkgUsedNames)
 	schedAlias := pickHygienicAlias("__homun_sched", pkgUsedNames)
 	simAlias := pickHygienicAlias("__homun_sim", pkgUsedNames)
 	goVarPrefix := pickHygienicPrefix("__homun_go", pkgUsedNames)
@@ -788,6 +795,7 @@ func rewriteFile(
 	usedNetImport := false
 	usedRandV1Import := false
 	usedRandV2Import := false
+	usedCovImport := false
 	usedSchedImport := false
 	usedSimImport := false
 	var firstErr error
@@ -934,6 +942,10 @@ func rewriteFile(
 		return nil, 0, firstErr
 	}
 
+	if opts.InjectCover {
+		patches, usedCovImport = collectCovRewrites(file, typesPkg, src, tf, origPath, covAlias, patches)
+	}
+
 	var extraFileAliases map[string]string // predeclared basic name -> hygienic file-scope alias (e.g. "uint64" -> "__homun_t_uint64")
 	if opts.InjectSched {
 		var schedRewritten map[*ast.Ident]bool
@@ -1042,6 +1054,7 @@ func rewriteFile(
 		{usedNetImport, netAlias, injectNetImportPath},
 		{usedRandV1Import, randV1Alias, injectRandV1ImportPath},
 		{usedRandV2Import, randV2Alias, injectRandV2ImportPath},
+		{usedCovImport, covAlias, injectCovImportPath},
 		{usedSchedImport, schedAlias, schedImportPath},
 		{usedSimImport, simAlias, simImportPath},
 	} {
@@ -1057,26 +1070,30 @@ func rewriteFile(
 		repl:  importStmts.String(),
 	})
 
-	// If any function locally shadowed a predeclared numeric type needed for a parent-side
-	// shift guard on an unexported external type, append hygienic file-scope type aliases
-	// right after the final top-level declaration (zero newlines added, zero public API surface).
-	if len(extraFileAliases) > 0 && len(file.Decls) > 0 {
+	// Append hygienic file-scope type aliases and/or overlay coverage activation right after
+	// the final top-level declaration (zero newlines added, zero public API surface).
+	if (len(extraFileAliases) > 0 || usedCovImport) && len(file.Decls) > 0 {
 		lastDeclEnd := tf.Offset(file.Decls[len(file.Decls)-1].End())
 		if lastDeclEnd > 0 && lastDeclEnd <= len(src) {
-			keys := make([]string, 0, len(extraFileAliases))
-			for k := range extraFileAliases {
-				keys = append(keys, k)
+			var tailDecls strings.Builder
+			if len(extraFileAliases) > 0 {
+				keys := make([]string, 0, len(extraFileAliases))
+				for k := range extraFileAliases {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				for _, k := range keys {
+					fmt.Fprintf(&tailDecls, "; type %s = %s", extraFileAliases[k], k)
+				}
 			}
-			slices.Sort(keys)
-			var aliasDecls strings.Builder
-			for _, k := range keys {
-				fmt.Fprintf(&aliasDecls, "; type %s = %s", extraFileAliases[k], k)
+			if usedCovImport {
+				fmt.Fprintf(&tailDecls, "; var _ = %s.Enable()", covAlias)
 			}
 			patches = append(patches, bytePatch{
 				start: lastDeclEnd,
 				end:   lastDeclEnd,
 				order: patchOrderDefault,
-				repl:  aliasDecls.String(),
+				repl:  tailDecls.String(),
 			})
 		}
 	}

@@ -17,6 +17,7 @@ const (
 	injectNetImportPath      = "github.com/ironpark/homun/inject/net"
 	injectRandV1ImportPath   = "github.com/ironpark/homun/inject/math/rand"
 	injectRandV2ImportPath   = "github.com/ironpark/homun/inject/math/rand/v2"
+	injectCovImportPath      = "github.com/ironpark/homun/inject/cov"
 	schedImportPath          = "github.com/ironpark/homun/sched"
 	simImportPath            = "github.com/ironpark/homun/sim"
 )

@@ -74,6 +74,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, &ExitError{Code: 2, Msg: err.Error()}
 	}
 	opts = normOpts
+	goCover := effectiveCover && !inj.enabled
+	overlayCover := effectiveCover && inj.enabled
+	coverMode := ""
+	if overlayCover {
+		coverMode = "overlay"
+	} else if goCover {
+		coverMode = "go"
+	}
 
 	if err := checkNativeExecutionTarget(); err != nil {
 		return nil, &ExitError{Code: 2, Msg: err.Error()}
@@ -211,6 +219,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			InjectSched: inj.injectSched,
 			InjectNet:   inj.injectNet,
 			InjectRand:  inj.injectRand,
+			InjectCover: overlayCover,
 			InjectDeps:  opts.InjectDeps,
 			Granularity: inj.granularity,
 			OutDir:      ovDir,
@@ -228,10 +237,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			gran = "sync"
 		}
 		injectSummary = &InjectSummary{
-			Targets:     inj.targets,
-			Packages:    resolvedInjectPkgs,
-			Deps:        opts.InjectDeps,
-			Granularity: gran,
+			Targets:      inj.targets,
+			Packages:     resolvedInjectPkgs,
+			Deps:         opts.InjectDeps,
+			OverlayCover: overlayCover,
+			Granularity:  gran,
 		}
 	}
 
@@ -259,7 +269,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			ext = ".test.exe"
 		}
 		binPath := filepath.Join(binsDir, fmt.Sprintf("pkg_%03d%s", idx, ext))
-		if err := compileTestBinary(runCtx, opts, p.ImportPath, binPath, overlayFile, effectiveCover); err != nil {
+		if err := compileTestBinary(runCtx, opts, p.ImportPath, binPath, overlayFile, goCover); err != nil {
 			if interrupted.Load() {
 				return nil, &ExitError{Code: signalExitCode(loadSigName(&interruptSig)), Msg: "homun explore: interrupted during test compilation"}
 			}
@@ -420,7 +430,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 							continue
 						}
 						logRound(job.cp.info.ImportPath, job.roundSeed)
-						results[job.offset] = executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, tmpDir)
+						results[job.offset] = executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, goCover, tmpDir)
 						ran[job.offset] = true
 					}
 				})
@@ -446,7 +456,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					break
 				}
 				logRound(job.cp.info.ImportPath, job.roundSeed)
-				res := executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, tmpDir)
+				res := executePackageRound(durationCtx, opts, t2jBin, job.cp, round, roundMode, job.roundSeed, effectiveCover, goCover, tmpDir)
 				reconcileSlot(job, res)
 				if res.truncated {
 					roundTruncated = true
@@ -553,6 +563,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		MasterSeedHex:     formatSeedHex(masterSeed),
 		Mode:              string(opts.Mode),
 		CoverEnabled:      effectiveCover,
+		CoverMode:         coverMode,
 		Parallel:          repParallel,
 		StartedAt:         startedAt.UTC(),
 		FinishedAt:        finishedAt.UTC(),
@@ -652,6 +663,7 @@ func executePackageRound(
 	roundMode Mode,
 	roundSeed uint64,
 	effectiveCover bool,
+	goCover bool,
 	tmpRoot string,
 ) pkgRoundResult {
 	roundDir, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("r%d-*", round))
@@ -680,7 +692,7 @@ func executePackageRound(
 	}
 
 	env := buildRoundEnv(cp.info.Dir, opts, roundMode, roundSeed, eventsPath, traceDir)
-	if effectiveCover {
+	if goCover {
 		covDir := filepath.Join(roundDir, "gocover")
 		if err := os.MkdirAll(covDir, 0o700); err == nil {
 			env = append(env, "GOCOVERDIR="+covDir)

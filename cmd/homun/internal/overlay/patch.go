@@ -11,6 +11,7 @@ import (
 
 const (
 	patchOrderExprClose  = -20 // Zero-width close wrapper before a following token/span (e.g. `)` before `<-` in `<-c<-1`)
+	patchOrderCovPrefix  = -12 // Coverage Hit() prefix right after `{` or `:` (before sched Point())
 	patchOrderStmtPrefix = -10 // Statement prefix at boundary (e.g. `Point();` after `:` or `{`)
 	patchOrderExprOpen   = -5  // Expression open wrapper at expr start (e.g. `SendTo(`)
 	patchOrderDefault    = 0   // Standard span replacement (`start < end`) or import injection
