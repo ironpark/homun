@@ -37,7 +37,10 @@ const (
 	FailureSharedLock     = "sched:shared_lock"
 	FailureUnlockUnlocked = "sched:unlock_of_unlocked"
 	FailureStuck          = "sched:stuck"
-	FailureLockOrder      = "sched:lock_order"
+	// FailureLockOrder is the prefix for lock-order inversion FailureIDs; failing runs
+	// append ":" plus the lexicographically minimum canonicalized site pair
+	// ("sched:lock_order:<site1> | <site2>").
+	FailureLockOrder = "sched:lock_order"
 )
 
 // Config configures a controlled concurrency run executed via Run.
@@ -228,6 +231,7 @@ type Scheduler struct {
 	onceModels  map[*Once]*onceModel
 	condModels  map[*Cond]*condModel
 	poolModels  map[*Pool]*poolModel
+	mapModels   map[*Map]struct{}
 	nextMutexID int
 	nextRWID    int
 	nextWGID    int
@@ -459,11 +463,13 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 	var progressSeq atomic.Uint64
 	watchdogStop := make(chan struct{})
 	if cfg.WatchdogTimeout > 0 {
+		watchdogDone := make(chan struct{})
 		timeout := cfg.WatchdogTimeout
 		onWatchdog := cfg.onWatchdog
 		planStr := plan.String()
 		pollInterval := min(max(timeout/4, 10*time.Millisecond), 250*time.Millisecond)
 		go func() {
+			defer close(watchdogDone)
 			tk := time.NewTicker(pollInterval)
 			defer tk.Stop()
 			lastSeq := progressSeq.Load()
@@ -473,6 +479,11 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 				case <-watchdogStop:
 					return
 				case now := <-tk.C:
+					select {
+					case <-watchdogStop:
+						return
+					default:
+					}
 					curSeq := progressSeq.Load()
 					if curSeq != lastSeq {
 						lastSeq = curSeq
@@ -493,7 +504,10 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 				}
 			}
 		}()
-		defer close(watchdogStop)
+		defer func() {
+			close(watchdogStop)
+			<-watchdogDone
+		}()
 	}
 
 	var rep Report
@@ -535,6 +549,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 			onceModels:   make(map[*Once]*onceModel),
 			condModels:   make(map[*Cond]*condModel),
 			poolModels:   make(map[*Pool]*poolModel),
+			mapModels:    make(map[*Map]struct{}),
 			anyArrival:   make(chan struct{}, 1),
 		}
 		progressSeq.Add(1)
@@ -669,7 +684,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 						s.mu.Unlock()
 						continue
 					}
-					if s.countLiveWorkersLocked() > 0 && len(s.collectRunnableSortedLocked()) == 0 {
+					if s.countLiveWorkersLocked() > 0 && !s.hasRunnableLocked() {
 						reason, cycle := s.detectWaitForDeadlockLocked()
 						if reason == "" {
 							reason = fmt.Sprintf("all %d live goroutine(s) blocked, no pending timers", s.countLiveWorkersLocked())
@@ -982,6 +997,15 @@ func (s *Scheduler) countLiveWorkersLocked() int {
 		}
 	}
 	return n
+}
+
+func (s *Scheduler) hasRunnableLocked() bool {
+	for _, w := range s.workers {
+		if w.state == stateRunnable {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) collectRunnableSortedLocked() []*worker {

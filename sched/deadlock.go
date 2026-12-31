@@ -224,17 +224,19 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 			globalLockMu.Unlock()
 		}
 		if len(rm.readers) > 0 {
-			globalLockMu.Lock()
+			var totalReads int
 			for r, cnt := range rm.readers {
 				r.removeAllHeldLock(rw, false)
 				delete(r.heldRWReadCnt, rw)
-				for range cnt {
-					trackGlobalLockReleaseLocked(rw, s.bubbleID)
-					rw.mu.RUnlock()
-				}
+				totalReads += cnt
+			}
+			clear(rm.readers)
+			globalLockMu.Lock()
+			for range totalReads {
+				trackGlobalLockReleaseLocked(rw, s.bubbleID)
+				rw.mu.RUnlock()
 			}
 			globalLockMu.Unlock()
-			clear(rm.readers)
 		}
 		clear(rm.readerCohort)
 	}
@@ -254,6 +256,14 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 			trackGlobalLockReleaseLocked(c, s.bubbleID)
 			globalLockMu.Unlock()
 		}
+	}
+	if len(s.mapModels) > 0 {
+		globalLockMu.Lock()
+		for m := range s.mapModels {
+			trackGlobalLockReleaseLocked(m, s.bubbleID)
+		}
+		globalLockMu.Unlock()
+		clear(s.mapModels)
 	}
 }
 

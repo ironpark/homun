@@ -521,3 +521,45 @@ func TestDialContextEdgeCasesPrecedenceDriftedClockNilReceiversAndUnboundSockets
 		}
 	})
 }
+
+func TestListenConfigNilContextPanicsAndDialerCancelPrecedence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{Nodes: []sim.NodeID{"srv", "cli"}})
+		defer tr.Close()
+		defer sim.BindTransport(tr.Node("srv"))()
+
+		var lc injectnet.ListenConfig
+		var panicked bool
+		func() {
+			defer func() {
+				if r := recover(); r == "nil context" {
+					panicked = true
+				}
+			}()
+			_, _ = lc.Listen(nil, "tcp", "srv:80")
+		}()
+		if !panicked {
+			t.Fatal("expected ListenConfig.Listen(nil, ...) to panic with \"nil context\" when bound")
+		}
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		tr := sim.NewTransport(sim.TransportConfig{Nodes: []sim.NodeID{"srv", "cli"}})
+		defer tr.Close()
+		defer sim.BindTransport(tr.Node("cli"))()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		d := &injectnet.Dialer{Timeout: 50 * time.Millisecond}
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := d.DialContext(ctx, "tcp", "srv:80")
+			errCh <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("parent cancel err = %v, want context.Canceled (not DeadlineExceeded)", err)
+		}
+	})
+}

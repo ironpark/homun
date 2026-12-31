@@ -216,13 +216,23 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (stdn
 	}
 
 	conn, err := nt.DialContext(dialCtx, network, address)
-	if err != nil && timedOut.Load() && errors.Is(err, context.Canceled) {
-		if opErr, ok := errors.AsType[*stdnet.OpError](err); ok {
-			cp := *opErr
-			cp.Err = context.DeadlineExceeded
-			return nil, &cp
+	if err != nil && timedOut.Load() && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		canceledByCancelCh := false
+		if cancelCh != nil {
+			select {
+			case <-cancelCh:
+				canceledByCancelCh = true
+			default:
+			}
 		}
-		return nil, &stdnet.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+		if !canceledByCancelCh {
+			if opErr, ok := errors.AsType[*stdnet.OpError](err); ok {
+				cp := *opErr
+				cp.Err = context.DeadlineExceeded
+				return nil, &cp
+			}
+			return nil, &stdnet.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+		}
 	}
 	return conn, err
 }
@@ -333,10 +343,11 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (st
 	if nt == nil {
 		return lc.toStd().Listen(ctx, network, address)
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, &stdnet.OpError{Op: "listen", Net: network, Err: err}
-		}
+	if ctx == nil {
+		panic("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, &stdnet.OpError{Op: "listen", Net: network, Err: err}
 	}
 	if lc != nil && lc.Control != nil {
 		return nil, &stdnet.OpError{

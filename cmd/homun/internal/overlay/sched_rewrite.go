@@ -69,10 +69,13 @@ func collectSchedRewrites(
 		extraFileAliases: extraFileAliases,
 	}
 
-	// 1. Identify excluded function spans (`init()`, `//go:nosplit`, `//go:noescape`) and
-	//    multi-comm `select` statements eligible for deterministic lowering.
+	// 1. Identify excluded function spans (`init()`, `//go:nosplit`, `//go:noescape`),
+	//    multi-comm `select` statements, and channel `for range ch` loops eligible for
+	//    deterministic abortable lowering.
 	excludedFuncs := collectExcludedFuncNodes(file)
 	selectTargets, loweredSelectClauses := collectLowerableSelects(file, excludedFuncs)
+	rangeTargets := collectLowerableChanRanges(file, info, excludedFuncs)
+	rangeVarPrefix := pickHygienicPrefix("__homun_r", pkgUsedNames)
 
 	// 2. Identify `select` CommClause channel operations that must stay raw Go syntax,
 	//    and comma-ok `v, ok := <-ch` / `v, ok = <-ch` / `var v, ok = <-ch` receives
@@ -259,8 +262,9 @@ func collectSchedRewrites(
 			}
 
 		case *ast.RangeStmt:
-			// Inject a preemption point at the start of `for ... := range ch { ... }` loop bodies.
-			if node.X != nil && node.Body != nil {
+			// For non-lowered channel range loops (e.g. goto target or type-param channel),
+			// keep the body-entry preemption point fallback.
+			if rangeTargets[node] == nil && node.X != nil && node.Body != nil {
 				if tv, ok := info.Types[node.X]; ok && isChanType(tv.Type) {
 					braceEnd := tf.Offset(node.Body.Lbrace) + 1
 					if braceEnd > 0 && braceEnd <= len(src) {
@@ -337,6 +341,10 @@ func collectSchedRewrites(
 			if selectTargets[node] != nil {
 				postOrderNodes = append(postOrderNodes, node)
 			}
+		case *ast.RangeStmt:
+			if rangeTargets[node] != nil {
+				postOrderNodes = append(postOrderNodes, node)
+			}
 		}
 	}
 	walk(file)
@@ -345,9 +353,10 @@ func collectSchedRewrites(
 		return nil, false, false, nil, nil, firstErr
 	}
 
-	// 4. Process GoStmts and lowered SelectStmts in unified post-order (innermost first) so
-	//    nested `go` and `select` statements compose cleanly without overlapping byte patches.
+	// 4. Process GoStmts, lowered SelectStmts, and lowered channel RangeStmts in unified
+	//    post-order (innermost first) so nested constructs compose without overlapping patches.
 	selectSeq := 0
+	rangeSeq := 0
 	for _, node := range postOrderNodes {
 		switch stmt := node.(type) {
 		case *ast.GoStmt:
@@ -361,10 +370,177 @@ func collectSchedRewrites(
 				return nil, false, false, nil, nil, err
 			}
 			usedSched = true
+		case *ast.RangeStmt:
+			rangeSeq++
+			if err := rewriteChanRangeStmt(fset, rangeTargets[stmt], rangeSeq, src, tf, origPath, schedAlias, rangeVarPrefix, &patches); err != nil {
+				return nil, false, false, nil, nil, err
+			}
+			usedSched = true
 		}
 	}
 
 	return patches, usedSync, usedSched, rewrittenIdents, extraFileAliases, nil
+}
+
+type chanRangeTarget struct {
+	stmt      *ast.RangeStmt
+	labeled   *ast.LabeledStmt
+	labelName string
+}
+
+func collectLowerableChanRanges(
+	file *ast.File,
+	info *types.Info,
+	excludedFuncs map[*ast.FuncDecl]bool,
+) map[*ast.RangeStmt]*chanRangeTarget {
+	targets := make(map[*ast.RangeStmt]*chanRangeTarget)
+	labelOfRange := make(map[*ast.RangeStmt]*ast.LabeledStmt)
+
+	var walk func(n ast.Node, curGotos map[string]bool)
+	walk = func(n ast.Node, curGotos map[string]bool) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if excludedFuncs[node] {
+				return
+			}
+			if node.Body != nil {
+				walk(node.Body, collectFuncGotoLabels(node.Body))
+			}
+			return
+		case *ast.FuncLit:
+			if node.Body != nil {
+				walk(node.Body, collectFuncGotoLabels(node.Body))
+			}
+			return
+		case *ast.LabeledStmt:
+			if rs, ok := node.Stmt.(*ast.RangeStmt); ok {
+				labelOfRange[rs] = node
+			}
+		case *ast.RangeStmt:
+			if node.X != nil && node.Body != nil && node.Value == nil {
+				if tv, ok := info.Types[node.X]; ok && tv.Type != nil {
+					if _, isTP := types.Unalias(tv.Type).(*types.TypeParam); !isTP && isChanType(tv.Type) {
+						ls := labelOfRange[node]
+						hasGoto := ls != nil && ls.Label != nil && curGotos[ls.Label.Name]
+						if !hasGoto {
+							rt := &chanRangeTarget{stmt: node}
+							if ls != nil && ls.Label != nil {
+								rt.labeled = ls
+								rt.labelName = ls.Label.Name
+							}
+							targets[node] = rt
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == n {
+				return true
+			}
+			if child == nil {
+				return false
+			}
+			walk(child, curGotos)
+			return false
+		})
+	}
+	walk(file, nil)
+	return targets
+}
+
+func rewriteChanRangeStmt(
+	fset *token.FileSet,
+	target *chanRangeTarget,
+	rangeID int,
+	src []byte,
+	tf *token.File,
+	origPath string,
+	schedAlias string,
+	rangeVarPrefix string,
+	patches *[]bytePatch,
+) error {
+	rs := target.stmt
+	if rs == nil || rs.X == nil || rs.Body == nil {
+		return nil
+	}
+	headerStart := tf.Offset(rs.For)
+	headerLine := fset.Position(rs.For).Line
+	if target.labeled != nil {
+		headerStart = tf.Offset(target.labeled.Label.Pos())
+		headerLine = fset.Position(target.labeled.Label.Pos()).Line
+	}
+	lbraceEnd := tf.Offset(rs.Body.Lbrace) + 1
+	lbraceLine := fset.Position(rs.Body.Lbrace).Line
+	rbraceStart := tf.Offset(rs.Body.Rbrace)
+	rbraceEnd := rbraceStart + 1
+	if headerStart < 0 || lbraceEnd <= headerStart || rbraceStart < lbraceEnd || rbraceEnd > len(src) {
+		return nil
+	}
+
+	xStart := tf.Offset(rs.X.Pos())
+	xEnd := tf.Offset(rs.X.End())
+	xLine := fset.Position(rs.X.Pos()).Line
+	rawX := applySubPatches(src, xStart, xEnd, *patches)
+	flatX, usedLineDir, ok := flattenGoExprWithLines(rawX, xLine, headerLine)
+	if !ok {
+		return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for channel range operand", origPath, xLine)
+	}
+
+	pfx := fmt.Sprintf("%s_%d", rangeVarPrefix, rangeID)
+	chVar := pfx + "_c"
+	valVar := pfx + "_v"
+	okVar := pfx + "_ok"
+
+	var hdr strings.Builder
+	fmt.Fprintf(&hdr, "{ %s := %s; ", chVar, flatX)
+	if target.labelName != "" {
+		fmt.Fprintf(&hdr, "%s: ", target.labelName)
+	}
+	hdr.WriteString("for { ")
+
+	keyBlank := rs.Key == nil
+	if id, isID := rs.Key.(*ast.Ident); isID && id.Name == "_" {
+		keyBlank = true
+	}
+	if keyBlank {
+		fmt.Fprintf(&hdr, "if _, %s := %s.Recv2(%s); !%s { break };", okVar, schedAlias, chVar, okVar)
+	} else {
+		kStart := tf.Offset(rs.Key.Pos())
+		kEnd := tf.Offset(rs.Key.End())
+		kLine := fset.Position(rs.Key.Pos()).Line
+		rawK := applySubPatches(src, kStart, kEnd, *patches)
+		flatK, ld, ok := flattenGoExprWithLines(rawK, kLine, headerLine)
+		if !ok {
+			return fmt.Errorf("overlay: %s:%d: unable to preserve line numbers for channel range target", origPath, kLine)
+		}
+		usedLineDir = usedLineDir || ld
+		tokStr := "="
+		if rs.Tok == token.DEFINE {
+			tokStr = ":="
+		}
+		fmt.Fprintf(&hdr, "%s, %s := %s.Recv2(%s); if !%s { break }; %s %s %s;", valVar, okVar, schedAlias, chVar, okVar, flatK, tokStr, valVar)
+	}
+
+	nlHeader := bytes.Count(src[headerStart:lbraceEnd], []byte("\n"))
+	if nlHeader > 0 {
+		hdr.WriteString("/*")
+		hdr.WriteString(strings.Repeat("\n", nlHeader))
+		hdr.WriteString("*/")
+	}
+	if usedLineDir {
+		fmt.Fprintf(&hdr, " /*line :%d:1*/", lbraceLine)
+	}
+
+	dropPatchesInRange(patches, headerStart, lbraceEnd-1)
+	*patches = append(*patches,
+		bytePatch{start: headerStart, end: lbraceEnd, order: patchOrderDefault, repl: hdr.String()},
+		bytePatch{start: rbraceStart, end: rbraceEnd, order: patchOrderDefault, repl: "} }"},
+	)
+	return nil
 }
 
 // atomicWrapName reports whether sel resolves to a function, method value, or method

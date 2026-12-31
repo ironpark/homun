@@ -11,12 +11,15 @@ const atomicSpinDemoteThreshold = 16
 // demotes the worker's PCT priority like Yield so spin-wait loops (e.g. `for !flag.Load() {}`)
 // cannot livelock against lower-priority writers.
 func AtomicPoint() {
-	s, w, active := lookupCurrent("AtomicPoint")
+	_, w, active := lookupCurrent("AtomicPoint")
 	if !active || w == nil {
 		return
 	}
-	pc := captureUserPC()
+	w.atomicPoint(captureUserPC())
+}
 
+func (w *worker) atomicPoint(pc uintptr) {
+	s := w.sched
 	s.mu.Lock()
 	if s.aborted {
 		s.mu.Unlock()

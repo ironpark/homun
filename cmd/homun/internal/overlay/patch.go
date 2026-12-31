@@ -57,15 +57,51 @@ func preserveNewlinesComment(span []byte) string {
 }
 
 func applyBytePatches(src []byte, patches []bytePatch) []byte {
-	slices.SortStableFunc(patches, compareBytePatchesDesc)
-	out := slices.Clone(src)
-	for _, p := range patches {
-		updated := make([]byte, 0, len(out)-(p.end-p.start)+len(p.repl))
-		updated = append(updated, out[:p.start]...)
-		updated = append(updated, p.repl...)
-		updated = append(updated, out[p.end:]...)
-		out = updated
+	if len(patches) == 0 {
+		return slices.Clone(src)
 	}
+	type indexedPatch struct {
+		bytePatch
+		origIdx int
+	}
+	indexed := make([]indexedPatch, len(patches))
+	for i, p := range patches {
+		indexed[i] = indexedPatch{bytePatch: p, origIdx: i}
+	}
+	// Ascending (start, order, end) with descending origIdx matches the original descending
+	// splice behavior bit-for-bit: later-appended same-(start, order, end) zero-width wrappers
+	// appear to the left of earlier-appended ones.
+	slices.SortFunc(indexed, func(a, b indexedPatch) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.order, b.order); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.end, b.end); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.origIdx, a.origIdx)
+	})
+
+	delta := 0
+	for _, p := range indexed {
+		delta += len(p.repl) - (p.end - p.start)
+	}
+	capHint := max(len(src)+delta, 0)
+	out := make([]byte, 0, capHint)
+	cursor := 0
+	for _, p := range indexed {
+		if p.start < cursor {
+			continue
+		}
+		out = append(out, src[cursor:p.start]...)
+		out = append(out, p.repl...)
+		if p.end > cursor {
+			cursor = p.end
+		}
+	}
+	out = append(out, src[cursor:]...)
 	return out
 }
 
@@ -105,14 +141,4 @@ func dropPatchesInRange(patches *[]bytePatch, start, end int) {
 		kept = append(kept, p)
 	}
 	*patches = kept
-}
-
-func compareBytePatchesDesc(a, b bytePatch) int {
-	if c := cmp.Compare(b.start, a.start); c != 0 {
-		return c
-	}
-	if c := cmp.Compare(b.order, a.order); c != 0 {
-		return c
-	}
-	return cmp.Compare(b.end, a.end)
 }

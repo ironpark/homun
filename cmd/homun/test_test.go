@@ -397,3 +397,54 @@ func TestTestFlagRegressions(t *testing.T) {
 		t.Fatalf("expected -keep-overlay to preserve non-empty overlay.json at %q, err=%v", overlayPath, err)
 	}
 }
+
+func TestRunTestInDirHardening(t *testing.T) {
+	// 1. GOFLAGS=-C must be rejected.
+	t.Setenv("GOFLAGS", "-C /tmp")
+	var out, errBuf bytes.Buffer
+	if err := runTestInDir([]string{"-inject=os", "."}, t.TempDir(), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "-C") {
+		t.Fatalf("expected GOFLAGS=-C rejection, got err=%v", err)
+	}
+	t.Setenv("GOFLAGS", "")
+
+	// 2. -cover=false must be accepted (both CLI and GOFLAGS).
+	if _, err := parseTestArgs([]string{"-inject=os", "-cover=false", "."}); err != nil {
+		t.Fatalf("expected -cover=false to be accepted, got %v", err)
+	}
+	if goflagsCoverEnabled("-cover=false") {
+		t.Fatal("expected goflagsCoverEnabled(\"-cover=false\") == false")
+	}
+	if !goflagsCoverEnabled("-cover=true") || !goflagsCoverEnabled("-cover") {
+		t.Fatal("expected goflagsCoverEnabled true for -cover / -cover=true")
+	}
+
+	// 3. extractPackageArgs stops at `--`.
+	if pkgs := extractPackageArgs([]string{"./a", "--", "./b", "-flag"}); !slices.Equal(pkgs, []string{"./a"}) {
+		t.Fatalf("extractPackageArgs after -- = %v, want [./a]", pkgs)
+	}
+
+	// 4. 0-rewrite warning emitted on non-dry-run.
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	modDir := t.TempDir()
+	goMod := fmt.Sprintf("module example.com/norewrite\n\ngo 1.27\n\nrequire github.com/ironpark/homun v0.0.0\n\nreplace github.com/ironpark/homun => %q\n", filepath.ToSlash(root))
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "p.go"), []byte("package norewrite\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "p_test.go"), []byte("package norewrite\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1,2) != 3 { t.Fatal() } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runTestInDir([]string{"-inject=os", "."}, modDir, &out, &errBuf); err != nil {
+		t.Fatalf("runTestInDir 0-rewrite: %v\nstderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "0 rewrites applied") {
+		t.Fatalf("expected 0-rewrite warning on stderr, got:\n%s", errBuf.String())
+	}
+}

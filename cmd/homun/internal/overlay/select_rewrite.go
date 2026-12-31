@@ -230,6 +230,8 @@ func rewriteSelectStmt(
 	chosenVar := pfx + "_chosen"
 	startVar := pfx + "_start"
 	kVar := pfx + "_k"
+	abVar := pfx + "_ab"
+	leaveVar := pfx + "_leave"
 
 	// 1. Build header patch replacing `[headerStart, lbraceEnd)`:
 	//    { <decls>; <poll loop>; <blocking fallback>; [L:] switch __chosen {
@@ -309,11 +311,11 @@ func rewriteSelectStmt(
 				}
 			}
 		}
-		hdr.WriteString("select { ")
+		fmt.Fprintf(&hdr, "func() { %s, %s := %s.SelectEnterBlock(); defer %s(); select { ", abVar, leaveVar, schedAlias, leaveVar)
 		for k, c := range comms {
 			writeSelectCaseArm(&hdr, c, chVar(k), svVar(k), rvVar(k), okVar(k), chosenVar)
 		}
-		hdr.WriteString("} } ")
+		fmt.Fprintf(&hdr, "case <-%s: %s.SelectAbort(); } }() } ", abVar, schedAlias)
 	}
 	hdr.WriteString("} else { select { ")
 	for k, c := range comms {
@@ -363,6 +365,10 @@ func rewriteSelectStmt(
 			fmt.Fprintf(&cb, "case %d:", ci)
 		}
 
+		// Yield BEFORE receive-LHS evaluation/assignment so the chosen case stays
+		// serialized under the 1-token scheduler before touching user memory.
+		fmt.Fprintf(&cb, " %s.Point();", schedAlias)
+
 		if c.kind == commRecvAssign {
 			tokStr := "="
 			if c.tok == token.DEFINE {
@@ -397,8 +403,6 @@ func rewriteSelectStmt(
 				fmt.Fprintf(&cb, " %s, %s %s %s, (%s == (0 == 0));", flatL0, flatL1, tokStr, rvVar(c.commIdx), okVar(c.commIdx))
 			}
 		}
-
-		fmt.Fprintf(&cb, " %s.Point();", schedAlias)
 
 		nlClause := bytes.Count(src[caseStart:colonEnd], []byte("\n"))
 		if nlClause > 0 {

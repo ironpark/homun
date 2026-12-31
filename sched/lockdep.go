@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+const (
+	maxLockDepHeldDepth        = 64
+	maxLockDepEdges            = 4096
+	maxLockDepWitnessesPerEdge = 32
+)
+
 // LockOrderWarning reports a Goodlock potential lock-order inversion between two
 // distinct workers whose held-lock gate sets are disjoint.
 type LockOrderWarning struct {
@@ -79,7 +85,12 @@ func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID str
 	if s.lockEdges == nil {
 		s.lockEdges = make(map[lockEdgeKey][]lockEdgeWitness)
 	}
-	for i, a := range w.heldOrder {
+	startIdx := 0
+	if len(w.heldOrder) > maxLockDepHeldDepth {
+		startIdx = len(w.heldOrder) - maxLockDepHeldDepth
+	}
+	for i := startIdx; i < len(w.heldOrder); i++ {
+		a := w.heldOrder[i]
 		if a.lockPtr == lockPtr || a.lockID == "" || a.lockID == bID {
 			continue
 		}
@@ -101,6 +112,13 @@ func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID str
 			gates = slices.Compact(gates)
 		}
 		key := lockEdgeKey{from: a.lockID, to: bID}
+		existing, exists := s.lockEdges[key]
+		if !exists && len(s.lockEdges) >= maxLockDepEdges {
+			continue
+		}
+		if len(existing) >= maxLockDepWitnessesPerEdge {
+			continue
+		}
 		cand := lockEdgeWitness{
 			workerPath: w.pathStr,
 			aWrite:     a.write,
@@ -109,7 +127,6 @@ func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID str
 			heldPC:     a.pc,
 			acqPC:      acqPC,
 		}
-		existing := s.lockEdges[key]
 		dup := false
 		for _, ex := range existing {
 			if ex.workerPath == cand.workerPath &&
@@ -186,16 +203,19 @@ func compareLockID(a, b string) int {
 	return cmp.Compare(a, b)
 }
 
-func formatLockSite(heldPC, acqPC uintptr) string {
-	hLoc := symbolizePC(heldPC)
-	if hLoc == "" {
-		hLoc = "<unknown>"
+func formatLockSiteCached(heldPC, acqPC uintptr, cache map[uintptr]string) string {
+	lookup := func(pc uintptr) string {
+		if loc, ok := cache[pc]; ok {
+			return loc
+		}
+		loc := symbolizePC(pc)
+		if loc == "" {
+			loc = "<unknown>"
+		}
+		cache[pc] = loc
+		return loc
 	}
-	aLoc := symbolizePC(acqPC)
-	if aLoc == "" {
-		aLoc = "<unknown>"
-	}
-	return hLoc + " -> " + aLoc
+	return lookup(heldPC) + " -> " + lookup(acqPC)
 }
 
 func compareLockOrderWarning(a, b LockOrderWarning) int {
@@ -237,6 +257,7 @@ func computeLockOrderWarnings(edges map[lockEdgeKey][]lockEdgeWitness) []LockOrd
 		return compareLockID(x.b, y.b)
 	})
 
+	symCache := make(map[uintptr]string)
 	var warnings []LockOrderWarning
 	for _, p := range pairs {
 		fwd := edges[lockEdgeKey{from: p.a, to: p.b}]
@@ -259,9 +280,9 @@ func computeLockOrderWarnings(edges map[lockEdgeKey][]lockEdgeWitness) []LockOrd
 					LockA:   p.a,
 					LockB:   p.b,
 					Worker1: w1.workerPath,
-					Site1:   formatLockSite(w1.heldPC, w1.acqPC),
+					Site1:   formatLockSiteCached(w1.heldPC, w1.acqPC, symCache),
 					Worker2: w2.workerPath,
-					Site2:   formatLockSite(w2.heldPC, w2.acqPC),
+					Site2:   formatLockSiteCached(w2.heldPC, w2.acqPC, symCache),
 				}
 				if !found || compareLockOrderWarning(cand, best) < 0 {
 					best = cand

@@ -270,6 +270,9 @@ var filepathSymbolPolicy = map[string]symbolAction{
 
 // osBypassPackages lists non-os stdlib filesystem helpers that bypass sim.Disk when InjectOS is active.
 var osBypassPackages = map[string]map[string]bool{
+	"crypto/tls": {
+		"LoadX509KeyPair": true,
+	},
 	"io/ioutil": {
 		"ReadDir":   true,
 		"ReadFile":  true,
@@ -282,6 +285,11 @@ var osBypassPackages = map[string]map[string]bool{
 		"ListenAndServeTLS": true,
 		"ServeFile":         true,
 		"ServeTLS":          true,
+	},
+	"os/exec": {
+		"Command":        true,
+		"CommandContext": true,
+		"LookPath":       true,
 	},
 }
 
@@ -526,8 +534,23 @@ var netBypassPackages = map[string]map[string]bool{
 // sockets and bypass sim.Transport when InjectNet is active.
 // Keys are "<pkgpath>.<TypeName>" (receiver pointer stripped).
 var netBypassMethods = map[string]map[string]bool{
+	"crypto/tls.Dialer": {
+		"Dial":        true,
+		"DialContext": true,
+	},
 	"net/http.Server": {
 		"ListenAndServe":    true,
 		"ListenAndServeTLS": true,
+	},
+}
+
+// randBypassPackages lists non-math/rand stdlib CSPRNG helpers that bypass deterministic RNG
+// when InjectRand is active.
+var randBypassPackages = map[string]map[string]bool{
+	"crypto/rand": {
+		"Int":   true,
+		"Prime": true,
+		"Read":  true,
+		"Text":  true,
 	},
 }

@@ -104,6 +104,10 @@ func Tracked(fn func()) func() {
 		closeDone := func() { closeOnce.Do(func() { close(done) }) }
 
 		s.mu.Lock()
+		if s.aborted {
+			s.mu.Unlock()
+			return
+		}
 		if s.finished {
 			s.mu.Unlock()
 			if parentNode != nil {
@@ -111,10 +115,6 @@ func Tracked(fn func()) func() {
 				defer pop()
 			}
 			fn()
-			return
-		}
-		if s.aborted {
-			s.mu.Unlock()
 			return
 		}
 		s.spawnWorkerLocked(childPath, fn, closeDone, parentNode)
@@ -380,6 +380,37 @@ func AsRecv[T any](ch <-chan T) <-chan T { return ch }
 // AsSend converts any send-capable channel (including distinct defined channel types) to an
 // unnamed `chan<- T` so AST select lowering can compare same-direction aliased channels cleanly.
 func AsSend[T any](ch chan<- T) chan<- T { return ch }
+
+// SelectEnterBlock transitions the calling worker into native blocking mode prior to a
+// lowered multi-comm blocking `select`. The returned abortCh closes if the scheduler aborts,
+// and the returned leave callback must be deferred so normal wakes and send-on-closed-channel
+// panic unwinds both reacquire the single-worker execution token before returning to user code.
+func SelectEnterBlock() (abortCh <-chan struct{}, leave func()) {
+	s, w, active := lookupCurrent("SelectEnterBlock")
+	if !active || w == nil {
+		return nil, func() {}
+	}
+	pc := captureUserPC()
+	w.ensureToken(pc)
+	w.enterNativeBlock(pc)
+	return s.abortCh, func() {
+		s.mu.Lock()
+		aborted := s.aborted
+		hasToken := s.tokenHolder == w
+		if hasToken && w.state == stateBlockedNative {
+			w.state = stateRunning
+		}
+		s.mu.Unlock()
+		if !aborted && !hasToken {
+			w.ensureToken(pc)
+		}
+	}
+}
+
+// SelectAbort unwinds a lowered blocking `select` when SelectEnterBlock's abortCh closes.
+func SelectAbort() {
+	panic(schedAbortSignal{})
+}
 
 func (w *worker) enterNativeBlock(pc uintptr) {
 	s := w.sched

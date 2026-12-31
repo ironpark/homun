@@ -422,3 +422,38 @@ func TestInjectOS_CreateTempMkdirTempBoundDiskAndMountedTempDirAndNilFile(t *tes
 		t.Fatalf("nil Chmod = %v", err)
 	}
 }
+
+func TestCreateBoundAndUnbound(t *testing.T) {
+	// Unbound fallback creates a real file.
+	realPath := filepath.Join(t.TempDir(), "unbound.txt")
+	f, err := injectos.Create(realPath)
+	if err != nil {
+		t.Fatalf("unbound Create: %v", err)
+	}
+	if _, err := f.WriteString("host"); err != nil {
+		t.Fatalf("unbound WriteString: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("unbound Close: %v", err)
+	}
+	if got, err := stdos.ReadFile(realPath); err != nil || string(got) != "host" {
+		t.Fatalf("unbound read = %q err=%v", got, err)
+	}
+
+	// Bound routes strictly to sim.Disk.
+	d := sim.NewDisk(sim.DiskConfig{})
+	defer sim.BindDisk(d)()
+	sf, err := injectos.Create("sim.txt")
+	if err != nil {
+		t.Fatalf("bound Create: %v", err)
+	}
+	if _, err := sf.WriteString("virtual"); err != nil {
+		t.Fatalf("bound WriteString: %v", err)
+	}
+	if err := sf.Close(); err != nil {
+		t.Fatalf("bound Close: %v", err)
+	}
+	if got, err := injectos.ReadFile("sim.txt"); err != nil || string(got) != "virtual" {
+		t.Fatalf("bound ReadFile = %q err=%v", got, err)
+	}
+}

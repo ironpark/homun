@@ -159,11 +159,18 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 }
 
 func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
-	if goflagsHasFlag(os.Getenv("GOFLAGS"), "overlay") {
+	goflags := os.Getenv("GOFLAGS")
+	if goflagsHasFlag(goflags, "overlay") {
 		return errors.New("homun test: GOFLAGS contains -overlay, which conflicts with homun test -inject")
 	}
-	for _, cf := range []string{"cover", "coverpkg", "coverprofile", "covermode", "test.coverprofile"} {
-		if goflagsHasFlag(os.Getenv("GOFLAGS"), cf) {
+	if goflagsHasFlag(goflags, "C") {
+		return errors.New("homun test: GOFLAGS contains -C, which is not supported; run homun test from the target directory")
+	}
+	if goflagsCoverEnabled(goflags) {
+		return errors.New("homun test: GOFLAGS contains -cover, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files")
+	}
+	for _, cf := range []string{"coverpkg", "coverprofile", "covermode", "test.coverprofile"} {
+		if goflagsHasFlag(goflags, cf) {
 			return fmt.Errorf("homun test: GOFLAGS contains -%s, which bypasses -inject overlays because Go's cover tool instruments original un-overlaid files", cf)
 		}
 	}
@@ -212,6 +219,9 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 		OutDir:      tmpDir,
 	})
 	if err != nil {
+		if opts.keepOverlay {
+			fmt.Fprintf(stderr, "homun test: kept overlay dir %s\n", tmpDir)
+		}
 		return err
 	}
 	for _, w := range res.Warnings {
@@ -221,6 +231,9 @@ func runTestInDir(args []string, dir string, stdout, stderr io.Writer) error {
 	if opts.dryRun {
 		printOverlaySummary(stdout, res, opts.keepOverlay)
 		return nil
+	}
+	if res.RewriteCount == 0 {
+		fmt.Fprintf(stderr, "homun test: warning: 0 rewrites applied (verify -inject-pkg matches target packages)\n")
 	}
 
 	goArgs := make([]string, 0, len(opts.goTestArgs)+2)
@@ -255,6 +268,22 @@ func goflagsHasFlag(goflags, flagName string) bool {
 		name, _, _, isFlag := splitFlag(f)
 		if isFlag && name == flagName {
 			return true
+		}
+	}
+	return false
+}
+
+func goflagsCoverEnabled(goflags string) bool {
+	for _, f := range splitQuotedGOFLAGS(goflags) {
+		name, val, hasEq, isFlag := splitFlag(f)
+		if isFlag && name == "cover" {
+			if !hasEq {
+				return true
+			}
+			b, err := strconv.ParseBool(val)
+			if err != nil || b {
+				return true
+			}
 		}
 	}
 	return false
@@ -337,7 +366,16 @@ func parseTestArgs(args []string) (testCLIOptions, error) {
 		if name == "overlay" {
 			return opts, errors.New("homun test: cannot combine user -overlay flag with homun test -inject")
 		}
-		if name == "cover" || name == "coverpkg" || name == "coverprofile" || name == "covermode" || name == "test.coverprofile" {
+		if name == "cover" {
+			enabled, err := parseBoolFlag(name, val, hasEq)
+			if err != nil {
+				return opts, err
+			}
+			if enabled {
+				return opts, errors.New("homun test: -cover cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject")
+			}
+		}
+		if name == "coverpkg" || name == "coverprofile" || name == "covermode" || name == "test.coverprofile" {
 			return opts, fmt.Errorf("homun test: -%s cannot be combined with -inject because Go's cover tool instruments original un-overlaid files and bypasses -inject", name)
 		}
 		if name == "C" {
@@ -487,7 +525,7 @@ func extractPackageArgs(goTestArgs []string) []string {
 	var pkgs []string
 	for i := 0; i < len(goTestArgs); i++ {
 		arg := goTestArgs[i]
-		if arg == "-args" || arg == "--args" {
+		if arg == "-args" || arg == "--args" || arg == "--" {
 			break
 		}
 		name, _, hasEq, isFlag := splitFlag(arg)

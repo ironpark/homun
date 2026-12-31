@@ -77,7 +77,7 @@ func (s *Scheduler) recordOutsideUntracked(pc uintptr, op string) {
 	s.mu.Lock()
 	if s.untrackedMsg == "" {
 		s.untrackedFailID = FailureUntracked
-		msg := fmt.Sprintf("sched: untracked goroutine inside controlled bubble called %s (spawn goroutines via sched.Go / sched.WaitGroup.Go / sched.Tracked)", op)
+		msg := fmt.Sprintf("sched: goroutine outside controlled bubble called %s", op)
 		if loc := symbolizePC(pc); loc != "" {
 			s.untrackedMsg = fmt.Sprintf("%s at %s", msg, loc)
 		} else {
@@ -134,7 +134,11 @@ func (s *Scheduler) claimCondLocked(c *Cond, pc uintptr, op string) (*condModel,
 	}
 	if c.outsideActive.Load() > 0 {
 		globalLockMu.Unlock()
-		s.recordUntrackedLocked(pc, op+" (used concurrently outside sched.Run)")
+		s.recordViolationLocked(
+			FailureUntracked,
+			pc,
+			fmt.Sprintf("sched: %s accessed concurrently from a goroutine outside sched.Run", op),
+		)
 		return nil, false
 	}
 	trackGlobalLockAcquireLocked(c, s.bubbleID)
@@ -418,11 +422,29 @@ func (m *Map) mapPoint(op string, atomicOp bool) {
 		s.mu.Unlock()
 		panic(schedAbortSignal{})
 	}
+	if !s.finished {
+		if _, claimed := s.mapModels[m]; !claimed {
+			globalLockMu.Lock()
+			if ownedByOtherBubbleLocked(m, s.bubbleID) {
+				globalLockMu.Unlock()
+				s.recordViolationLocked(
+					FailureSharedLock,
+					pc,
+					fmt.Sprintf("sched: %s contended across parallel WithWorkers bubbles (use homun.WithWorkers(1) for tests sharing package-level Maps)", op),
+				)
+				s.mu.Unlock()
+				return
+			}
+			trackGlobalLockAcquireLocked(m, s.bubbleID)
+			globalLockMu.Unlock()
+			s.mapModels[m] = struct{}{}
+		}
+	}
 	s.mu.Unlock()
 	if atomicOp {
-		AtomicPoint()
+		w.atomicPoint(pc)
 	} else {
-		Point()
+		w.parkRunnable("point", pc)
 	}
 }
 

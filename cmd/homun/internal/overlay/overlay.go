@@ -119,11 +119,17 @@ func Build(opts Options) (*Result, error) {
 		}
 	}
 
-	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+	if err := os.MkdirAll(opts.OutDir, 0o700); err != nil {
 		return nil, fmt.Errorf("overlay: create output dir: %w", err)
+	}
+	if info, err := os.Lstat(opts.OutDir); err != nil {
+		return nil, fmt.Errorf("overlay: stat output dir: %w", err)
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("overlay: output dir %s must be a real directory (not a symlink)", opts.OutDir)
 	}
 
 	replaced := make(map[string]string)
+	rewrittenBytes := make(map[string][]byte)
 	reverseMap := make(map[string]string) // absOut -> absOrig for diagnostic remapping
 	var warnings []string
 	totalRewrites := 0
@@ -183,10 +189,11 @@ func Build(opts Options) (*Result, error) {
 			if err != nil {
 				return fmt.Errorf("overlay: abs out path: %w", err)
 			}
-			if err := os.WriteFile(absOut, rewritten, 0o644); err != nil {
+			if err := writeOverlayFileAtomic(absOut, rewritten); err != nil {
 				return fmt.Errorf("overlay: write %s: %w", absOut, err)
 			}
 			replaced[absOrig] = absOut
+			rewrittenBytes[absOrig] = rewritten
 			reverseMap[absOut] = absOrig
 			totalRewrites += count
 		}
@@ -277,7 +284,7 @@ func Build(opts Options) (*Result, error) {
 	// github.com/ironpark/homun go.mod requirements fail immediately at original file:line positions.
 	if totalRewrites > 0 {
 		verifyPkgs := mergePatterns(opts.Packages, opts.TestPkgs)
-		if err := verifyOverlaidPackages(dir, verifyPkgs, opts.BuildFlags, replaced, reverseMap); err != nil {
+		if err := verifyOverlaidPackages(dir, verifyPkgs, opts.BuildFlags, rewrittenBytes, reverseMap); err != nil {
 			return nil, err
 		}
 	}
@@ -301,7 +308,7 @@ func Build(opts Options) (*Result, error) {
 		return nil, fmt.Errorf("overlay: marshal overlay.json: %w", err)
 	}
 	overlayPath := filepath.Join(opts.OutDir, "overlay.json")
-	if err := os.WriteFile(overlayPath, rawJSON, 0o644); err != nil {
+	if err := writeOverlayFileAtomic(overlayPath, rawJSON); err != nil {
 		return nil, fmt.Errorf("overlay: write overlay.json: %w", err)
 	}
 	return &Result{
@@ -380,6 +387,18 @@ func collectTargetPackages(loadedPkgs []*packages.Package, includeDeps bool) []*
 			allowedMods[p.Module.Path] = true
 		}
 	}
+	if len(allowedMods) == 0 {
+		// GOPATH / non-module fallback: collect root production packages directly.
+		var out []*packages.Package
+		seen := make(map[string]bool)
+		for _, p := range loadedPkgs {
+			if isProdPackage(p) && !seen[p.PkgPath] {
+				seen[p.PkgPath] = true
+				out = append(out, p)
+			}
+		}
+		return out
+	}
 	seenProd := make(map[string]bool)
 	seenVisited := make(map[string]bool)
 	var out []*packages.Package
@@ -448,15 +467,11 @@ func verifyOverlaidPackages(
 	dir string,
 	patterns []string,
 	buildFlags []string,
-	replaced map[string]string,
+	rewrittenBytes map[string][]byte,
 	reverseMap map[string]string,
 ) error {
-	overlayBytes := make(map[string][]byte, len(replaced)*2)
-	for orig, repl := range replaced {
-		b, err := os.ReadFile(repl)
-		if err != nil {
-			return fmt.Errorf("overlay: read rewritten file %s: %w", repl, err)
-		}
+	overlayBytes := make(map[string][]byte, len(rewrittenBytes)*2)
+	for orig, b := range rewrittenBytes {
 		overlayBytes[orig] = b
 		if realOrig, err := filepath.EvalSymlinks(orig); err == nil && realOrig != orig {
 			if _, exists := overlayBytes[realOrig]; !exists {
@@ -468,7 +483,6 @@ func verifyOverlaidPackages(
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedTypes |
-			packages.NeedTypesInfo |
 			packages.NeedFiles |
 			packages.NeedImports |
 			packages.NeedDeps,
@@ -740,7 +754,7 @@ func rewriteFile(
 		if (opts.InjectOS && (impPath == "os" || impPath == "path/filepath" || osBypassPackages[impPath] != nil)) ||
 			((opts.InjectTime || opts.InjectSched || needsNodeEnv) && impPath == "time") ||
 			(opts.InjectNet && (impPath == "net" || netBypassPackages[impPath] != nil)) ||
-			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2")) ||
+			(opts.InjectRand && (impPath == "math/rand" || impPath == "math/rand/v2" || randBypassPackages[impPath] != nil)) ||
 			(opts.InjectSched && (impPath == "sync" || impPath == "runtime" || impPath == "context")) ||
 			(opts.InjectSched && opts.Granularity == "atomic" && impPath == "sync/atomic") ||
 			(needsNodeEnv && impPath == "context") {
@@ -827,6 +841,13 @@ func rewriteFile(
 					if bypassSyms, ok := netBypassPackages[impPath]; ok && bypassSyms[sym] {
 						pos := fset.Position(sel.Pos())
 						firstErr = fmt.Errorf("overlay: %s:%d: %s.%s bypasses sim.Transport and is unsupported under -inject=net", origPath, pos.Line, impPath, sym)
+						return false
+					}
+				}
+				if opts.InjectRand {
+					if bypassSyms, ok := randBypassPackages[impPath]; ok && bypassSyms[sym] {
+						pos := fset.Position(sel.Pos())
+						firstErr = fmt.Errorf("overlay: %s:%d: %s.%s bypasses deterministic RNG and is unsupported under -inject=rand", origPath, pos.Line, impPath, sym)
 						return false
 					}
 				}
@@ -1097,4 +1118,42 @@ func matchBypassMethod(fn *types.Func, table map[string]map[string]bool) (typeKe
 		return typeKey, methodName, true
 	}
 	return "", "", false
+}
+
+func writeOverlayFileAtomic(path string, data []byte) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file or symlink %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".homun-overlay-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
