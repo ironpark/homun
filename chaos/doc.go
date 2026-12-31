@@ -1,15 +1,15 @@
-// Package chaos provides Choice-Tape shrinkable fault-injection adapters for real
-// net/http (http.RoundTripper) and database/sql/driver (driver.Connector / driver.Driver)
-// backends using 100% Go standard library packages.
+// Package chaos provides Choice-Tape shrinkable fault-injection adapters for custom domain
+// interfaces (Controller[F], FaultAction) as well as real net/http (http.RoundTripper) and
+// database/sql/driver (driver.Connector / driver.Driver) backends using 100% Go standard library.
 //
 // Concurrency and Replay Contract:
 //
-// Both HTTPController and SQLController draw faults from a mutex-guarded schedule that is
-// either pre-drawn from a Choice-Tape generator (GenHTTPFault / GenSQLFault) or dynamically
-// enqueued by stateful actions (HTTPFaultAction / SQLFaultAction). Neither adapter ever holds
-// a *homun.Source inside http.RoundTripper or database/sql/driver.Conn, guaranteeing full
-// -race safety under concurrent HTTP requests, database/sql connection pooling, and parallel
-// homun.WithWorkers(n > 1) execution.
+// Controller[F], HTTPController, and SQLController draw faults from a mutex-guarded schedule
+// that is either pre-drawn from a Choice-Tape generator (GenHTTPFault / GenSQLFault) or
+// dynamically enqueued by stateful actions (FaultAction / HTTPFaultAction / SQLFaultAction).
+// None of these adapters ever hold a *homun.Source inside callback/transport/driver methods,
+// guaranteeing full -race safety under concurrent HTTP requests, database/sql connection
+// pooling, and parallel homun.WithWorkers(n > 1) execution.
 //
 // Shortlex Shrinking:
 //
@@ -21,7 +21,8 @@
 // Ambiguous Commits:
 //
 // HTTPFaultAmbiguousCommit and SQLFaultAmbiguousCommit execute the real upstream HTTP request
-// or underlying database transaction commit first, then return a transport/connection error
-// (ErrHTTPAmbiguousCommit / driver.ErrBadConn) when the operation succeeded on the server.
-// This directly exercises client retry logic and idempotency keys.
+// or underlying database operation first, then return an error when the operation succeeded on
+// the server: ErrHTTPAmbiguousCommit for HTTP, driver.ErrBadConn for sql tx.Commit, and
+// ErrSQLAmbiguousCommit for autocommit ExecContext/Stmt.ExecContext (preventing database/sql's
+// silent retry loop). This directly exercises client retry logic and idempotency keys.
 package chaos

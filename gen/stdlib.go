@@ -56,8 +56,8 @@ func Duration(minDur, maxDur time.Duration) homun.Gen[time.Duration] {
 // at full nanosecond resolution without int64 overflow (safe for zero time.Time{} and far-future years).
 // Seconds are sampled uniformly across the range (with boundary biasing) and shrink toward minTime.
 func Time(minTime, maxTime time.Time) homun.Gen[time.Time] {
-	lo := minTime.UTC()
-	hi := maxTime.UTC()
+	lo := minTime.UTC().Round(0)
+	hi := maxTime.UTC().Round(0)
 	if lo.After(hi) {
 		panic(fmt.Sprintf("gen.Time: min (%s) > max (%s)", lo, hi))
 	}

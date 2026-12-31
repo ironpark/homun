@@ -13,6 +13,7 @@ import (
 	"net/mail"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ironpark/homun"
@@ -580,6 +581,35 @@ func MailAddress() homun.Gen[*mail.Address] {
 	})
 }
 
+var (
+	timeZoneTableOnce sync.Once
+	timeZoneTable     [105]*time.Location // q in [-48..56] -> q+48
+)
+
+func fixedTimeZone(q int) *time.Location {
+	if q == 0 {
+		return time.UTC
+	}
+	timeZoneTableOnce.Do(func() {
+		for qi := -48; qi <= 56; qi++ {
+			if qi == 0 {
+				timeZoneTable[qi+48] = time.UTC
+				continue
+			}
+			offsetSec := qi * 15 * 60
+			sign := '+'
+			absMin := qi * 15
+			if absMin < 0 {
+				sign = '-'
+				absMin = -absMin
+			}
+			name := fmt.Sprintf("UTC%c%02d:%02d", sign, absMin/60, absMin%60)
+			timeZoneTable[qi+48] = time.FixedZone(name, offsetSec)
+		}
+	})
+	return timeZoneTable[q+48]
+}
+
 // TimeZone generates *time.Location values covering UTC (choice 0) and fixed UTC offsets in
 // 15-minute increments from UTC-12:00 to UTC+14:00 without requiring external OS tzdata.
 // An all-zero tape produces time.UTC.
@@ -589,19 +619,7 @@ func TimeZone() homun.Gen[*time.Location] {
 		if !s.DrawBool(0.6) {
 			return time.UTC
 		}
-		q := s.Draw(quarterGen)
-		if q == 0 {
-			return time.UTC
-		}
-		offsetSec := q * 15 * 60
-		sign := '+'
-		absMin := q * 15
-		if absMin < 0 {
-			sign = '-'
-			absMin = -absMin
-		}
-		name := fmt.Sprintf("UTC%c%02d:%02d", sign, absMin/60, absMin%60)
-		return time.FixedZone(name, offsetSec)
+		return fixedTimeZone(s.Draw(quarterGen))
 	})
 }
 

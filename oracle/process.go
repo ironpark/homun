@@ -185,7 +185,22 @@ func (c *childProc) stderrSuffix() string {
 	if s == "" {
 		return ""
 	}
-	return "\n  stderr:\n    " + strings.ReplaceAll(s, "\n", "\n    ")
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	b.WriteString("\n  stderr:\n    ")
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\n' {
+			b.WriteString("\n    ")
+			continue
+		}
+		if (ch < 0x20 && ch != '\t') || ch == 0x7f {
+			fmt.Fprintf(&b, `\x%02x`, ch)
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
 
 // Process manages a persistent line-delimited JSON subprocess oracle.
@@ -214,7 +229,7 @@ func Start[Req any, Resp any](cfg ProcessConfig) (*Process[Req, Resp], error) {
 		cfg:     ncfg,
 		closeCh: make(chan struct{}),
 	}
-	if err := p.spawnLocked(); err != nil {
+	if err := p.spawnLocked(context.Background()); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -301,12 +316,20 @@ func (p *Process[Req, Resp]) CallContext(ctx context.Context, req Req) (Resp, er
 	if p.closed.Load() {
 		return zero, wrapInfraError("oracle:closed", ErrClosed)
 	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return zero, wrapInfraError("oracle:canceled", err)
+		}
+		return zero, wrapInfraError("oracle:timeout", fmt.Errorf("%w: %w", ErrTimeout, err))
+	}
 	if p.proc == nil {
 		if p.faulted && p.cfg.NoAutoRestart {
 			return zero, wrapInfraError("oracle:closed", fmt.Errorf("%w: auto-restart disabled after prior fault", ErrClosed))
 		}
-		if err := p.spawnLocked(); err != nil {
-			p.faulted = true
+		if err := p.spawnLocked(ctx); err != nil {
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				p.faulted = true
+			}
 			return zero, err
 		}
 		if p.faulted {
@@ -318,6 +341,21 @@ func (p *Process[Req, Resp]) CallContext(ctx context.Context, req Req) (Resp, er
 	defer cancel()
 
 	proc := p.proc
+	classifyCtxErr := func(suffix string) error {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			p.teardownProcLocked(proc, false)
+			p.proc = nil
+			return wrapInfraError("oracle:canceled", fmt.Errorf("%w%s%s", context.Canceled, suffix, proc.stderrSuffix()))
+		}
+		p.teardownProcLocked(proc, false)
+		p.proc = nil
+		p.faulted = true
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return wrapInfraError("oracle:timeout", fmt.Errorf("%w: %w%s%s", ErrTimeout, context.DeadlineExceeded, suffix, proc.stderrSuffix()))
+		}
+		return wrapInfraError("oracle:timeout", fmt.Errorf("%w: %w after %s%s%s", ErrTimeout, context.DeadlineExceeded, p.cfg.CallTimeout, suffix, proc.stderrSuffix()))
+	}
+
 	abortProc := func() { proc.killTree() }
 	if err := writeAllWithContext(callCtx, p.closeCh, proc.stdinW, payload, abortProc); err != nil {
 		if p.closed.Load() {
@@ -326,10 +364,7 @@ func (p *Process[Req, Resp]) CallContext(ctx context.Context, req Req) (Resp, er
 			return zero, wrapInfraError("oracle:closed", ErrClosed)
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			p.teardownProcLocked(proc, false)
-			p.proc = nil
-			p.faulted = true
-			return zero, wrapInfraError("oracle:timeout", fmt.Errorf("%w after %s (writing request)%s", ErrTimeout, p.cfg.CallTimeout, proc.stderrSuffix()))
+			return zero, classifyCtxErr(" (writing request)")
 		}
 		p.teardownProcLocked(proc, false)
 		p.proc = nil
@@ -351,10 +386,7 @@ func (p *Process[Req, Resp]) CallContext(ctx context.Context, req Req) (Resp, er
 			return zero, wrapInfraError("oracle:decode", fmt.Errorf("%w: response exceeded MaxLineBytes (%d)", ErrDecode, p.cfg.MaxLineBytes))
 		}
 		if errors.Is(readErr, context.DeadlineExceeded) || errors.Is(readErr, context.Canceled) {
-			p.teardownProcLocked(proc, false)
-			p.proc = nil
-			p.faulted = true
-			return zero, wrapInfraError("oracle:timeout", fmt.Errorf("%w after %s%s", ErrTimeout, p.cfg.CallTimeout, proc.stderrSuffix()))
+			return zero, classifyCtxErr("")
 		}
 		p.teardownProcLocked(proc, false)
 		p.proc = nil
@@ -368,12 +400,16 @@ func (p *Process[Req, Resp]) CallContext(ctx context.Context, req Req) (Resp, er
 
 	var resp Resp
 	if err := json.Unmarshal(line, &resp); err != nil {
+		// Reset subprocess on malformed JSON to prevent stream desynchronization on future calls.
+		p.teardownProcLocked(proc, false)
+		p.proc = nil
+		p.faulted = true
 		return zero, wrapInfraError("oracle:decode", fmt.Errorf("%w: %v", ErrDecode, err))
 	}
 	return resp, nil
 }
 
-func (p *Process[Req, Resp]) spawnLocked() error {
+func (p *Process[Req, Resp]) spawnLocked(ctx context.Context) error {
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return wrapInfraError("oracle:crash", fmt.Errorf("%w: create stdin pipe: %v", ErrCrash, err))
@@ -438,7 +474,10 @@ func (p *Process[Req, Resp]) spawnLocked() error {
 	}
 
 	if p.cfg.ReadyLine != "" {
-		startCtx, cancel := context.WithTimeout(context.Background(), p.cfg.StartupTimeout)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		startCtx, cancel := context.WithTimeout(ctx, p.cfg.StartupTimeout)
 		defer cancel()
 		abortStart := func() { proc.killTree() }
 		for {
@@ -451,8 +490,11 @@ func (p *Process[Req, Resp]) spawnLocked() error {
 				if errors.Is(rErr, errLineTooLong) {
 					return wrapInfraError("oracle:decode", fmt.Errorf("%w: startup line exceeded MaxLineBytes (%d)", ErrDecode, p.cfg.MaxLineBytes))
 				}
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return wrapInfraError("oracle:canceled", fmt.Errorf("%w waiting for ReadyLine %q%s", context.Canceled, p.cfg.ReadyLine, proc.stderrSuffix()))
+				}
 				if errors.Is(rErr, context.DeadlineExceeded) || errors.Is(rErr, context.Canceled) {
-					return wrapInfraError("oracle:timeout", fmt.Errorf("%w waiting for ReadyLine %q after %s%s", ErrTimeout, p.cfg.ReadyLine, p.cfg.StartupTimeout, proc.stderrSuffix()))
+					return wrapInfraError("oracle:timeout", fmt.Errorf("%w: %w waiting for ReadyLine %q after %s%s", ErrTimeout, context.DeadlineExceeded, p.cfg.ReadyLine, p.cfg.StartupTimeout, proc.stderrSuffix()))
 				}
 				return wrapInfraError("oracle:crash", fmt.Errorf("%w waiting for ReadyLine %q: %v%s", ErrCrash, p.cfg.ReadyLine, rErr, proc.stderrSuffix()))
 			}
@@ -466,9 +508,8 @@ func (p *Process[Req, Resp]) spawnLocked() error {
 	return nil
 }
 
-// teardownProcLocked stops proc cleanly (gracefully if graceful==true, else immediate SIGKILL
-// before reaping to avoid post-Wait PGID reuse races), joins stderr draining before closing
-// parent read FDs, and reaps the child without races.
+// teardownProcLocked stops proc cleanly: any process-group SIGKILL runs strictly BEFORE
+// waitAsync() invokes cmd.Wait() so a recycled PGID is never signaled post-reap.
 func (p *Process[Req, Resp]) teardownProcLocked(proc *childProc, graceful bool) {
 	if proc == nil {
 		return
@@ -476,16 +517,16 @@ func (p *Process[Req, Resp]) teardownProcLocked(proc *childProc, graceful bool) 
 	_ = proc.stdinW.Close()
 
 	if graceful {
-		proc.waitAsync()
+		// Wait for pipe EOF (child exit) before reaping; only kill the group while leader is unreaped.
 		select {
-		case <-proc.waitDone:
+		case <-proc.stderrDone:
 		case <-time.After(gracefulExitWait):
 			proc.killTree()
 		}
 	} else {
 		proc.killTree()
-		proc.waitAsync()
 	}
+	proc.waitAsync()
 
 	// Unblock stderr reader even if an unkillable detached descendant inherited stderr.
 	select {
@@ -498,11 +539,14 @@ func (p *Process[Req, Resp]) teardownProcLocked(proc *childProc, graceful bool) 
 		}
 	}
 
-	// Ensure child is reaped before closing parent read FDs.
+	// Ensure child is reaped before closing parent read FDs. After waitAsync has started,
+	// only os.Process.Kill() (never raw syscall.Kill(-pgid, ...)) is safe against PGID reuse.
 	select {
 	case <-proc.waitDone:
 	case <-time.After(readerJoinTimeout):
-		proc.killTree()
+		if proc.cmd.Process != nil {
+			_ = proc.cmd.Process.Kill()
+		}
 		<-proc.waitDone
 	}
 
@@ -596,7 +640,7 @@ func readLineLimit(br *bufio.Reader, maxBytes int) ([]byte, error) {
 			continue
 		}
 		if errors.Is(err, io.EOF) && len(out) > 0 {
-			return out, nil
+			return nil, io.ErrUnexpectedEOF
 		}
 		return nil, err
 	}

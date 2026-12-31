@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"slices"
 	"sort"
 	"time"
@@ -701,10 +702,27 @@ func TimeStep(minTime, maxTime time.Time, step time.Duration) homun.Gen[time.Tim
 
 	if maxSteps.IsUint64() {
 		stepGen := UintRange[uint64](0, maxSteps.Uint64())
+		stepU := uint64(step)
 		return homun.Custom(func(s *homun.Source) time.Time {
 			k := s.Draw(stepGen)
 			if k == 0 {
 				return lo
+			}
+			hi, rem := bits.Mul64(k, stepU)
+			if hi < uint64(nsPerSec) {
+				deltaSec, remNS := bits.Div64(hi, rem, uint64(nsPerSec))
+				if deltaSec <= uint64(math.MaxInt64) && loSec <= math.MaxInt64-int64(deltaSec) {
+					sec := loSec + int64(deltaSec)
+					ns := loNS + int64(remNS)
+					if ns >= nsPerSec {
+						if sec == math.MaxInt64 {
+							return addSteps(new(big.Int).SetUint64(k))
+						}
+						ns -= nsPerSec
+						sec++
+					}
+					return time.Unix(sec, ns).UTC()
+				}
 			}
 			return addSteps(new(big.Int).SetUint64(k))
 		})

@@ -263,14 +263,18 @@ func Bytes(minLen, maxLen int) homun.Gen[[]byte] {
 }
 
 // StringRegex generates strings matching the given Go regular expression pattern.
+// Note: '.' and negated/wide character classes spanning past printable ASCII are clamped
+// to printable ASCII in Check mode for compact, readable counterexamples; use StringUTF8
+// or StringUTF8Edge for full Unicode/control-character coverage.
 // Panics if pattern is not a valid regular expression.
 func StringRegex(pattern string) homun.Gen[string] {
 	return regexgen.Compile(pattern)
 }
 
 // BytesRegex generates UTF-8 encoded byte slices matching the given Go regular expression
-// pattern (following Go regexp Unicode scalar semantics; use Bytes for arbitrary non-UTF-8
-// raw byte slices). Panics if pattern is not a valid regular expression.
+// pattern (with the same printable-ASCII clamping on '.' and wide negated classes as
+// StringRegex; use Bytes for arbitrary non-UTF-8 raw byte slices). Panics if pattern is
+// not a valid regular expression.
 func BytesRegex(pattern string) homun.Gen[[]byte] {
 	return StringRegex(pattern).Map(func(s string) []byte { return []byte(s) })
 }

@@ -165,10 +165,25 @@ type SQLController struct {
 	mu        sync.Mutex
 	queue     []SQLFault
 	head      int
+	epoch     uint64
 	total     int
 	injected  int
 	ambiguous int
 	byKind    map[SQLFaultKind]int
+}
+
+func (c *SQLController) serErr() error {
+	if c.serializationErr != nil {
+		return c.serializationErr
+	}
+	return ErrSQLSerialization
+}
+
+func (c *SQLController) recordKindLocked(k SQLFaultKind) {
+	if c.byKind == nil {
+		c.byKind = make(map[SQLFaultKind]int)
+	}
+	c.byKind[k]++
 }
 
 // NewSQLController creates a new SQLController configured by cfg and pre-populated with schedule.
@@ -192,6 +207,7 @@ func (c *SQLController) SetSchedule(faults ...SQLFault) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.head = 0
+	c.epoch++
 	if len(faults) == 0 {
 		c.queue = nil
 		return
@@ -212,6 +228,7 @@ func (c *SQLController) Clear() {
 	defer c.mu.Unlock()
 	c.queue = nil
 	c.head = 0
+	c.epoch++
 }
 
 // Stats returns a thread-safe snapshot of fault-injection statistics.
@@ -261,14 +278,14 @@ func (c *SQLController) WrapDriver(base driver.Driver, dsn string) driver.Connec
 	}
 }
 
-func (c *SQLController) pop(allowAmbiguous bool) (SQLFault, bool) {
+func (c *SQLController) pop(allowAmbiguous bool) (SQLFault, int, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.total++
 	if c.head >= len(c.queue) {
-		c.byKind[SQLFaultNone]++
-		return SQLFault{Kind: SQLFaultNone}, false
+		c.recordKindLocked(SQLFaultNone)
+		return SQLFault{Kind: SQLFaultNone}, -1, c.epoch
 	}
 
 	// Find the first eligible fault without letting an ineligible AmbiguousCommit
@@ -282,10 +299,11 @@ func (c *SQLController) pop(allowAmbiguous bool) (SQLFault, bool) {
 		break
 	}
 	if idx < 0 {
-		c.byKind[SQLFaultNone]++
-		return SQLFault{Kind: SQLFaultNone}, false
+		c.recordKindLocked(SQLFaultNone)
+		return SQLFault{Kind: SQLFaultNone}, -1, c.epoch
 	}
 
+	offset := idx - c.head
 	f := c.queue[idx]
 	if idx == c.head {
 		c.queue[c.head] = SQLFault{}
@@ -308,36 +326,41 @@ func (c *SQLController) pop(allowAmbiguous bool) (SQLFault, bool) {
 	switch f.Kind {
 	case SQLFaultBadConn, SQLFaultSerialization, SQLFaultQueryTimeout:
 		c.injected++
-		c.byKind[f.Kind]++
+		c.recordKindLocked(f.Kind)
 	case SQLFaultAmbiguousCommit:
 		// Recorded via recordAmbiguous() only if the underlying commit/exec succeeds.
 	default:
-		c.byKind[SQLFaultNone]++
-		return SQLFault{Kind: SQLFaultNone}, true
+		c.recordKindLocked(SQLFaultNone)
+		return SQLFault{Kind: SQLFaultNone}, offset, c.epoch
 	}
-	return f, true
+	return f, offset, c.epoch
 }
 
-func (c *SQLController) unpop(f SQLFault, fromQueue bool) {
+func (c *SQLController) unpop(f SQLFault, offset int, epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if epoch != c.epoch {
+		return
+	}
 	if c.total > 0 {
 		c.total--
 	}
 	if f.Kind == SQLFaultNone && c.byKind[SQLFaultNone] > 0 {
 		c.byKind[SQLFaultNone]--
 	}
-	if !fromQueue {
+	if offset < 0 {
 		return
 	}
-	if c.head > 0 {
+	if offset == 0 && c.head > 0 {
 		c.head--
 		c.queue[c.head] = f
 		return
 	}
+	ins := min(c.head+offset, len(c.queue))
 	next := make([]SQLFault, len(c.queue)+1)
-	next[0] = f
-	copy(next[1:], c.queue)
+	copy(next, c.queue[:ins])
+	next[ins] = f
+	copy(next[ins+1:], c.queue[ins:])
 	c.queue = next
 }
 
@@ -346,7 +369,7 @@ func (c *SQLController) recordAmbiguous() {
 	defer c.mu.Unlock()
 	c.injected++
 	c.ambiguous++
-	c.byKind[SQLFaultAmbiguousCommit]++
+	c.recordKindLocked(SQLFaultAmbiguousCommit)
 }
 
 type chaosConnector struct {
@@ -378,25 +401,50 @@ type chaosDriverConnector struct {
 	base driver.Driver
 	dsn  string
 
-	mu    sync.Mutex
-	inner driver.Connector
+	mu     sync.Mutex
+	inner  driver.Connector
+	closed bool
 }
 
 func (c *chaosDriverConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if dc, ok := c.base.(driver.DriverContext); ok {
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, driver.ErrBadConn
+		}
 		inner := c.inner
+		c.mu.Unlock()
 		if inner == nil {
-			var err error
-			inner, err = dc.OpenConnector(c.dsn)
+			opened, err := dc.OpenConnector(c.dsn)
 			if err != nil {
-				c.mu.Unlock()
 				return nil, err
 			}
-			c.inner = inner
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				if cl, ok := opened.(io.Closer); ok {
+					_ = cl.Close()
+				}
+				return nil, driver.ErrBadConn
+			}
+			if c.inner == nil {
+				c.inner = opened
+				inner = opened
+			} else {
+				inner = c.inner
+				c.mu.Unlock()
+				if cl, ok := opened.(io.Closer); ok {
+					_ = cl.Close()
+				}
+				goto connectInner
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
-
+	connectInner:
 		conn, err := inner.Connect(ctx)
 		if err != nil {
 			return nil, err
@@ -404,8 +452,11 @@ func (c *chaosDriverConnector) Connect(ctx context.Context) (driver.Conn, error)
 		return &chaosConn{inner: conn, ctrl: c.ctrl}, nil
 	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, driver.ErrBadConn
 	}
 	conn, err := c.base.Open(c.dsn)
 	if err != nil {
@@ -420,7 +471,9 @@ func (c *chaosDriverConnector) Driver() driver.Driver {
 
 func (c *chaosDriverConnector) Close() error {
 	c.mu.Lock()
+	c.closed = true
 	inner := c.inner
+	c.inner = nil
 	c.mu.Unlock()
 	if inner != nil {
 		if closer, ok := inner.(io.Closer); ok {
@@ -531,20 +584,20 @@ func (c *chaosConn) ExecContext(ctx context.Context, query string, args []driver
 		return nil, driver.ErrBadConn
 	}
 	allowAmbiguous := !c.inTx.Load()
-	fault, fromQueue := c.ctrl.pop(allowAmbiguous)
+	fault, offset, epoch := c.ctrl.pop(allowAmbiguous)
 	switch fault.Kind {
 	case SQLFaultBadConn:
 		c.bad.Store(true)
 		return nil, driver.ErrBadConn
 	case SQLFaultSerialization:
-		return nil, c.ctrl.serializationErr
+		return nil, c.ctrl.serErr()
 	case SQLFaultQueryTimeout:
 		return nil, context.DeadlineExceeded
 	}
 	res, err := ec.ExecContext(ctx, query, args)
 	if err != nil {
 		if errors.Is(err, driver.ErrSkip) {
-			c.ctrl.unpop(fault, fromQueue)
+			c.ctrl.unpop(fault, offset, epoch)
 			return nil, driver.ErrSkip
 		}
 		if errors.Is(err, driver.ErrBadConn) {
@@ -570,20 +623,20 @@ func (c *chaosConn) QueryContext(ctx context.Context, query string, args []drive
 	if c.bad.Load() {
 		return nil, driver.ErrBadConn
 	}
-	fault, fromQueue := c.ctrl.pop(false)
+	fault, offset, epoch := c.ctrl.pop(false)
 	switch fault.Kind {
 	case SQLFaultBadConn:
 		c.bad.Store(true)
 		return nil, driver.ErrBadConn
 	case SQLFaultSerialization:
-		return nil, c.ctrl.serializationErr
+		return nil, c.ctrl.serErr()
 	case SQLFaultQueryTimeout:
 		return nil, context.DeadlineExceeded
 	}
 	rows, err := qc.QueryContext(ctx, query, args)
 	if err != nil {
 		if errors.Is(err, driver.ErrSkip) {
-			c.ctrl.unpop(fault, fromQueue)
+			c.ctrl.unpop(fault, offset, epoch)
 			return nil, driver.ErrSkip
 		}
 		if errors.Is(err, driver.ErrBadConn) {
@@ -666,13 +719,13 @@ func (s *chaosStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 		return nil, driver.ErrBadConn
 	}
 	allowAmbiguous := !s.conn.inTx.Load()
-	fault, _ := s.conn.ctrl.pop(allowAmbiguous)
+	fault, _, _ := s.conn.ctrl.pop(allowAmbiguous)
 	switch fault.Kind {
 	case SQLFaultBadConn:
 		s.conn.bad.Store(true)
 		return nil, driver.ErrBadConn
 	case SQLFaultSerialization:
-		return nil, s.conn.ctrl.serializationErr
+		return nil, s.conn.ctrl.serErr()
 	case SQLFaultQueryTimeout:
 		return nil, context.DeadlineExceeded
 	}
@@ -711,13 +764,13 @@ func (s *chaosStmt) QueryContext(ctx context.Context, args []driver.NamedValue) 
 	if s.conn.bad.Load() {
 		return nil, driver.ErrBadConn
 	}
-	fault, _ := s.conn.ctrl.pop(false)
+	fault, _, _ := s.conn.ctrl.pop(false)
 	switch fault.Kind {
 	case SQLFaultBadConn:
 		s.conn.bad.Store(true)
 		return nil, driver.ErrBadConn
 	case SQLFaultSerialization:
-		return nil, s.conn.ctrl.serializationErr
+		return nil, s.conn.ctrl.serErr()
 	case SQLFaultQueryTimeout:
 		return nil, context.DeadlineExceeded
 	}
@@ -775,7 +828,7 @@ func (tx *chaosTx) Commit() error {
 		_ = tx.inner.Rollback()
 		return driver.ErrBadConn
 	}
-	fault, _ := tx.conn.ctrl.pop(true)
+	fault, _, _ := tx.conn.ctrl.pop(true)
 	switch fault.Kind {
 	case SQLFaultBadConn:
 		_ = tx.inner.Rollback()
@@ -785,7 +838,7 @@ func (tx *chaosTx) Commit() error {
 		if rbErr := tx.inner.Rollback(); rbErr != nil {
 			tx.conn.bad.Store(true)
 		}
-		return tx.conn.ctrl.serializationErr
+		return tx.conn.ctrl.serErr()
 	case SQLFaultQueryTimeout:
 		if rbErr := tx.inner.Rollback(); rbErr != nil {
 			tx.conn.bad.Store(true)

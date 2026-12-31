@@ -342,13 +342,20 @@ func (c *HTTPController) Wrap(base http.RoundTripper) http.RoundTripper {
 	}
 }
 
+func (c *HTTPController) recordKindLocked(k HTTPFaultKind) {
+	if c.byKind == nil {
+		c.byKind = make(map[HTTPFaultKind]int)
+	}
+	c.byKind[k]++
+}
+
 func (c *HTTPController) pop() HTTPFault {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.total++
 	if c.head >= len(c.queue) {
-		c.byKind[HTTPFaultNone]++
+		c.recordKindLocked(HTTPFaultNone)
 		return HTTPFault{Kind: HTTPFaultNone}
 	}
 	f := c.queue[c.head]
@@ -367,11 +374,11 @@ func (c *HTTPController) pop() HTTPFault {
 	switch f.Kind {
 	case HTTPFaultStatus, HTTPFaultConnReset, HTTPFaultTimeout:
 		c.injected++
-		c.byKind[f.Kind]++
+		c.recordKindLocked(f.Kind)
 	case HTTPFaultTruncatedBody, HTTPFaultAmbiguousCommit:
 		// Recorded after upstream base.RoundTrip succeeds.
 	default:
-		c.byKind[HTTPFaultNone]++
+		c.recordKindLocked(HTTPFaultNone)
 		return HTTPFault{Kind: HTTPFaultNone}
 	}
 	return f
@@ -381,7 +388,7 @@ func (c *HTTPController) recordTruncated() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.injected++
-	c.byKind[HTTPFaultTruncatedBody]++
+	c.recordKindLocked(HTTPFaultTruncatedBody)
 }
 
 func (c *HTTPController) recordAmbiguous() {
@@ -389,7 +396,7 @@ func (c *HTTPController) recordAmbiguous() {
 	defer c.mu.Unlock()
 	c.injected++
 	c.ambiguous++
-	c.byKind[HTTPFaultAmbiguousCommit]++
+	c.recordKindLocked(HTTPFaultAmbiguousCommit)
 }
 
 type chaosRoundTripper struct {
@@ -506,25 +513,39 @@ func (rt *chaosRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 type truncatedReadCloser struct {
+	mu        sync.Mutex
 	rc        io.ReadCloser
 	remaining int
+	reading   bool
+	closed    bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (t *truncatedReadCloser) Read(p []byte) (int, error) {
+	t.mu.Lock()
 	if t.remaining <= 0 {
+		t.mu.Unlock()
 		return 0, io.ErrUnexpectedEOF
 	}
 	if len(p) == 0 {
+		t.mu.Unlock()
 		return 0, nil
 	}
 	buf := p
 	if len(buf) > t.remaining {
 		buf = p[:t.remaining]
 	}
+	t.reading = true
+	t.mu.Unlock()
+
 	n, err := t.rc.Read(buf)
+
+	t.mu.Lock()
 	t.remaining -= n
+	t.reading = false
+	t.mu.Unlock()
+
 	if errors.Is(err, io.EOF) {
 		return n, io.ErrUnexpectedEOF
 	}
@@ -533,7 +554,13 @@ func (t *truncatedReadCloser) Read(p []byte) (int, error) {
 
 func (t *truncatedReadCloser) Close() error {
 	t.closeOnce.Do(func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(t.rc, maxHTTPBodyDrainBytes))
+		t.mu.Lock()
+		t.closed = true
+		shouldDrain := !t.reading && t.remaining == 0
+		t.mu.Unlock()
+		if shouldDrain {
+			_, _ = io.Copy(io.Discard, io.LimitReader(t.rc, maxHTTPBodyDrainBytes))
+		}
 		t.closeErr = t.rc.Close()
 	})
 	return t.closeErr

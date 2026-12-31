@@ -23,6 +23,7 @@ import (
 const (
 	defaultMaxUnboundedRepeat = 16
 	maxRegexMatchRetries      = 16
+	maxRegexCompileExpansion  = 100_000
 	defaultASCIIStart         = 'a'
 	defaultASCIIEnd           = 'z'
 )
@@ -81,6 +82,9 @@ func Compile(pattern string) homun.Gen[string] {
 	if err != nil {
 		panic(fmt.Sprintf("gen.StringRegex: invalid regexp %q: %v", pattern, err))
 	}
+	if est := estimateExpansion(re); est > maxRegexCompileExpansion {
+		panic(fmt.Sprintf("gen.StringRegex: pattern %q exceeds compile expansion budget (%d > %d)", pattern, est, maxRegexCompileExpansion))
+	}
 	fullMatcher, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
 	if err != nil {
 		panic(fmt.Sprintf("gen.StringRegex: compile anchored regexp %q: %v", pattern, err))
@@ -99,6 +103,37 @@ func Compile(pattern string) homun.Gen[string] {
 		s.Assume(false)
 		return ""
 	})
+}
+
+func estimateExpansion(re *syntax.Regexp) int64 {
+	if re == nil {
+		return 0
+	}
+	const capVal = int64(maxRegexCompileExpansion + 1)
+	switch re.Op {
+	case syntax.OpRepeat:
+		if len(re.Sub) == 0 {
+			return 1
+		}
+		sub := estimateExpansion(re.Sub[0])
+		mult := int64(max(re.Min, re.Max))
+		if mult <= 0 {
+			mult = 1
+		}
+		if sub > capVal/mult {
+			return capVal
+		}
+		return sub * mult
+	default:
+		var sum int64 = 1
+		for _, sub := range re.Sub {
+			sum += estimateExpansion(sub)
+			if sum > capVal {
+				return capVal
+			}
+		}
+		return sum
+	}
 }
 
 func compileNode(re *syntax.Regexp) *regexNode {

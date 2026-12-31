@@ -69,6 +69,10 @@ func TestHelperProcess(t *testing.T) {
 			time.Sleep(30 * time.Second)
 		case "bad_json":
 			fmt.Fprintln(os.Stdout, "{not valid json")
+		case "partial_eof":
+			_, _ = fmt.Fprint(os.Stdout, `{"result":`)
+			fmt.Fprintln(os.Stderr, "mid-frame crash\x1b[31m!")
+			os.Exit(9)
 		case "huge_line":
 			fmt.Fprintln(os.Stdout, strings.Repeat("A", 128*1024))
 		case "crash_on_ge_10":
@@ -307,4 +311,88 @@ func TestProcess_CheckDiffWithFixtureParallelAndShrinkCrash(t *testing.T) {
 	if !strings.Contains(res.FailureReport, "in = 10") {
 		t.Fatalf("expected shrunk crashing input in = 10, got:\n%s", res.FailureReport)
 	}
+}
+
+func TestProcess_ReviewRegressions(t *testing.T) {
+	t.Run("ready_line_timeout", func(t *testing.T) {
+		cfg := helperConfig("HOMUN_ORACLE_READY=READY", "HOMUN_ORACLE_READY_HANG=1")
+		cfg.ReadyLine = "READY"
+		cfg.StartupTimeout = 150 * time.Millisecond
+		_, err := oracle.Start[helperReq, helperResp](cfg)
+		if !errors.Is(err, oracle.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected ErrTimeout + DeadlineExceeded, got %v", err)
+		}
+	})
+
+	t.Run("partial_eof_classified_as_crash_and_sanitizes_stderr", func(t *testing.T) {
+		cfg := helperConfig()
+		cfg.NoAutoRestart = true
+		p, err := oracle.Start[helperReq, helperResp](cfg)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		_, err = p.Call(helperReq{Op: "partial_eof"})
+		if !errors.Is(err, oracle.ErrCrash) {
+			t.Fatalf("expected ErrCrash on unterminated partial EOF, got %v", err)
+		}
+		if strings.Contains(err.Error(), "\x1b") {
+			t.Fatalf("expected ANSI escape sanitized in stderrSuffix, got %q", err.Error())
+		}
+		if _, err2 := p.Call(helperReq{Op: "double", X: 1}); !errors.Is(err2, oracle.ErrClosed) {
+			t.Fatalf("expected ErrClosed after crash with NoAutoRestart, got %v", err2)
+		}
+	})
+
+	t.Run("malformed_json_resets_subprocess", func(t *testing.T) {
+		cfg := helperConfig()
+		cfg.NoAutoRestart = true
+		p, err := oracle.Start[helperReq, helperResp](cfg)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		if _, err := p.Call(helperReq{Op: "bad_json"}); !errors.Is(err, oracle.ErrDecode) {
+			t.Fatalf("expected ErrDecode, got %v", err)
+		}
+		if _, err := p.Call(helperReq{Op: "double", X: 1}); !errors.Is(err, oracle.ErrClosed) {
+			t.Fatalf("expected subprocess faulted after decode error, got %v", err)
+		}
+	})
+
+	t.Run("caller_canceled_context", func(t *testing.T) {
+		cfg := helperConfig()
+		cfg.NoAutoRestart = true
+		p, err := oracle.Start[helperReq, helperResp](cfg)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = p.CallContext(ctx, helperReq{Op: "double", X: 2})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if id, ok := homun.FailureIDOf(err); !ok || id != "oracle:canceled" {
+			t.Fatalf("expected oracle:canceled, got (%q, %v)", id, ok)
+		}
+	})
+
+	t.Run("missing_command_and_fixture_panics", func(t *testing.T) {
+		if _, err := oracle.Start[helperReq, helperResp](oracle.ProcessConfig{}); err == nil {
+			t.Fatal("expected error for missing Command")
+		}
+		assertPanics := func(fn func()) {
+			t.Helper()
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic")
+				}
+			}()
+			fn()
+		}
+		assertPanics(func() { _ = oracle.Fixture[helperReq, helperResp](oracle.ProcessConfig{}) })
+		assertPanics(func() { _ = oracle.RunFixture[helperReq, helperResp](oracle.ProcessConfig{}) })
+	})
 }
