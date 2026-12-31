@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,7 +19,8 @@ import (
 )
 
 const (
-	maxCorpusFileBytes = 4 << 20 // 4 MiB
+	maxCorpusFileBytes = 4 << 20  // 4 MiB
+	maxPruneEventBytes = 32 << 20 // 32 MiB
 	defaultMaxDraws    = 100_000
 )
 
@@ -385,74 +388,74 @@ func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) er
 		return fmt.Errorf("homun corpus prune -stale: go test %s failed: %w\n%s", pkgPattern, runErr, string(out))
 	}
 
-	evBytes, err := os.ReadFile(evPath)
+	evBytes, _, err := readRegularFileBounded(evPath, maxPruneEventBytes)
 	if err != nil {
 		return fmt.Errorf("homun corpus prune -stale: read events file: %w", err)
 	}
 
-	type staleEvent struct {
-		absPath    string
-		baseDir    string
-		propSubdir string
-		fileName   string
-		propID     string
-		reason     string
+	type corpusPruneEvent struct {
+		Kind       string `json:"kind"`
+		AbsPath    string `json:"abs_path"`
+		BaseDir    string `json:"base_dir"`
+		PropSubdir string `json:"prop_subdir"`
+		FileName   string `json:"file_name"`
+		PropID     string `json:"prop_id"`
+		Reason     string `json:"reason"`
 	}
 	protected := make(map[string]bool)
 	dupPropIDs := make(map[string]bool)
 	seenStale := make(map[string]bool)
-	var staleList []staleEvent
+	var staleList []corpusPruneEvent
 
 	for line := range strings.SplitSeq(string(evBytes), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
-		switch parts[0] {
+		var ev corpusPruneEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		switch ev.Kind {
 		case "PROTECT":
-			if len(parts) >= 2 {
-				protected[parts[1]] = true
+			if ev.AbsPath != "" {
+				protected[ev.AbsPath] = true
 			}
 		case "DUP_PROPID":
-			if len(parts) >= 2 {
-				dupPropIDs[parts[1]] = true
+			if ev.PropID != "" {
+				dupPropIDs[ev.PropID] = true
 			}
 		case "STALE":
-			if len(parts) >= 7 && !seenStale[parts[1]] {
-				seenStale[parts[1]] = true
-				staleList = append(staleList, staleEvent{
-					absPath:    parts[1],
-					baseDir:    parts[2],
-					propSubdir: parts[3],
-					fileName:   parts[4],
-					propID:     parts[5],
-					reason:     parts[6],
-				})
+			if ev.AbsPath != "" && ev.BaseDir != "" && ev.PropSubdir != "" && ev.FileName != "" && !seenStale[ev.AbsPath] {
+				seenStale[ev.AbsPath] = true
+				staleList = append(staleList, ev)
 			}
 		}
 	}
+	slices.SortFunc(staleList, func(a, b corpusPruneEvent) int {
+		return cmp.Compare(a.AbsPath, b.AbsPath)
+	})
 
 	acted := 0
 	for _, st := range staleList {
-		if protected[st.absPath] {
-			fmt.Fprintf(stdout, "preserving %s (validated by another Check in this run)\n", st.absPath)
+		if protected[st.AbsPath] {
+			fmt.Fprintf(stdout, "preserving %s (validated by another Check in this run)\n", st.AbsPath)
 			continue
 		}
-		if dupPropIDs[st.propID] {
-			fmt.Fprintf(stdout, "preserving %s (duplicate WithPropID %q across multiple call sites)\n", st.absPath, st.propID)
+		if dupPropIDs[st.PropID] {
+			fmt.Fprintf(stdout, "preserving %s (duplicate WithPropID %q across multiple call sites)\n", st.AbsPath, st.PropID)
 			continue
 		}
 		if dryRun {
-			fmt.Fprintf(stdout, "[dry-run] prune stale %s (%s)\n", st.absPath, st.reason)
+			fmt.Fprintf(stdout, "[dry-run] prune stale %s (%s)\n", st.AbsPath, st.Reason)
 			acted++
 			continue
 		}
-		if err := removeStaleEventConfined(st.baseDir, st.propSubdir, st.fileName); err != nil {
-			fmt.Fprintf(stdout, "warning: failed to prune %s: %v\n", st.absPath, err)
+		if err := removeStaleEventConfined(st.BaseDir, st.PropSubdir, st.FileName); err != nil {
+			fmt.Fprintf(stdout, "warning: failed to prune %s: %v\n", st.AbsPath, err)
 			continue
 		}
-		fmt.Fprintf(stdout, "pruned stale %s (%s)\n", st.absPath, st.reason)
+		fmt.Fprintf(stdout, "pruned stale %s (%s)\n", st.AbsPath, st.Reason)
 		acted++
 	}
 	if acted == 0 {
@@ -461,7 +464,33 @@ func runStalePruneViaGoTest(pkgPattern string, dryRun bool, stdout io.Writer) er
 	return nil
 }
 
+func isSafeSingleSegment(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return filepath.Base(name) == name
+}
+
 func removeStaleEventConfined(baseDir, propSubdir, fileName string) error {
+	if baseDir == "" {
+		return errors.New("empty corpus baseDir")
+	}
+	if !isSafeSingleSegment(propSubdir) {
+		return fmt.Errorf("invalid property corpus subdirectory %q", propSubdir)
+	}
+	if !isSafeSingleSegment(fileName) || !strings.HasSuffix(fileName, ".replay") {
+		return fmt.Errorf("refusing to prune invalid corpus file name %q", fileName)
+	}
+	baseInfo, err := os.Lstat(baseDir)
+	if err != nil {
+		return err
+	}
+	if baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+		return errors.New("refusing to prune inside symlink or non-directory base path")
+	}
 	baseRoot, err := os.OpenRoot(baseDir)
 	if err != nil {
 		return err

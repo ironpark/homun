@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -407,6 +408,27 @@ func pruneStaleCorpusEntry(entry corpusEntry, dryRun bool, reportPath, reason st
 	line := fmt.Sprintf("pruned stale %s (%s)", entry.path, reason)
 	appendPruneReport(reportPath, line)
 	return line, nil
+}
+
+type corpusPruneEvent struct {
+	Kind       string `json:"kind"`
+	AbsPath    string `json:"abs_path,omitempty"`
+	BaseDir    string `json:"base_dir,omitempty"`
+	PropSubdir string `json:"prop_subdir,omitempty"`
+	FileName   string `json:"file_name,omitempty"`
+	PropID     string `json:"prop_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+func emitCorpusPruneEvent(reportPath string, ev corpusPruneEvent) {
+	if reportPath == "" || ev.Kind == "" {
+		return
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	appendPruneReport(reportPath, string(b))
 }
 
 func appendPruneReport(reportPath, line string) {

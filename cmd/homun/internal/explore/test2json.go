@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-const maxTestOutputTailBytes = 16 * 1024
+const (
+	maxTestOutputTailBytes = 16 * 1024
+	maxTrackedTests        = 50_000
+	maxTrackedRunningTests = 4096
+)
 
 type test2jsonEvent struct {
 	Action     string  `json:"Action"`
@@ -95,6 +99,9 @@ func parseTest2JSONStream(r io.Reader) *pkgRunSummary {
 func (s *pkgRunSummary) getTest(name string) *testState {
 	ts, ok := s.Tests[name]
 	if !ok {
+		if len(s.Tests) >= maxTrackedTests {
+			return nil
+		}
 		ts = &testState{Name: name}
 		s.Tests[name] = ts
 	}
@@ -116,6 +123,9 @@ func (s *pkgRunSummary) apply(ev test2jsonEvent) {
 	}
 
 	ts := s.getTest(ev.Test)
+	if ts == nil {
+		return
+	}
 	switch ev.Action {
 	case "run":
 		ts.Started = true
@@ -157,7 +167,9 @@ func (s *pkgRunSummary) scanPkgOutput(raw string) {
 		}
 		if s.inRunningTests {
 			if m := reRunningTest.FindStringSubmatch(trim); len(m) == 2 {
-				s.RunningTests = append(s.RunningTests, m[1])
+				if len(s.RunningTests) < maxTrackedRunningTests {
+					s.RunningTests = append(s.RunningTests, m[1])
+				}
 				continue
 			}
 			s.inRunningTests = false
@@ -203,7 +215,9 @@ func (s *pkgRunSummary) scanTestOutput(ts *testState, raw, outputType string) {
 		}
 		if s.inRunningTests {
 			if m := reRunningTest.FindStringSubmatch(trim); len(m) == 2 {
-				s.RunningTests = append(s.RunningTests, m[1])
+				if len(s.RunningTests) < maxTrackedRunningTests {
+					s.RunningTests = append(s.RunningTests, m[1])
+				}
 				continue
 			}
 			s.inRunningTests = false

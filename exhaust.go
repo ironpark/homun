@@ -73,7 +73,7 @@ func Exhaust(t *testing.T, prop func(t *T), opts ...Option) {
 	if propID == "" {
 		propID, _ = nextPropID(t)
 	} else if recordExplicitPropIDCallSite(propID) {
-		appendPruneReport(cfg.pruneEventsPath, "DUP_PROPID\t"+propID)
+		emitCorpusPruneEvent(cfg.pruneEventsPath, corpusPruneEvent{Kind: "DUP_PROPID", PropID: propID})
 		t.Logf("homun: warning: duplicate WithPropID(%q) used across multiple call sites", propID)
 	}
 

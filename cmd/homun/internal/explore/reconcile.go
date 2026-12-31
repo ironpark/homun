@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -213,7 +215,7 @@ func verifyReplay(ctx context.Context, opts Options, cp compiledPkg, f *Finding,
 		"-test.timeout=" + verifyTimeout.String(),
 		"-test.run=" + anchorTestPattern(f.TestName),
 	}
-	cmd := exec.CommandContext(vCtx, cp.binPath, args...)
+	cmd := exec.Command(cp.binPath, args...)
 	cmd.Dir = cp.info.Dir
 	env := sanitizedBaseEnv(cp.info.Dir)
 	env = append(env,
@@ -225,27 +227,83 @@ func verifyReplay(ctx context.Context, opts Options, cp compiledPkg, f *Finding,
 	cmd.Env = env
 	configureCmdProcGroup(cmd)
 
-	runErr := cmd.Run()
-	if cmd.Process != nil {
-		killProcessGroupImmediate(cmd.Process.Pid)
+	if err := cmd.Start(); err != nil {
+		return false
 	}
+	done := make(chan struct{})
+	var procMu sync.Mutex
+	var reaped bool
+	var watchWG sync.WaitGroup
+	watchWG.Go(func() {
+		select {
+		case <-vCtx.Done():
+			terminateCmdGroup(cmd, done, 2*time.Second, &procMu, &reaped)
+		case <-done:
+		}
+	})
+	runErr := cmd.Wait()
+	procMu.Lock()
+	reaped = true
+	procMu.Unlock()
+	close(done)
+	watchWG.Wait()
+
 	if runErr == nil || vCtx.Err() != nil {
 		return false // Replay passed or canceled -> bug did not verify!
 	}
-	raw, err := os.ReadFile(evPath)
+	raw, err := readBoundedFile(evPath, 32<<20)
 	if err != nil {
 		return false
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(f.ReplayToken)))
+	wantHex := hex.EncodeToString(sum[:])
 	// Require post-validation REPLAY_FAIL matching exact token hash, propID, and FailureSig
 	// (rejects overruns, discards, and schema mismatches that exit non-zero after REPLAY_RUN).
-	wantLine := fmt.Sprintf("REPLAY_FAIL\t%s\t%s\t%s", hex.EncodeToString(sum[:]), f.PropID, f.FailureSig)
+	// Parsed as JSONL so multiline or whitespace-padded FailureID/PropID match verbatim.
+	type replayEvent struct {
+		Kind        string `json:"kind"`
+		TokenSHA256 string `json:"token_sha256"`
+		PropID      string `json:"prop_id"`
+		FailureSig  string `json:"failure_sig"`
+	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		if strings.TrimSpace(line) == wantLine {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev replayEvent
+		if json.Unmarshal([]byte(line), &ev) == nil &&
+			ev.Kind == "REPLAY_FAIL" &&
+			ev.TokenSHA256 == wantHex &&
+			ev.PropID == f.PropID &&
+			ev.FailureSig == f.FailureSig {
 			return true
 		}
 	}
 	return false
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxBytes {
+		return nil, fmt.Errorf("invalid or oversized file %s", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d byte limit", path, maxBytes)
+	}
+	return b, nil
 }
 
 func readEventsFile(path string, expectedPID int) []runtimeEvent {

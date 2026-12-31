@@ -344,7 +344,7 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 		fmt.Fprintf(&b, "  artifacts: %s\n", outDir)
 	}
 	for _, w := range rep.Warnings {
-		fmt.Fprintf(&b, "  warning: %s\n", w)
+		fmt.Fprintf(&b, "  warning: %s\n", stripANSI(w))
 	}
 	for i, f := range rep.Findings {
 		tag := "new"
@@ -360,16 +360,16 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 		if f.AlsoFound {
 			tag += ",also-found"
 		}
-		fmt.Fprintf(&b, "\n[%d] %s %s (%s) [%s, hits=%d]\n", i+1, f.Package, f.PropID, f.FailureSig, tag, f.Occurrences)
+		fmt.Fprintf(&b, "\n[%d] %s %s (%s) [%s, hits=%d]\n", i+1, stripANSI(f.Package), stripANSI(f.PropID), stripANSI(f.FailureSig), tag, f.Occurrences)
 		if f.Summary != "" {
 			fmt.Fprintf(&b, "  summary:   %s\n", stripANSI(f.Summary))
 		}
 		if f.CorpusSavedFile != "" {
-			fmt.Fprintf(&b, "  corpus:    %s\n", f.CorpusSavedFile)
+			fmt.Fprintf(&b, "  corpus:    %s\n", stripANSI(f.CorpusSavedFile))
 		}
-		fmt.Fprintf(&b, "  reproduce: %s\n", f.ReproduceCmd)
+		fmt.Fprintf(&b, "  reproduce: %s\n", stripANSI(f.ReproduceCmd))
 		if f.InspectCmd != "" {
-			fmt.Fprintf(&b, "  inspect:   %s\n", f.InspectCmd)
+			fmt.Fprintf(&b, "  inspect:   %s\n", stripANSI(f.InspectCmd))
 		}
 	}
 	return b.String()

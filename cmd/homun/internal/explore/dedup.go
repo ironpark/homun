@@ -218,18 +218,31 @@ func (s *FindingStore) merge(cand *Finding, roundTraceDir, traceBasename string)
 	candHasTrace := traceBasename != "" && roundTraceDir != "" && isSafeBasename(traceBasename)
 	if candidateBeats(cand, candHasTrace, existing) {
 		var staged string
+		stageOK := false
 		if candHasTrace {
 			if p, err := s.stageTraceFile(existing.ID, roundTraceDir, traceBasename); err == nil {
 				staged = p
+				stageOK = true
 			}
-		} else if existing.StagedTracePath != "" {
+		}
+		// If the candidate only won on the trace tie-breaker and staging failed, keep existing intact.
+		onlyTraceTieBreak := qualityTier(cand) == qualityTier(existing) &&
+			cand.ValidToken == existing.ValidToken &&
+			(!cand.ValidToken || compareShortlex(cand.DecodedCount, cand.DecodedValues, existing.DecodedCount, existing.DecodedValues) == 0)
+		if onlyTraceTieBreak && !stageOK {
+			return false
+		}
+		if stageOK {
+			existing.StagedTracePath = staged
+		} else if existing.StagedTracePath != "" && !candHasTrace {
 			// Winning token changed and has no trace; clear stale trace from previous token.
 			_ = os.Remove(existing.StagedTracePath)
+			existing.StagedTracePath = ""
 		}
 		existing.Kind = cand.Kind
 		existing.TestName = cand.TestName
 		existing.Summary = cand.Summary
-		existing.Known = cand.Known
+		existing.Known = existing.Known || cand.Known
 		existing.AlsoFound = cand.AlsoFound
 		existing.Flaky = cand.Flaky
 		existing.ShrinkStatus = cand.ShrinkStatus
@@ -246,7 +259,6 @@ func (s *FindingStore) merge(cand *Finding, roundTraceDir, traceBasename string)
 		existing.ExplicitPropID = cand.ExplicitPropID
 		existing.CorpusSubdir = cand.CorpusSubdir
 		existing.CustomCorpusDir = cand.CustomCorpusDir
-		existing.StagedTracePath = staged
 	}
 	return false
 }

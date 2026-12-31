@@ -13,19 +13,18 @@ func configureCmdProcGroup(cmd *exec.Cmd) {
 	cmd.WaitDelay = 3 * time.Second
 }
 
-func terminateCmdGroup(cmd *exec.Cmd, _ <-chan struct{}, _ time.Duration, mu *sync.Mutex, reaped *bool) {
+func terminateCmdGroup(cmd *exec.Cmd, _ <-chan struct{}, _ time.Duration, mu *sync.Mutex, reaped *bool) bool {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return false
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if *reaped {
-		return
+		return false
 	}
 	_ = cmd.Process.Kill()
+	return true
 }
-
-func killProcessGroupImmediate(_ int) {}
 
 func signalExitCode(sigName string) int {
 	switch sigName {

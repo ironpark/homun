@@ -8,7 +8,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
 	"go/format"
+	"go/parser"
 	"go/token"
 	"io"
 	"os"
@@ -159,11 +161,21 @@ func runReplay(args []string, stdout io.Writer) error {
 			return fmt.Errorf("homun replay: go test failed: %w", err)
 		}
 		wantDigest := sha256.Sum256([]byte(info.Raw))
-		wantPrefix := "REPLAY_RUN\t" + hex.EncodeToString(wantDigest[:]) + "\t"
-		evBytes, _ := os.ReadFile(evPath)
+		wantHex := hex.EncodeToString(wantDigest[:])
+		evBytes, _, _ := readRegularFileBounded(evPath, 32<<20)
+		type replayEvent struct {
+			Kind        string `json:"kind"`
+			TokenSHA256 string `json:"token_sha256"`
+			PropID      string `json:"prop_id"`
+		}
 		replayed := false
 		for line := range strings.SplitSeq(string(evBytes), "\n") {
-			if strings.HasPrefix(line, wantPrefix) {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var ev replayEvent
+			if json.Unmarshal([]byte(line), &ev) == nil && ev.Kind == "REPLAY_RUN" && ev.TokenSHA256 == wantHex {
 				replayed = true
 				break
 			}
@@ -243,7 +255,7 @@ func runReplayEmitGo(info decodedReplayInfo, runPat, rawPkgPat, fnName, outPath 
 	cmd.Stderr = &captured
 	runErr := cmd.Run()
 
-	traceBytes, _ := os.ReadFile(tracePath)
+	traceBytes, _, _ := readRegularFileBounded(tracePath, 32<<20)
 	var traces []capturedReplayTrace
 	for line := range strings.SplitSeq(string(traceBytes), "\n") {
 		line = strings.TrimSpace(line)
@@ -277,10 +289,7 @@ func runReplayEmitGo(info decodedReplayInfo, runPat, rawPkgPat, fnName, outPath 
 		return fmt.Errorf("homun replay -emit-go: format generated Go code: %w", err)
 	}
 	if outPath != "" {
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return fmt.Errorf("homun replay -emit-go: create output dir: %w", err)
-		}
-		if err := os.WriteFile(outPath, []byte(rendered), 0o644); err != nil {
+		if err := writeFileAtomicNoSymlink(outPath, []byte(rendered), 0o644); err != nil {
 			return fmt.Errorf("homun replay -emit-go: write %s: %w", outPath, err)
 		}
 		fmt.Fprintf(stdout, "wrote standalone reproducer %s to %s\n", fnName, outPath)
@@ -288,6 +297,69 @@ func runReplayEmitGo(info decodedReplayInfo, runPat, rawPkgPat, fnName, outPath 
 	}
 	_, err = io.WriteString(stdout, rendered)
 	return err
+}
+
+func detectReproImports(bodyStr string) map[string]bool {
+	used := make(map[string]bool)
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "repro.go", "package repro\n\n"+bodyStr, 0)
+	if err != nil {
+		return used
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok || id.Obj != nil {
+			return true
+		}
+		switch id.Name {
+		case "math", "netip", "time", "uuid":
+			used[id.Name] = true
+		}
+		return true
+	})
+	return used
+}
+
+func writeFileAtomicNoSymlink(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if lfi, err := os.Lstat(path); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular or symlink file %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".homun-repro-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func detectSinglePackageName(pkgPat string) string {
@@ -387,16 +459,17 @@ func renderStandaloneReproducer(fnName string, rec capturedReplayTrace, fullFile
 			pkgName = "repro_test"
 		}
 		imports := []string{"testing"}
+		used := detectReproImports(bodyStr)
 		for _, spec := range []struct {
-			prefix string
-			path   string
+			ident string
+			path  string
 		}{
-			{"math.", "math"},
-			{"netip.", "net/netip"},
-			{"time.", "time"},
-			{"uuid.", "uuid"},
+			{"math", "math"},
+			{"netip", "net/netip"},
+			{"time", "time"},
+			{"uuid", "uuid"},
 		} {
-			if strings.Contains(bodyStr, spec.prefix) {
+			if used[spec.ident] {
 				imports = append(imports, spec.path)
 			}
 		}

@@ -87,10 +87,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	var interruptSig atomic.Value // string: "interrupt" or "terminated"
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 	sigDone := make(chan struct{})
-	defer close(sigDone)
-	go func() {
+	var sigWG sync.WaitGroup
+	// Register close(sigDone) and sigWG.Wait() BEFORE signal.Stop so LIFO teardown stops
+	// signal delivery before signaling the watcher goroutine to exit.
+	defer func() {
+		close(sigDone)
+		sigWG.Wait()
+	}()
+	defer signal.Stop(sigCh)
+	sigWG.Go(func() {
 		select {
 		case sig := <-sigCh:
 			interrupted.Store(true)
@@ -108,13 +114,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 		case <-sigDone:
 		}
-	}()
+	})
 
 	// Discover packages via `go list -json`.
 	runnablePkgs, skippedPkgs, err := discoverPackages(runCtx, opts)
 	if err != nil {
 		if interrupted.Load() {
 			return nil, &ExitError{Code: signalExitCode(loadSigName(&interruptSig)), Msg: "homun explore: interrupted during package discovery"}
+		}
+		if runCtx.Err() != nil {
+			return nil, runCtx.Err()
 		}
 		return nil, &ExitError{Code: 2, Msg: err.Error()}
 	}
@@ -218,6 +227,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if interrupted.Load() {
 				return nil, &ExitError{Code: signalExitCode(loadSigName(&interruptSig)), Msg: "homun explore: interrupted during test compilation"}
 			}
+			if runCtx.Err() != nil {
+				return nil, runCtx.Err()
+			}
 			return nil, &ExitError{Code: 2, Msg: err.Error()}
 		}
 		cp := compiledPkg{info: p, binPath: binPath}
@@ -227,6 +239,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if interrupted.Load() {
 		return nil, &ExitError{Code: signalExitCode(loadSigName(&interruptSig)), Msg: "homun explore: interrupted during test compilation"}
+	}
+	if runCtx.Err() != nil {
+		return nil, runCtx.Err()
 	}
 
 	masterSeed := opts.Seed
@@ -276,6 +291,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if durationCtx.Err() != nil {
 			if interrupted.Load() {
 				stopReason = "interrupted"
+			} else if runCtx.Err() != nil {
+				stopReason = "canceled"
 			} else {
 				stopReason = "duration_elapsed"
 			}
@@ -349,11 +366,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if durationCtx.Err() != nil {
 			if interrupted.Load() {
 				stopReason = "interrupted"
+			} else if runCtx.Err() != nil {
+				stopReason = "canceled"
 			} else {
 				stopReason = "duration_elapsed"
 			}
 			break
 		}
+	}
+
+	if stopReason == "canceled" {
+		return nil, runCtx.Err()
 	}
 
 	if !anyHomunEvents && totalRuns > 0 {
@@ -545,6 +568,7 @@ func executePackageRound(
 	}
 
 	if err := t2jCmd.Start(); err != nil {
+		_ = t2jOut.Close()
 		_ = pr.Close()
 		_ = pw.Close()
 		return pkgRoundResult{roundDir: roundDir, traceDir: traceDir, launchErr: err}
@@ -579,23 +603,27 @@ func executePackageRound(
 	hardTimer := time.NewTimer(opts.RoundTimeout + hardGrace)
 	defer hardTimer.Stop()
 
-	go func() {
+	var watchWG sync.WaitGroup
+	watchWG.Go(func() {
 		select {
 		case <-ctx.Done():
-			truncated.Store(true)
-			terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped)
+			if terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped) {
+				truncated.Store(true)
+			}
 		case <-hardTimer.C:
-			roundTimedOut.Store(true)
-			terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped)
+			if terminateCmdGroup(binCmd, binDone, 2*time.Second, &procMu, &reaped) {
+				roundTimedOut.Store(true)
+			}
 		case <-binDone:
 		}
-	}()
+	})
 
 	waitErr := binCmd.Wait()
 	procMu.Lock()
 	reaped = true
 	procMu.Unlock()
 	close(binDone)
+	watchWG.Wait()
 
 	parseDone := make(chan struct{})
 	go func() {
@@ -604,18 +632,13 @@ func executePackageRound(
 	}()
 	select {
 	case <-parseDone:
-	case <-time.After(50 * time.Millisecond):
-		// A live descendant in launchedPID's process group is still holding the pipe open,
-		// so the PGID cannot be recycled yet. Reap the group so parseWG.Wait() cannot hang.
-		killProcessGroupImmediate(launchedPID)
-		select {
-		case <-parseDone:
-		case <-time.After(3 * time.Second):
-			if t2jCmd.Process != nil {
-				_ = t2jCmd.Process.Kill()
-			}
-			<-parseDone
+	case <-time.After(3 * time.Second):
+		// Never signal launchedPID after binCmd.Wait() has reaped it (PGID reuse risk).
+		// Kill test2json directly as fallback so parseWG.Wait() cannot hang.
+		if t2jCmd.Process != nil {
+			_ = t2jCmd.Process.Kill()
 		}
+		<-parseDone
 	}
 	_ = t2jCmd.Wait()
 

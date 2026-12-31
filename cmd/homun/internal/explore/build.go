@@ -50,13 +50,22 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 	if opts.Workers < 0 {
 		return parsedInject{}, false, opts, errors.New("homun explore: -workers must be >= 0")
 	}
-	if opts.MaxFailures <= 0 {
+	if opts.MaxFailures < 0 {
+		return parsedInject{}, false, opts, errors.New("homun explore: -max-failures must be >= 0")
+	}
+	if opts.MaxFailures == 0 {
 		opts.MaxFailures = defaultMaxFailures
 	}
-	if opts.MaxFindings <= 0 {
+	if opts.MaxFindings < 0 {
+		return parsedInject{}, false, opts, errors.New("homun explore: -max-findings must be >= 0")
+	}
+	if opts.MaxFindings == 0 {
 		opts.MaxFindings = defaultMaxFindings
 	}
-	if opts.RoundTimeout <= 0 {
+	if opts.RoundTimeout < 0 {
+		return parsedInject{}, false, opts, errors.New("homun explore: -round-timeout must be >= 0")
+	}
+	if opts.RoundTimeout == 0 {
 		opts.RoundTimeout = defaultRoundTimeout
 	}
 

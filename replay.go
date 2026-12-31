@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"reflect"
 	"runtime"
@@ -169,6 +168,24 @@ func Replay(t *testing.T, encoded string, prop func(t *T), opts ...Option) {
 	runStrictReplay(t, propID, encoded, cfg, prop, false)
 }
 
+type replayEvent struct {
+	Kind        string `json:"kind"`
+	TokenSHA256 string `json:"token_sha256"`
+	PropID      string `json:"prop_id"`
+	FailureSig  string `json:"failure_sig,omitempty"`
+}
+
+func emitReplayEvent(evPath string, ev replayEvent) {
+	if evPath == "" || ev.Kind == "" {
+		return
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	appendPruneReport(evPath, string(b))
+}
+
 func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, prop func(t *T), fromEnv bool) {
 	t.Helper()
 	rd, err := tape.DecodeReplay(encoded, cfg.maxDraws)
@@ -182,7 +199,11 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 	if fromEnv {
 		if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
 			sum := sha256.Sum256([]byte(strings.TrimSpace(encoded)))
-			appendPruneReport(evPath, fmt.Sprintf("REPLAY_RUN\t%s\t%s", hex.EncodeToString(sum[:]), propID))
+			emitReplayEvent(evPath, replayEvent{
+				Kind:        "REPLAY_RUN",
+				TokenSHA256: hex.EncodeToString(sum[:]),
+				PropID:      propID,
+			})
 		}
 	}
 
@@ -216,7 +237,12 @@ func runStrictReplay(t *testing.T, propID string, encoded string, cfg config, pr
 		if fromEnv {
 			if evPath := os.Getenv("HOMUN_REPLAY_EVENTS"); evPath != "" {
 				sum := sha256.Sum256([]byte(strings.TrimSpace(encoded)))
-				appendPruneReport(evPath, fmt.Sprintf("REPLAY_FAIL\t%s\t%s\t%s", hex.EncodeToString(sum[:]), propID, out.sig.String()))
+				emitReplayEvent(evPath, replayEvent{
+					Kind:        "REPLAY_FAIL",
+					TokenSHA256: hex.EncodeToString(sum[:]),
+					PropID:      propID,
+					FailureSig:  out.sig.String(),
+				})
 			}
 		}
 		t.Fatalf("homun: replay reproduced failure (%s)\n%s%s%s", out.sig, formatPayloadDetails(out.payload), htmlNote, jsonNote)

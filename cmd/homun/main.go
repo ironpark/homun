@@ -132,8 +132,10 @@ corpus Flags:
 
 replay Flags:
   -snippet=<TestName>        Print a copy-pasteable Go regression test function calling homun.Replay
+  -emit-go=<TestName>        Capture replay trace via -run and emit a standalone zero-homun Go test
+  -out=<path>                Output file path for -emit-go (default: stdout)
   -run=<pattern>             Execute go test -count=1 -v -run=<pattern> with HOMUN_REPLAY set
-  -pkg=<pattern>             Package pattern for -run (default: "./...")
+  -pkg=<pattern>             Package pattern for -run / -emit-go (default: "./...")
   -limit=<n>                 Max choice values to preview (default: 16)
 
 ui Flags:

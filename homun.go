@@ -1393,7 +1393,7 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 	if !isExplicitPropID {
 		propID, ordinalCounter = nextPropID(t)
 	} else if recordExplicitPropIDCallSite(propID) {
-		appendPruneReport(cfg.pruneEventsPath, "DUP_PROPID\t"+propID)
+		emitCorpusPruneEvent(cfg.pruneEventsPath, corpusPruneEvent{Kind: "DUP_PROPID", PropID: propID})
 		t.Logf("homun: warning: duplicate WithPropID(%q) used across multiple call sites; auto-pruning disabled for this ID", propID)
 	}
 
@@ -1434,26 +1434,33 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 		eventsPath := cfg.pruneEventsPath
 		t.Cleanup(func() {
 			if _, protected := protectedCorpusFiles.Load(entry.absPath); protected {
-				appendPruneReport(eventsPath, "PROTECT\t"+entry.absPath)
+				emitCorpusPruneEvent(eventsPath, corpusPruneEvent{Kind: "PROTECT", AbsPath: entry.absPath})
 				t.Logf("homun: preserving corpus file %s (validated by another Check in this run)", entry.path)
 				return
 			}
 			if isExplicitPropID {
 				if _, dup := duplicatePropIDs.Load(propID); dup {
-					appendPruneReport(eventsPath, "DUP_PROPID\t"+propID)
+					emitCorpusPruneEvent(eventsPath, corpusPruneEvent{Kind: "DUP_PROPID", PropID: propID})
 					t.Logf("homun: refusing to prune %s because WithPropID(%q) is reused across multiple call sites", entry.path, propID)
 					return
 				}
 			} else if ordinalCounter != nil && ordinalCounter.Load() > 1 {
-				appendPruneReport(eventsPath, "PROTECT\t"+entry.absPath)
+				emitCorpusPruneEvent(eventsPath, corpusPruneEvent{Kind: "PROTECT", AbsPath: entry.absPath})
 				t.Logf("homun: refusing to auto-prune %s because %s has multiple Check calls without explicit WithPropID(...)", entry.path, t.Name())
 				return
 			}
 			if eventsPath != "" {
-				// CLI-orchestrated cross-test prune: emit structured STALE event and defer actual
+				// CLI-orchestrated cross-test prune: emit structured JSONL STALE event and defer actual
 				// deletion until the entire `go test` invocation completes and events are aggregated.
-				appendPruneReport(eventsPath, fmt.Sprintf("STALE\t%s\t%s\t%s\t%s\t%s\t%s",
-					entry.absPath, entry.baseDir, entry.propSubdir, entry.fileName, propID, reason))
+				emitCorpusPruneEvent(eventsPath, corpusPruneEvent{
+					Kind:       "STALE",
+					AbsPath:    entry.absPath,
+					BaseDir:    entry.baseDir,
+					PropSubdir: entry.propSubdir,
+					FileName:   entry.fileName,
+					PropID:     propID,
+					Reason:     reason,
+				})
 				if dryRun {
 					appendPruneReport(reportPath, fmt.Sprintf("[dry-run] prune stale %s (%s)", entry.path, reason))
 				}
@@ -1504,7 +1511,7 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 			// A reproduced failure MUST ALWAYS fail (and is permanently protected from pruning),
 			// even if the generator schema changed since the corpus was saved.
 			protectedCorpusFiles.Store(entry.absPath, true)
-			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
+			emitCorpusPruneEvent(cfg.pruneEventsPath, corpusPruneEvent{Kind: "PROTECT", AbsPath: entry.absPath})
 			note := ""
 			if !schemaOK {
 				note = " (note: generator schema changed since corpus was saved; re-encoded replay below)"
@@ -1535,11 +1542,11 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 		case cOut.outcome == tape.OutcomePass && schemaOK:
 			// Valid passing regression guard — always preserved and protected!
 			protectedCorpusFiles.Store(entry.absPath, true)
-			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
+			emitCorpusPruneEvent(cfg.pruneEventsPath, corpusPruneEvent{Kind: "PROTECT", AbsPath: entry.absPath})
 		case cOut.outcome == tape.OutcomeDiscard:
 			// Discard (e.g., Assume/flaky parallel all-Unknown) is NOT proof of staleness; preserve.
 			protectedCorpusFiles.Store(entry.absPath, true)
-			appendPruneReport(cfg.pruneEventsPath, "PROTECT\t"+entry.absPath)
+			emitCorpusPruneEvent(cfg.pruneEventsPath, corpusPruneEvent{Kind: "PROTECT", AbsPath: entry.absPath})
 			t.Logf("homun: preserving discarded corpus file %s (discard, schemaOK=%v)", entry.path, schemaOK)
 		default:
 			// Confirmed structural stale for this exact PropHash: Overrun or Pass+!schemaOK.
