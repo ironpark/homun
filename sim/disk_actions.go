@@ -147,7 +147,10 @@ func diskActionTornBytes(units, sectorSize int) int {
 	if units <= 0 {
 		return 0
 	}
-	shift := min(2*(units-1), 20)
+	shift := 20
+	if units <= 11 {
+		shift = 2 * (units - 1)
+	}
 	b := 1 << shift
 	if sectorSize > 0 && b > sectorSize {
 		return sectorSize

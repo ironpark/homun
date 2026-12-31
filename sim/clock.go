@@ -752,15 +752,7 @@ func (nc *NodeClock) SinceMono(start time.Duration) time.Duration {
 	return nc.Mono() - start
 }
 
-// NewTimer creates a deterministic monotonic Timer bound to this node's virtual clock rate.
-// When SetRate or JumpMono alters the node's clock, active timers automatically adjust.
-func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
-	nowTrue := time.Now()
-	st := nc.st
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
+func (st *nodeClockState) newTimerLocked(nowTrue time.Time, d time.Duration) *Timer {
 	st.nextTimer++
 	tm := &Timer{
 		st: st,
@@ -783,8 +775,20 @@ func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
 	return tm
 }
 
+// NewTimer creates a deterministic monotonic Timer bound to this node's virtual clock rate.
+// When SetRate or JumpMono alters the node's clock, active timers automatically adjust.
+// Timers created after Clock.Close() never fire (C() stays open and never receives).
+func (nc *NodeClock) NewTimer(d time.Duration) *Timer {
+	nowTrue := time.Now()
+	st := nc.st
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.newTimerLocked(nowTrue, d)
+}
+
 // After waits for local monotonic duration d to elapse on this node and sends the node's
-// wall-clock time on the returned channel.
+// wall-clock time on the returned channel. Channels returned after Clock.Close() never receive.
 func (nc *NodeClock) After(d time.Duration) <-chan time.Time {
 	return nc.NewTimer(d).C()
 }
@@ -797,13 +801,15 @@ func (nc *NodeClock) Sleep(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	nc.st.mu.Lock()
-	closed := nc.st.closed
-	nc.st.mu.Unlock()
-	if closed {
+	nowTrue := time.Now()
+	st := nc.st
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
 		panic("sim.NodeClock.Sleep: clock is closed")
 	}
-	tm := nc.NewTimer(d)
+	tm := st.newTimerLocked(nowTrue, d)
+	st.mu.Unlock()
 	<-tm.C()
 }
 
@@ -842,6 +848,7 @@ func (nc *NodeClock) SleepContext(ctx context.Context, d time.Duration) error {
 // If f is nil, firing panics in the spawned goroutine (matching Go 1.27 stdlib); calling Stop
 // before expiry cancels safely. Note: direct NodeClock.AfterFunc does not inherit sim.NodeEnv
 // automatically (use inject/time.AfterFunc or wrap f with sim.BindFunc / sched.Tracked).
+// Calls made after Clock.Close() return an inactive Timer whose callback never runs.
 func (nc *NodeClock) AfterFunc(d time.Duration, f func()) *Timer {
 	nowTrue := time.Now()
 	st := nc.st
@@ -916,6 +923,9 @@ func (tm *Timer) commitFireLocked(curWall time.Time) func() {
 // Stop prevents Timer from firing and drains any unread tick from C(), matching Go 1.23+
 // time.Timer.Stop semantics. Returns true if the call stopped an active timer.
 func (tm *Timer) Stop() bool {
+	if tm == nil || tm.st == nil {
+		return false
+	}
 	st := tm.st
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -943,6 +953,9 @@ func (tm *Timer) Stop() bool {
 // Reset changes Timer to expire after local monotonic duration d. Returns true if the timer
 // had been active or had an unread buffered tick, false if it had already been read or stopped.
 func (tm *Timer) Reset(d time.Duration) bool {
+	if tm == nil || tm.st == nil {
+		return false
+	}
 	nowTrue := time.Now()
 	st := tm.st
 

@@ -496,12 +496,16 @@ func (n *Network[M]) Duplicate(id uint64) (Envelope[M], bool) {
 
 	n.mu.Lock()
 	now := time.Now()
+	rootID := orig.id
+	if orig.dupOf != 0 {
+		rootID = orig.dupOf
+	}
 	if len(n.pending) >= n.maxPending {
 		n.stats.DroppedFull++
 		n.appendTraceLocked(TraceEvent{
 			At:      now.Sub(n.startAt),
 			Kind:    EventDropFull,
-			DupOf:   orig.id,
+			DupOf:   rootID,
 			From:    n.nodes[orig.fromIdx],
 			To:      n.nodes[orig.toIdx],
 			LinkSeq: orig.linkSeq,
@@ -509,10 +513,6 @@ func (n *Network[M]) Duplicate(id uint64) (Envelope[M], bool) {
 		})
 		n.mu.Unlock()
 		return Envelope[M]{}, false
-	}
-	rootID := orig.id
-	if orig.dupOf != 0 {
-		rootID = orig.dupOf
 	}
 	n.copySeq[rootID]++
 	copyNum := n.copySeq[rootID]
@@ -561,12 +561,33 @@ func (n *Network[M]) DeliverAll(maxSteps int) int {
 }
 
 func (n *Network[M]) hasFuturePending(now time.Time) bool {
-	for _, env := range n.Pending() {
-		if env.ReadyAt.After(now) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, e := range n.pending {
+		if e.readyAt.After(now) {
 			return true
 		}
 	}
 	return false
+}
+
+func (n *Network[M]) findFirstDeliverable(allow func(Envelope[M]) bool) uint64 {
+	n.mu.Lock()
+	now := time.Now()
+	var cands []sealedEnv[M]
+	for _, e := range n.pending {
+		if n.isDeliverableLocked(e, now) {
+			cands = append(cands, e)
+		}
+	}
+	n.mu.Unlock()
+
+	for _, e := range cands {
+		if allow(n.toEnvelope(e, true)) {
+			return e.id
+		}
+	}
+	return 0
 }
 
 // Pump repeatedly settles and delivers due envelopes, advancing virtual time by idleStep
@@ -617,13 +638,7 @@ func (n *Network[M]) PumpFiltered(maxSteps int, idleStep time.Duration, allow fu
 		if until != nil && until() {
 			return delivered
 		}
-		var targetID uint64
-		for _, env := range n.Deliverable() {
-			if allow(env) {
-				targetID = env.ID
-				break
-			}
-		}
+		targetID := n.findFirstDeliverable(allow)
 		if targetID != 0 {
 			if _, ok := n.Deliver(targetID); ok {
 				delivered++

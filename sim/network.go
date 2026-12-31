@@ -192,6 +192,7 @@ type Endpoint[M any] struct {
 // (homun.SyncTest or testing/synctest.Test). It invokes synctest.Wait() once to verify
 // the active bubble (blocking until any other goroutines in the bubble are durably
 // blocked) and panics if called outside a synctest bubble or if cfg is invalid.
+// Config.Deliver and Config.Clone are invoked without holding Network's mutex.
 func New[M any](cfg Config[M]) *Network[M] {
 	if len(cfg.Nodes) == 0 {
 		panic("sim.New: Config.Nodes must be non-empty")

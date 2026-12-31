@@ -25,10 +25,9 @@ func (d *Disk) Truncate(name string, size int64) error {
 	if size < 0 {
 		return &fs.PathError{Op: "truncate", Path: name, Err: fs.ErrInvalid}
 	}
-	slash := filepath.ToSlash(name)
-	trailingSlash := strings.HasSuffix(slash, "/")
+	trailingSlash := strings.HasSuffix(name, "/")
 	trailingDot := false
-	for _, seg := range strings.Split(slash, "/") {
+	for _, seg := range strings.Split(name, "/") {
 		if seg != "" {
 			trailingDot = seg == "."
 		}

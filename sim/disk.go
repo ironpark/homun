@@ -82,7 +82,8 @@ type DiskConfig struct {
 
 	// Clock optionally supplies virtual elapsed timestamps (e.g. net.Elapsed) attached to
 	// DiskTraceEvent.At for alignment with sim.Network and stateful.History in homun ui.
-	// Leave nil for standalone disk tests (At stays 0 and text output omits timestamps).
+	// It is invoked while Disk.mu is held, so it must be lock-free and non-reentrant with
+	// respect to *Disk. Leave nil for standalone disk tests (At stays 0 and text output omits timestamps).
 	Clock func() time.Duration
 }
 

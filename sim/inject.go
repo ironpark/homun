@@ -122,6 +122,7 @@ func MountDisk(absPrefix string, d *Disk) (unmount func()) {
 	if absPrefix == "" || !filepath.IsAbs(absPrefix) || filepath.Clean(absPrefix) != absPrefix {
 		panic(fmt.Sprintf("sim.MountDisk: prefix %q must be an absolute, filepath.Clean path", absPrefix))
 	}
+	absPrefix = stripWindowsDevicePrefix(absPrefix)
 
 	injectMu.Lock()
 	for _, existing := range diskMounts {
@@ -161,8 +162,9 @@ func MountDisk(absPrefix string, d *Disk) (unmount func()) {
 // host OS filesystem.
 //
 // Active strict=true scopes are tracked by identity so overlapping calls remain strict until
-// every enabling scope has been restored. Passing strict=false temporarily suspends strict
-// mode only if no other strict=true scope is active. Returns an idempotent restore function.
+// every enabling scope has been restored. Passing strict=false is a no-op and returns a no-op
+// restore function (strict mode stays active while any strict=true scope remains open).
+// Returns an idempotent restore function.
 func SetStrictDiskMount(strict bool) (restore func()) {
 	injectMu.Lock()
 	nextBindingID++
@@ -314,10 +316,24 @@ func pathWithinPrefix(target, prefix string) bool {
 	return true
 }
 
+// stripWindowsDevicePrefix normalizes Windows extended-length/device path prefixes
+// (\\?\C:\..., \\.\C:\..., \\?\UNC\server\share\...) so filepath.VolumeName and
+// filepath.Rel match mounted prefixes consistently.
+func stripWindowsDevicePrefix(p string) string {
+	if len(p) >= 8 && strings.HasPrefix(p, `\\?\`) && strings.EqualFold(p[4:8], `UNC\`) {
+		return `\\` + p[8:]
+	}
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) {
+		return p[4:]
+	}
+	return p
+}
+
 // matchMountLocked matches rawPath against currently mounted prefixes.
 // Requires rawPath to be absolute (relative paths never match MountDisk).
 // Returns (mountID, disk, diskRelSlashPath, mountPrefix, matched, err).
 func matchMountLocked(rawPath string) (uint64, *Disk, string, string, bool, error) {
+	rawPath = stripWindowsDevicePrefix(rawPath)
 	if !filepath.IsAbs(rawPath) {
 		return 0, nil, "", "", false, nil
 	}
@@ -351,6 +367,7 @@ func matchMountLocked(rawPath string) (uint64, *Disk, string, string, bool, erro
 // checkMountTraversalLocked simulates component-by-component traversal of an absolute rawPath
 // and returns ErrMountEscape if any ".." component leaves a mounted prefix that was entered.
 func checkMountTraversalLocked(rawPath string) error {
+	rawPath = stripWindowsDevicePrefix(rawPath)
 	vol := filepath.VolumeName(rawPath)
 	rest := rawPath[len(vol):]
 	// Normalize both '/' and os.PathSeparator into '/' for splitting.

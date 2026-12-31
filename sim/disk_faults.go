@@ -567,6 +567,8 @@ func computeTornBytes(writeLen, sectorSize, torn int) int {
 // PowerLoss immediately crashes and reboots the disk according to plan:
 //   - Projects durable + selected pending journal records via the single pure recovery rule.
 //   - Replaces both durable and volatile planes with the recovered image and clears the journal.
+//   - If an armed mid-operation power loss already captured a pending crash image, installs that
+//     captured image directly (ignoring plan) without double-counting PowerLoss stats.
 //   - Increments bootGen so all previously opened *File handles immediately fail with ErrFileClosed.
 //   - Clears armed/one-shot faults (sticky ReadOnly and CapacityBytes persist across reboot).
 func (d *Disk) PowerLoss(plan CrashPlan) CrashReport {

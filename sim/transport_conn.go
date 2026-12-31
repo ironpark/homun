@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -99,6 +100,8 @@ func (l *Listener) enqueue(c *Conn) bool {
 	return true
 }
 
+const maxOOOEntries = 4096
+
 type unackedSeg struct {
 	seg           Segment
 	endSeq        uint64 // For SegData: Seq + len(Data); for SegFIN: Seq; for SegSYN: 0
@@ -130,7 +133,9 @@ type Conn struct {
 	writeSeq      uint64
 	readSeq       uint64
 	recvBuf       []byte
+	readOff       int
 	ooo           map[uint64][]byte
+	oooBytes      int
 	finReceived   bool
 	finSeq        uint64
 	readDeadline  time.Time
@@ -255,6 +260,10 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+func (c *Conn) bufferedLen() int {
+	return len(c.recvBuf) - c.readOff
+}
+
 func (c *Conn) opErr(op string, err error) error {
 	if err == nil {
 		return nil
@@ -292,18 +301,21 @@ func (c *Conn) Read(b []byte) (int, error) {
 			c.mu.Unlock()
 			return 0, c.opErr("read", os.ErrDeadlineExceeded)
 		}
-		if len(c.recvBuf) > 0 {
+		if c.bufferedLen() > 0 {
 			if len(b) == 0 {
 				c.mu.Unlock()
 				return 0, nil
 			}
-			n := copy(b, c.recvBuf)
+			n := copy(b, c.recvBuf[c.readOff:])
 			c.readSeq += uint64(n)
-			if n == len(c.recvBuf) {
+			c.readOff += n
+			if c.readOff == len(c.recvBuf) {
 				c.recvBuf = c.recvBuf[:0]
-			} else {
-				copy(c.recvBuf, c.recvBuf[n:])
-				c.recvBuf = c.recvBuf[:len(c.recvBuf)-n]
+				c.readOff = 0
+			} else if c.readOff >= 4096 && c.readOff*2 >= len(c.recvBuf) {
+				rem := copy(c.recvBuf, c.recvBuf[c.readOff:])
+				c.recvBuf = c.recvBuf[:rem]
+				c.readOff = 0
 			}
 			c.mu.Unlock()
 			return n, nil
@@ -373,7 +385,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 	if chunkSize <= 0 || chunkSize > len(b) {
 		chunkSize = len(b)
 	}
-	segs := make([]Segment, 0, (len(b)+chunkSize-1)/chunkSize)
+	segs := make([]Segment, 0, (len(b)-1)/chunkSize+1)
 	for off := 0; off < len(b); off += chunkSize {
 		end := min(off+chunkSize, len(b))
 		payload := make([]byte, end-off)
@@ -413,7 +425,9 @@ func (c *Conn) CloseRead() error {
 	}
 	c.readClosed = true
 	c.recvBuf = nil
+	c.readOff = 0
 	c.ooo = nil
+	c.oooBytes = 0
 	c.notifyReadLocked()
 	return nil
 }
@@ -513,7 +527,9 @@ func (c *Conn) closeInternal(cause error, sendFIN bool) error {
 	c.readClosed = true
 	c.writeClosed = true
 	c.recvBuf = nil
+	c.readOff = 0
 	c.ooo = nil
+	c.oooBytes = 0
 	linger := sendFIN && c.tr.retransmitInterval > 0 && c.resetErr == nil && len(c.unacked) > 0
 	if !linger {
 		c.unacked = nil
@@ -543,7 +559,9 @@ func (c *Conn) forceAbort(cause error) {
 		c.resetErr = cause
 	}
 	c.recvBuf = nil
+	c.readOff = 0
 	c.ooo = nil
+	c.oooBytes = 0
 	c.unacked = nil
 	c.stopRetransmitLocked()
 	c.finishSynLocked(cause)
@@ -736,35 +754,46 @@ func (c *Conn) deliver(seg Segment) {
 }
 
 // insertDataLocked enforces a TCP receive window [contiguousEnd, c.readSeq + maxRecvBuffer).
-// By rejecting/clamping any bytes past windowEnd, out-of-order segments can never exhaust
-// capacity needed by missing earlier in-order bytes at seq == contiguousEnd.
+// By rejecting/clamping any bytes past windowEnd and bounding out-of-order storage, out-of-order
+// segments can never exhaust capacity needed by missing earlier in-order bytes or trigger
+// unbounded allocations or uint64 sequence wraparound.
 func (c *Conn) insertDataLocked(seq uint64, data []byte) {
-	if len(data) == 0 {
+	if len(data) == 0 || c.tr.maxRecvBuffer <= 0 {
 		return
 	}
-	contiguousEnd := c.readSeq + uint64(len(c.recvBuf))
-	windowEnd := c.readSeq + uint64(c.tr.maxRecvBuffer)
-	if seq >= windowEnd {
+	if seq < c.readSeq {
+		trim := c.readSeq - seq
+		if uint64(len(data)) <= trim {
+			return
+		}
+		data = data[trim:]
+		seq = c.readSeq
+	}
+	off := seq - c.readSeq
+	maxWin := uint64(c.tr.maxRecvBuffer)
+	if off >= maxWin {
 		// Entirely outside the receive window.
 		return
 	}
-	segEnd := seq + uint64(len(data))
-	if segEnd <= contiguousEnd {
-		// Pure duplicate of already buffered/read bytes.
-		return
-	}
-	if seq < contiguousEnd {
-		trim := contiguousEnd - seq
+	bufLen := uint64(c.bufferedLen())
+	if off < bufLen {
+		trim := bufLen - off
+		if uint64(len(data)) <= trim {
+			// Pure duplicate of already buffered/read bytes.
+			return
+		}
 		data = data[trim:]
-		seq = contiguousEnd
+		off = bufLen
+		seq = c.readSeq + bufLen
 	}
-	if seq+uint64(len(data)) > windowEnd {
-		data = data[:windowEnd-seq]
+	maxAvail := maxWin - off
+	if uint64(len(data)) > maxAvail {
+		data = data[:maxAvail]
 	}
 	if len(data) == 0 {
 		return
 	}
-	if seq == contiguousEnd {
+	if off == bufLen {
 		c.recvBuf = append(c.recvBuf, data...)
 		c.drainOOOLocked()
 		return
@@ -773,8 +802,20 @@ func (c *Conn) insertDataLocked(seq uint64, data []byte) {
 	if c.ooo == nil {
 		c.ooo = make(map[uint64][]byte)
 	}
-	if existing, ok := c.ooo[seq]; ok && len(existing) >= len(data) {
-		return
+	if existing, ok := c.ooo[seq]; ok {
+		if len(existing) >= len(data) {
+			return
+		}
+		delta := len(data) - len(existing)
+		if delta > c.tr.maxRecvBuffer-c.oooBytes {
+			return
+		}
+		c.oooBytes += delta
+	} else {
+		if len(c.ooo) >= maxOOOEntries || len(data) > c.tr.maxRecvBuffer-c.oooBytes {
+			return
+		}
+		c.oooBytes += len(data)
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
@@ -783,37 +824,42 @@ func (c *Conn) insertDataLocked(seq uint64, data []byte) {
 
 func (c *Conn) drainOOOLocked() {
 	if len(c.ooo) == 0 {
+		c.oooBytes = 0
 		return
 	}
-	for {
-		contiguousEnd := c.readSeq + uint64(len(c.recvBuf))
-		var bestStart uint64
-		var bestData []byte
-		found := false
-		for start, chunk := range c.ooo {
-			if start <= contiguousEnd {
-				if !found || start < bestStart {
-					bestStart = start
-					bestData = chunk
-					found = true
-				}
-			}
+	keys := make([]uint64, 0, len(c.ooo))
+	for start := range c.ooo {
+		keys = append(keys, start)
+	}
+	slices.Sort(keys)
+	for _, start := range keys {
+		if start < c.readSeq {
+			chunk := c.ooo[start]
+			delete(c.ooo, start)
+			c.oooBytes -= len(chunk)
+			continue
 		}
-		if !found {
+		off := start - c.readSeq
+		bufLen := uint64(c.bufferedLen())
+		if off > bufLen {
 			break
 		}
-		delete(c.ooo, bestStart)
-		end := bestStart + uint64(len(bestData))
-		if end > contiguousEnd {
-			trim := contiguousEnd - bestStart
-			c.recvBuf = append(c.recvBuf, bestData[trim:]...)
+		chunk := c.ooo[start]
+		delete(c.ooo, start)
+		c.oooBytes -= len(chunk)
+		trim := bufLen - off
+		if uint64(len(chunk)) > trim {
+			c.recvBuf = append(c.recvBuf, chunk[trim:]...)
 		}
+	}
+	if len(c.ooo) == 0 {
+		c.oooBytes = 0
 	}
 }
 
 func (c *Conn) buildAckLocked() (bool, Segment, *Endpoint[Segment], NodeID) {
 	dialer, dialerPort, server, serverPort := c.dialerAndServer()
-	contiguousEnd := c.readSeq + uint64(len(c.recvBuf))
+	contiguousEnd := c.readSeq + uint64(c.bufferedLen())
 	ackFIN := c.finReceived && contiguousEnd >= c.finSeq
 	seg := Segment{
 		Kind:       SegACK,
@@ -861,39 +907,37 @@ func (c *Conn) queueRetransmitLocked(seg Segment) {
 	}
 }
 
-func (c *Conn) ackSynLocked() {
+func (c *Conn) compactUnackedLocked(keep func(unackedSeg) bool) {
 	if len(c.unacked) == 0 {
 		return
 	}
 	dst := c.unacked[:0]
 	for _, u := range c.unacked {
-		if u.seg.Kind == SegSYN {
-			continue
+		if keep(u) {
+			dst = append(dst, u)
 		}
-		dst = append(dst, u)
 	}
+	clear(c.unacked[len(dst):])
 	c.unacked = dst
 }
 
+func (c *Conn) ackSynLocked() {
+	c.compactUnackedLocked(func(u unackedSeg) bool {
+		return u.seg.Kind != SegSYN
+	})
+}
+
 func (c *Conn) applyAckLocked(ackSeq uint64, ackFIN bool) {
-	if len(c.unacked) == 0 {
-		return
-	}
-	dst := c.unacked[:0]
-	for _, u := range c.unacked {
+	c.compactUnackedLocked(func(u unackedSeg) bool {
 		switch u.seg.Kind {
 		case SegData:
-			if u.endSeq <= ackSeq {
-				continue
-			}
+			return u.endSeq > ackSeq
 		case SegFIN:
-			if ackFIN && u.endSeq <= ackSeq {
-				continue
-			}
+			return !(ackFIN && u.endSeq <= ackSeq)
+		default:
+			return true
 		}
-		dst = append(dst, u)
-	}
-	c.unacked = dst
+	})
 }
 
 func (c *Conn) stopRetransmitLocked() {
@@ -999,6 +1043,7 @@ func (c *Conn) retransmitLoop(interval time.Duration, maxAttempts int) {
 			toSend = append(toSend, cloneSegment(u.seg))
 			dst = append(dst, u)
 		}
+		clear(c.unacked[len(dst):])
 		c.unacked = dst
 		if exhausted && !c.closed {
 			// Fail open connections visibly on retransmit exhaustion instead of hanging forever.

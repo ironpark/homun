@@ -31,6 +31,7 @@ type Ticker struct {
 // and the ticker only re-arms after a tick is received, an unread ticker never spins or
 // defeats synctest/sched deadlock detection. Call Stop() or Clock.Close() before bubble exit.
 // Panics if d <= 0 (matching stdlib time.NewTicker).
+// Tickers created after Clock.Close() never fire (C() stays open and never delivers).
 func (nc *NodeClock) NewTicker(d time.Duration) *Ticker {
 	if d <= 0 {
 		panic("non-positive interval for NewTicker")
