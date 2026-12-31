@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-31
+
 ### Fixed
 - **Core engine & formatter safety (`homun`, `internal/tape`, `internal/valfmt`)**:
   - Fixed `valfmt.GoLiteral` binary-search OOB panic on boundary-length strings, bounded quoting and map-key sorting (`maxSortScan` + value tie-breaker + `NaN`-safe `MapRange`), and preserved `diffMap` tie-group output lines with deterministic `largeMapsEqual` budgeting.
