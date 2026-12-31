@@ -77,12 +77,7 @@ func GenSchedule(maxDepth int) homun.Gen[Schedule] {
 				b := int(s.DrawUint64(scheduleMaxBucket))
 				frac := s.DrawUint64(scheduleMaxFrac)
 				span := uint64(1) << b
-				var off uint64
-				if span <= scheduleMaxFrac+1 {
-					off = frac % span
-				} else {
-					off = (frac * span) / (scheduleMaxFrac + 1)
-				}
+				off := (frac * span) / (scheduleMaxFrac + 1)
 				sc.Changes = append(sc.Changes, ChangePoint{Step: int(span + off)})
 				return true
 			})

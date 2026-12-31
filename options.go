@@ -68,8 +68,18 @@ func resolveConfig(opts []Option, applyEnv bool) config {
 	if !applyEnv {
 		return cfg
 	}
-	// Environment variables override code-level Options in Check/Fuzz/Replay so CI/CLI
-	// invocations can adjust check counts, seeds, or replays without editing tests.
+	// Environment variable precedence in Check/Fuzz/Replay (Run ignores all HOMUN_* env vars
+	// and is strictly option-driven):
+	//   - HOMUN_CHECKS, HOMUN_SEED, HOMUN_MAX_SHRINKS, HOMUN_SHRINK_TIMEOUT, HOMUN_MAX_DRAWS,
+	//     HOMUN_MAX_FAILURES, HOMUN_SHRINK=any, and HOMUN_REPLAY override programmatic Options.
+	//   - HOMUN_NO_CACHE, HOMUN_SAVE_CORPUS, HOMUN_CORPUS_STRICT, HOMUN_STATS, HOMUN_NO_TARGET,
+	//     HOMUN_SWARM, and HOMUN_COVERAGE_GUIDED accept 1/true or 0/false (so =0 can disable
+	//     programmatic Options such as WithSwarm or WithCoverageGuided).
+	//   - HOMUN_WORKERS applies only when WithWorkers(...) was not explicitly passed.
+	//   - WithCoverageGuided() / HOMUN_COVERAGE_GUIDED=1 forces sequential execution (overriding
+	//     WithWorkers and HOMUN_WORKERS).
+	//   - Local failure cache writes, HOMUN_SAVE_CORPUS, and HOMUN_CORPUS_PRUNE=1 automatically
+	//     disable when CI is set (HOMUN_CORPUS_PRUNE=dry-run remains active).
 	if n, ok := parseEnvPositiveInt("HOMUN_CHECKS"); ok {
 		cfg.checks = n
 		cfg.checksSet = true

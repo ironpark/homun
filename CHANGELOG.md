@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Windows process-tree cleanup (`oracle`)**:
+  - Added stdlib-only Windows Job Object management (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) in `oracle/proc_windows.go` so timed-out or closed external oracle subprocesses terminate their full descendant tree cleanly.
+- **Directory ownership & symlink hardening (`internal/atomicfile`)**:
+  - Rejected symlink target files, non-regular targets, and symlink or foreign-owned parent directories in `atomicfile.WriteFile` (allowing root-owned sticky system temp directories such as `/tmp`).
+- **API & environment documentation (`homun`)**:
+  - Documented `Branch.Weight == 0` defaulting to `1` on `Branch`/`(*T).Choose` and `HOMUN_*` environment variable precedence and option interactions in `options.go`.
+
+### Schema Evolution Note
+- **`sched.GenSchedule` monotone octave decoding (`sched`)**:
+  - Unified priority-change step decoding to `off = (frac * span) / (scheduleMaxFrac + 1)` across all octaves `b ∈ [0..13]`, eliminating non-monotonicity from `frac % span` for `b ∈ [1..9]` while preserving `[span, 2*span-1]` coverage and `frac=0 -> span` zero-tape minimality. Existing `v1:` replay tokens that draw `sched:plan` with `b ∈ [1..9]` and non-zero `frac` may decode to different `ChangePoint.Step` values.
+- **`gen.OrNil` / `gen.PtrOrNil` probability boundaries (`gen`)**:
+  - Aligned `nilProb == 0` and `nilProb == 1` with `gen.SQLNull`: `nilProb == 0` skips the leading bool choice and draws directly from the inner generator (all-zero tape yields non-nil minimal value), and `nilProb == 1` returns `nil` with `0` draws without invoking the inner generator. Existing `v1:` replay tokens using `OrNil(0|1, ...)` or `PtrOrNil(0|1, ...)` change `Choice`/`SchemaHash` layout; interior `0 < nilProb < 1` schemas are unchanged.
+
 ## [0.16.2] - 2026-12-31
 
 ### Fixed

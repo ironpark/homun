@@ -89,13 +89,26 @@ func Weighted[T any](entries ...WeightedGen[T]) homun.Gen[T] {
 }
 
 // OrNil generates either nil (choice 0) or a pointer drawn directly from g (choice 1)
-// without dereferencing or copying T. nilProb affects Check mode distribution only;
-// shrinking always prefers nil and an all-zero tape produces nil.
+// without dereferencing or copying T.
+// When nilProb == 0, g is drawn directly with no bool choice (all-zero tape yields g's minimal value).
+// When nilProb == 1, nil is returned with 0 draws without invoking g.
+// For 0 < nilProb < 1, nilProb affects Check mode distribution only; shrinking always prefers
+// nil and an all-zero tape produces nil.
 func OrNil[T any](nilProb float64, g homun.Gen[*T]) homun.Gen[*T] {
 	if math.IsNaN(nilProb) || nilProb < 0 || nilProb > 1 {
 		panic(fmt.Sprintf("gen.OrNil: nilProb (%g) must be in [0, 1]", nilProb))
 	}
 	requireNonZeroGen("gen.OrNil", g)
+	if nilProb == 0 {
+		return homun.Custom(func(s *homun.Source) *T {
+			return s.Draw(g)
+		})
+	}
+	if nilProb == 1 {
+		return homun.Custom(func(_ *homun.Source) *T {
+			return nil
+		})
+	}
 	nonNilProb := 1.0 - nilProb
 	return homun.Custom(func(s *homun.Source) *T {
 		if !s.DrawBool(nonNilProb) {

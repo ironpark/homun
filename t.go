@@ -109,6 +109,7 @@ func (t *T) Draw[V any](label string, g Gen[V]) V {
 }
 
 // Branch describes a named, optionally weighted branch for (*T).Choose.
+// A Weight of 0 defaults to 1; negative weights panic in (*T).Choose.
 type Branch struct {
 	Name   string
 	Weight int
@@ -133,6 +134,7 @@ func WeightedCase(name string, weight int, fn func(t *T)) Branch {
 // log under label, invokes the chosen branch's Fn, and returns the branch name.
 //
 // Branches are ordered by shrinking preference (branch 0 is smallest on the Choice-Tape).
+// A branch with Weight == 0 defaults to weight 1.
 // Panics if branches is empty, any branch has a nil Fn, or any branch has a negative Weight.
 func (t *T) Choose(label string, branches ...Branch) string {
 	if len(branches) == 0 {

@@ -167,12 +167,25 @@ func Permutation[S ~[]E, E any](xs S) homun.Gen[S] {
 }
 
 // PtrOrNil generates either nil (choice 0) or a pointer to a value drawn from elem (choice 1).
-// nilProb affects Check mode distribution only; shrinking always prefers nil.
+// When nilProb == 0, elem is drawn directly with no bool choice (all-zero tape yields non-nil).
+// When nilProb == 1, nil is returned with 0 draws without invoking elem.
+// For 0 < nilProb < 1, nilProb affects Check mode distribution only; shrinking always prefers nil.
 func PtrOrNil[E any](nilProb float64, elem homun.Gen[E]) homun.Gen[*E] {
 	if math.IsNaN(nilProb) || nilProb < 0 || nilProb > 1 {
 		panic(fmt.Sprintf("gen.PtrOrNil: nilProb (%g) must be in [0, 1]", nilProb))
 	}
 	requireNonZeroGen("gen.PtrOrNil", elem)
+	if nilProb == 0 {
+		return homun.Custom(func(s *homun.Source) *E {
+			v := s.Draw(elem)
+			return &v
+		})
+	}
+	if nilProb == 1 {
+		return homun.Custom(func(_ *homun.Source) *E {
+			return nil
+		})
+	}
 	nonNilProb := 1.0 - nilProb
 	return homun.Custom(func(s *homun.Source) *E {
 		if !s.DrawBool(nonNilProb) {

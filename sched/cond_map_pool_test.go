@@ -965,13 +965,13 @@ func TestSchedMap_ConcurrentRangePBTDeterminismNaNAndMissingKeys(t *testing.T) {
 				})
 			})
 			wg.Go(func() {
-				m.Store(2, 200) // update existing key
-				m.Store(6, 60)  // insert new key after Range snapshot or before
+				m.Store((deleteIdx+2)%6, 200) // update existing pre-Range key (never re-insert deleteIdx)
+				m.Store(6, 60)                // insert new key after Range snapshot or before
 				m.Delete((deleteIdx + 1) % 6)
 			})
 			wg.Go(func() {
 				m.LoadOrStore(7, 70)
-				m.Swap(3, 300)
+				m.Swap((deleteIdx+3)%6, 300)
 			})
 			wg.Wait()
 		})
@@ -981,13 +981,30 @@ func TestSchedMap_ConcurrentRangePBTDeterminismNaNAndMissingKeys(t *testing.T) {
 	homun.Check(t, func(ht *homun.T) {
 		delIdx := ht.Draw("delIdx", gen.IntRange(0, 5))
 		visited := runSnapshot(ht, delIdx)
-		for i, k := range visited {
+		seen := make(map[int]bool, len(visited))
+		sawConcurrentInsert := false
+		lastPreRange := -1
+		for _, k := range visited {
+			if seen[k] {
+				ht.Fatalf("duplicate key %d visited in %v", k, visited)
+			}
+			seen[k] = true
 			if k == delIdx {
 				ht.Fatalf("key %d deleted before Range was visited in %v", delIdx, visited)
 			}
-			if i > 0 && visited[i] <= visited[i-1] {
-				ht.Fatalf("Range order violated strict insertion ordinals: %v", visited)
+			if k >= 6 {
+				// Keys 6 and 7 are inserted concurrently on separate goroutines, so either
+				// relative ordinal between 6 and 7 is valid, but both must follow pre-Range keys.
+				sawConcurrentInsert = true
+				continue
 			}
+			if sawConcurrentInsert {
+				ht.Fatalf("pre-Range key %d appeared after concurrently inserted key in %v", k, visited)
+			}
+			if k <= lastPreRange {
+				ht.Fatalf("pre-Range Range order violated strict insertion ordinals: %v", visited)
+			}
+			lastPreRange = k
 		}
 	}, homun.WithChecks(30), homun.WithSeed(11), homun.WithWorkers(1), homun.WithNoCache())
 
@@ -1158,7 +1175,7 @@ func TestSchedPool_UseAfterPutPCTDiscoveryNilNewPerRunIsolationAndUnlockedNew(t 
 			}
 		}
 
-		report, token := runExpectFail(t, prop, homun.WithSeed(42), homun.WithChecks(64))
+		report, token := runExpectFail(t, prop, homun.WithSeed(1), homun.WithChecks(5000))
 		if os.Getenv("HOMUN_SCHED_SUBPROC") == "1" {
 			return
 		}

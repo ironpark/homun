@@ -76,8 +76,8 @@
 - `[x]` **[Low · P1/P3]** [source.go](../internal/tape/source.go#L255-L276): `SubSchemaHash`에서 `sp.Start < startChoice` 스킵 시 `relParent` 인덱스가 재매핑되지 않음. (`c0dfc74`)
 - `[x]` **[Low · P2/P4]** [corpus.go](../corpus.go#L398-L406): `appendPruneReport`에 프로세스 내 뮤텍스 부재. (`c0dfc74`)
 - `[x]` **[Low · P6]** [site.go](../internal/tracesite/site.go): 단위 테스트 부재(`0.0%` 커버리지). (`c0dfc74`)
-- `[~]` **[Medium · P4]** [report.go](../report.go#L49-L58), [atomicfile.go](../internal/atomicfile/atomicfile.go#L15-L43): 공유 `/tmp/homun-{traces,timelines}` 소유자/심볼릭 링크 검증은 기존 외부 스크립트 경로 호환성 검토 후 별도 처리 권장.
-- `[~]` **[Medium · P5]** [t.go](../t.go#L115-L157), [options.go](../options.go#L71-L225): `Branch.Weight == 0` 기본값 `1` 동작 및 `options.go` 세부 문서 보강(추후 문서/API 정리 시 반영).
+- `[x]` **[Medium · P4]** [report.go](../report.go#L49-L58), [atomicfile.go](../internal/atomicfile/atomicfile.go#L15-L43): 공유 `/tmp/homun-{traces,timelines}` 및 일반 디렉터리 소유자/심볼릭 링크 검증 추가(`atomicfile_{unix,other}.go`, 시스템 sticky `/tmp` 허용).
+- `[x]` **[Medium · P5]** [t.go](../t.go#L115-L157), [options.go](../options.go#L71-L225): `Branch.Weight == 0` 기본값 `1` 동작 및 `HOMUN_*` 환경변수 우선순위/옵션 상호작용 문서 보강.
 
 ### M2. Generators, Chaos, Oracle & Spec
 
@@ -94,8 +94,8 @@
 - `[x]` **[Low/Medium · P3/P5]** [stdlib.go](../gen/stdlib.go#L59-L67): `gen.Time`의 동일 경계 분기에서 `.Round(0)` 누락으로 monotonic clock이 남음. (`a9c1803`)
 - `[x]` **[Medium · P6]** [ergonomics.go](../gen/ergonomics.go#L687-L711), [stdlib_domain.go](../gen/stdlib_domain.go#L588-L606): `gen.TimeStep` fast path의 `*big.Int` 힙 할당 및 `gen.TimeZone` 105개 고정 로케이션 매번 재할당. (`a9c1803`)
 - `[x]` **[Medium · P6]** [process_test.go](../oracle/process_test.go): `HOMUN_ORACLE_READY_HANG=1`, `ReadyLine` 실패, `CallContext` 취소, `Fixture` 검증 패닉 테스트 공백. (`a9c1803`)
-- `[~]` **[Medium · P2/P4]** [proc_other.go](../oracle/proc_other.go#L7-L14): Windows 전용 Job Object 프로세스 트리 종료 및 파이프 취소 처리(별도 Windows 환경 검증 작업으로 분리).
-- `[~]` **[Medium · P5]** [stdlib_domain.go](../gen/stdlib_domain.go#L21-L47), [collections.go](../gen/collections.go#L169-L184): `PtrOrNil(0)`/`OrNil(0)` vs `SQLNull(0)`의 확률 경계 스키마 통일(`v1:` Choice-Tape 스키마 변경 수반).
+- `[x]` **[Medium · P2/P4]** [proc_windows.go](../oracle/proc_windows.go): Windows 전용 Job Object(`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) 프로세스 트리 종료 추가 및 크로스 컴파일 검증 완료.
+- `[x]` **[Medium · P5]** [stdlib_domain.go](../gen/stdlib_domain.go#L21-L47), [collections.go](../gen/collections.go#L169-L184), [combinators.go](../gen/combinators.go#L91-L120): `PtrOrNil(0|1)`/`OrNil(0|1)`을 `SQLNull(0|1)`의 0-draw/직접-draw 경계 스키마로 통일(`CHANGELOG.md` Schema Evolution Note 기록).
 
 ### M3. Stateful Testing & Linearizability
 
@@ -135,7 +135,7 @@
 - `[x]` **[Medium · P6]** [deadlock.go](../sched/deadlock.go#L228-L236): `sweepResidualLocksLocked`가 `globalLockMu` 보유 중 워커 로컬 슬라이스/맵(`removeAllHeldLock`, `delete`)을 변경함. (`7e39500`)
 - `[x]` **[Medium · P2/P5]** [net.go](../inject/net/net.go#L196-L231), [net.go](../inject/net/net.go#L331-L349): `ListenConfig.Listen` 바인딩 시 `ctx == nil` 패닉 누락; `Dialer.DialContext` 취소/타임아웃 경합 시 `context.Canceled`를 `context.DeadlineExceeded`로 오변환. (`7e39500`)
 - `[x]` **[Medium · P6]** [chan.go](../sched/chan.go#L160-L165), [chan.go](../sched/chan.go#L258-L277), [os.go](../inject/os/os.go#L240-L257): `sched.Send` 닫힌 채널 패닉 복구, `sched.TimeAfterFunc`, `inject/os.Create` 테스트 공백. (`7e39500`)
-- `[~]` **[Low · P3]** [schedule.go](../sched/schedule.go#L75-L85): `off = frac % span`의 `b ∈ [1..9]` 비단조성(`(frac * span) / 1024`로 변경 시 `v1:` 디코딩 변화 → `CHANGELOG.md` Schema Evolution Note 필요).
+- `[x]` **[Low · P3]** [schedule.go](../sched/schedule.go#L75-L85): `off = (frac * span) / (scheduleMaxFrac + 1)` 단일 단조 공식으로 통일(`CHANGELOG.md` Schema Evolution Note 기록).
 - `[~]` **[Low · P5]** [sched.go](../sched/sched.go#L200): 미사용 공개 타입 `sched.Scheduler` 비공개 전환(API 호환성 유지 위해 보류).
 
 ### M6. Codegen & Overlay Compiler

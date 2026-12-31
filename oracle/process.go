@@ -146,6 +146,7 @@ func (t *stderrTail) String() string {
 
 type childProc struct {
 	cmd        *exec.Cmd
+	tree       procTree
 	stdinW     *os.File
 	stdoutR    *os.File
 	stdoutBuf  *bufio.Reader
@@ -162,7 +163,7 @@ type childProc struct {
 func (c *childProc) killTree() {
 	c.sigMu.Lock()
 	if !c.reaped {
-		killProcessTree(c.cmd)
+		c.tree.kill(c.cmd)
 	}
 	c.sigMu.Unlock()
 }
@@ -464,6 +465,7 @@ func (p *Process[Req, Resp]) spawnLocked(ctx context.Context) error {
 
 	proc := &childProc{
 		cmd:        cmd,
+		tree:       attachProcessTree(cmd),
 		stdinW:     stdinW,
 		stdoutR:    stdoutR,
 		stdoutBuf:  bufio.NewReaderSize(stdoutR, 64*1024),
@@ -550,6 +552,7 @@ func (p *Process[Req, Resp]) teardownProcLocked(proc *childProc, graceful bool) 
 		<-proc.waitDone
 	}
 
+	proc.tree.close()
 	_ = proc.stdoutR.Close()
 	_ = proc.stderrR.Close()
 }
