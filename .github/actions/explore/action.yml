@@ -1,0 +1,498 @@
+name: "homun explore"
+description: "Run continuous property-based, stateful, linearizability, and DST exploration with frontier caching, baseline diff, SARIF output, and GitHub Step Summary."
+
+branding:
+  icon: "search"
+  color: "blue"
+
+inputs:
+  version:
+    description: "homun CLI version to install: 'latest', a release tag (e.g. 'v0.17.0'), 'source' (go install), or 'local' (build ./cmd/homun from checkout)."
+    required: false
+    default: "latest"
+  working-directory:
+    description: "Directory where homun explore is executed."
+    required: false
+    default: "."
+  packages:
+    description: "Space-separated Go package patterns to explore."
+    required: false
+    default: "./..."
+  mode:
+    description: "Exploration strategy schedule: adaptive, mixed, default, swarm, or coverage."
+    required: false
+    default: "adaptive"
+  duration:
+    description: "Wall-clock exploration budget (e.g. 10m, 1h). Empty uses rounds."
+    required: false
+    default: ""
+  rounds:
+    description: "Maximum exploration rounds (ignored if empty when duration is set)."
+    required: false
+    default: "10"
+  checks:
+    description: "Per-property HOMUN_CHECKS override (empty preserves test default)."
+    required: false
+    default: ""
+  workers:
+    description: "Per-property HOMUN_WORKERS override for non-coverage rounds."
+    required: false
+    default: ""
+  parallel:
+    description: "Number of packages executed concurrently per round (-p)."
+    required: false
+    default: "1"
+  max-failures:
+    description: "HOMUN_MAX_FAILURES per property per round."
+    required: false
+    default: "5"
+  max-findings:
+    description: "Maximum unique deduplicated findings retained."
+    required: false
+    default: "100"
+  seed:
+    description: "Optional master PRNG seed (empty = random non-zero seed)."
+    required: false
+    default: ""
+  round-timeout:
+    description: "Per-package per-round timeout (-round-timeout)."
+    required: false
+    default: "2m"
+  run:
+    description: "Test regex forwarded as -run."
+    required: false
+    default: ""
+  skip:
+    description: "Test regex forwarded as -skip."
+    required: false
+    default: ""
+  tags:
+    description: "Comma-separated Go build tags."
+    required: false
+    default: ""
+  race:
+    description: "Build test binaries with -race ('true' or 'false')."
+    required: false
+    default: "false"
+  cover:
+    description: "Override -cover ('true', 'false', or empty to use mode default)."
+    required: false
+    default: ""
+  coverpkg:
+    description: "Comma-separated packages for -coverpkg."
+    required: false
+    default: ""
+  inject:
+    description: "Optional stdlib overlay injection targets (os,time,sched,net,rand,all)."
+    required: false
+    default: ""
+  inject-pkg:
+    description: "Comma-separated package patterns to instrument when inject is set."
+    required: false
+    default: ""
+  inject-deps:
+    description: "Also instrument same-module transitive dependencies when inject is set ('true' or 'false')."
+    required: false
+    default: "false"
+  inject-granularity:
+    description: "Scheduling granularity when inject includes sched ('sync' or 'atomic')."
+    required: false
+    default: ""
+  baseline:
+    description: "Path to a previous homun.explore.v1 report.json for baseline regression diff."
+    required: false
+    default: ""
+  fail-on:
+    description: "Exit-1 trigger policy: 'any' or 'new'."
+    required: false
+    default: "any"
+  fail-fast:
+    description: "Stop after the first round discovering a matching finding ('true' or 'false')."
+    required: false
+    default: "false"
+  frontier-dir:
+    description: "Persistent coverage-guided frontier corpus directory (empty disables)."
+    required: false
+    default: ".homun-frontier"
+  cache-frontier:
+    description: "Cache frontier-dir across workflow runs using actions/cache ('true' or 'false')."
+    required: false
+    default: "true"
+  frontier-cache-key-prefix:
+    description: "Prefix for frontier corpus cache keys."
+    required: false
+    default: "homun-frontier"
+  out-dir:
+    description: "Artifact directory for report.json, report.md, and findings/*."
+    required: false
+    default: "homun-explore-artifacts"
+  sarif:
+    description: "SARIF 2.1.0 output path (empty disables SARIF generation)."
+    required: false
+    default: "homun-explore-artifacts/report.sarif"
+  upload-sarif:
+    description: "Upload generated SARIF file to GitHub Code Scanning (requires security-events: write)."
+    required: false
+    default: "false"
+  sarif-category:
+    description: "Category passed to github/codeql-action/upload-sarif."
+    required: false
+    default: "homun-explore"
+  upload-artifacts:
+    description: "Upload out-dir as a workflow artifact ('true' or 'false')."
+    required: false
+    default: "true"
+  artifact-name:
+    description: "Workflow artifact name when upload-artifacts is true."
+    required: false
+    default: "homun-explore-artifacts"
+  summary:
+    description: "Markdown report sink: 'github', a file path, or empty to skip."
+    required: false
+    default: "github"
+  save-corpus:
+    description: "Promote verified primary non-flaky v1: tokens into testdata/homun/ ('true' or 'false')."
+    required: false
+    default: "false"
+  verbose:
+    description: "Stream per-round progress to stderr ('true' or 'false')."
+    required: false
+    default: "false"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by homun explore (0=clean, 1=findings, 2=usage/build error)."
+    value: ${{ steps.explore.outputs.exit-code }}
+  report-json:
+    description: "Path to generated report.json (empty if out-dir was unset)."
+    value: ${{ steps.explore.outputs.report-json }}
+  report-md:
+    description: "Path to generated report.md (empty if out-dir was unset)."
+    value: ${{ steps.explore.outputs.report-md }}
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 file (empty if sarif was unset)."
+    value: ${{ steps.explore.outputs.sarif-file }}
+  unique-findings:
+    description: "Number of unique deduplicated findings."
+    value: ${{ steps.explore.outputs.unique-findings }}
+  new-findings:
+    description: "Number of new findings (vs baseline if set, otherwise non-known findings)."
+    value: ${{ steps.explore.outputs.new-findings }}
+  known-findings:
+    description: "Number of known regression corpus findings."
+    value: ${{ steps.explore.outputs.known-findings }}
+  resolved-findings:
+    description: "Number of baseline findings resolved in this run."
+    value: ${{ steps.explore.outputs.resolved-findings }}
+  rounds-completed:
+    description: "Total completed exploration rounds."
+    value: ${{ steps.explore.outputs.rounds-completed }}
+  total-checks:
+    description: "Total property checks executed across all rounds."
+    value: ${{ steps.explore.outputs.total-checks }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve paths
+      id: paths
+      shell: bash
+      env:
+        INPUT_WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_FRONTIER_DIR: ${{ inputs.frontier-dir }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+      run: |
+        set -euo pipefail
+        WORKDIR="${INPUT_WORKING_DIR:-.}"
+        resolve_path() {
+          local p="$1"
+          if [ -z "$p" ]; then
+            printf ''
+            return
+          fi
+          if [[ "$p" = /* ]] || [[ "$p" =~ ^[A-Za-z]:[\\/] ]]; then
+            printf '%s' "$p"
+          elif [ "$WORKDIR" = "." ]; then
+            printf '%s' "$p"
+          else
+            printf '%s/%s' "${WORKDIR%/}" "$p"
+          fi
+        }
+        {
+          echo "frontier-path=$(resolve_path "$INPUT_FRONTIER_DIR")"
+          echo "out-path=$(resolve_path "$INPUT_OUT_DIR")"
+          echo "sarif-path=$(resolve_path "$INPUT_SARIF")"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore and save frontier corpus cache
+      if: inputs.cache-frontier == 'true' && inputs.frontier-dir != ''
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.paths.outputs.frontier-path }}
+        key: ${{ inputs.frontier-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-${{ github.run_id }}
+        restore-keys: |
+          ${{ inputs.frontier-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-
+          ${{ inputs.frontier-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install homun CLI
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/homun-bin"
+        mkdir -p "${BIN_DIR}"
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        case "${OS}" in
+          linux*)  GOOS="linux" ;;
+          darwin*) GOOS="darwin" ;;
+          msys*|mingw*|cygwin*) GOOS="windows" ;;
+          *) echo "Unsupported runner OS: ${OS}" >&2; exit 2 ;;
+        esac
+
+        ARCH="$(uname -m)"
+        case "${ARCH}" in
+          x86_64|amd64) GOARCH="amd64" ;;
+          aarch64|arm64) GOARCH="arm64" ;;
+          *) echo "Unsupported runner arch: ${ARCH}" >&2; exit 2 ;;
+        esac
+
+        BIN_NAME="homun"
+        EXT="tar.gz"
+        if [ "${GOOS}" = "windows" ]; then
+          BIN_NAME="homun.exe"
+          EXT="zip"
+        fi
+        BIN_PATH="${BIN_DIR}/${BIN_NAME}"
+
+        install_from_source() {
+          local ver="$1"
+          echo "Installing homun CLI via go install (${ver})..."
+          GOBIN="${BIN_DIR}" go install "github.com/ironpark/homun/cmd/homun@${ver}"
+        }
+
+        if [ "${INPUT_VERSION}" = "local" ]; then
+          CMD_DIR="${ACTION_PATH}/../../../cmd/homun"
+          if [ ! -d "${CMD_DIR}" ] && [ -d "./cmd/homun" ]; then
+            CMD_DIR="./cmd/homun"
+          fi
+          if [ ! -d "${CMD_DIR}" ]; then
+            echo "homun explore action: local cmd/homun directory not found" >&2
+            exit 2
+          fi
+          echo "Building local homun CLI from ${CMD_DIR}..."
+          (cd "${CMD_DIR}" && go build -o "${BIN_PATH}" .)
+        elif [ "${INPUT_VERSION}" = "source" ]; then
+          install_from_source "latest"
+        else
+          TAG="${INPUT_VERSION}"
+          if [ "${TAG}" = "latest" ]; then
+            TAG="$(curl -fsSL "https://api.github.com/repos/ironpark/homun/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+          fi
+          if [ -n "${TAG}" ] && [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            VER="${TAG#v}"
+            ARCHIVE="homun_${VER}_${GOOS}_${GOARCH}.${EXT}"
+            BASE_URL="https://github.com/ironpark/homun/releases/download/${TAG}"
+            TMP_DL="${RUNNER_TEMP}/homun-dl"
+            rm -rf "${TMP_DL}"
+            mkdir -p "${TMP_DL}"
+            if curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DL}/${ARCHIVE}" && \
+               curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DL}/checksums.txt"; then
+              EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == ("*" f) { print $1 }' "${TMP_DL}/checksums.txt" | head -n 1)"
+              if [ -z "${EXPECTED}" ]; then
+                echo "homun explore action: ${ARCHIVE} missing from checksums.txt" >&2
+                exit 2
+              fi
+              if command -v sha256sum >/dev/null 2>&1; then
+                ACTUAL="$(sha256sum "${TMP_DL}/${ARCHIVE}" | awk '{print $1}')"
+              else
+                ACTUAL="$(shasum -a 256 "${TMP_DL}/${ARCHIVE}" | awk '{print $1}')"
+              fi
+              if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+                echo "homun explore action: SHA-256 mismatch for ${ARCHIVE} (got ${ACTUAL}, want ${EXPECTED})" >&2
+                exit 2
+              fi
+              if [ "${EXT}" = "zip" ]; then
+                unzip -qo "${TMP_DL}/${ARCHIVE}" -d "${TMP_DL}/extract"
+              else
+                tar -C "${TMP_DL}" -xzf "${TMP_DL}/${ARCHIVE}"
+                mkdir -p "${TMP_DL}/extract"
+                mv "${TMP_DL}/${BIN_NAME}" "${TMP_DL}/extract/${BIN_NAME}"
+              fi
+              mv "${TMP_DL}/extract/${BIN_NAME}" "${BIN_PATH}"
+              chmod +x "${BIN_PATH}" || true
+              rm -rf "${TMP_DL}"
+            else
+              echo "Prebuilt binary download unavailable for ${TAG} (${GOOS}/${GOARCH}); falling back to go install..." >&2
+              install_from_source "${TAG}"
+            fi
+          else
+            echo "Could not resolve release tag for version='${INPUT_VERSION}'; falling back to go install..." >&2
+            install_from_source "${INPUT_VERSION}"
+          fi
+        fi
+
+        "${BIN_PATH}" version
+        echo "${BIN_DIR}" >> "$GITHUB_PATH"
+        echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run homun explore
+      id: explore
+      shell: bash
+      env:
+        HOMUN_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_DURATION: ${{ inputs.duration }}
+        INPUT_ROUNDS: ${{ inputs.rounds }}
+        INPUT_CHECKS: ${{ inputs.checks }}
+        INPUT_WORKERS: ${{ inputs.workers }}
+        INPUT_PARALLEL: ${{ inputs.parallel }}
+        INPUT_MAX_FAILURES: ${{ inputs.max-failures }}
+        INPUT_MAX_FINDINGS: ${{ inputs.max-findings }}
+        INPUT_SEED: ${{ inputs.seed }}
+        INPUT_ROUND_TIMEOUT: ${{ inputs.round-timeout }}
+        INPUT_RUN: ${{ inputs.run }}
+        INPUT_SKIP: ${{ inputs.skip }}
+        INPUT_TAGS: ${{ inputs.tags }}
+        INPUT_RACE: ${{ inputs.race }}
+        INPUT_COVER: ${{ inputs.cover }}
+        INPUT_COVERPKG: ${{ inputs.coverpkg }}
+        INPUT_INJECT: ${{ inputs.inject }}
+        INPUT_INJECT_PKG: ${{ inputs.inject-pkg }}
+        INPUT_INJECT_DEPS: ${{ inputs.inject-deps }}
+        INPUT_INJECT_GRANULARITY: ${{ inputs.inject-granularity }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_FAST: ${{ inputs.fail-fast }}
+        INPUT_FRONTIER_DIR: ${{ inputs.frontier-dir }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_SAVE_CORPUS: ${{ inputs.save-corpus }}
+        INPUT_VERBOSE: ${{ inputs.verbose }}
+        OUT_ABS_PATH: ${{ steps.paths.outputs.out-path }}
+        SARIF_ABS_PATH: ${{ steps.paths.outputs.sarif-path }}
+      run: |
+        set -euo pipefail
+        ARGS=()
+        [ -n "${INPUT_MODE}" ] && ARGS+=("-mode=${INPUT_MODE}")
+        [ -n "${INPUT_DURATION}" ] && ARGS+=("-duration=${INPUT_DURATION}")
+        [ -n "${INPUT_ROUNDS}" ] && ARGS+=("-rounds=${INPUT_ROUNDS}")
+        [ -n "${INPUT_CHECKS}" ] && ARGS+=("-checks=${INPUT_CHECKS}")
+        [ -n "${INPUT_WORKERS}" ] && ARGS+=("-workers=${INPUT_WORKERS}")
+        [ -n "${INPUT_PARALLEL}" ] && ARGS+=("-p=${INPUT_PARALLEL}")
+        [ -n "${INPUT_MAX_FAILURES}" ] && ARGS+=("-max-failures=${INPUT_MAX_FAILURES}")
+        [ -n "${INPUT_MAX_FINDINGS}" ] && ARGS+=("-max-findings=${INPUT_MAX_FINDINGS}")
+        [ -n "${INPUT_SEED}" ] && ARGS+=("-seed=${INPUT_SEED}")
+        [ -n "${INPUT_ROUND_TIMEOUT}" ] && ARGS+=("-round-timeout=${INPUT_ROUND_TIMEOUT}")
+        [ -n "${INPUT_RUN}" ] && ARGS+=("-run=${INPUT_RUN}")
+        [ -n "${INPUT_SKIP}" ] && ARGS+=("-skip=${INPUT_SKIP}")
+        [ -n "${INPUT_TAGS}" ] && ARGS+=("-tags=${INPUT_TAGS}")
+        [ "${INPUT_RACE}" = "true" ] && ARGS+=("-race")
+        if [ "${INPUT_COVER}" = "true" ] || [ "${INPUT_COVER}" = "false" ]; then
+          ARGS+=("-cover=${INPUT_COVER}")
+        fi
+        [ -n "${INPUT_COVERPKG}" ] && ARGS+=("-coverpkg=${INPUT_COVERPKG}")
+        [ -n "${INPUT_INJECT}" ] && ARGS+=("-inject=${INPUT_INJECT}")
+        [ -n "${INPUT_INJECT_PKG}" ] && ARGS+=("-inject-pkg=${INPUT_INJECT_PKG}")
+        [ "${INPUT_INJECT_DEPS}" = "true" ] && ARGS+=("-inject-deps")
+        [ -n "${INPUT_INJECT_GRANULARITY}" ] && ARGS+=("-inject-granularity=${INPUT_INJECT_GRANULARITY}")
+        [ -n "${INPUT_BASELINE}" ] && ARGS+=("-baseline=${INPUT_BASELINE}")
+        [ -n "${INPUT_FAIL_ON}" ] && ARGS+=("-fail-on=${INPUT_FAIL_ON}")
+        [ "${INPUT_FAIL_FAST}" = "true" ] && ARGS+=("-fail-fast")
+        [ -n "${INPUT_FRONTIER_DIR}" ] && ARGS+=("-frontier-dir=${INPUT_FRONTIER_DIR}")
+        [ -n "${INPUT_OUT_DIR}" ] && ARGS+=("-out=${INPUT_OUT_DIR}")
+        [ -n "${INPUT_SARIF}" ] && ARGS+=("-sarif=${INPUT_SARIF}")
+        [ -n "${INPUT_SUMMARY}" ] && ARGS+=("-summary=${INPUT_SUMMARY}")
+        [ "${INPUT_SAVE_CORPUS}" = "true" ] && ARGS+=("-save-corpus")
+        [ "${INPUT_VERBOSE}" = "true" ] && ARGS+=("-v")
+
+        if [ -n "${INPUT_PACKAGES}" ]; then
+          read -r -a PKG_ARR <<< "${INPUT_PACKAGES}"
+          ARGS+=("${PKG_ARR[@]}")
+        fi
+
+        set +e
+        (cd "${INPUT_WORKING_DIR:-.}" && "${HOMUN_BIN}" explore "${ARGS[@]}")
+        RC=$?
+        set -e
+
+        REPORT_JSON=""
+        REPORT_MD=""
+        if [ -n "${OUT_ABS_PATH}" ]; then
+          [ -f "${OUT_ABS_PATH}/report.json" ] && REPORT_JSON="${OUT_ABS_PATH}/report.json"
+          [ -f "${OUT_ABS_PATH}/report.md" ] && REPORT_MD="${OUT_ABS_PATH}/report.md"
+        fi
+        SARIF_FILE=""
+        SARIF_EXISTS="false"
+        if [ -n "${SARIF_ABS_PATH}" ] && [ -f "${SARIF_ABS_PATH}" ]; then
+          SARIF_FILE="${SARIF_ABS_PATH}"
+          SARIF_EXISTS="true"
+        fi
+
+        UNIQUE=0
+        NEW=0
+        KNOWN=0
+        RESOLVED=0
+        ROUNDS_DONE=0
+        TOTAL_CHECKS=0
+        if [ -n "${REPORT_JSON}" ]; then
+          if command -v jq >/dev/null 2>&1; then
+            UNIQUE="$(jq -r '.unique_findings // 0' "${REPORT_JSON}")"
+            NEW="$(jq -r 'if .baseline != null then (.baseline.new_findings // 0) else (.new_findings // 0) end' "${REPORT_JSON}")"
+            KNOWN="$(jq -r '.known_findings // 0' "${REPORT_JSON}")"
+            RESOLVED="$(jq -r '.baseline.resolved_findings // 0' "${REPORT_JSON}")"
+            ROUNDS_DONE="$(jq -r '.rounds_completed // 0' "${REPORT_JSON}")"
+            TOTAL_CHECKS="$(jq -r '.total_checks // 0' "${REPORT_JSON}")"
+          elif command -v python3 >/dev/null 2>&1; then
+            PY_OUT="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); b=r.get("baseline") or {}; n=b.get("new_findings",0) if r.get("baseline") is not None else r.get("new_findings",0); print(int(r.get("unique_findings",0)),int(n),int(r.get("known_findings",0)),int(b.get("resolved_findings",0)),int(r.get("rounds_completed",0)),int(r.get("total_checks",0)))' "${REPORT_JSON}")"
+            read -r UNIQUE NEW KNOWN RESOLVED ROUNDS_DONE TOTAL_CHECKS <<< "${PY_OUT}"
+          fi
+        fi
+
+        {
+          echo "exit-code=${RC}"
+          echo "report-json=${REPORT_JSON}"
+          echo "report-md=${REPORT_MD}"
+          echo "sarif-file=${SARIF_FILE}"
+          echo "sarif-exists=${SARIF_EXISTS}"
+          echo "unique-findings=${UNIQUE}"
+          echo "new-findings=${NEW}"
+          echo "known-findings=${KNOWN}"
+          echo "resolved-findings=${RESOLVED}"
+          echo "rounds-completed=${ROUNDS_DONE}"
+          echo "total-checks=${TOTAL_CHECKS}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upload explore artifacts
+      if: always() && inputs.upload-artifacts == 'true' && inputs.out-dir != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.paths.outputs.out-path }}
+        if-no-files-found: ignore
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.explore.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.explore.outputs.sarif-file }}
+        category: ${{ inputs.sarif-category }}
+
+    - name: Propagate homun explore exit code
+      if: always()
+      shell: bash
+      env:
+        EXPLORE_RC: ${{ steps.explore.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+        RC="${EXPLORE_RC:-0}"
+        if [ "${RC}" != "0" ]; then
+          exit "${RC}"
+        fi

@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +31,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          cache-dependency-path: cmd/homun/go.sum
+          cache-dependency-path: |
+            cmd/homun/go.sum
+            internal/difftest/go.sum
+            bench/shrinking/go.sum
 
       - name: Format check
         run: |
@@ -72,7 +76,9 @@ jobs:
       - name: Verify agent skill integrity
         run: (cd cmd/homun && go test -count=1 -run '^TestSkillIntegrity$' .)
 
-      - name: Test root module and examples (-race)
+      - name: Test root module and examples (-race, strict corpus)
+        env:
+          HOMUN_CORPUS_STRICT: "1"
         run: go test -count=1 -race ./...
 
       - name: Test cmd/homun codegen CLI (-race)
@@ -80,3 +86,6 @@ jobs:
 
       - name: Test internal/difftest vs porcupine (-race)
         run: (cd internal/difftest && go test -count=1 -race ./...)
+
+      - name: Test bench/shrinking harness (-race)
+        run: (cd bench/shrinking && go test -count=1 -race ./...)
