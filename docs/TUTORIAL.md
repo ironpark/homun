@@ -325,6 +325,7 @@ readSpec := stateful.BundleRule(
 Because `Action.Invoke` and `Observation.Step` are cleanly separated, you can feed the **exact same actions** into `stateful.RunParallel` to find race conditions and non-linearizable interleavings:
 
 ```go
+baseCfg.UseSyncTest = true // Go 1.27 testing/synctest virtual time bubble!
 stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	Config:           baseCfg,
 	Workers:          3,
@@ -335,7 +336,6 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	CloneModel:       cloneKVModel,
 	EqualModel:       equalKVModel,    // enables collision-safe backtracking cache (10x+ faster)
 	HashModel:        hashKVModel,
-	UseSyncTest:      true,            // Go 1.27 testing/synctest virtual time bubble!
 	FinalSnapshot: func(sut *KVStore) func(kvModel) error {
 		// Captured ONCE at quiescence before CloseSUT; returned closure never touches sut,
 		// so linearizability search runs outside the synctest bubble with real LinearizeTimeout!
@@ -417,7 +417,7 @@ func _(s SessionStore) {
 ```
 
 - **Single-field / `Bundle.GenOr` overrides via `ArgsGens`**: Every non-custom stateful method with parameters emits `Default<Iface><Method>ArgsGens(...)` and `.Gen()`, so inside `With<Method>Args` you can override a single parameter (e.g., mixing live `m.sessions.GenOr(...)` handles with synthetic IDs) while keeping defaults for every other parameter with zero schema drift.
-- **Explicit strict & mixed `spec.Bundle` pools**: Adds compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` to `<Iface>Model`, handles multi-parameter empty-pool sentinels automatically, enforces safe value-comparable ID types (rejecting interfaces/floats), and flags `With<Method>Args` conflicts in `Validate()`. See `SessionStore` in [`examples/codegen/`](../examples/codegen/).
+- **Explicit strict & mixed `spec.Bundle` pools**: Adds compile-time `Bundle<Pool>(m M) stateful.Bundle[T]` to `<Iface>Model`, handles multi-parameter empty-pool sentinels automatically, enforces safe value-comparable ID types (rejecting interfaces/floats), and omits `With<Method>Args` at compile time on bundle-bound methods (use `With<Method>UnboundArgs` for unbound or mixed fallback params). See `SessionStore` in [`examples/codegen/`](../examples/codegen/).
 - For generic interfaces, `SuiteBuilder` guards mutable type parameters (like `[]byte`) via `WithClone<T>(slices.Clone)` or explicit `NoClone<T>()` opt-out; immutable types (`string`, `int`, value structs) require zero boilerplate.
 - For `spec.CustomArgs` methods taking single-use handles (such as `io.Reader`), configure `.Prepare<Method>(func(args Args) Args { ... })` to build a fresh reader before every retry while preserving deep-cloning on other fields.
 - Pass `-tags=integration` to load build-tagged packages and emit matching `//go:build` headers, and wire `.AfterStep(fn)` on generated suite builders to call `t.Target(...)` after every executed step.

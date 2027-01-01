@@ -49,7 +49,7 @@ compatibility: Go 1.27+ projects using github.com/ironpark/homun (and optionally
 
 ### Codegen, Replay & Visual Traces
 10. **Production zero-leak**: Never import `homun` or `homun/spec` in production `.go` files; declare all specs in `*_test.go` (`//go:generate homun gen` → `gen_homun_test.go` / `ext_gen_homun_test.go`).
-11. **`spec.Bundle` strict vs `BindMixed`**: `pool.Bind(s.M, "p")` rejects `With<M>Args` in `Validate()`. Use `pool.BindMixed(s.M, "p")` for mixed live+synthetic handles (`With<M>MixedProb`, `With<M>UnboundArgs`).
+11. **`spec.Bundle` strict vs `BindMixed`**: `pool.Bind(s.M, "p")` and `pool.BindMixed(s.M, "p")` omit `With<M>Args` at compile time; use `With<M>UnboundArgs` (and `With<M>MixedProb` for `BindMixed`) instead.
 12. **Replay & corpus hygiene**: Never hand-edit `.replay` tokens. Single-`Check` top-level tests default to `t.Name()` and do **not** need manual `WithPropID`; set `homun.WithPropID("stable_id")` only for multi-`Check` tests or when sharing corpora with `homun.Fuzz`.
 
 ## 3. References (Load Only What You Need)

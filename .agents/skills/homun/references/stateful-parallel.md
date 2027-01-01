@@ -99,6 +99,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 			// Prefix-only on attempt 0: steer prefix toward deep/contended states
 			t.Target(float64(m.Sessions.Len()*10 + m.TotalCharged))
 		},
+		UseSyncTest: true, // Go 1.27 testing/synctest virtual-time bubble (inherited by ParallelConfig)
 	},
 	Workers:          3,
 	MaxPrefixSteps:   3,
@@ -108,7 +109,6 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 	CloneModel:       cloneGWModel,
 	EqualModel:       equalGWModel,    // enables collision-safe memoization (10x+ faster DFS)
 	HashModel:        hashGWModel,
-	UseSyncTest:      true,            // Go 1.27 testing/synctest virtual-time bubble
 	FinalSnapshot: func(g *Gateway) func(gwModel) error {
 		snap := g.Snapshot()          // invoked ONCE at quiescence before CloseSUT/CloseSUTErr
 		return func(finalM gwModel) error {
@@ -127,7 +127,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 
 ### Critical Parallel Contracts
 - **Retry handle rebinding**: On retries (`attempt >= 1`), `RunParallel` re-draws prefix and worker sub-tapes via `NewExactReplaySource` so `Bundle[T]` ordinal indices re-bind to each retry's newly allocated SUT handles.
-- **`UseSyncTest: true` virtual time (supported on both `stateful.Config` and `ParallelConfig`)**:
+- **`Config.UseSyncTest: true` virtual time (shared across `stateful.Config` and embedded `ParallelConfig`)**:
   - Use `homun.Advance(15 * time.Minute)` in sequential steps (single goroutine per bubble — `synctest.Wait` panics if called concurrently) and `time.Sleep` (or channel-serialized `homun.Advance`) inside concurrent `RunParallel` workers, plus `time.NewTicker(time.Minute)` to advance virtual time in microseconds when all bubble goroutines are durably blocked.
   - Never hold a `sync.Mutex` across `time.Sleep` or channel waits (mutex lock is not durably blocked in `synctest`). Serialize concurrent virtual-time sleeps with a 1-buffered channel semaphore (`clockGate := make(chan struct{}, 1)`).
   - Invoke `http.Handler` in-process via `httptest.NewRequest` / `httptest.NewRecorder` (avoid OS sockets inside bubbles).

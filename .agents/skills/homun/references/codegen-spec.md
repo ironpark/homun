@@ -35,7 +35,7 @@ func _(s SessionStore) {
 	spec.Skip(s.Close)
 	spec.CustomArgs(s.Upload) // emits PrepareUpload per-retry hook
 	sessions := spec.Bundle("Sessions")
-	sessions.Bind(s.Get, "id")       // strict: rejects WithGetArgs in Validate()
+	sessions.Bind(s.Get, "id")         // strict: omits WithGetArgs at compile time
 	sessions.BindMixed(s.Revoke, "id") // mixed Bundle.GenOr (WithRevokeMixedProb, WithRevokeUnboundArgs)
 }
 ```
@@ -51,7 +51,7 @@ func _(s SessionStore) {
 
 ## Stateful Specs (`spec.Stateful`)
 - Generates `<Stem>Model`, `<Stem><Method>Args`, `<Stem><Method>ArgsGens`, `Default<Stem><Method>ArgsGens(...)`, and `New<Stem>Suite` (supports generic interfaces with `WithClone<T>`/`NoClone<T>`).
-- Rules: `spec.Skip(s.M)`, `spec.CustomArgs(s.M)` (adds `Prepare<M>` per-retry hook), `pool := spec.Bundle("Pool")` + `pool.Bind(s.M, "param")` / `pool.BindMixed(s.M, "param")` (rejects non-value-comparable handle types; preserves pointer `==` identity; `BindMixed` emits `With<M>MixedProb` and `With<M>UnboundArgs`; strict `Bind` methods fail `Validate()` if `With<M>Args` is also called).
+- Rules: `spec.Skip(s.M)`, `spec.CustomArgs(s.M)` (adds `Prepare<M>` per-retry hook), `pool := spec.Bundle("Pool")` + `pool.Bind(s.M, "param")` / `pool.BindMixed(s.M, "param")` (rejects non-value-comparable handle types; preserves pointer `==` identity; `BindMixed` emits `With<M>MixedProb` and `With<M>UnboundArgs`; bundle-bound methods omit `With<M>Args` at compile time so conflicting overrides cannot compile).
 
 ## Common Pitfalls
 - Always take a pointer parameter for structs (`func _(o *Order)` — value receiver `Order` is rejected) and value interface parameter for stateful (`func _(s Store)`).

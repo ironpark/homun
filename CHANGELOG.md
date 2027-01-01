@@ -27,6 +27,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`homun ui` Explore Report Viewer & `ggui v0.47.0` window enhancements (`cmd/homun/internal/ui`, `cmd/homun`)**:
   - Added `-explore=<report.json>` to `homun ui` and a dedicated **Explore** tab (`Ctrl+6`) with baseline diff filtering (`All`, `New`, `Existing`, `Known`, `Verified`, `Resolved`), coverage & adaptive UCB1 telemetry display, confined trace path validation, one-click **Open Trace** loading directly into DST/Linearize/Disk/Concurrency tabs, and copyable `homun replay -emit-go` commands (with English, Korean, and Japanese localization).
   - Enabled `ggui v0.47.0` window `AppID`, `PlacementKey` geometry persistence, `IdleMotion` GPU idle power savings, and `ggui/inspect/panel` support for debug inspector builds.
+- **`v1:` Choice-Tape golden replay stability regression suite (`gen`)**:
+  - Added `gen/golden_replay_test.go` locking `v1:` Choice-Tape schema hashes, choice counts, and decoded values (both zero-tape minimal values and non-trivial multi-branch values) across 31 core `homun/gen` primitives and combinators so unintentional wire-format drift fails CI immediately.
+
+### Changed
+- **Pre-`v1.0` public API cleanup (`stateful`, `sched`, `cmd/homun/internal/codegen`)**:
+  - Removed the shadowed `UseSyncTest` field from `stateful.ParallelConfig`; `RunParallel` now uses the embedded `Config.UseSyncTest` field directly (accessible as `cfg.UseSyncTest` on values, and set inside `Config: stateful.Config{..., UseSyncTest: true}` in struct literals).
+  - Unexported the unused `sched.Scheduler` type (`sched.scheduler`), keeping `sched.Run` and `sched.Config` as the public scheduler entry points.
+  - Omitted `With<Method>Args` generation (and its dead `Validate()` conflict check) on `spec.Bundle`-bound methods (`Bind`/`BindMixed`) in `homun gen`, turning invalid overrides into compile-time errors while keeping `With<Method>UnboundArgs` and `With<Method>MixedProb` for unbound and mixed fallback parameters.
+
+### Fixed
+- **`GOFLAGS=-trimpath` test portability (`cmd/homun/internal/explore`, `cmd/homun/internal/overlay`)**:
+  - Resolved repository root via `os.Getwd()` walk in `explore_test.go` (falling back to `runtime.Caller(0)`) and loaded stdlib packages via `go/packages` instead of `go/importer.Default()` in `symbols_test.go`, so the full test suite passes cleanly under `GOFLAGS=-trimpath`.
 
 ## [0.17.0] - 2027-01-01
 

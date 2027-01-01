@@ -325,6 +325,7 @@ readSpec := stateful.BundleRule(
 `Action.Invoke`와 `Observation.Step`이 분리되어 있으므로, **동일한 액션 정의**를 그대로 `stateful.RunParallel`에 넘겨 동시성 경합과 비선형화 버그를 탐지할 수 있습니다.
 
 ```go
+baseCfg.UseSyncTest = true // Go 1.27 testing/synctest 가상 시간 버블!
 stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	Config:           baseCfg,
 	Workers:          3,
@@ -335,7 +336,6 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	CloneModel:       cloneKVModel,
 	EqualModel:       equalKVModel,    // 충돌 안전 백트래킹 캐시 활성화 (탐색 10배 이상 가속)
 	HashModel:        hashKVModel,
-	UseSyncTest:      true,            // Go 1.27 testing/synctest 가상 시간 버블!
 	FinalSnapshot: func(sut *KVStore) func(kvModel) error {
 		// 정지 시점(CloseSUT 직전)에 단 1회 스냅샷을 캡처해 순수 클로저를 반환합니다.
 		// 클로저가 SUT를 참조하지 않으므로 synctest 버블 밖에서 실제 LinearizeTimeout으로 검증됩니다.
@@ -417,7 +417,7 @@ func _(s SessionStore) {
 ```
 
 - **`ArgsGens` 단일 필드·`Bundle.GenOr` 오버라이드**: 파라미터가 있는 모든 일반 상태 메서드에 `Default<Iface><Method>ArgsGens(...)`와 `.Gen()`이 자동 생성되므로, `With<Method>Args` 안에서 원하는 필드만 교체(예: `m.sessions.GenOr(...)` 혼합 생성)하면서 스키마 드리프트 없이 나머지 기본값을 그대로 유지할 수 있습니다.
-- **엄격/혼합 `spec.Bundle` 리소스 풀**: `<Iface>Model`에 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]`를 추가하고, 다중 파라미터 빈 풀 센티넬과 안전한 값 비교 가능 ID 제약(인터페이스/실수 거부)을 강제하며, `With<Method>Args` 충돌 시 `Validate()` 에러를 반환합니다. [`examples/codegen/`](../examples/codegen/)의 `SessionStore` 예제를 참고하세요.
+- **엄격/혼합 `spec.Bundle` 리소스 풀**: `<Iface>Model`에 컴파일 타임 `Bundle<Pool>(m M) stateful.Bundle[T]`를 추가하고, 다중 파라미터 빈 풀 센티넬과 안전한 값 비교 가능 ID 제약(인터페이스/실수 거부)을 강제하며, 번들 바인딩 메서드에서 `With<Method>Args` 생성을 생략해 컴파일 타임에 충돌을 차단합니다(비바인딩/혼합 파라미터는 `With<Method>UnboundArgs` 사용). [`examples/codegen/`](../examples/codegen/)의 `SessionStore` 예제를 참고하세요.
 - 제네릭 인터페이스의 가변 타입 파라미터(`[]byte` 등)는 `WithClone<T>(slices.Clone)` 또는 `NoClone<T>()`로 안전 가드가 동작하며, 불변 타입(`string`, `int`, 값 구조체)은 별도 설정 없이 바로 동작합니다.
 - `io.Reader`처럼 한 번 읽으면 소진되는 인자는 `.Prepare<Method>(func(args Args) Args { ... })`로 매 재시도 직전 새 reader를 공급할 수 있으며, 다른 필드의 deep-clone 보호는 그대로 유지됩니다.
 - `-tags=integration`으로 빌드 태그가 붙은 패키지를 로드하고 동일한 `//go:build` 헤더를 생성할 수 있으며, 생성된 suite 빌더의 `.AfterStep(fn)`으로 매 스텝마다 `t.Target(...)`를 연결할 수 있습니다.

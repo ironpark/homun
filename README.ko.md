@@ -217,6 +217,7 @@ putSpec := stateful.StaticRule(
 stateful.Run(t, baseCfg)
 
 // 병렬 선형화 검증 (+ Go 1.27 testing/synctest 가상 시간 버블 선택)
+baseCfg.UseSyncTest = true // synctest.Test 버블로 time.Sleep / 타이머 가상화
 stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	Config:           baseCfg,
 	Workers:          3,
@@ -226,7 +227,6 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	CloneModel:       cloneKVModel,
 	EqualModel:       equalKVModel, // 충돌 안전 백트래킹 캐시 활성화
 	HashModel:        hashKVModel,
-	UseSyncTest:      true,         // synctest.Test 버블로 time.Sleep / 타이머 가상화
 })
 ```
 

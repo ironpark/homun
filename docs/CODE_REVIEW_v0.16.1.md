@@ -110,7 +110,7 @@
 - `[x]` **[Medium · P6]** [history.go](../stateful/history.go#L300-L346), [rule.go](../stateful/rule.go#L461), [bundle.go](../stateful/bundle.go#L213): `History.Check` 통과 시 불필요한 ASCII 타임라인 렌더링; `Step error.Error` 문자열 부분 일치 오판; `BundleRule`/`BundleSpec`의 불필요한 `Items()` 슬라이스 복제. (`9fda3d1`)
 - `[x]` **[Low · P1/P4]** [timeline.go](../internal/linearize/timeline.go#L43-L57), [html.go](../internal/linearize/html.go#L63-L69), [json.go](../internal/linearize/json.go#L68-L89): 극단 `int64` `CallSeq`/`ReturnSeq` 오버플로 및 음수 `Workers`/`leftPct` 미클램핑. (`9fda3d1`)
 - `[x]` **[Medium · P6]** [linearize_test.go](../internal/linearize/linearize_test.go#L322-L336): `EqualModel` 패닉 복구 테스트가 실제로 캐시 충돌을 일으키거나 결과를 단언하지 않음. (`9fda3d1`)
-- `[~]` **[Medium · P5]** [parallel.go](../stateful/parallel.go#L67-L76): `ParallelConfig.UseSyncTest` 섀도잉 필드(기존 구조체 리터럴 호환 유지 필요).
+- `[x]` **[Medium · P5]** [parallel.go](../stateful/parallel.go#L67-L76): `ParallelConfig.UseSyncTest` 섀도잉 필드 제거 — 임베딩된 `Config.UseSyncTest` 단일 필드로 승격 통일. (`9351e87`)
 
 ### M4. Deterministic Simulation (`sim/`)
 
@@ -136,7 +136,7 @@
 - `[x]` **[Medium · P2/P5]** [net.go](../inject/net/net.go#L196-L231), [net.go](../inject/net/net.go#L331-L349): `ListenConfig.Listen` 바인딩 시 `ctx == nil` 패닉 누락; `Dialer.DialContext` 취소/타임아웃 경합 시 `context.Canceled`를 `context.DeadlineExceeded`로 오변환. (`7e39500`)
 - `[x]` **[Medium · P6]** [chan.go](../sched/chan.go#L160-L165), [chan.go](../sched/chan.go#L258-L277), [os.go](../inject/os/os.go#L240-L257): `sched.Send` 닫힌 채널 패닉 복구, `sched.TimeAfterFunc`, `inject/os.Create` 테스트 공백. (`7e39500`)
 - `[x]` **[Low · P3]** [schedule.go](../sched/schedule.go#L75-L85): `off = (frac * span) / (scheduleMaxFrac + 1)` 단일 단조 공식으로 통일(`CHANGELOG.md` Schema Evolution Note 기록).
-- `[~]` **[Low · P5]** [sched.go](../sched/sched.go#L200): 미사용 공개 타입 `sched.Scheduler` 비공개 전환(API 호환성 유지 위해 보류).
+- `[x]` **[Low · P5]** [sched.go](../sched/sched.go#L200): 미사용 공개 타입 `sched.Scheduler`를 비공개 `scheduler`로 전환. (`813a62a`)
 
 ### M6. Codegen & Overlay Compiler
 
@@ -149,7 +149,7 @@
 - `[x]` **[Medium · P5]** [stateful.go](../cmd/homun/internal/codegen/stateful.go#L1037-L1042), [typegen.go](../cmd/homun/internal/codegen/typegen.go#L193-L891): 제네릭 번들 메서드의 `Default...ArgsGens()` 힌트에 타입 파라미터 인자 누락, 구형 태그명 `min_len`/`max_len` 잔존. (`718bf73`)
 - `[x]` **[Medium · P6]** [clone.go](../cmd/homun/internal/codegen/clone.go#L259), [constraints.go](../cmd/homun/internal/codegen/constraints.go#L105-L157): `sync/atomic.Value` no-copy 정책 drift. (`718bf73`)
 - `[x]` **[Medium · P6]** [patch.go](../cmd/homun/internal/overlay/patch.go#L59-L118): 패치 저수준 순서/겹침/성능 단위 테스트 부재. (`7e39500`)
-- `[~]` **[Medium · P5]** [stateful.go](../cmd/homun/internal/codegen/stateful.go#L990): 번들 메서드의 `With<Method>Args` 제거는 기존 생성 API 호환성 영향으로 보류(에러 안내 문구만 수정).
+- `[x]` **[Medium · P5]** [stateful.go](../cmd/homun/internal/codegen/stateful.go#L990): `spec.Bundle` 바인딩 메서드에서 무효 `With<Method>Args` 및 런타임 충돌 검사를 생성하지 않도록 변경해 컴파일 타임에 차단. (`e09f732`)
 
 ### M7. CLI, Explore Runner & Visual UI/SVG
 
@@ -186,3 +186,4 @@
 6. **Commit 6** (`9f67ec6`, `sim`): H4(`NodeClock.Sleep` 레이스), TCP OOO/버퍼 상한, Windows 확장 경로 매칭, 누락 테스트(`ResetNodeConns`, `CloseRead`) 보강.
 7. **Commit 7** (`7e39500`, `sched,inject,overlay`): H1(`select` 1-토큰/abort/패닉 복구), H7(closed-world 우회 차단), H8(`lockdep` 상한, `applyBytePatches` 선형화), M5/M6-Overlay 수정.
 8. **Commit 8** (`718bf73`, `codegen,ui,cli`): H8(`codegen` 메모이제이션, `ui` 체크포인트/토폴로지), H9(구형 플래그 안내 제거), `Makefile` `/target/`·`/drafts/` 제외, `CHANGELOG.md` 및 본 문서 최종 갱신.
+9. **Pre-1.0 API 정리** (`9351e87`, `813a62a`, `e09f732`): 보류(`[~]`)되었던 공개 API 정리 3건(`ParallelConfig.UseSyncTest` 섀도잉 제거, `sched.Scheduler` 비공개 전환, `spec.Bundle` 바인딩 메서드의 `With<Method>Args` 생성 생략) 완료.

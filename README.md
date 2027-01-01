@@ -217,6 +217,7 @@ Run sequentially (`stateful.Run`) or concurrently with linearizability verificat
 stateful.Run(t, baseCfg)
 
 // Concurrent linearizability testing (+ optional Go 1.27 testing/synctest bubble)
+baseCfg.UseSyncTest = true // virtualizes time.Sleep / timers inside synctest.Test
 stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	Config:           baseCfg,
 	Workers:          3,
@@ -226,7 +227,6 @@ stateful.RunParallel(t, stateful.ParallelConfig[*KVStore, kvModel]{
 	CloneModel:       cloneKVModel,
 	EqualModel:       equalKVModel, // enables collision-safe backtracking cache
 	HashModel:        hashKVModel,
-	UseSyncTest:      true,         // virtualizes time.Sleep / timers inside synctest.Test
 })
 ```
 
