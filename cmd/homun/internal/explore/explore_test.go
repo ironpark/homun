@@ -355,6 +355,24 @@ func TestPromoteCorpus_ConfinedAndSymlinkSafe(t *testing.T) {
 
 func repoRootDir(t *testing.T) string {
 	t.Helper()
+	// Walk up from os.Getwd() first so tests work reliably under GOFLAGS=-trimpath
+	// where runtime.Caller(0) returns a trimmed module path rather than a filesystem path.
+	if wd, err := os.Getwd(); err == nil {
+		dir := wd
+		for {
+			if raw, rErr := os.ReadFile(filepath.Join(dir, "go.mod")); rErr == nil {
+				if strings.Contains(string(raw), "module github.com/ironpark/homun\n") ||
+					strings.Contains(string(raw), "module github.com/ironpark/homun\r\n") {
+					return dir
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")

@@ -2,7 +2,6 @@ package overlay
 
 import (
 	"fmt"
-	"go/importer"
 	"go/types"
 	"path/filepath"
 	"slices"
@@ -23,14 +22,34 @@ import (
 //     extra exported methods), normalized method signatures, and exported struct
 //     fields/embeddedness (both directions) of rewritten concrete types match stdlib.
 func TestClosedWorldStdlibClassification(t *testing.T) {
-	imp := importer.Default()
+	// Load stdlib packages via go/packages rather than importer.Default() so this test
+	// remains portable under GOFLAGS=-trimpath (where runtime.GOROOT() is empty).
+	stdList := []string{"os", "path/filepath", "time", "sync", "math/rand", "math/rand/v2", "net"}
+	loadedStd, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName | packages.NeedTypes,
+	}, stdList...)
+	if err != nil {
+		t.Fatalf("load stdlib packages: %v", err)
+	}
+	stdPkgs := make(map[string]*types.Package, len(loadedStd))
+	for _, p := range loadedStd {
+		if len(p.Errors) > 0 {
+			t.Fatalf("stdlib package %s errors: %v", p.PkgPath, p.Errors)
+		}
+		stdPkgs[p.PkgPath] = p.Types
+	}
+	importStd := func(pkgPath string) *types.Package {
+		t.Helper()
+		pkg, ok := stdPkgs[pkgPath]
+		if !ok || pkg == nil {
+			t.Fatalf("stdlib package %q not loaded", pkgPath)
+		}
+		return pkg
+	}
 
 	checkStdlib := func(pkgPath string, table map[string]symbolAction) {
 		t.Helper()
-		pkg, err := imp.Import(pkgPath)
-		if err != nil {
-			t.Fatalf("import %q: %v", pkgPath, err)
-		}
+		pkg := importStd(pkgPath)
 		scope := pkg.Scope()
 		for _, name := range scope.Names() {
 			obj := scope.Lookup(name)
@@ -246,10 +265,7 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 	}
 	checkShim := func(stdPkgPath, relDir string, table map[string]symbolAction) *types.Package {
 		t.Helper()
-		stdPkg, err := imp.Import(stdPkgPath)
-		if err != nil {
-			t.Fatalf("import %q: %v", stdPkgPath, err)
-		}
+		stdPkg := importStd(stdPkgPath)
 		pkg := loadShim(relDir)
 		stdScope := stdPkg.Scope()
 		scope := pkg.Scope()
@@ -343,10 +359,7 @@ func TestClosedWorldStdlibClassification(t *testing.T) {
 
 	checkTypeParity := func(stdPkgPath string, shimPkg *types.Package, typeName string, omitted map[string]bool) {
 		t.Helper()
-		stdPkg, err := imp.Import(stdPkgPath)
-		if err != nil {
-			t.Fatalf("import %q: %v", stdPkgPath, err)
-		}
+		stdPkg := importStd(stdPkgPath)
 		stdObj := stdPkg.Scope().Lookup(typeName)
 		shimObj := shimPkg.Scope().Lookup(typeName)
 		if stdObj == nil || shimObj == nil {
