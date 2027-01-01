@@ -305,3 +305,127 @@ func TestCoverageEngine_OverlayCounters(t *testing.T) {
 		t.Fatalf("expected summary to report mode=overlay, got %q", sum)
 	}
 }
+
+func TestCoverageEngine_OverlayEdgesAndCmpLogCracksMagicAndString(t *testing.T) {
+	prev := injectrt.GetOverlayCovHooks()
+	t.Cleanup(func() { injectrt.RegisterOverlayCovHooks(prev) })
+
+	blocks := make(map[uint32]uint32)
+	edges := make(map[uint32]uint32)
+	var iterCmp []injectrt.CmpLogEntry
+	active := true
+	injectrt.RegisterOverlayCovHooks(&injectrt.OverlayCovHooks{
+		Active: func() bool { return active },
+		Snapshot: func(visit func(siteID uint32, count uint32)) {
+			for k, v := range blocks {
+				if v > 0 {
+					visit(k, v)
+				}
+			}
+		},
+		SnapshotEdges: func(visit func(edgeID uint32, count uint32)) {
+			for k, v := range edges {
+				if v > 0 {
+					visit(k, v)
+				}
+			}
+		},
+		BeginIter: func() {
+			iterCmp = iterCmp[:0]
+		},
+		DrainCmpLog: func() []injectrt.CmpLogEntry {
+			out := append([]injectrt.CmpLogEntry(nil), iterCmp...)
+			iterCmp = iterCmp[:0]
+			return out
+		},
+	})
+
+	// Test 1: Directed edge discovery + CmpLog closeness progress + summary formatting.
+	ce := newCoverageEngine(42, 100, 1000)
+	ce.beginIteration()
+	blocks[1]++
+	edges[99]++
+	iterCmp = append(iterCmp, injectrt.CmpLogEntry{
+		SiteID: 500,
+		Kind:   injectrt.CmpUnsigned,
+		Op:     injectrt.CmpOpEq,
+		A:      10,
+		B:      1_000_000,
+	})
+	ce.observePass(runOutcome{
+		choices:   []tape.Choice{{Value: 10, Max: 10_000_000}},
+		canonical: []uint64{10},
+	}, false, -1)
+	if ce.discoveredEdges != 1 {
+		t.Fatalf("expected discoveredEdges=1, got %d", ce.discoveredEdges)
+	}
+
+	// Closer comparison observation improves bestCmpDist[500] and increments discoveredCmp.
+	ce.beginIteration()
+	iterCmp = append(iterCmp, injectrt.CmpLogEntry{
+		SiteID: 500,
+		Kind:   injectrt.CmpUnsigned,
+		Op:     injectrt.CmpOpEq,
+		A:      999_000,
+		B:      1_000_000,
+	})
+	ce.observePass(runOutcome{
+		choices:   []tape.Choice{{Value: 999_000, Max: 10_000_000}},
+		canonical: []uint64{999_000},
+	}, true, 0)
+	if ce.discoveredCmp != 1 {
+		t.Fatalf("expected discoveredCmp=1, got %d", ce.discoveredCmp)
+	}
+	if sum := ce.formatSummary(); !bytes.Contains([]byte(sum), []byte("edges=+1")) || !bytes.Contains([]byte(sum), []byte("cmp=+1")) {
+		t.Fatalf("expected summary to report edges=+1 and cmp=+1, got %q", sum)
+	}
+
+	// Test 2: Full Check loop cracks a 1-in-1,000,000 integer + 12-char ASCII string in <= 120 checks.
+	blocks = make(map[uint32]uint32)
+	edges = make(map[uint32]uint32)
+	const asciiAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\t\n"
+	asciiGen := Custom(func(s *Source) string {
+		var buf []byte
+		s.Repeat(0, 32, func(int) bool {
+			buf = append(buf, asciiAlphabet[s.DrawUint64(uint64(len(asciiAlphabet)-1))])
+			return true
+		})
+		return string(buf)
+	})
+	intGen := Custom(func(s *Source) uint64 {
+		return s.DrawUint64(1_000_000)
+	})
+
+	cracked := false
+	cfg := resolveConfig([]Option{WithSeed(7), WithChecks(120), WithWorkers(1), WithNoCache(), WithCoverageGuided()}, false)
+	execRes, _ := executeCheckWithFactory(t, "cmplog_crack_test", t.Name(), cfg, func(ht *T) {
+		blocks[10]++
+		n := ht.Draw("n", intGen)
+		tag := ht.Draw("tag", asciiGen)
+		iterCmp = append(iterCmp, injectrt.CmpLogEntry{
+			SiteID: 1001,
+			Kind:   injectrt.CmpUnsigned,
+			Op:     injectrt.CmpOpEq,
+			A:      n,
+			B:      742_913,
+		})
+		if n == 742_913 {
+			blocks[11]++
+			edges[1011]++
+			iterCmp = append(iterCmp, injectrt.CmpLogEntry{
+				SiteID: 1002,
+				Kind:   injectrt.CmpString,
+				Op:     injectrt.CmpOpEq,
+				StrA:   tag,
+				StrB:   "HOMUN_MAGIC!",
+			})
+			if tag == "HOMUN_MAGIC!" {
+				cracked = true
+				ht.Fatal("cracked both magic int and 12-char string")
+			}
+		}
+	}, nil)
+	if !cracked || execRes.passed {
+		t.Fatalf("expected CmpLog coverage engine to crack magic int + 12-char string within 120 checks (cracked=%v passed=%v)", cracked, execRes.passed)
+	}
+}

@@ -943,7 +943,7 @@ func rewriteFile(
 	}
 
 	if opts.InjectCover {
-		patches, usedCovImport = collectCovRewrites(file, typesPkg, src, tf, origPath, covAlias, patches)
+		patches, usedCovImport = collectCovRewrites(file, typesPkg, info, src, tf, origPath, covAlias, patches)
 	}
 
 	var extraFileAliases map[string]string // predeclared basic name -> hygienic file-scope alias (e.g. "uint64" -> "__homun_t_uint64")

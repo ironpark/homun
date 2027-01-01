@@ -41,12 +41,50 @@ type NetHooks struct {
 	CurrentNet func() any
 }
 
-// OverlayCovHooks exposes overlay-level coverage counters registered by inject/cov to root homun.
+// CmpKind identifies the operand representation recorded by overlay CmpLog instrumentation.
+type CmpKind uint8
+
+const (
+	CmpSigned CmpKind = iota
+	CmpUnsigned
+	CmpString
+)
+
+// CmpOp identifies the comparison operator observed by overlay CmpLog instrumentation.
+type CmpOp uint8
+
+const (
+	CmpOpEq CmpOp = iota
+	CmpOpNe
+	CmpOpLt
+	CmpOpLe
+	CmpOpGt
+	CmpOpGe
+)
+
+// CmpLogEntry is a single comparison operand observation captured during a property iteration.
+type CmpLogEntry struct {
+	SiteID uint32
+	Kind   CmpKind
+	Op     CmpOp
+	A      uint64 // Signed int64 values are bit-cast via uint64(int64(v)).
+	B      uint64
+	StrA   string // Populated when Kind == CmpString (capped at 64 bytes).
+	StrB   string
+}
+
+// OverlayCovHooks exposes overlay-level coverage and CmpLog hooks registered by inject/cov to root homun.
 type OverlayCovHooks struct {
 	// Active reports whether at least one overlay-instrumented package has enabled coverage.
 	Active func() bool
-	// Snapshot visits all non-zero (siteID, count) counter slots without allocations.
+	// Snapshot visits all non-zero block (siteID, count) counter slots without allocations.
 	Snapshot func(visit func(siteID uint32, count uint32))
+	// SnapshotEdges visits all non-zero directed edge (edgeID, count) counter slots without allocations.
+	SnapshotEdges func(visit func(edgeID uint32, count uint32))
+	// BeginIter resets per-iteration edge transition state and enables per-iteration CmpLog capture.
+	BeginIter func()
+	// DrainCmpLog disables CmpLog capture and returns the comparison entries recorded since BeginIter.
+	DrainCmpLog func() []CmpLogEntry
 }
 
 var (

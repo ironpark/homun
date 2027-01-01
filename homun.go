@@ -1095,6 +1095,7 @@ func (r *checkRunner) loadFrontierSeeds() (checkExecution, bool) {
 	}
 	for _, rd := range loaded {
 		src := tape.NewReplaySource(rd.Values, r.limits)
+		src.EnableRepeatTracking()
 		r.ce.beginIteration()
 		out := runSingleWithOpts(r.outer, r.propID, src, r.prop, r.goexitCheckHint, runSingleOpts{
 			trackNovelty: true,
@@ -1103,6 +1104,7 @@ func (r *checkRunner) loadFrontierSeeds() (checkExecution, bool) {
 		case tape.OutcomePass:
 			r.ce.observeFrontierSeed(out)
 		case tape.OutcomeFail:
+			r.ce.stopIterCapture()
 			if r.multiFail {
 				r.failedAttempts++
 				r.consecDiscards = 0
@@ -1117,6 +1119,8 @@ func (r *checkRunner) loadFrontierSeeds() (checkExecution, bool) {
 				continue
 			}
 			return r.shrinkAndReportSingle(out), true
+		default:
+			r.ce.stopIterCapture()
 		}
 	}
 	if r.ce.frontierLoaded > 0 {
@@ -1167,6 +1171,9 @@ func (r *checkRunner) runSequential() (checkExecution, bool) {
 				return exec, true
 			}
 		case tape.OutcomeFail:
+			if r.ce != nil {
+				r.ce.stopIterCapture()
+			}
 			if r.multiFail {
 				r.failedAttempts++
 				r.consecDiscards = 0
@@ -1182,6 +1189,9 @@ func (r *checkRunner) runSequential() (checkExecution, bool) {
 			}
 			return r.shrinkAndReportSingle(out), true
 		default:
+			if r.ce != nil {
+				r.ce.stopIterCapture()
+			}
 			if len(r.collected) > 0 {
 				return checkExecution{}, false
 			}

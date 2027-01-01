@@ -23,6 +23,8 @@ const (
 	covMaxNoveltyPerKind    = 16_384
 	covNoveltyLowCardCutoff = 64
 	covMaxSeenEntries       = 16_384
+	covMaxSeedCmpEntries    = 32
+	covMaxRecentCmpEntries  = 64
 
 	maxCovTablePkgID  = 4096
 	maxCovTableFuncID = 65536
@@ -159,6 +161,7 @@ func (tb *covCounterTable) observe(k covBlockKey, val uint32) (newCode, newBucke
 type covSeed struct {
 	tape         tape.TargetTape
 	spans        []tape.Span
+	cmpEntries   []tape.CmpEntry
 	novelty      int
 	born         int // monotonic insertion sequence number for recency
 	selections   int
@@ -185,14 +188,18 @@ type coverageEngine struct {
 	//   - Inside `go test -cover` (any mode: set/count/atomic), uses zero-alloc testing.Coverage().
 	//   - In standalone `go build -cover -covermode=atomic` binaries, uses runtime/coverage.WriteCounters.
 	// Neither path ever calls ClearCounters(), preserving `go test -cover` reports intact.
-	coverMode      string
-	runtimeKind    covRuntimeKind
-	overlayHooks   *injectrt.OverlayCovHooks
-	prevCovFrac    float64
-	covBuf         bytes.Buffer
-	counterTable   covCounterTable
-	discoveredCov  int // count of iterations that increased code coverage (or new blocks)
-	discoveredBkts int // new AFL hit-count buckets (WriteCounters atomic mode)
+	coverMode       string
+	runtimeKind     covRuntimeKind
+	overlayHooks    *injectrt.OverlayCovHooks
+	prevCovFrac     float64
+	covBuf          bytes.Buffer
+	counterTable    covCounterTable
+	discoveredCov   int // count of iterations that increased code coverage (or new blocks)
+	discoveredEdges int // new directed control-flow edges (overlay mode)
+	discoveredBkts  int // new AFL hit-count buckets (WriteCounters / overlay mode)
+	discoveredCmp   int // CmpLog operand closeness breakthroughs (overlay mode)
+	bestCmpDist     map[uint32]uint64
+	recentCmp       []tape.CmpEntry
 
 	// Always-on structural, label & domain novelty tracking (active even without -cover).
 	seenLabels        map[string]bool
@@ -273,9 +280,16 @@ func (ce *coverageEngine) syncOverlayBaseline() {
 	}
 	ce.overlayHooks.Snapshot(func(siteID, val uint32) {
 		if val > 0 {
-			ce.counterTable.setBaseline(covBlockKey{block: siteID}, val)
+			ce.counterTable.setBaseline(covBlockKey{pkgID: 0, block: siteID}, val)
 		}
 	})
+	if ce.overlayHooks.SnapshotEdges != nil {
+		ce.overlayHooks.SnapshotEdges(func(edgeID, val uint32) {
+			if val > 0 {
+				ce.counterTable.setBaseline(covBlockKey{pkgID: 1, block: edgeID}, val)
+			}
+		})
+	}
 }
 
 // beginIteration refreshes the runtime coverage baseline right before executing a single
@@ -291,63 +305,189 @@ func (ce *coverageEngine) beginIteration() {
 		}
 	case covRuntimeOverlayCounters:
 		ce.syncOverlayBaseline()
+		if ce.overlayHooks != nil && ce.overlayHooks.BeginIter != nil {
+			ce.overlayHooks.BeginIter()
+		}
+	}
+}
+
+// stopIterCapture disables per-iteration CmpLog recording without observing results
+// (used on discards and before shrinking).
+func (ce *coverageEngine) stopIterCapture() {
+	if ce.runtimeKind == covRuntimeOverlayCounters && ce.overlayHooks != nil && ce.overlayHooks.DrainCmpLog != nil {
+		_ = ce.overlayHooks.DrainCmpLog()
 	}
 }
 
 // observeRuntimeCoverage checks whether the last execution reached new instrumented code.
-// Returns (newCodeHits, newBuckets).
-func (ce *coverageEngine) observeRuntimeCoverage() (newCode, newBuckets int) {
+// Returns (newBlocks, newEdges, newBuckets).
+func (ce *coverageEngine) observeRuntimeCoverage() (newBlocks, newEdges, newBuckets int) {
 	switch ce.runtimeKind {
 	case covRuntimeTestingSnapshot:
 		cur := testing.Coverage()
 		if cur > ce.prevCovFrac {
 			ce.prevCovFrac = cur
 			ce.discoveredCov++
-			return 1, 0
+			return 1, 0, 0
 		}
-		return 0, 0
+		return 0, 0, 0
 
 	case covRuntimeWriteCounters:
 		ce.covBuf.Reset()
 		if err := coverage.WriteCounters(&ce.covBuf); err != nil {
 			ce.runtimeKind = covRuntimeNone
-			return 0, 0
+			return 0, 0, 0
 		}
 		ok := parseCovCounters(ce.covBuf.Bytes(), func(k covBlockKey, val uint32) {
 			if val == 0 {
 				return
 			}
 			nc, nb := ce.counterTable.observe(k, val)
-			newCode += nc
+			newBlocks += nc
 			newBuckets += nb
 		})
 		if !ok {
 			ce.runtimeKind = covRuntimeNone
-			return 0, 0
+			return 0, 0, 0
 		}
-		ce.discoveredCov += newCode
+		ce.discoveredCov += newBlocks
 		ce.discoveredBkts += newBuckets
-		return newCode, newBuckets
+		return newBlocks, 0, newBuckets
 
 	case covRuntimeOverlayCounters:
 		if ce.overlayHooks == nil || ce.overlayHooks.Snapshot == nil {
 			ce.runtimeKind = covRuntimeNone
-			return 0, 0
+			return 0, 0, 0
 		}
 		ce.overlayHooks.Snapshot(func(siteID, val uint32) {
 			if val == 0 {
 				return
 			}
-			nc, nb := ce.counterTable.observe(covBlockKey{block: siteID}, val)
-			newCode += nc
+			nc, nb := ce.counterTable.observe(covBlockKey{pkgID: 0, block: siteID}, val)
+			newBlocks += nc
 			newBuckets += nb
 		})
-		ce.discoveredCov += newCode
+		if ce.overlayHooks.SnapshotEdges != nil {
+			ce.overlayHooks.SnapshotEdges(func(edgeID, val uint32) {
+				if val == 0 {
+					return
+				}
+				ne, nb := ce.counterTable.observe(covBlockKey{pkgID: 1, block: edgeID}, val)
+				newEdges += ne
+				newBuckets += nb
+			})
+		}
+		ce.discoveredCov += newBlocks
+		ce.discoveredEdges += newEdges
 		ce.discoveredBkts += newBuckets
-		return newCode, newBuckets
+		return newBlocks, newEdges, newBuckets
 
 	default:
-		return 0, 0
+		return 0, 0, 0
+	}
+}
+
+func (ce *coverageEngine) drainAndScoreCmpLog() (cmpProgress int, interesting []tape.CmpEntry) {
+	if ce.runtimeKind != covRuntimeOverlayCounters || ce.overlayHooks == nil || ce.overlayHooks.DrainCmpLog == nil {
+		return 0, nil
+	}
+	raw := ce.overlayHooks.DrainCmpLog()
+	if len(raw) == 0 {
+		return 0, nil
+	}
+	if ce.bestCmpDist == nil {
+		ce.bestCmpDist = make(map[uint32]uint64)
+	}
+	for _, r := range raw {
+		e := tape.CmpEntry{
+			SiteID: r.SiteID,
+			Kind:   tape.CmpKind(r.Kind),
+			Op:     tape.CmpOp(r.Op),
+			A:      r.A,
+			B:      r.B,
+			StrA:   r.StrA,
+			StrB:   r.StrB,
+		}
+		d := cmpEntryDistance(e)
+		if prev, seen := ce.bestCmpDist[e.SiteID]; !seen {
+			if len(ce.bestCmpDist) < covMaxSeenEntries {
+				ce.bestCmpDist[e.SiteID] = d
+			}
+		} else if d < prev {
+			ce.bestCmpDist[e.SiteID] = d
+			cmpProgress++
+		}
+		// Skip already-satisfied equalities (no delta to solve); keep unsatisfied ==, !=, and ordered predicates.
+		if e.Op == tape.CmpOpEq && cmpOperandsEqual(e) {
+			continue
+		}
+		if len(interesting) < covMaxSeedCmpEntries {
+			interesting = append(interesting, e)
+		}
+	}
+	ce.discoveredCmp += cmpProgress
+	if len(interesting) > 0 {
+		ce.recordRecentCmp(interesting)
+	}
+	return cmpProgress, interesting
+}
+
+func (ce *coverageEngine) recordRecentCmp(entries []tape.CmpEntry) {
+	for _, e := range entries {
+		dup := false
+		for i := range ce.recentCmp {
+			if ce.recentCmp[i] == e {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if len(ce.recentCmp) < covMaxRecentCmpEntries {
+			ce.recentCmp = append(ce.recentCmp, e)
+		} else {
+			// Overwrite a pseudorandom slot to maintain diversity without unbounded growth.
+			ce.recentCmp[ce.rng.N(len(ce.recentCmp))] = e
+		}
+	}
+}
+
+func cmpOperandsEqual(e tape.CmpEntry) bool {
+	if e.Kind == tape.CmpString {
+		return e.StrA == e.StrB
+	}
+	return e.A == e.B
+}
+
+func cmpEntryDistance(e tape.CmpEntry) uint64 {
+	switch e.Kind {
+	case tape.CmpSigned:
+		a, b := int64(e.A), int64(e.B)
+		if a >= b {
+			return uint64(a) - uint64(b)
+		}
+		return uint64(b) - uint64(a)
+	case tape.CmpUnsigned:
+		if e.A >= e.B {
+			return e.A - e.B
+		}
+		return e.B - e.A
+	case tape.CmpString:
+		if e.StrA == e.StrB {
+			return 0
+		}
+		minLen := min(len(e.StrA), len(e.StrB))
+		maxLen := max(len(e.StrA), len(e.StrB))
+		matches := 0
+		for i := range minLen {
+			if e.StrA[i] == e.StrB[i] {
+				matches++
+			}
+		}
+		return uint64(maxLen-matches) + uint64(maxLen-minLen)
+	default:
+		return 0
 	}
 }
 
@@ -426,6 +566,23 @@ func (ce *coverageEngine) propose() (parentIdx int, seedVals []uint64, ok bool) 
 	s.selections++
 	parent := s.tape
 
+	// Prioritize Redqueen CmpLog operand solving when comparisons were observed for this seed.
+	if len(s.cmpEntries) > 0 {
+		prob := 35
+		if isHot || s.selections <= 12 {
+			prob = 65
+		}
+		if ce.rng.N(100) < prob {
+			if vals, mutated := tape.MutateCmpLog(parent, s.cmpEntries, ce.rng, ce.maxDraws); mutated {
+				return parentIdx, vals, true
+			}
+		}
+	} else if len(ce.recentCmp) > 0 && ce.rng.N(100) < 30 {
+		if vals, mutated := tape.MutateCmpLog(parent, ce.recentCmp, ce.rng, ce.maxDraws); mutated {
+			return parentIdx, vals, true
+		}
+	}
+
 	// Give hot frontier breakthroughs direct local mutations first before splicing with older seeds.
 	if !isHot && len(ce.corpus) >= 2 && s.selections > 8 && ce.rng.N(100) < 25 {
 		otherIdx := ce.rng.N(len(ce.corpus) - 1)
@@ -445,8 +602,10 @@ func (ce *coverageEngine) propose() (parentIdx int, seedVals []uint64, ok bool) 
 	return parentIdx, vals, true
 }
 
-func (ce *coverageEngine) scoreNovelty(out runOutcome) (novelty int, isBreakthrough bool) {
-	newCode, newBuckets := ce.observeRuntimeCoverage()
+func (ce *coverageEngine) scoreNovelty(out runOutcome) (novelty int, isBreakthrough bool, cmpEntries []tape.CmpEntry) {
+	newBlocks, newEdges, newBuckets := ce.observeRuntimeCoverage()
+	newCode := newBlocks + newEdges
+	cmpProgress, cmpEntries := ce.drainAndScoreCmpLog()
 
 	newLabels := 0
 	newLabelCombo := 0
@@ -525,10 +684,10 @@ func (ce *coverageEngine) scoreNovelty(out runOutcome) (novelty int, isBreakthro
 		}
 	}
 
-	novelty = newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + min(newNovelty, 4)*4 + newBuckets*2 + newLabelCombo*2 + newSchema
-	isBreakthrough = newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0 ||
+	novelty = newCode*8 + newLabels*6 + newCoverHits*6 + newSometimesHits*6 + min(cmpProgress, 4)*5 + min(newNovelty, 4)*4 + newBuckets*2 + newLabelCombo*2 + newSchema
+	isBreakthrough = newCode > 0 || newLabels > 0 || newCoverHits > 0 || newSometimesHits > 0 || cmpProgress > 0 ||
 		(newNovelty > 0 && (noveltyLowCard || ce.hotRemaining == 0))
-	return novelty, isBreakthrough
+	return novelty, isBreakthrough, cmpEntries
 }
 
 func (ce *coverageEngine) insertSeed(seed covSeed, isBreakthrough bool) {
@@ -573,7 +732,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 	if guided {
 		ce.guidedRuns++
 	}
-	novelty, isBreakthrough := ce.scoreNovelty(out)
+	novelty, isBreakthrough, cmpEntries := ce.scoreNovelty(out)
 	if novelty == 0 || len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
 		return
 	}
@@ -584,9 +743,10 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 	born := ce.nextBorn
 	ce.nextBorn++
 	seed := covSeed{
-		tape:    tape.NewTargetTape(out.choices, out.canonical, out.repeats),
-		novelty: novelty,
-		born:    born,
+		tape:       tape.NewTargetTape(out.choices, out.canonical, out.repeats),
+		cmpEntries: cmpEntries,
+		novelty:    novelty,
+		born:       born,
 	}
 	if ce.trackSpans {
 		seed.spans = slices.Clone(out.spans)
@@ -598,7 +758,7 @@ func (ce *coverageEngine) observePass(out runOutcome, guided bool, parentIdx int
 // saved seeds remain available as mutation/splice parents across runs even when their
 // coverage blocks were already executed earlier in the same test binary.
 func (ce *coverageEngine) observeFrontierSeed(out runOutcome) {
-	novelty, isBreakthrough := ce.scoreNovelty(out)
+	novelty, isBreakthrough, cmpEntries := ce.scoreNovelty(out)
 	if len(out.choices) == 0 || len(out.choices) > covMaxTapeLen {
 		return
 	}
@@ -606,6 +766,7 @@ func (ce *coverageEngine) observeFrontierSeed(out runOutcome) {
 	ce.nextBorn++
 	seed := covSeed{
 		tape:         tape.NewTargetTape(out.choices, out.canonical, out.repeats),
+		cmpEntries:   cmpEntries,
 		novelty:      max(novelty, 1),
 		born:         born,
 		fromFrontier: true,
@@ -671,6 +832,7 @@ func (ce *coverageEngine) observeDiscard(guided bool) {
 	if guided {
 		ce.mutDiscards++
 	}
+	ce.stopIterCapture()
 	// Baseline is refreshed cleanly by beginIteration() before the next attempt so
 	// discarded inputs never inflate discoveredCov/discoveredBkts or pollute seenBuckets.
 }
@@ -687,12 +849,20 @@ func (ce *coverageEngine) formatSummary() string {
 	if ce.frontierLoaded > 0 {
 		frontierPart = fmt.Sprintf(", frontier=%d", ce.frontierLoaded)
 	}
-	if ce.discoveredNovelty > 0 {
-		return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d%s, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, novelty=+%d, schemas=%d, labels=%d)",
-			mode, len(ce.corpus), frontierPart, ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, ce.discoveredNovelty, len(ce.seenSchemas), len(ce.seenLabels))
+	edgesPart := ""
+	if ce.discoveredEdges > 0 {
+		edgesPart = fmt.Sprintf(", edges=+%d", ce.discoveredEdges)
 	}
-	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d%s, guided=%d, splices=%d, cov_hits=+%d, buckets=+%d, schemas=%d, labels=%d)",
-		mode, len(ce.corpus), frontierPart, ce.guidedRuns, ce.splices, ce.discoveredCov, ce.discoveredBkts, len(ce.seenSchemas), len(ce.seenLabels))
+	cmpPart := ""
+	if ce.discoveredCmp > 0 {
+		cmpPart = fmt.Sprintf(", cmp=+%d", ce.discoveredCmp)
+	}
+	noveltyPart := ""
+	if ce.discoveredNovelty > 0 {
+		noveltyPart = fmt.Sprintf(", novelty=+%d", ce.discoveredNovelty)
+	}
+	return fmt.Sprintf("homun: coverage-guided (mode=%s, corpus=%d%s, guided=%d, splices=%d, cov_hits=+%d%s, buckets=+%d%s%s, schemas=%d, labels=%d)",
+		mode, len(ce.corpus), frontierPart, ce.guidedRuns, ce.splices, ce.discoveredCov, edgesPart, ce.discoveredBkts, cmpPart, noveltyPart, len(ce.seenSchemas), len(ce.seenLabels))
 }
 
 func aflBucketBit(v uint32) uint8 {
