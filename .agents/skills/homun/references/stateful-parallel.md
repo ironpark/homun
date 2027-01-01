@@ -123,6 +123,7 @@ stateful.RunParallel(t, stateful.ParallelConfig[*Gateway, gwModel]{
 ```
 
 - **`stateful.ModelHasher` & `Bundle.Hash`**: Use `stateful.NewModelHasher()` (`WriteBool`, `WriteInt`, `WriteInt64`, `WriteUint64`, `WriteFloat64` [normalizes `-0.0`/`NaN`], `WriteString`, `WriteBytes`, `Sum64`), `stateful.HashSlice(h, xs, writeElem)`, `stateful.HashMap(h, m, writeKey, writeVal)` (sorted-key deterministic), and `b.Hash(h, writeItem)` (order-sensitive, matching `Bundle.Equal`) for collision-safe deterministic `HashModel` without `hash/maphash` seed randomization or boundary collisions.
+- **Consistency models (`ParallelConfig.Consistency`)**: Defaults to `stateful.ConsistencyLinearizable` (real-time order + WGL earliest-return pruning). Set `stateful.ConsistencySequential` to enforce per-worker program order while permitting cross-worker reordering (useful for caches, async-replicated reads, or lock-free queues); for explicit cross-client causal dependencies (`CallWithDeps`/`RecordWithDeps`), use `stateful.History` with `stateful.ConsistencyCausal` ([dst-history-chaos.md](dst-history-chaos.md)).
 
 ### Critical Parallel Contracts
 - **Retry handle rebinding**: On retries (`attempt >= 1`), `RunParallel` re-draws prefix and worker sub-tapes via `NewExactReplaySource` so `Bundle[T]` ordinal indices re-bind to each retry's newly allocated SUT handles.

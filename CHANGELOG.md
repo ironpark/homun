@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Overlay directed-edge coverage & Redqueen `CmpLog` guided mutation (`inject/cov`, `internal/injectrt`, `internal/tape`, `homun`, `cmd/homun/internal/overlay`)**:
+  - Extended `inject/cov` with lock-free directed control-flow edge counters (`edgeCounters`, `SnapshotEdges`, `BeginIter`), per-iteration bounded `CmpLog` capture with per-site loop starvation caps (`DrainCmpLog`), and generic integer/string comparison probes (`CmpEq`/`CmpNe`/`CmpLt`/`CmpLe`/`CmpGt`/`CmpGe`, `CmpStrEq`/`CmpStrNe`).
+  - Added `internal/tape.MutateCmpLog` solving `homun/gen` direct/unsigned, positive/negative offset `IntRange`, and symmetric ZigZag integer encodings as well as `Bytes`, `StringN`, `StringAlphaNum`, and `StringUTF8` `RepeatMeta` encodings while preserving downstream Choice-Tape alignment.
+  - Wired directed edges (`edges=+N`), per-site CmpLog closeness breakthroughs (`cmp=+N`), and Redqueen candidate prioritization into `coverageEngine`, and extended `-inject-cover` AST rewriting to wrap non-constant concrete integer/string comparisons with zero-newline pinpoint patches.
+- **Adaptive UCB1 exploration scheduler & coverage telemetry (`homun`, `cmd/homun/internal/explore`, `cmd/homun`)**:
+  - Added `-mode=adaptive` to `homun explore` implementing a deterministic scale-normalized UCB1 multi-armed bandit over `default`, `swarm`, and `coverage` strategies driven by newly discovered findings, runtime coverage/edge/bucket/novelty/CmpLog progress, and frontier corpus growth (leaving `-mode=mixed` round-robin unchanged).
+  - Emitted coverage, edge, bucket, novelty, CmpLog progress, and corpus size fields in `exploreEvent` JSONL telemetry and surfaced aggregated `coverage` & `strategy_stats` summaries in `report.json`, Console, and Markdown outputs.
+- **Sequential & Causal consistency models (`internal/linearize`, `stateful`)**:
+  - Added `ConsistencyModel` (`ConsistencyLinearizable`, `ConsistencySequential`, `ConsistencyCausal`) to `internal/linearize.Config` and exported it on `stateful.HistoryConfig` and `stateful.ParallelConfig`, disabling WGL earliest-return pruning for non-real-time models and adding Kahn topological cycle detection + transitive closure across single-word and `>64`-op multi-word bitsets.
+  - Added `History.CallWithDeps` and `History.RecordWithDeps` with strict `Reset`-safe `OpID` validation and transitive dependency bridging across omitted unresolved read-only calls.
+- **Distributed DST liveness convergence helper (`sim`)**:
+  - Added `sim.HealAndConverge[M]` and `sim.ConvergeConfig` to deterministically heal partitions/delays, restart crashed nodes (all or selective), invoke optional per-step `Tick` hooks, and pump virtual time and message delivery until `Check()` succeeds or `MaxSteps` expires (wrapping `Check()`'s last error and `homun.WithFailureID`).
+- **Multi-language expansion architecture draft (`docs/POLYGLOT_DRAFT.md`)**:
+  - Added exploratory RFC comparing polyglot architectures (`homun engine` protocol + thin SDKs, shared wire specs + native ports, and WASI host DST).
+
 ## [0.17.0] - 2027-01-01
 
 ### Added

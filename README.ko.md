@@ -21,7 +21,7 @@
 | **[Stateful & 병렬 선형화 예제](examples/stateful/)** | 순차 `stateful.Run`, Call/Step 규칙, 병렬 `RunParallel` 선형화, `UseSyncTest`, [실전 레시피](examples/stateful/recipes_test.go) |
 | **[실전 엔드-투-엔드 예제](examples/e2e/)** | 7개 풀스택 예제: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP 세션 게이트웨이](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft 리스 DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [크래시 일관성 Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+선형화 번들](examples/e2e/dst_linearize_bundle_e2e_test.go), [실제 `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [노드별 Clock 리스 DST](examples/e2e/dst_clock_lease_e2e_test.go) |
 | **[정적 코드 생성 예제](examples/codegen/)** | 프로덕션 무수정 구조체(제네릭·재귀·stdlib 도메인 타입) 및 상태 인터페이스(`ArgsGens`, strict/혼합 `spec.Bundle`) — `homun/spec` 기반 |
-| **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [제어 동시성 (`sched`)](docs/SCHED.md) · [CLI & 코드젠](docs/CODEGEN.md) |
+| **[아키텍처 설계 문서](docs/DESIGN.md)** | [코어 & Choice-Tape](docs/DESIGN.md) · [생성기 & 타깃팅](docs/GENERATORS.md) · [Stateful & 선형화](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [제어 동시성 (`sched`)](docs/SCHED.md) · [CLI & 코드젠](docs/CODEGEN.md) · [다언어 확장 Draft RFC](docs/POLYGLOT_DRAFT.md) |
 | **[축소 품질 벤치마크](bench/shrinking/REPORT.md)** | `rapid v1.3.0` 대비: [jlink/shrinking-challenge](bench/shrinking/REPORT.md)(**99.5%**) · [Hypothesis 품질 스위트](bench/shrinking/REPORT-quality.md)(**100.0%**) |
 | **[AI 에이전트 스킬](.agents/skills/homun/SKILL.md)** | 공용 Agent Skills (`agy`·Codex·Claude Code): `npx skills add ironpark/homun` |
 | **[변경 이력 (CHANGELOG)](CHANGELOG.md)** | 버전별 변경 사항 및 Choice-Tape 스키마 호환성 안내 |
@@ -36,16 +36,16 @@
 - **통합 Choice-Tape 축소 & 엄격 리플레이**: 단일 2단계 shortlex 축소기가 스칼라·재귀·차등·상태·병렬·DST 테스트 전체에 일관 동작하며, 결정론적 `v1:` 리플레이 토큰, 로컬 실패 캐시, `testdata/homun/` 회귀 코퍼스를 지원합니다.
 - **깊은 버그 자동 탐색 모드**:
   - **멀티코어**: 병렬 워커 수에 관계없이 동일한 결과를 보장하는 `WithWorkers` / `HOMUN_WORKERS` 및 다중 버그 수집 `WithMaxFailures`.
-  - **Swarm & 커버리지 유도 탐색**: `WithSwarm()`(시도별 분기 서브셋)과 `WithCoverageGuided()`(실시간 `testing.Coverage()` + 구조/라벨 신규성 + `SpliceTape` 교차)로 수동 휴리스틱 없이 깊은 버그를 자동 탐색합니다.
+  - **Swarm·커버리지·CmpLog 유도 탐색**: `WithSwarm()`(시도별 분기 서브셋), `WithCoverageGuided()`(실시간 `testing.Coverage()` / `inject/cov` 블록·엣지 커버리지 + Redqueen `CmpLog` 피연산자 역추적 + 구조/라벨 신규성 + `SpliceTape` 교차), `homun explore -mode=adaptive`(UCB1 적응형 전략 스케줄러)로 매직 상수와 깊은 분기를 자동 돌파합니다.
   - **타깃·차등·퍼징**: `t.Target`/`t.TargetNamed` 힐클라이밍, `homun.CheckDiff` 경로 단위 구조적 diff, 네이티브 `homun.Fuzz`(`testing.F`) 연동.
 
 ### 상태 기반 & 병렬 선형화 검증
 - **규칙 한 번 작성으로 순차·병렬 모두 검증**: `stateful.StaticRule`, `Rule`, `BundleRule`(`Bundle[T]` 동적 핸들 풀, `ObserveIndeterminate` 모호한 타임아웃)로 Call/Step 명세를 작성합니다.
-- **내장 선형화 검사기**: `stateful.RunParallel`이 `BestPrefix`/`Blocked` 실패 진단, `FinalSnapshot` 크래시 검증, `UseSyncTest` 가상 시간 버블과 함께 동시성 히스토리를 검증합니다.
+- **내장 일관성 모델 검사기**: `stateful.RunParallel`과 `stateful.History`가 선형화(Linearizable)·순차(Sequential)·인과(Causal, `CallWithDeps`/`RecordWithDeps`) 일관성을 `BestPrefix`/`Blocked` 실패 진단, `FinalSnapshot` 크래시 검증, `UseSyncTest` 가상 시간 버블과 함께 검증합니다.
 
 ### 풀스택 결정론적 시뮬레이션 (`homun/sim`)
 Go 1.27 `testing/synctest` 버블 안에서 다중 노드 분산 시스템을 밀리초 단위로 시뮬레이션하고 축소·재현합니다:
-- **네트워크 (`sim.Network[M]`)**: 정지점 봉인 기반 메시지 라우팅 — 비대칭 단절, 지연, 드롭, 재정렬, 복제, 노드 크래시/재시작 (`sim.Actions`).
+- **네트워크 (`sim.Network[M]`)**: 정지점 봉인 기반 메시지 라우팅 — 비대칭 단절, 지연, 드롭, 재정렬, 복제, 노드 크래시/재시작 (`sim.Actions`), 장애 복구 후 수렴 검증 (`sim.HealAndConverge`).
 - **TCP / HTTP (`sim.Transport`)**: 표준 `net.Listener`, `net.Conn`(half-close·청킹·가상 데드라인·선택적 재전송), `http.Transport.DialContext` — 프로덕션 `net/http` 서버·클라이언트를 수정 없이 DST에 탑재.
 - **가상 디스크 (`sim.Disk`)**: `File.Sync`와 `SyncDir`가 분리된 2-평면 CoW 크래시 일관성 파일시스템 — `ArmPowerLoss`, 전수 `CrashStates`, Linux `FsyncClearDirty`, torn write, `ENOSPC` (`sim.DiskActions`).
 - **노드별 가상 시계 (`sim.Clock`)**: 노드별 독립 wall + monotonic 시계 — skew, 드리프트 속도(`0.1x–10x`), NTP 앞/뒤 wall 점프, 동적 타이머 재조정 (`sim.ClockActions`).

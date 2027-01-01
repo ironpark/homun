@@ -21,7 +21,7 @@ English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文]
 | **[Stateful & Parallel Examples](examples/stateful/)** | Sequential `stateful.Run`, Call/Step rules, concurrent `RunParallel` linearizability, `UseSyncTest`, and [recipes](examples/stateful/recipes_test.go) |
 | **[End-to-End Showcases](examples/e2e/)** | 7 full-stack tests: [WAL KV](examples/e2e/wal_kv_e2e_test.go), [HTTP Session Gateway](examples/e2e/http_session_server_e2e_test.go), [Mini-Raft Lease DST](examples/e2e/dst_leader_lease_kv_e2e_test.go), [Crash-Consistent Disk WAL](examples/e2e/dst_wal_disk_e2e_test.go), [DST+Disk+Linearize Bundle](examples/e2e/dst_linearize_bundle_e2e_test.go), [Real `net/http` Transport DST](examples/e2e/dst_http_transport_e2e_test.go), [Per-Node Clock Lease DST](examples/e2e/dst_clock_lease_e2e_test.go) |
 | **[Codegen Examples](examples/codegen/)** | Zero-production-edit structs (generics, recursion, stdlib domain types) & stateful interfaces (`ArgsGens`, strict & mixed `spec.Bundle`) via `homun/spec` |
-| **[Architecture & Design](docs/DESIGN.md)** | [Core & Choice-Tape](docs/DESIGN.md) · [Generators & Targeting](docs/GENERATORS.md) · [Stateful & Linearize](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [Controlled Concurrency (`sched`)](docs/SCHED.md) · [CLI & Codegen](docs/CODEGEN.md) |
+| **[Architecture & Design](docs/DESIGN.md)** | [Core & Choice-Tape](docs/DESIGN.md) · [Generators & Targeting](docs/GENERATORS.md) · [Stateful & Linearize](docs/STATEFUL.md) · [DST (`sim`)](docs/DST.md) · [Controlled Concurrency (`sched`)](docs/SCHED.md) · [CLI & Codegen](docs/CODEGEN.md) · [Polyglot Draft RFC](docs/POLYGLOT_DRAFT.md) |
 | **[Shrinking Benchmarks](bench/shrinking/REPORT.md)** | vs `rapid v1.3.0`: [jlink/shrinking-challenge](bench/shrinking/REPORT.md) (**99.5%**) & [Hypothesis quality suite](bench/shrinking/REPORT-quality.md) (**100.0%**) |
 | **[AI Agent Skill](.agents/skills/homun/SKILL.md)** | Cross-agent skill (`agy`, Codex, Claude Code): `npx skills add ironpark/homun` |
 | **[Changelog](CHANGELOG.md)** | Version history and Choice-Tape schema compatibility notes |
@@ -36,16 +36,16 @@ English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文]
 - **Unified Choice-Tape Shrinking & Strict Replay**: One two-stage shortlex shrinker works uniformly across scalar, recursive, differential, stateful, parallel, and DST tests — exporting deterministic `v1:` replay tokens, local failure caches, and `testdata/homun/` regression corpora.
 - **Deep Bug-Finding Modes**:
   - **Multi-Core**: Deterministic `WithWorkers` / `HOMUN_WORKERS` (identical results across parallel worker counts) and `WithMaxFailures` multi-bug collection.
-  - **Swarm & Coverage-Guided**: `WithSwarm()` (per-attempt branch subsetting) and `WithCoverageGuided()` (live `testing.Coverage()` + structural/label novelty + `SpliceTape` crossover) find deep bugs without manual heuristics.
+  - **Swarm, Coverage & CmpLog-Guided**: `WithSwarm()` (per-attempt branch subsetting), `WithCoverageGuided()` (live `testing.Coverage()` / `inject/cov` block + directed-edge counters + Redqueen `CmpLog` operand solving + structural/label novelty + `SpliceTape` crossover), and `homun explore -mode=adaptive` (UCB1 strategy scheduler) crack magic values and deep branches automatically.
   - **Targeted, Differential & Fuzzing**: `t.Target`/`t.TargetNamed` hill-climbing, `homun.CheckDiff` path-level structural diffs, and native `homun.Fuzz` (`testing.F`) integration.
 
 ### Stateful & Concurrent Linearizability
 - **Write Rules Once, Run Sequentially & Concurrently**: Express Call/Step specs with `stateful.StaticRule`, `Rule`, or `BundleRule` (dynamic handle pools via `Bundle[T]` and ambiguous timeouts via `ObserveIndeterminate`).
-- **Built-In Linearizability Verifier**: `stateful.RunParallel` verifies concurrent histories with exact `BestPrefix` / `Blocked` failure diagnostics, `FinalSnapshot` crash checks, and `UseSyncTest` virtual-time bubbles.
+- **Built-In Consistency Verifier**: `stateful.RunParallel` and `stateful.History` verify Linearizable, Sequential, and Causal (`CallWithDeps`/`RecordWithDeps`) histories with exact `BestPrefix` / `Blocked` failure diagnostics, `FinalSnapshot` crash checks, and `UseSyncTest` virtual-time bubbles.
 
 ### Full-Stack Deterministic Simulation (`homun/sim`)
 Run multi-node distributed systems in milliseconds inside Go 1.27 `testing/synctest` bubbles with deterministic shrinking and strict replay:
-- **Network (`sim.Network[M]`)**: Quiescent-sealed message routing with asymmetric cuts, delays, drops, reordering, duplicates, and node crash/restart (`sim.Actions`).
+- **Network (`sim.Network[M]`)**: Quiescent-sealed message routing with asymmetric cuts, delays, drops, reordering, duplicates, node crash/restart (`sim.Actions`), and post-fault liveness checks (`sim.HealAndConverge`).
 - **TCP / HTTP (`sim.Transport`)**: Drop-in `net.Listener`, `net.Conn` (half-close, chunking, virtual deadlines, optional retransmission), and `http.Transport.DialContext` — test unmodified Go `net/http` servers & clients.
 - **Virtual Disk (`sim.Disk`)**: Two-plane CoW crash-consistent filesystem with separate `File.Sync` vs `SyncDir`, `ArmPowerLoss`, exhaustive `CrashStates`, Linux `FsyncClearDirty`, torn writes, and `ENOSPC` (`sim.DiskActions`).
 - **Per-Node Clocks (`sim.Clock`)**: Independent wall + monotonic clocks per node with skew, drift rates (`0.1x–10x`), NTP forward/backward wall jumps, and rate-aware timers (`sim.ClockActions`).

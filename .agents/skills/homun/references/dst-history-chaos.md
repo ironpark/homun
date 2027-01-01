@@ -4,11 +4,12 @@
 
 Verify overlapping async client RPCs and indeterminate outcomes inside sequential DST (without `stateful.RunParallel`):
 
-- Create `h := stateful.NewHistory(stateful.HistoryConfig[M]{InitModel, CloneModel, EqualModel, HashModel, MaxNodes, Now: net.Elapsed})`.
+- Create `h := stateful.NewHistory(stateful.HistoryConfig[M]{InitModel, CloneModel, EqualModel, HashModel, MaxNodes, Now: net.Elapsed, Consistency: stateful.ConsistencyLinearizable})`.
+  - `Consistency` selects `ConsistencyLinearizable` (default real-time order), `ConsistencySequential` (per-worker program order only), or `ConsistencyCausal` (per-worker program order + explicit causal `deps` edges closed transitively with cycle detection).
 - Record strictly on the single DST driver goroutine (CAS-guarded):
-  - `id := h.Call(client, desc, ifLost)` (`ifLost == nil` for read-only calls whose lost replies are omitted from DFS with remapped indices).
+  - `id := h.Call(client, desc, ifLost)` or `h.CallWithDeps(client, desc, ifLost, deps...)` (`ifLost == nil` for read-only calls whose lost replies are omitted from DFS with remapped indices and transitive dep bridging).
   - `h.Return(id, stateful.Observe(desc, step))` (pass `Observe[M](desc, nil)` for proven no-op rejections; `ObserveIndeterminate` keeps it open).
-  - `h.Record(client, obs)` for synchronous calls (including `ObserveIndeterminate` on `ErrPowerLoss`).
+  - `h.Record(client, obs)` or `h.RecordWithDeps(client, obs, deps...)` for synchronous calls (including `ObserveIndeterminate` on `ErrPowerLoss`).
   - Never return `ObserveIndeterminate` directly from sequential `Action.Invoke` (it discards the iteration); route ambiguity through `History` and return a plain `Observe`.
 - Verify once at quiescence in `stateful.Config.Final = func(t *homun.T, sut S, m M) { sut.net.Settle(); sut.h.Check(t, nil) }` (draws zero choices; rejected in `ParallelConfig`).
 - Keyed trace sections (`net.AttachTrace`, `disk.AttachTrace`, `h.Check`/`h.AttachTrace`, `sched.Run`) compose automatically into a single `homun.trace.v1` `kind: "bundle"` JSON viewable across all 5 `homun ui` tabs (`Ctrl+1..5`: DST, Linearize, Corpus, Disk, Concurrency) with bidirectional virtual-time cross-linking when `Now: net.Elapsed` is set. See `examples/e2e/dst_linearize_bundle_e2e_test.go`.
