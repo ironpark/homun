@@ -21,9 +21,9 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 		opts.Mode = ModeMixed
 	}
 	switch opts.Mode {
-	case ModeMixed, ModeDefault, ModeSwarm, ModeCoverage:
+	case ModeMixed, ModeAdaptive, ModeDefault, ModeSwarm, ModeCoverage:
 	default:
-		return parsedInject{}, false, opts, fmt.Errorf("homun explore: invalid -mode %q (valid: mixed, default, swarm, coverage)", opts.Mode)
+		return parsedInject{}, false, opts, fmt.Errorf("homun explore: invalid -mode %q (valid: mixed, adaptive, default, swarm, coverage)", opts.Mode)
 	}
 
 	if opts.FailOn == "" {
@@ -92,7 +92,7 @@ func validateAndNormalizeOptions(opts Options) (parsedInject, bool, Options, err
 	goflags := os.Getenv("GOFLAGS")
 	effectiveCover := opts.Cover
 	if !opts.CoverSet {
-		effectiveCover = opts.Mode == ModeMixed || opts.Mode == ModeCoverage
+		effectiveCover = opts.Mode == ModeMixed || opts.Mode == ModeAdaptive || opts.Mode == ModeCoverage
 	}
 	if inj.enabled {
 		if goflagsHasFlag(goflags, "overlay") {

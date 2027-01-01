@@ -563,6 +563,12 @@ type checkExecution struct {
 	seed            uint64
 	checks          int
 	discards        int
+	covHits         int
+	covBuckets      int
+	covEdges        int
+	noveltyHits     int
+	cmpProgress     int
+	corpusSize      int
 	origOut         runOutcome
 	shrinkRes       tape.ShrinkResult
 	failures        []collectedFailure

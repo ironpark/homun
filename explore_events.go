@@ -34,6 +34,12 @@ type exploreEvent struct {
 	Seed            uint64 `json:"seed,omitempty"`
 	Checks          int    `json:"checks,omitempty"`
 	Discards        int    `json:"discards,omitempty"`
+	CovHits         int    `json:"cov_hits,omitempty"`
+	CovBuckets      int    `json:"cov_buckets,omitempty"`
+	CovEdges        int    `json:"cov_edges,omitempty"`
+	NoveltyHits     int    `json:"novelty_hits,omitempty"`
+	CmpProgress     int    `json:"cmp_progress,omitempty"`
+	CorpusSize      int    `json:"corpus_size,omitempty"`
 	Summary         string `json:"summary,omitempty"`
 	TraceJSONFile   string `json:"trace_json_file,omitempty"`
 	CorpusSubdir    string `json:"corpus_subdir,omitempty"`

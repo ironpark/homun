@@ -21,6 +21,7 @@ type reconcileResult struct {
 	addedAny           bool
 	addedNewNonKnown   bool
 	addedNewVsBaseline bool
+	telemetry          roundTelemetry
 }
 
 func reconcilePackageRound(
@@ -40,6 +41,7 @@ func reconcilePackageRound(
 		recordedAnyInRun = true
 		if added {
 			out.addedAny = true
+			out.telemetry.NewFindings++
 			if !known {
 				out.addedNewNonKnown = true
 			}
@@ -79,6 +81,14 @@ func reconcilePackageRound(
 			countedChecks[ck] = true
 			*totalChecks += int64(ev.Checks)
 			*totalDiscards += int64(ev.Discards)
+			out.telemetry.CovHits += int64(max(ev.CovHits, 0))
+			out.telemetry.CovEdges += int64(max(ev.CovEdges, 0))
+			out.telemetry.CovBuckets += int64(max(ev.CovBuckets, 0))
+			out.telemetry.NoveltyHits += int64(max(ev.NoveltyHits, 0))
+			out.telemetry.CmpProgress += int64(max(ev.CmpProgress, 0))
+			if ev.CorpusSize > out.telemetry.PeakCorpusSize {
+				out.telemetry.PeakCorpusSize = ev.CorpusSize
+			}
 		}
 		if ev.Kind == "pass" {
 			continue

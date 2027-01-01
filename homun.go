@@ -499,7 +499,7 @@ func (r *checkRunner) goexitCheckHint() string {
 
 func (r *checkRunner) baseExec() checkExecution {
 	_, cHits, _, cDenom, _ := r.stats.effectiveCoverStats(r.passed, r.te, r.ce)
-	return checkExecution{
+	exec := checkExecution{
 		seed:            r.cfg.seed,
 		checks:          r.passed,
 		discards:        r.discards,
@@ -511,6 +511,15 @@ func (r *checkRunner) baseExec() checkExecution {
 		targetBest:      r.stats.snapshotTargetBest(r.te),
 		statsReport:     r.stats.buildStatsReport(r.cfg.stats, r.passed, r.te, r.ce, r.cfg.expectReached),
 	}
+	if r.ce != nil {
+		exec.covHits = r.ce.discoveredCov
+		exec.covBuckets = r.ce.discoveredBkts
+		exec.covEdges = r.ce.discoveredEdges
+		exec.noveltyHits = r.ce.discoveredNovelty
+		exec.cmpProgress = r.ce.discoveredCmp
+		exec.corpusSize = len(r.ce.corpus)
+	}
+	return exec
 }
 
 func (r *checkRunner) getShrinkPool(orig runOutcome) *shrinkWorkerPool {
@@ -1734,6 +1743,12 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 			Seed:            execRes.seed,
 			Checks:          execRes.checks,
 			Discards:        execRes.discards,
+			CovHits:         execRes.covHits,
+			CovBuckets:      execRes.covBuckets,
+			CovEdges:        execRes.covEdges,
+			NoveltyHits:     execRes.noveltyHits,
+			CmpProgress:     execRes.cmpProgress,
+			CorpusSize:      execRes.corpusSize,
 			CorpusSubdir:    corpusSubdir,
 			CustomCorpusDir: cfg.corpusDir != "",
 		})
@@ -1760,6 +1775,12 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 			Seed:            execRes.seed,
 			Checks:          execRes.checks,
 			Discards:        execRes.discards,
+			CovHits:         execRes.covHits,
+			CovBuckets:      execRes.covBuckets,
+			CovEdges:        execRes.covEdges,
+			NoveltyHits:     execRes.noveltyHits,
+			CmpProgress:     execRes.cmpProgress,
+			CorpusSize:      execRes.corpusSize,
 			Summary:         firstLineSummary(execRes.coverReport),
 			CorpusSubdir:    corpusSubdir,
 			CustomCorpusDir: cfg.corpusDir != "",
@@ -1803,6 +1824,12 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 			Seed:            execRes.seed,
 			Checks:          execRes.checks,
 			Discards:        execRes.discards,
+			CovHits:         execRes.covHits,
+			CovBuckets:      execRes.covBuckets,
+			CovEdges:        execRes.covEdges,
+			NoveltyHits:     execRes.noveltyHits,
+			CmpProgress:     execRes.cmpProgress,
+			CorpusSize:      execRes.corpusSize,
 			Summary:         fmt.Sprintf("gave up after %d discarded inputs (%d passed)", execRes.discards, execRes.checks),
 			CorpusSubdir:    corpusSubdir,
 			CustomCorpusDir: cfg.corpusDir != "",
@@ -1846,7 +1873,7 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 			}
 		}
 		if cfg.exploreEventsPath != "" {
-			emitExploreEvent(cfg, exploreEvent{
+			ev := exploreEvent{
 				Kind:            "failure",
 				PropID:          propID,
 				TestName:        t.Name(),
@@ -1865,7 +1892,16 @@ func checkWithFactory(t *testing.T, prop func(t *T), workerPropFactory func() (f
 				TraceJSONFile:   traceBase,
 				CorpusSubdir:    corpusSubdir,
 				CustomCorpusDir: cfg.corpusDir != "",
-			})
+			}
+			if i == 0 {
+				ev.CovHits = execRes.covHits
+				ev.CovBuckets = execRes.covBuckets
+				ev.CovEdges = execRes.covEdges
+				ev.NoveltyHits = execRes.noveltyHits
+				ev.CmpProgress = execRes.cmpProgress
+				ev.CorpusSize = execRes.corpusSize
+			}
+			emitExploreEvent(cfg, ev)
 			if af := f.shrinkRes.AlsoFound; af != nil {
 				afRep := tape.EncodeReplay(propID, af.Choices, af.Spans)
 				var afSummary, afTraceBase string

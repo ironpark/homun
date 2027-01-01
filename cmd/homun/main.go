@@ -171,7 +171,7 @@ explore Flags:
   -p=<n>                     Packages executed concurrently per round (default 1)
   -max-failures=<n>          HOMUN_MAX_FAILURES per property per round (default 5)
   -max-findings=<n>          Max unique deduplicated findings retained (default 100)
-  -mode=<mode>               Strategy schedule: mixed (default), default, swarm, coverage
+  -mode=<mode>               Strategy schedule: mixed (default), adaptive, default, swarm, coverage
   -seed=<uint64>             Master seed (0 = random non-zero seed)
   -run=<regex>               Filter tests via -test.run
   -skip=<regex>              Skip tests via -test.skip
@@ -186,7 +186,7 @@ explore Flags:
   -save-corpus               Promote verified primary non-flaky tokens into testdata/homun/
   -tags=<tags>               Build tags for compilation and overlay
   -race                      Compile test binaries with -race
-  -cover                     Enable coverage guidance (Go -cover normally; overlay inject/cov when -inject is set; auto in mixed/coverage)
+  -cover                     Enable coverage guidance (Go -cover normally; overlay inject/cov when -inject is set; auto in mixed/adaptive/coverage)
   -coverpkg=<patterns>       Coverage package patterns (requires -cover; disallowed with -inject)
   -inject=<targets>          Optional stdlib injection targets (os, time, sched, net, rand, all)
   -inject-pkg=<patterns>     Packages to instrument when -inject is set

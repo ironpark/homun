@@ -329,8 +329,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		totalChecks     int64
 		totalDiscards   int64
 		anyHomunEvents  bool
+		covAgg          roundTelemetry
+		adaptiveSched   *ucbScheduler
 		stopReason      = "rounds_completed"
 	)
+	if opts.Mode == ModeAdaptive {
+		adaptiveSched = newUCBScheduler()
+	}
 
 	pkgNames := make([]string, len(compiled))
 	for i, cp := range compiled {
@@ -353,7 +358,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			break
 		}
 
-		roundMode := modeForRound(opts.Mode, round)
+		var roundMode Mode
+		if adaptiveSched != nil {
+			roundMode = adaptiveSched.Select()
+		} else {
+			roundMode = modeForRound(opts.Mode, round)
+		}
+		var frontierBefore int
+		if adaptiveSched != nil && absFrontierDir != "" {
+			frontierBefore = countFrontierFiles(absFrontierDir)
+		}
+		var roundObs roundTelemetry
+		roundJobsRan := 0
 		failFastHitThisRound := false
 		roundTestsStarted := 0
 		roundTruncated := false
@@ -388,11 +404,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 		reconcileSlot := func(job roundJob, res pkgRoundResult) {
 			totalRuns++
+			roundJobsRan++
 			roundTestsStarted += res.testsStarted
 			if len(res.events) > 0 {
 				anyHomunEvents = true
 			}
 			rec := reconcilePackageRound(store, job.cp.info.ImportPath, round+1, roundMode, job.roundSeed, res, &totalChecks, &totalDiscards)
+			roundObs.add(rec.telemetry)
+			covAgg.add(rec.telemetry)
 			switch opts.FailOn {
 			case FailOnNew:
 				if baseRep != nil {
@@ -473,6 +492,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if !roundTruncated {
 			roundsCompleted++
 		}
+		if adaptiveSched != nil && roundJobsRan > 0 {
+			if absFrontierDir != "" {
+				roundObs.FrontierDelta = max(countFrontierFiles(absFrontierDir)-frontierBefore, 0)
+			}
+			adaptiveSched.Observe(roundMode, roundObs)
+		}
 
 		if opts.FailFast && failFastHitThisRound {
 			stopReason = "fail_fast"
@@ -552,6 +577,21 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	var covSummary *ExploreCoverageSummary
+	if adaptiveSched != nil || covAgg.hasAnyCoverageSignal() {
+		covSummary = &ExploreCoverageSummary{
+			CovHits:        covAgg.CovHits,
+			CovEdges:       covAgg.CovEdges,
+			CovBuckets:     covAgg.CovBuckets,
+			NoveltyHits:    covAgg.NoveltyHits,
+			CmpProgress:    covAgg.CmpProgress,
+			PeakCorpusSize: covAgg.PeakCorpusSize,
+		}
+		if adaptiveSched != nil {
+			covSummary.StrategyStats = adaptiveSched.Summary()
+		}
+	}
+
 	finishedAt := time.Now()
 	repParallel := 0
 	if opts.Parallel > 1 {
@@ -584,6 +624,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		Baseline:          baselineSummary,
 		Frontier:          frontierSummary,
 		Inject:            injectSummary,
+		Coverage:          covSummary,
 		Warnings:          warnings,
 		Findings:          findings,
 	}

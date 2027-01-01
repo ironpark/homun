@@ -224,6 +224,19 @@ func RenderMarkdown(rep *Report, hasOutDir bool) string {
 		fmt.Fprintf(&b, "| Frontier Corpus | `%d` -> `%d` (`+%d`, `%s`) |\n",
 			rep.Frontier.InitialSeeds, rep.Frontier.FinalSeeds, rep.Frontier.AddedSeeds, escapeMDCell(rep.Frontier.Dir))
 	}
+	if rep.Coverage != nil {
+		fmt.Fprintf(&b, "| Coverage Telemetry | `hits=+%d`, `edges=+%d`, `buckets=+%d`, `cmp=+%d`, `novelty=+%d`, `peak_corpus=%d` |\n",
+			rep.Coverage.CovHits, rep.Coverage.CovEdges, rep.Coverage.CovBuckets,
+			rep.Coverage.CmpProgress, rep.Coverage.NoveltyHits, rep.Coverage.PeakCorpusSize)
+		if len(rep.Coverage.StrategyStats) > 0 {
+			var parts []string
+			for _, st := range rep.Coverage.StrategyStats {
+				parts = append(parts, fmt.Sprintf("`%s`: %d rounds (reward=%.2f, findings=%d)",
+					escapeMDCell(st.Mode), st.Rounds, st.TotalReward, st.Findings))
+			}
+			fmt.Fprintf(&b, "| Adaptive Scheduler | %s |\n", strings.Join(parts, ", "))
+		}
+	}
 	if rep.Inject != nil {
 		fmt.Fprintf(&b, "| Inject | `%s` (granularity=`%s`, deps=%t) |\n",
 			escapeMDCell(strings.Join(rep.Inject.Targets, ",")),
@@ -385,6 +398,18 @@ func FormatConsoleSummary(rep *Report, outDir string) string {
 	if rep.Frontier != nil {
 		fmt.Fprintf(&b, "  frontier: %d -> %d (+%d) (%s)\n",
 			rep.Frontier.InitialSeeds, rep.Frontier.FinalSeeds, rep.Frontier.AddedSeeds, stripANSI(rep.Frontier.Dir))
+	}
+	if rep.Coverage != nil {
+		fmt.Fprintf(&b, "  coverage: hits=+%d edges=+%d buckets=+%d cmp=+%d novelty=+%d peak_corpus=%d\n",
+			rep.Coverage.CovHits, rep.Coverage.CovEdges, rep.Coverage.CovBuckets,
+			rep.Coverage.CmpProgress, rep.Coverage.NoveltyHits, rep.Coverage.PeakCorpusSize)
+		if len(rep.Coverage.StrategyStats) > 0 {
+			var parts []string
+			for _, st := range rep.Coverage.StrategyStats {
+				parts = append(parts, fmt.Sprintf("%s=%dr(%.2f)", st.Mode, st.Rounds, st.TotalReward))
+			}
+			fmt.Fprintf(&b, "  adaptive: %s\n", strings.Join(parts, " "))
+		}
 	}
 	for _, w := range rep.Warnings {
 		fmt.Fprintf(&b, "  warning: %s\n", stripANSI(w))
