@@ -21,6 +21,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `sim.HealAndConverge[M]` and `sim.ConvergeConfig` to deterministically heal partitions/delays, restart crashed nodes (all or selective), invoke optional per-step `Tick` hooks, and pump virtual time and message delivery until `Check()` succeeds or `MaxSteps` expires (wrapping `Check()`'s last error and `homun.WithFailureID`).
 - **Multi-language expansion architecture draft (`docs/POLYGLOT_DRAFT.md`)**:
   - Added exploratory RFC comparing polyglot architectures (`homun engine` protocol + thin SDKs, shared wire specs + native ports, and WASI host DST).
+- **CI adoption, GitHub Composite Action & workflow enhancements (`.github/actions/explore`, `.github/workflows`, `docs/CI.md`)**:
+  - Added official reusable GitHub Composite Action `.github/actions/explore/action.yml` with SHA-256-verified release binary installation (plus `source` and `local` build modes), automatic `actions/cache@v4` frontier corpus persistence, safe env-var argument wiring, SARIF 2.1.0 Code Scanning upload, artifact upload, `$GITHUB_STEP_SUMMARY` reporting, and structured outputs (`exit-code`, `report-json`, `report-md`, `sarif-file`, finding/round/check counts).
+  - Added dogfooding `.github/workflows/nightly-explore.yml` running adaptive exploration against example suites, updated `.github/workflows/ci.yml` to cache all nested module `go.sum` files, enforce `HOMUN_CORPUS_STRICT=1`, and test `bench/shrinking`, and added [docs/CI.md](docs/CI.md).
+- **`homun ui` Explore Report Viewer & `ggui v0.47.0` window enhancements (`cmd/homun/internal/ui`, `cmd/homun`)**:
+  - Added `-explore=<report.json>` to `homun ui` and a dedicated **Explore** tab (`Ctrl+6`) with baseline diff filtering (`All`, `New`, `Existing`, `Known`, `Verified`, `Resolved`), coverage & adaptive UCB1 telemetry display, confined trace path validation, one-click **Open Trace** loading directly into DST/Linearize/Disk/Concurrency tabs, and copyable `homun replay -emit-go` commands (with English, Korean, and Japanese localization).
+  - Enabled `ggui v0.47.0` window `AppID`, `PlacementKey` geometry persistence, `IdleMotion` GPU idle power savings, and `ggui/inspect/panel` support for debug inspector builds.
 
 ## [0.17.0] - 2027-01-01
 
