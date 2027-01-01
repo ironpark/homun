@@ -80,9 +80,9 @@ jobs:
 
       - name: Run continuous homun exploration
         id: explore
-        uses: ironpark/homun/.github/actions/explore@v0.17.0
+        uses: ironpark/homun/.github/actions/explore@v0.18.0
         with:
-          version: v0.17.0
+          version: v0.18.0
           packages: ./...
           mode: adaptive
           duration: 15m
@@ -102,9 +102,9 @@ Combine `-inject=sched` (or `-inject=all`) with `-mode=adaptive` to automaticall
 
 ```yaml
       - name: Concurrency & overlay DST exploration
-        uses: ironpark/homun/.github/actions/explore@v0.17.0
+        uses: ironpark/homun/.github/actions/explore@v0.18.0
         with:
-          version: v0.17.0
+          version: v0.18.0
           packages: ./internal/cluster ./internal/wal
           mode: adaptive
           rounds: "20"
@@ -121,9 +121,9 @@ To fail pull requests **only on newly introduced findings** while tracking known
 
 ```yaml
       - name: PR exploration diff against baseline
-        uses: ironpark/homun/.github/actions/explore@v0.17.0
+        uses: ironpark/homun/.github/actions/explore@v0.18.0
         with:
-          version: v0.17.0
+          version: v0.18.0
           packages: ./...
           mode: adaptive
           rounds: "6"
@@ -186,7 +186,7 @@ When a nightly run uploads `homun-explore-artifacts`:
 Download the release archive and verify `checksums.txt` before running `homun explore`:
 
 ```bash
-TAG="v0.17.0"
+TAG="v0.18.0"
 VER="${TAG#v}"
 ARCHIVE="homun_${VER}_linux_amd64.tar.gz"
 BASE="https://github.com/ironpark/homun/releases/download/${TAG}"

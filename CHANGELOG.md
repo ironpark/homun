@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.18.0] - 2027-01-02
+
 ### Added
 - **Overlay directed-edge coverage & Redqueen `CmpLog` guided mutation (`inject/cov`, `internal/injectrt`, `internal/tape`, `homun`, `cmd/homun/internal/overlay`)**:
   - Extended `inject/cov` with lock-free directed control-flow edge counters (`edgeCounters`, `SnapshotEdges`, `BeginIter`), per-iteration bounded `CmpLog` capture with per-site loop starvation caps (`DrainCmpLog`), and generic integer/string comparison probes (`CmpEq`/`CmpNe`/`CmpLt`/`CmpLe`/`CmpGt`/`CmpGe`, `CmpStrEq`/`CmpStrNe`).

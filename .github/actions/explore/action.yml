@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "homun CLI version to install: 'latest', a release tag (e.g. 'v0.17.0'), 'source' (go install), or 'local' (build ./cmd/homun from checkout)."
+    description: "homun CLI version to install: 'latest', a release tag (e.g. 'v0.18.0'), 'source' (go install), or 'local' (build ./cmd/homun from checkout)."
     required: false
     default: "latest"
   working-directory:
