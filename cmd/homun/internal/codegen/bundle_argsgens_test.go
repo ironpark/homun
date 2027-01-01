@@ -237,7 +237,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strings"
 	"testing"
 
 	"github.com/ironpark/homun"
@@ -433,8 +432,8 @@ func TestEmptySentinelAndMultiParamWithReplacement(t *testing.T) {
 	}
 }
 
-func TestWithArgsConflictValidateAndPanic(t *testing.T) {
-	// Unbound method WithOpenArgs is allowed.
+func TestWithArgsUnboundValidate(t *testing.T) {
+	// Unbound method WithOpenArgs is allowed and Validate() succeeds cleanly.
 	okSuite := NewBankSuite(bankSpec{}).WithOpenArgs(func(bankModel) homun.Gen[BankOpenArgs] {
 		g := DefaultBankOpenArgsGens()
 		g.Owner = gen.OneOf("alice", "bob")
@@ -442,32 +441,6 @@ func TestWithArgsConflictValidateAndPanic(t *testing.T) {
 	})
 	if err := okSuite.Validate(); err != nil {
 		t.Fatalf("WithOpenArgs should be allowed on unbound method: %v", err)
-	}
-
-	// Bundled method WithTransferArgs MUST fail Validate() and panic in Config().
-	badSuite := NewBankSuite(bankSpec{}).WithTransferArgs(func(bankModel) homun.Gen[BankTransferArgs] {
-		return DefaultBankTransferArgsGens().Gen()
-	})
-	err := badSuite.Validate()
-	if err == nil {
-		t.Fatal("expected Validate error when combining WithTransferArgs with spec.Bundle")
-	}
-	wantSub := "WithTransferArgs cannot be combined with spec.Bundle on Bank.Transfer; remove it from spec.Bundle and use DefaultBankTransferArgsGens() inside WithTransferArgs instead"
-	if !strings.Contains(err.Error(), wantSub) {
-		t.Fatalf("unexpected Validate error:\ngot:  %v\nwant: %s", err, wantSub)
-	}
-
-	panicked := false
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicked = true
-			}
-		}()
-		_ = badSuite.Config()
-	}()
-	if !panicked {
-		t.Fatal("expected Config() to panic when Validate() fails")
 	}
 }
 
@@ -521,6 +494,15 @@ func TestBankSequentialAndParallelHandleRebinding(t *testing.T) {
 	idxUsers := strings.Index(code, "BundleUsers(m M) stateful.Bundle[UserID]")
 	if idxAccounts < 0 || idxUsers < 0 || idxAccounts >= idxUsers {
 		t.Fatalf("expected BundleAccounts before BundleUsers on BankModel; idxAccounts=%d idxUsers=%d", idxAccounts, idxUsers)
+	}
+	// Verify bundle-bound methods do NOT emit With<Method>Args at compile time (unbound methods keep it).
+	if !strings.Contains(code, ") WithOpenArgs(") || !strings.Contains(code, ") WithAddUserArgs(") {
+		t.Fatalf("expected unbound methods to keep With<Method>Args:\n%s", code)
+	}
+	for _, forbidden := range []string{") WithTransferArgs(", ") WithAssignArgs(", ") WithCloseArgs(", "customGenSet"} {
+		if strings.Contains(code, forbidden) {
+			t.Fatalf("bundle-bound method must not emit %q:\n%s", forbidden, code)
+		}
 	}
 
 	runGo(t, dir, "test", "-count=1", "-race", "./...")
@@ -1629,16 +1611,6 @@ func TestWithUnboundArgsKeepsBundleStrict(t *testing.T) {
 		t.Fatalf("Validate() failed: %v", err)
 	}
 	stateful.Run(t, suite.Config(), homun.WithChecks(30), homun.WithSeed(5), homun.WithNoCache())
-
-	// WithUpdateArgs still fails Validate() and mentions WithUpdateUnboundArgs.
-	bad := NewCacheSuite(cacheSpec{}, gen.IntRange(1, 5)).
-		WithUpdateArgs(func(cacheModel) homun.Gen[CacheUpdateArgs[int]] {
-			return DefaultCacheUpdateArgsGens(gen.IntRange(1, 5)).Gen()
-		})
-	err := bad.Validate()
-	if err == nil || !strings.Contains(err.Error(), "WithUpdateUnboundArgs") {
-		t.Fatalf("expected Validate error mentioning WithUpdateUnboundArgs, got %v", err)
-	}
 }
 `,
 	})
@@ -1650,6 +1622,9 @@ func TestWithUnboundArgsKeepsBundleStrict(t *testing.T) {
 	code := string(src)
 	if !strings.Contains(code, "WithUpdateUnboundArgs(fn func(M, *CacheUpdateArgsGens[V]))") {
 		t.Fatalf("expected WithUpdateUnboundArgs on CacheSuiteBuilder:\n%s", code)
+	}
+	if strings.Contains(code, ") WithUpdateArgs(") || strings.Contains(code, ") WithGetArgs(") {
+		t.Fatalf("bundle-bound methods must not emit With<Method>Args:\n%s", code)
 	}
 	if strings.Contains(code, "WithGetUnboundArgs") {
 		t.Fatalf("Get has no unbound params and must not emit WithGetUnboundArgs")

@@ -584,18 +584,20 @@ func (g *generator) prepareStatefulParamGens(ctx *statefulCtx) error {
 		}
 	}
 
+	hasMixedBundles := false
+	for _, m := range ctx.methods {
+		if m.hasMixedBundles() {
+			hasMixedBundles = true
+			ctx.mathAlias = g.imports.add("math", "math")
+			break
+		}
+	}
 	ctx.needsValidate = len(ctx.tps) > 0 || ctx.hasCustomArgs || len(ctx.bundlePools) > 0
-	if ctx.needsValidate {
+	if len(ctx.tps) > 0 || ctx.hasCustomArgs || ctx.hasGenericBundlePool || hasMixedBundles {
 		needsFmt = true
 	}
 	if needsFmt {
 		ctx.fmtAlias = g.imports.add("fmt", "fmt")
-	}
-	for _, m := range ctx.methods {
-		if m.hasMixedBundles() {
-			ctx.mathAlias = g.imports.add("math", "math")
-			break
-		}
 	}
 	if len(ctx.tps) > 0 {
 		ctx.mutableHelperName = g.ensureMutableReflectHelper(ctx.ifaceName)
@@ -839,10 +841,11 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 			usedBuilderFields[ctx.tpNoCloneFields[tp.name]] = true
 		}
 		for _, m := range ctx.methods {
-			usedBuilderFields["gen"+m.name] = true
+			if !m.hasBundles() {
+				usedBuilderFields["gen"+m.name] = true
+			}
 			usedBuilderFields["pre"+m.name] = true
 			usedBuilderFields["prepare"+m.name] = true
-			usedBuilderFields["customGenSet"+m.name] = true
 			usedBuilderFields["unbound"+m.name] = true
 			usedBuilderFields["mixedProb"+m.name] = true
 			usedBuilderFields["weight"+m.name] = true
@@ -868,9 +871,7 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 	}
 	for _, m := range ctx.methods {
 		argsExpr := ctx.ifaceName + m.name + "Args" + ctx.tpArgs
-		fmt.Fprintf(b, "\tgen%s    func(%s) %s.Gen[%s]\n", m.name, ctx.modelTP, g.homunAlias, argsExpr)
 		if m.hasBundles() {
-			fmt.Fprintf(b, "\tcustomGenSet%s bool\n", m.name)
 			if m.hasFallbackArgsGens() {
 				argsGensExpr := ctx.ifaceName + m.name + "ArgsGens" + ctx.tpArgs
 				fmt.Fprintf(b, "\tunbound%s func(%s, *%s)\n", m.name, ctx.modelTP, argsGensExpr)
@@ -878,6 +879,8 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 			if m.hasMixedBundles() {
 				fmt.Fprintf(b, "\tmixedProb%s float64\n", m.name)
 			}
+		} else {
+			fmt.Fprintf(b, "\tgen%s    func(%s) %s.Gen[%s]\n", m.name, ctx.modelTP, g.homunAlias, argsExpr)
 		}
 		fmt.Fprintf(b, "\tpre%s    func(%s, %s) bool\n", m.name, ctx.modelTP, argsExpr)
 		if m.customArgs {
@@ -923,14 +926,16 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 		if m.hasMixedBundles() {
 			fmt.Fprintf(b, "\t\tmixedProb%s: 0.75,\n", m.name)
 		}
-		if m.customArgs {
-			fmt.Fprintf(b, "\t\tgen%s: %s,\n", m.name, customParamVar[m.name])
-		} else if len(m.params) == 0 {
-			genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
-			fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] { return %s.Const(%s{}) },\n", m.name, ctx.modelTP, g.homunAlias, argsExpr, genAlias, argsExpr)
-		} else {
-			fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] {\n", m.name, ctx.modelTP, g.homunAlias, argsExpr)
-			fmt.Fprintf(b, "\t\t\treturn Default%s%sArgsGens(%s).Gen()\n\t\t},\n", ctx.ifaceName, m.name, strings.Join(ctx.tpGenCallArgs, ", "))
+		if !m.hasBundles() {
+			if m.customArgs {
+				fmt.Fprintf(b, "\t\tgen%s: %s,\n", m.name, customParamVar[m.name])
+			} else if len(m.params) == 0 {
+				genAlias := g.imports.add("github.com/ironpark/homun/gen", "gen")
+				fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] { return %s.Const(%s{}) },\n", m.name, ctx.modelTP, g.homunAlias, argsExpr, genAlias, argsExpr)
+			} else {
+				fmt.Fprintf(b, "\t\tgen%s: func(%s) %s.Gen[%s] {\n", m.name, ctx.modelTP, g.homunAlias, argsExpr)
+				fmt.Fprintf(b, "\t\t\treturn Default%s%sArgsGens(%s).Gen()\n\t\t},\n", ctx.ifaceName, m.name, strings.Join(ctx.tpGenCallArgs, ", "))
+			}
 		}
 	}
 	fmt.Fprintf(b, "\t}\n}\n\n")
@@ -966,7 +971,9 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 		usedBuilderMethods[ctx.tpNoCloneMethods[tp.name]] = true
 	}
 	for _, m := range ctx.methods {
-		usedBuilderMethods["With"+m.name+"Args"] = true
+		if !m.hasBundles() {
+			usedBuilderMethods["With"+m.name+"Args"] = true
+		}
 		usedBuilderMethods["Pre"+m.name] = true
 		usedBuilderMethods["Weight"+m.name] = true
 		if m.customArgs {
@@ -987,8 +994,6 @@ func (g *generator) emitStatefulSuiteBuilder(b *bytes.Buffer, ctx *statefulCtx) 
 	for _, m := range ctx.methods {
 		argsExpr := ctx.ifaceName + m.name + "Args" + ctx.tpArgs
 		if m.hasBundles() {
-			fmt.Fprintf(b, "func (%s *%s%s) With%sArgs(fn func(%s) %s.Gen[%s]) *%s%s { %s.gen%s = fn; %s.customGenSet%s = true; return %s }\n",
-				ctx.bRecv, ctx.builderType, ctx.allArgs, m.name, ctx.modelTP, g.homunAlias, argsExpr, ctx.builderType, ctx.allArgs, ctx.bRecv, m.name, ctx.bRecv, m.name, ctx.bRecv)
 			if m.hasFallbackArgsGens() {
 				argsGensExpr := ctx.ifaceName + m.name + "ArgsGens" + ctx.tpArgs
 				uName := ctx.unboundMethodName[m.name]
@@ -1032,16 +1037,6 @@ func (g *generator) emitStatefulValidate(b *bytes.Buffer, ctx *statefulCtx) {
 		}
 	}
 	for _, m := range ctx.methods {
-		if m.hasBundles() {
-			hintArgs := strings.Join(ctx.tpGenCallArgs, ", ")
-			if m.hasFallbackArgsGens() {
-				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with spec.Bundle on %s.%s; remove it from spec.Bundle and use Default%s%sArgsGens(%s) inside With%sArgs instead, or use %s to customize unbound params\")\n\t}\n",
-					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, hintArgs, m.name, ctx.unboundMethodName[m.name])
-			} else {
-				fmt.Fprintf(b, "\tif %s.customGenSet%s {\n\t\treturn %s.Errorf(\"homun: %s: With%sArgs cannot be combined with spec.Bundle on %s.%s; remove it from spec.Bundle and use Default%s%sArgsGens(%s) inside With%sArgs instead\")\n\t}\n",
-					ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, m.name, ctx.ifaceName, m.name, ctx.ifaceName, m.name, hintArgs, m.name)
-			}
-		}
 		if m.hasMixedBundles() {
 			fmt.Fprintf(b, "\tif %s.IsNaN(%s.mixedProb%s) || %s.mixedProb%s < 0 || %s.mixedProb%s > 1 {\n\t\treturn %s.Errorf(\"homun: %s: %s (%%g) must be in [0, 1]\", %s.mixedProb%s)\n\t}\n",
 				ctx.mathAlias, ctx.bRecv, m.name, ctx.bRecv, m.name, ctx.bRecv, m.name, ctx.fmtAlias, ctx.builderType, ctx.mixedProbMethodName[m.name], ctx.bRecv, m.name)

@@ -1270,27 +1270,21 @@ func (a SessionStoreTouchAction[M]) Invoke(sut SessionStore) stateful.Observatio
 
 // SessionStoreSuiteBuilder builds sequential and parallel stateful configs for SessionStore.
 type SessionStoreSuiteBuilder[M any] struct {
-	spec               SessionStoreModel[M]
-	maxSteps           int
-	closeSUT           func(SessionStore)
-	checkInvariant     func(SessionStore, M) error
-	afterStep          func(*homun.T, SessionStore, M)
-	genCreate          func(M) homun.Gen[SessionStoreCreateArgs]
-	preCreate          func(M, SessionStoreCreateArgs) bool
-	weightCreate       int
-	genGet             func(M) homun.Gen[SessionStoreGetArgs]
-	customGenSetGet    bool
-	preGet             func(M, SessionStoreGetArgs) bool
-	weightGet          int
-	genRevoke          func(M) homun.Gen[SessionStoreRevokeArgs]
-	customGenSetRevoke bool
-	preRevoke          func(M, SessionStoreRevokeArgs) bool
-	weightRevoke       int
-	genTouch           func(M) homun.Gen[SessionStoreTouchArgs]
-	customGenSetTouch  bool
-	unboundTouch       func(M, *SessionStoreTouchArgsGens)
-	preTouch           func(M, SessionStoreTouchArgs) bool
-	weightTouch        int
+	spec           SessionStoreModel[M]
+	maxSteps       int
+	closeSUT       func(SessionStore)
+	checkInvariant func(SessionStore, M) error
+	afterStep      func(*homun.T, SessionStore, M)
+	genCreate      func(M) homun.Gen[SessionStoreCreateArgs]
+	preCreate      func(M, SessionStoreCreateArgs) bool
+	weightCreate   int
+	preGet         func(M, SessionStoreGetArgs) bool
+	weightGet      int
+	preRevoke      func(M, SessionStoreRevokeArgs) bool
+	weightRevoke   int
+	unboundTouch   func(M, *SessionStoreTouchArgsGens)
+	preTouch       func(M, SessionStoreTouchArgs) bool
+	weightTouch    int
 }
 
 // NewSessionStoreSuite initializes a SessionStoreSuiteBuilder with default argument generators.
@@ -1302,18 +1296,9 @@ func NewSessionStoreSuite[M any](spec SessionStoreModel[M]) *SessionStoreSuiteBu
 		genCreate: func(M) homun.Gen[SessionStoreCreateArgs] {
 			return DefaultSessionStoreCreateArgsGens().Gen()
 		},
-		weightGet: 1,
-		genGet: func(M) homun.Gen[SessionStoreGetArgs] {
-			return DefaultSessionStoreGetArgsGens().Gen()
-		},
+		weightGet:    1,
 		weightRevoke: 1,
-		genRevoke: func(M) homun.Gen[SessionStoreRevokeArgs] {
-			return DefaultSessionStoreRevokeArgsGens().Gen()
-		},
-		weightTouch: 1,
-		genTouch: func(M) homun.Gen[SessionStoreTouchArgs] {
-			return DefaultSessionStoreTouchArgsGens().Gen()
-		},
+		weightTouch:  1,
 	}
 }
 
@@ -1347,11 +1332,6 @@ func (b *SessionStoreSuiteBuilder[M]) WeightCreate(w int) *SessionStoreSuiteBuil
 	return b
 }
 
-func (b *SessionStoreSuiteBuilder[M]) WithGetArgs(fn func(M) homun.Gen[SessionStoreGetArgs]) *SessionStoreSuiteBuilder[M] {
-	b.genGet = fn
-	b.customGenSetGet = true
-	return b
-}
 func (b *SessionStoreSuiteBuilder[M]) PreGet(fn func(M, SessionStoreGetArgs) bool) *SessionStoreSuiteBuilder[M] {
 	b.preGet = fn
 	return b
@@ -1361,23 +1341,12 @@ func (b *SessionStoreSuiteBuilder[M]) WeightGet(w int) *SessionStoreSuiteBuilder
 	return b
 }
 
-func (b *SessionStoreSuiteBuilder[M]) WithRevokeArgs(fn func(M) homun.Gen[SessionStoreRevokeArgs]) *SessionStoreSuiteBuilder[M] {
-	b.genRevoke = fn
-	b.customGenSetRevoke = true
-	return b
-}
 func (b *SessionStoreSuiteBuilder[M]) PreRevoke(fn func(M, SessionStoreRevokeArgs) bool) *SessionStoreSuiteBuilder[M] {
 	b.preRevoke = fn
 	return b
 }
 func (b *SessionStoreSuiteBuilder[M]) WeightRevoke(w int) *SessionStoreSuiteBuilder[M] {
 	b.weightRevoke = w
-	return b
-}
-
-func (b *SessionStoreSuiteBuilder[M]) WithTouchArgs(fn func(M) homun.Gen[SessionStoreTouchArgs]) *SessionStoreSuiteBuilder[M] {
-	b.genTouch = fn
-	b.customGenSetTouch = true
 	return b
 }
 
@@ -1397,15 +1366,6 @@ func (b *SessionStoreSuiteBuilder[M]) WeightTouch(w int) *SessionStoreSuiteBuild
 
 // Validate checks that all required custom argument generators, bundle bindings, and mutable generic type cloners are valid.
 func (b *SessionStoreSuiteBuilder[M]) Validate() error {
-	if b.customGenSetGet {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithGetArgs cannot be combined with spec.Bundle on SessionStore.Get; remove it from spec.Bundle and use DefaultSessionStoreGetArgsGens() inside WithGetArgs instead")
-	}
-	if b.customGenSetRevoke {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithRevokeArgs cannot be combined with spec.Bundle on SessionStore.Revoke; remove it from spec.Bundle and use DefaultSessionStoreRevokeArgsGens() inside WithRevokeArgs instead")
-	}
-	if b.customGenSetTouch {
-		return fmt.Errorf("homun: SessionStoreSuiteBuilder: WithTouchArgs cannot be combined with spec.Bundle on SessionStore.Touch; remove it from spec.Bundle and use DefaultSessionStoreTouchArgsGens() inside WithTouchArgs instead, or use WithTouchUnboundArgs to customize unbound params")
-	}
 	return nil
 }
 
