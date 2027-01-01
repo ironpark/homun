@@ -106,7 +106,7 @@ func TestWatchdogJoinsCleanlyOnReturn(t *testing.T) {
 }
 
 func TestLockDepDepthAndEdgeCaps(t *testing.T) {
-	s := &Scheduler{
+	s := &scheduler{
 		cfg: Config{DetectLockOrder: true},
 	}
 	w := &worker{pathStr: "0"}
@@ -122,7 +122,7 @@ func TestLockDepDepthAndEdgeCaps(t *testing.T) {
 }
 
 func TestOutsideCondDiagnosticDoesNotClaimInsideBubble(t *testing.T) {
-	s := &Scheduler{}
+	s := &scheduler{}
 	s.recordOutsideUntracked(0, "Cond.Signal")
 	if strings.Contains(s.untrackedMsg, "inside controlled bubble") {
 		t.Fatalf("unexpected diagnostic claiming inside controlled bubble: %q", s.untrackedMsg)
@@ -134,11 +134,11 @@ func TestOutsideCondDiagnosticDoesNotClaimInsideBubble(t *testing.T) {
 
 func TestMapCrossBubbleSharedLockDetection(t *testing.T) {
 	var shared Map
-	s1 := &Scheduler{
+	s1 := &scheduler{
 		bubbleID:  101,
 		mapModels: make(map[*Map]struct{}),
 	}
-	s2 := &Scheduler{
+	s2 := &scheduler{
 		bubbleID:  102,
 		mapModels: make(map[*Map]struct{}),
 	}

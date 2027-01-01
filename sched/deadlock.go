@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-func (s *Scheduler) wakeAllLocked(waiters []*worker) {
+func (s *scheduler) wakeAllLocked(waiters []*worker) {
 	woke := false
 	for _, w := range waiters {
 		if w.state == stateBlockedLock || w.state == stateBlockedRWL || w.state == stateBlockedWG || w.state == stateBlockedOnce {
@@ -31,7 +31,7 @@ func appendUniqueWorker(ws []*worker, w *worker) []*worker {
 // detectWaitForDeadlockLocked checks the exact wait-for graph over modeled Mutex, RWMutex,
 // and Once primitives for any cycle. Returns a descriptive cycle string and canonical closed
 // worker path slice rotated to start at the minimum numeric path when found.
-func (s *Scheduler) detectWaitForDeadlockLocked() (string, []string) {
+func (s *scheduler) detectWaitForDeadlockLocked() (string, []string) {
 	const (
 		unvisited = 0
 		visiting  = 1
@@ -198,10 +198,10 @@ func (w *worker) releaseAllHeldLocks() {
 }
 
 // sweepResidualLocksLocked unlocks any physical sync.Mutex/sync.RWMutex/Once and releases
-// Cond bubble ownership still held by this Scheduler at teardown (e.g. locks left held by a
+// Cond bubble ownership still held by this scheduler at teardown (e.g. locks left held by a
 // worker that exited without unlocking or by an unabortable native-blocked worker) so
 // package-level primitives can be cleanly reused across sequential runs.
-func (s *Scheduler) sweepResidualLocksLocked() {
+func (s *scheduler) sweepResidualLocksLocked() {
 	for m, lm := range s.mutexModels {
 		if lm.owner != nil {
 			lm.owner.removeHeldLock(m, true)
@@ -267,7 +267,7 @@ func (s *Scheduler) sweepResidualLocksLocked() {
 	}
 }
 
-func (s *Scheduler) formatWorkerDumpLocked() string {
+func (s *scheduler) formatWorkerDumpLocked() string {
 	ws := slices.Clone(s.workers)
 	slices.SortFunc(ws, func(a, b *worker) int { return comparePath(a.path, b.path) })
 	var b strings.Builder

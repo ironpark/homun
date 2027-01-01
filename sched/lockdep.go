@@ -78,7 +78,7 @@ func (w *worker) removeAllHeldLock(lockPtr any, write bool) {
 
 // recordLockOrderAttemptLocked records Goodlock directed edges (A -> B) for every lock A
 // currently held by w when w attempts a blocking Lock/RLock on B (A != B).
-func (s *Scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID string, bWrite bool, acqPC uintptr) {
+func (s *scheduler) recordLockOrderAttemptLocked(w *worker, lockPtr any, bID string, bWrite bool, acqPC uintptr) {
 	if !s.cfg.DetectLockOrder || s.aborted || s.traceFrozen || bID == "" || len(w.heldOrder) == 0 {
 		return
 	}

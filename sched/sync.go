@@ -8,7 +8,7 @@ import (
 
 // Mutex is a zero-value-safe controlled mutual exclusion lock.
 // Outside an active sched.Run bubble it delegates directly to sync.Mutex; inside a controlled
-// bubble its ownership and waiter queue are modeled per-run by the Scheduler so contention
+// bubble its ownership and waiter queue are modeled per-run by the scheduler so contention
 // is durably blocked in synctest and scheduled deterministically via Choice-Tape PCT.
 type Mutex struct {
 	mu sync.Mutex
@@ -20,7 +20,7 @@ type mutexModel struct {
 	waiters []*worker
 }
 
-func (s *Scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
+func (s *scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
 	lm, ok := s.mutexModels[m]
 	if !ok {
 		var id string
@@ -34,7 +34,7 @@ func (s *Scheduler) getMutexModelLocked(m *Mutex) *mutexModel {
 	return lm
 }
 
-func (s *Scheduler) tryAcquirePhysicalMutexLocked(m *Mutex, pc uintptr, op string) bool {
+func (s *scheduler) tryAcquirePhysicalMutexLocked(m *Mutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if m.mu.TryLock() {
 		trackGlobalLockAcquireLocked(m, s.bubbleID)
@@ -56,7 +56,7 @@ func (s *Scheduler) tryAcquirePhysicalMutexLocked(m *Mutex, pc uintptr, op strin
 	return false
 }
 
-func (s *Scheduler) reportUnlockWithNoLocalOwner(lockPtr any, pc uintptr, op string) {
+func (s *scheduler) reportUnlockWithNoLocalOwner(lockPtr any, pc uintptr, op string) {
 	globalLockMu.Lock()
 	otherBubble := ownedByOtherBubbleLocked(lockPtr, s.bubbleID)
 	globalLockMu.Unlock()
@@ -261,7 +261,7 @@ type rwModel struct {
 	writerReserved bool // prevents new readers from barging ahead of woken writer waiters
 }
 
-func (s *Scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
+func (s *scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
 	rm, ok := s.rwModels[rw]
 	if !ok {
 		var id string
@@ -279,7 +279,7 @@ func (s *Scheduler) getRWModelLocked(rw *RWMutex) *rwModel {
 	return rm
 }
 
-func (s *Scheduler) tryAcquirePhysicalRWWriteLocked(rw *RWMutex, pc uintptr, op string) bool {
+func (s *scheduler) tryAcquirePhysicalRWWriteLocked(rw *RWMutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if rw.mu.TryLock() {
 		trackGlobalLockAcquireLocked(rw, s.bubbleID)
@@ -301,7 +301,7 @@ func (s *Scheduler) tryAcquirePhysicalRWWriteLocked(rw *RWMutex, pc uintptr, op 
 	return false
 }
 
-func (s *Scheduler) tryAcquirePhysicalRWReadLocked(rw *RWMutex, pc uintptr, op string) bool {
+func (s *scheduler) tryAcquirePhysicalRWReadLocked(rw *RWMutex, pc uintptr, op string) bool {
 	globalLockMu.Lock()
 	if rw.mu.TryRLock() {
 		trackGlobalLockAcquireLocked(rw, s.bubbleID)
@@ -327,7 +327,7 @@ func (s *Scheduler) tryAcquirePhysicalRWReadLocked(rw *RWMutex, pc uintptr, op s
 // releases the lock, queued readers are admitted as a cohort (preventing writer starvation
 // even when additional writers are also queued in writerWaiters). Otherwise queued writers
 // are woken with writerReserved=true so new readers cannot barge.
-func (s *Scheduler) wakeRWAfterWriteUnlockLocked(rm *rwModel) {
+func (s *scheduler) wakeRWAfterWriteUnlockLocked(rm *rwModel) {
 	if rm.writer != nil {
 		return
 	}
@@ -349,7 +349,7 @@ func (s *Scheduler) wakeRWAfterWriteUnlockLocked(rm *rwModel) {
 
 // wakeRWAfterLastRUnlockLocked wakes queued writers (with writerReserved=true to prevent
 // reader barging) once all active and admitted-cohort readers have finished.
-func (s *Scheduler) wakeRWAfterLastRUnlockLocked(rm *rwModel) {
+func (s *scheduler) wakeRWAfterLastRUnlockLocked(rm *rwModel) {
 	if rm.writer != nil || len(rm.readers) > 0 || len(rm.readerCohort) > 0 {
 		return
 	}

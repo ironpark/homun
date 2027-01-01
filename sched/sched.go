@@ -174,7 +174,7 @@ type frozenSnapshot struct {
 }
 
 type worker struct {
-	sched      *Scheduler
+	sched      *scheduler
 	path       []int
 	pathStr    string
 	childCount int
@@ -199,8 +199,8 @@ type worker struct {
 	heldOrder     []heldLock
 }
 
-// Scheduler coordinates deterministic 1-token goroutine execution inside a synctest bubble.
-type Scheduler struct {
+// scheduler coordinates deterministic 1-token goroutine execution inside a synctest bubble.
+type scheduler struct {
 	bubbleID uint64
 	plan     Schedule
 	cfg      Config
@@ -260,10 +260,10 @@ type Scheduler struct {
 // section in the current iteration so a later passing sched.Run does not overwrite it.
 var failingSchedRuns sync.Map // map[*homun.T]struct{}
 
-// activeBubbles maps Go 1.27 synctest bubble ID -> *Scheduler so goroutines inside a
+// activeBubbles maps Go 1.27 synctest bubble ID -> *scheduler so goroutines inside a
 // controlled bubble can be checked for untracked access without global single-run locks.
 var (
-	activeBubbles     sync.Map // map[uint64]*Scheduler
+	activeBubbles     sync.Map // map[uint64]*scheduler
 	activeBubbleCount atomic.Int64
 )
 
@@ -309,7 +309,7 @@ func ownedByOtherBubbleLocked(lockPtr any, bubbleID uint64) bool {
 	return false
 }
 
-func lookupSchedulerForBubble(bubbleID uint64) (*Scheduler, bool) {
+func lookupSchedulerForBubble(bubbleID uint64) (*scheduler, bool) {
 	if bubbleID == 0 {
 		return nil, false
 	}
@@ -317,7 +317,7 @@ func lookupSchedulerForBubble(bubbleID uint64) (*Scheduler, bool) {
 	if !ok {
 		return nil, false
 	}
-	return v.(*Scheduler), true
+	return v.(*scheduler), true
 }
 
 func isSchedInternalFunc(fn string) bool {
@@ -536,7 +536,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 		}
 		slices.Sort(changeSteps)
 
-		s := &Scheduler{
+		s := &scheduler{
 			bubbleID:     bubbleInfo.BubbleID,
 			plan:         plan,
 			cfg:          cfg,
@@ -817,7 +817,7 @@ func Run(t *homun.T, cfg Config, fn func(ctx context.Context)) Report {
 	return rep
 }
 
-func (s *Scheduler) spawnWorkerLocked(path []int, fn func(), onExit func(), parentNode any) *worker {
+func (s *scheduler) spawnWorkerLocked(path []int, fn func(), onExit func(), parentNode any) *worker {
 	pCopy := slices.Clone(path)
 	prio := s.plan.Priorities[hashSpawnPath(pCopy)]
 	spawnPC := captureUserPC()
@@ -921,7 +921,7 @@ func captureWorkerPanic(r any) any {
 	}
 }
 
-func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
+func (s *scheduler) abortAndDrain(cancelRun context.CancelFunc) {
 	s.mu.Lock()
 	s.aborted = true
 	s.mu.Unlock()
@@ -989,7 +989,7 @@ func (s *Scheduler) abortAndDrain(cancelRun context.CancelFunc) {
 	}
 }
 
-func (s *Scheduler) countLiveWorkersLocked() int {
+func (s *scheduler) countLiveWorkersLocked() int {
 	n := 0
 	for _, w := range s.workers {
 		if w.state != stateExited {
@@ -999,7 +999,7 @@ func (s *Scheduler) countLiveWorkersLocked() int {
 	return n
 }
 
-func (s *Scheduler) hasRunnableLocked() bool {
+func (s *scheduler) hasRunnableLocked() bool {
 	for _, w := range s.workers {
 		if w.state == stateRunnable {
 			return true
@@ -1008,7 +1008,7 @@ func (s *Scheduler) hasRunnableLocked() bool {
 	return false
 }
 
-func (s *Scheduler) collectRunnableSortedLocked() []*worker {
+func (s *scheduler) collectRunnableSortedLocked() []*worker {
 	var out []*worker
 	for _, w := range s.workers {
 		if w.state == stateRunnable {
@@ -1021,7 +1021,7 @@ func (s *Scheduler) collectRunnableSortedLocked() []*worker {
 	return out
 }
 
-func (s *Scheduler) pickHighestPriorityLocked(runnable []*worker) *worker {
+func (s *scheduler) pickHighestPriorityLocked(runnable []*worker) *worker {
 	best := runnable[0]
 	for _, w := range runnable[1:] {
 		if w.priority > best.priority {
@@ -1031,14 +1031,14 @@ func (s *Scheduler) pickHighestPriorityLocked(runnable []*worker) *worker {
 	return best
 }
 
-func (s *Scheduler) signalArrivalLocked() {
+func (s *scheduler) signalArrivalLocked() {
 	select {
 	case s.anyArrival <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Scheduler) lockIDOfLocked(obj any) string {
+func (s *scheduler) lockIDOfLocked(obj any) string {
 	switch x := obj.(type) {
 	case *Mutex:
 		if lm := s.mutexModels[x]; lm != nil {
@@ -1064,7 +1064,7 @@ func (s *Scheduler) lockIDOfLocked(obj any) string {
 	return ""
 }
 
-func (s *Scheduler) freezeSnapshotLocked(deadlock bool, cycle []string) {
+func (s *scheduler) freezeSnapshotLocked(deadlock bool, cycle []string) {
 	if s.frozen.captured {
 		return
 	}
@@ -1095,7 +1095,7 @@ func (s *Scheduler) freezeSnapshotLocked(deadlock bool, cycle []string) {
 	}
 }
 
-func (s *Scheduler) finalizeReport(plan Schedule) Report {
+func (s *scheduler) finalizeReport(plan Schedule) Report {
 	s.mu.Lock()
 	if !s.frozen.captured {
 		s.freezeSnapshotLocked(false, nil)
@@ -1146,7 +1146,7 @@ func (s *Scheduler) finalizeReport(plan Schedule) Report {
 	return rep
 }
 
-func (s *Scheduler) recordTraceFullLocked(ev rawEvent) {
+func (s *scheduler) recordTraceFullLocked(ev rawEvent) {
 	if s.aborted || s.traceFrozen {
 		return
 	}
@@ -1155,7 +1155,7 @@ func (s *Scheduler) recordTraceFullLocked(ev rawEvent) {
 	}
 }
 
-func (s *Scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
+func (s *scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
 	s.recordTraceFullLocked(rawEvent{
 		step:   s.steps,
 		worker: workerPath,
@@ -1164,7 +1164,7 @@ func (s *Scheduler) recordTraceLocked(workerPath, kind string, pc uintptr) {
 	})
 }
 
-func (s *Scheduler) recordTraceWithLockLocked(workerPath, kind, lockID string, pc uintptr) {
+func (s *scheduler) recordTraceWithLockLocked(workerPath, kind, lockID string, pc uintptr) {
 	s.recordTraceFullLocked(rawEvent{
 		step:   s.steps,
 		worker: workerPath,
@@ -1174,7 +1174,7 @@ func (s *Scheduler) recordTraceWithLockLocked(workerPath, kind, lockID string, p
 	})
 }
 
-func (s *Scheduler) recordViolationLocked(failID string, pc uintptr, msg string) {
+func (s *scheduler) recordViolationLocked(failID string, pc uintptr, msg string) {
 	if s.untrackedMsg == "" {
 		s.untrackedFailID = failID
 		loc := symbolizePC(pc)
@@ -1187,13 +1187,13 @@ func (s *Scheduler) recordViolationLocked(failID string, pc uintptr, msg string)
 	}
 }
 
-func (s *Scheduler) recordViolation(failID string, pc uintptr, msg string) {
+func (s *scheduler) recordViolation(failID string, pc uintptr, msg string) {
 	s.mu.Lock()
 	s.recordViolationLocked(failID, pc, msg)
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) recordUntrackedLocked(pc uintptr, op string) {
+func (s *scheduler) recordUntrackedLocked(pc uintptr, op string) {
 	s.recordViolationLocked(
 		FailureUntracked,
 		pc,
@@ -1201,19 +1201,19 @@ func (s *Scheduler) recordUntrackedLocked(pc uintptr, op string) {
 	)
 }
 
-func (s *Scheduler) recordUntracked(pc uintptr, op string) {
+func (s *scheduler) recordUntracked(pc uintptr, op string) {
 	s.mu.Lock()
 	s.recordUntrackedLocked(pc, op)
 	s.mu.Unlock()
 }
 
-// lookupCurrent returns the active (*Scheduler, *worker) for the calling goroutine.
+// lookupCurrent returns the active (*scheduler, *worker) for the calling goroutine.
 // Returns (nil, nil, false) when no controlled scheduler is active or the goroutine is
 // outside any active controlled bubble (clean passthrough).
 // If the goroutine is inside an active controlled bubble WITHOUT being tracked, it records
-// FailureUntracked on that bubble's Scheduler and returns (sched, nil, true); callers MUST
+// FailureUntracked on that bubble's scheduler and returns (sched, nil, true); callers MUST
 // NOT fall through to blocking stdlib operations when active && w == nil.
-func lookupCurrent(op string) (*Scheduler, *worker, bool) {
+func lookupCurrent(op string) (*scheduler, *worker, bool) {
 	if !goregistry.Active() && activeBubbleCount.Load() == 0 {
 		return nil, nil, false
 	}

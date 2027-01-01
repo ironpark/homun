@@ -14,7 +14,7 @@ import (
 // Outside an active sched.Run bubble it delegates to sync.Cond through a forwarding Locker
 // that reads c.L dynamically on each Lock/Unlock (avoiding snapshotting nil c.L in once.Do).
 // Inside sched.Run it maintains a deterministic FIFO waiter queue modeled per-run on the
-// Scheduler with full abort handling, copy checking, and homun ui visibility ("C1"...).
+// scheduler with full abort handling, copy checking, and homun ui visibility ("C1"...).
 //
 // When using a raw stdlib sync.Mutex (instead of sched.Mutex) as L inside sched.Run, note that
 // aborting Wait unwinds without re-locking L, so a deferred raw Mutex.Unlock may trigger a
@@ -73,7 +73,7 @@ func (c *Cond) initStd() {
 // s's synctest bubble. Unlike recordUntracked, it must NOT call s.signalArrivalLocked()
 // because s.anyArrival is a synctest-bubble channel and sending on it from outside the
 // bubble triggers a Go runtime fatal error.
-func (s *Scheduler) recordOutsideUntracked(pc uintptr, op string) {
+func (s *scheduler) recordOutsideUntracked(pc uintptr, op string) {
 	s.mu.Lock()
 	if s.untrackedMsg == "" {
 		s.untrackedFailID = FailureUntracked
@@ -115,7 +115,7 @@ func (c *Cond) enterOutside(op string) (cleanup func(), conflict bool) {
 // claimCondLocked claims bubble ownership of c in globalLockOwners while preserving the
 // strict s.mu -> globalLockMu lock order. If another active WithWorkers bubble owns c,
 // it records FailureSharedLock and returns (nil, false).
-func (s *Scheduler) claimCondLocked(c *Cond, pc uintptr, op string) (*condModel, bool) {
+func (s *scheduler) claimCondLocked(c *Cond, pc uintptr, op string) (*condModel, bool) {
 	if s.aborted || s.finished {
 		return nil, false
 	}
@@ -608,7 +608,7 @@ type poolModel struct {
 	items []any
 }
 
-func (s *Scheduler) getPoolModelLocked(p *Pool) *poolModel {
+func (s *scheduler) getPoolModelLocked(p *Pool) *poolModel {
 	pm, ok := s.poolModels[p]
 	if !ok {
 		pm = &poolModel{}

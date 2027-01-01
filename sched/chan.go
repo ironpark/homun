@@ -11,7 +11,7 @@ import (
 	"github.com/ironpark/homun/internal/goregistry"
 )
 
-// Go spawns fn as a tracked child goroutine under the active controlled Scheduler,
+// Go spawns fn as a tracked child goroutine under the active controlled scheduler,
 // inheriting any active per-goroutine sim.NodeEnv binding.
 // Outside an active sched.Run bubble, Go executes `go fn()` directly (still propagating
 // any active sim.NodeEnv binding).
@@ -145,7 +145,7 @@ func Tracked(fn func()) func() {
 }
 
 // AfterFunc wraps context.AfterFunc so the callback f executes as a tracked child
-// goroutine under the active controlled Scheduler. Passing f == nil preserves stdlib
+// goroutine under the active controlled scheduler. Passing f == nil preserves stdlib
 // context.AfterFunc semantics (panics only if/when ctx is canceled before stop is called).
 func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
 	if f == nil {
@@ -155,7 +155,7 @@ func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
 }
 
 // TimeAfterFunc wraps stdlib time.AfterFunc so non-nil callbacks execute as tracked child
-// goroutines under the active controlled Scheduler (preserving sim.NodeEnv inheritance too).
+// goroutines under the active controlled scheduler (preserving sim.NodeEnv inheritance too).
 // Passing f == nil preserves Go 1.27 stdlib time.AfterFunc semantics (safe to Stop before fire).
 func TimeAfterFunc(d time.Duration, f func()) *time.Timer {
 	if f == nil {

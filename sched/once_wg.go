@@ -19,7 +19,7 @@ type wgModel struct {
 	waiters []*worker
 }
 
-func (s *Scheduler) getWGModelLocked(wg *WaitGroup) *wgModel {
+func (s *scheduler) getWGModelLocked(wg *WaitGroup) *wgModel {
 	wm, ok := s.wgModels[wg]
 	if !ok {
 		var id string
@@ -171,7 +171,7 @@ type onceModel struct {
 	waiters []*worker
 }
 
-func (s *Scheduler) getOnceModelLocked(o *Once) *onceModel {
+func (s *scheduler) getOnceModelLocked(o *Once) *onceModel {
 	om, ok := s.onceModels[o]
 	if !ok {
 		var id string
