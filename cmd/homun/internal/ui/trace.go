@@ -202,16 +202,19 @@ type CorpusEntry struct {
 
 // Document bundles all trace data rendered by `homun ui` and `homun svg`.
 type Document struct {
-	Language   string
-	sources    map[string][]string
-	demo       bool
-	Source     string
-	SourcePath string
-	DST        *DSTTrace
-	Linearize  *LinearizeTrace
-	Disks      []DiskTrace
-	Sched      *SchedTrace
-	Corpus     []CorpusEntry
+	Language       string
+	sources        map[string][]string
+	sourceRoot     string
+	demo           bool
+	ExplorePrimary bool
+	Source         string
+	SourcePath     string
+	DST            *DSTTrace
+	Linearize      *LinearizeTrace
+	Disks          []DiskTrace
+	Sched          *SchedTrace
+	Corpus         []CorpusEntry
+	Explore        *ExploreReport
 }
 
 // TopologySnapshot captures the reconstructed network state at a given DST event index.
@@ -645,5 +648,6 @@ func DemoDocument() *Document {
 				Path:       "testdata/homun/e2e_wal_unfsynced_checkpoint/crash_loss.replay",
 			},
 		},
+		Explore: DemoExploreReport(),
 	}
 }

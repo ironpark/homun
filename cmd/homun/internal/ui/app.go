@@ -5,10 +5,12 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ggstaxx/ggfx"
 	"github.com/ggstaxx/ggwd"
 	"github.com/ironpark/ggui"
+	_ "github.com/ironpark/ggui/inspect/panel"
 	"github.com/ironpark/ggui/ui"
 	"github.com/ironpark/ggui/ui/icons"
 	"github.com/ironpark/ggui/ui/theme"
@@ -38,7 +40,7 @@ func buildView(m *model) ggui.Widget {
 
 func buildLocalizedView(m *model) ggui.Widget {
 	header := []ggui.Widget{ui.Title("homun").Size(20)}
-	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace", "Concurrency"} {
+	for i, name := range []string{"DST Sequence", "Linearize Timeline", "Corpus Explorer", "Disk Trace", "Concurrency", "Explore"} {
 		variant := ggui.Map(m.Tab, func(tab int) *ui.ButtonVariant {
 			if tab == i {
 				return activeTab
@@ -66,11 +68,15 @@ func buildLocalizedView(m *model) ggui.Widget {
 		button := ui.Button("", func(u ggui.UI) { u.Set(m.Dark, !dark) }).Icon(icons.RoleSpec(role).Size(16)).Size(ui.ButtonIcon).Outline().Name(m.tr(hint))
 		return ui.Tooltip(button, m.tr(hint))
 	}))
-	content := ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 0 }), func() ggui.Widget { return buildDSTTab(m) }).Else(func() ggui.Widget {
-		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget {
-			return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 2 }), func() ggui.Widget { return buildCorpusTab(m) }).Else(func() ggui.Widget {
-				return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 3 }), func() ggui.Widget { return buildDiskTab(m) }).Else(func() ggui.Widget {
-					return buildSchedTab(m)
+	content := ggui.View(m.DocVersion, func(int) ggui.Widget {
+		return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 0 }), func() ggui.Widget { return buildDSTTab(m) }).Else(func() ggui.Widget {
+			return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 1 }), func() ggui.Widget { return buildLinearizeTab(m) }).Else(func() ggui.Widget {
+				return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 2 }), func() ggui.Widget { return buildCorpusTab(m) }).Else(func() ggui.Widget {
+					return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 3 }), func() ggui.Widget { return buildDiskTab(m) }).Else(func() ggui.Widget {
+						return ggui.If(ggui.Map(m.Tab, func(i int) bool { return i == 4 }), func() ggui.Widget { return buildSchedTab(m) }).Else(func() ggui.Widget {
+							return buildExploreTab(m)
+						})
+					})
 				})
 			})
 		})
@@ -88,7 +94,7 @@ func buildLocalizedView(m *model) ggui.Widget {
 		}
 		return source
 	})
-	footer := widget.Row(widget.Expanded(ui.CaptionOf(statusText).MaxLines(1).Ellipsis()), hint("Ctrl 1..5", "Switch view"), hint("Ctrl E", "Export SVG"), hint("K", "Play / pause"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
+	footer := widget.Row(widget.Expanded(ui.CaptionOf(statusText).MaxLines(1).Ellipsis()), hint("Ctrl 1..6", "Switch view"), hint("Ctrl E", "Export SVG"), hint("K", "Play / pause"), hint("↑ ↓", "Events"), hint("← →", "Prefix"), hint("Home / End", "First / last")).Gap(16).Align(widget.AlignCenter)
 	return widget.Column(widget.Padding(widget.Row(header...).Gap(8).Align(widget.AlignCenter), 8, 16), ui.Divider(), widget.Expanded(content), ui.Divider(), widget.Padding(footer, 8, 16)).Stretch()
 }
 
@@ -114,11 +120,17 @@ func Run(doc *Document) error {
 		doc = DemoDocument()
 	}
 	return ggui.Run(ggui.Config{
-		Title:     locale(doc.Language).tr("homun ui — Visual Trace Inspector"),
-		Width:     1280,
-		Height:    880,
-		Resizable: true,
-		Inspector: "f1",
+		AppID:        "io.github.ironpark.homun.ui",
+		Title:        locale(doc.Language).tr("homun ui — Visual Trace Inspector"),
+		Width:        1280,
+		Height:       880,
+		Resizable:    true,
+		PlacementKey: "main",
+		Inspector:    "f1",
+		IdleMotion: ggui.IdleMotion{
+			Unfocused: true,
+			After:     3 * time.Second,
+		},
 	}, ggui.WithHost(func(h ggui.Host) ggui.Widget {
 		m := newModel(doc)
 		return theme.Provide(appTheme(m), buildView(m))
@@ -159,6 +171,20 @@ func RenderPNG(doc *Document, dir string) error {
 			{3, false, "disk-trace-light.png"},
 			{4, true, "sched-trace.png"},
 			{4, false, "sched-trace-light.png"},
+		}
+		if doc.Explore != nil {
+			shots = append(shots,
+				struct {
+					tab  int
+					dark bool
+					name string
+				}{5, true, "explore-report.png"},
+				struct {
+					tab  int
+					dark bool
+					name string
+				}{5, false, "explore-report-light.png"},
+			)
 		}
 		for _, shot := range shots {
 			p.Set(m.Dark, shot.dark)

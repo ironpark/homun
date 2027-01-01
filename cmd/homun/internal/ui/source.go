@@ -38,6 +38,7 @@ func (d *Document) LoadSources(dir string) error {
 		return err
 	}
 	defer root.Close()
+	d.sourceRoot = dir
 	wanted := map[string]string{}
 	add := func(loc string) {
 		if f, _ := splitLocation(loc); f != "" {

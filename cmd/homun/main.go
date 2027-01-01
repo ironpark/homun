@@ -139,7 +139,8 @@ replay Flags:
   -limit=<n>                 Max choice values to preview (default: 16)
 
 ui Flags:
-  -demo                      Launch with built-in demo traces for all five tabs
+  -demo                      Launch with built-in demo traces for all six tabs
+  -explore=<report.json>     Load a homun explore report.json (homun.explore.v1) for triage
   -lang=<auto|en|ko|ja>       Interface language (default: system, fallback: en)
   -source-root=<dir>         Show Go source at recorded file:line locations
   -corpus=<dir>              Corpus directory to scan for *.replay files (default: "testdata/homun")

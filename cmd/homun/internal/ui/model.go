@@ -26,6 +26,7 @@ type model struct {
 
 	Dark               *ggui.StateValue[bool]
 	Tab                *ggui.StateValue[int]
+	DocVersion         *ggui.StateValue[int]
 	DSTFilter          *ggui.StateValue[string]
 	SelectedEvent      *ggui.StateValue[int]
 	HighlightRange     *ggui.StateValue[timeWindow]
@@ -38,12 +39,16 @@ type model struct {
 	SelectedDiskEvent  *ggui.StateValue[int]
 	SchedFilter        *ggui.StateValue[string]
 	SelectedSchedEvent *ggui.StateValue[int]
+	ExploreFilter      *ggui.StateValue[string]
+	ExploreQuery       *ggui.StateValue[string]
+	SelectedFinding    *ggui.StateValue[string]
 	ExportStatus       *ggui.StateValue[string]
 
 	VisibleDSTIndices   ggui.Source[[]int]
 	VisibleCorpus       ggui.Source[[]CorpusEntry]
 	VisibleDiskIndices  ggui.Source[[]int]
 	VisibleSchedIndices ggui.Source[[]int]
+	VisibleFindings     ggui.Source[[]ExploreFinding]
 	Theme               ggui.Source[*theme.Theme]
 }
 
@@ -52,14 +57,22 @@ func newModel(doc *Document) *model {
 		doc = DemoDocument()
 	}
 	initTab := 0
-	if doc.DST == nil && doc.Linearize != nil {
+	if doc.ExplorePrimary && doc.Explore != nil {
+		initTab = 5
+	} else if doc.DST == nil && doc.Linearize != nil {
 		initTab = 1
 	} else if doc.DST == nil && doc.Linearize == nil && len(doc.Disks) > 0 {
 		initTab = 3
 	} else if doc.DST == nil && doc.Linearize == nil && len(doc.Disks) == 0 && doc.Sched != nil {
 		initTab = 4
+	} else if doc.DST == nil && doc.Linearize == nil && doc.Explore != nil {
+		initTab = 5
 	} else if doc.DST == nil && doc.Linearize == nil {
 		initTab = 2
+	}
+	initFinding := ""
+	if doc.Explore != nil && len(doc.Explore.Findings) > 0 {
+		initFinding = doc.Explore.Findings[0].ID
 	}
 	initPrefix := 0
 	if doc.Linearize != nil {
@@ -102,6 +115,7 @@ func newModel(doc *Document) *model {
 		SchedHOffset:       ggui.State(0.0),
 		Dark:               ggui.State(true),
 		Tab:                ggui.State(initTab),
+		DocVersion:         ggui.State(0),
 		DSTFilter:          ggui.State("All"),
 		SelectedEvent:      ggui.State(initEvent),
 		HighlightRange:     ggui.State(timeWindow{}),
@@ -114,6 +128,9 @@ func newModel(doc *Document) *model {
 		SelectedDiskEvent:  ggui.State(0),
 		SchedFilter:        ggui.State("All"),
 		SelectedSchedEvent: ggui.State(initSchedEvent),
+		ExploreFilter:      ggui.State("All"),
+		ExploreQuery:       ggui.State(""),
+		SelectedFinding:    ggui.State(initFinding),
 		ExportStatus:       ggui.State(""),
 	}
 
@@ -135,7 +152,7 @@ func newModel(doc *Document) *model {
 		return &t
 	})
 
-	m.VisibleDSTIndices = ggui.Map(m.DSTFilter, func(filter string) []int {
+	m.VisibleDSTIndices = ggui.Combine(m.DocVersion, m.DSTFilter, func(_ int, filter string) []int {
 		if m.doc.DST == nil {
 			return nil
 		}
@@ -163,7 +180,8 @@ func newModel(doc *Document) *model {
 		}
 		return out
 	})
-	m.VisibleDiskIndices = ggui.Combine(m.SelectedDisk, m.DiskFilter, func(diskIdx int, filter string) []int {
+	diskSelection := ggui.Combine(m.DocVersion, m.SelectedDisk, func(_ int, diskIdx int) int { return diskIdx })
+	m.VisibleDiskIndices = ggui.Combine(diskSelection, m.DiskFilter, func(diskIdx int, filter string) []int {
 		if diskIdx < 0 || diskIdx >= len(m.doc.Disks) {
 			return nil
 		}
@@ -176,7 +194,7 @@ func newModel(doc *Document) *model {
 		}
 		return out
 	})
-	m.VisibleSchedIndices = ggui.Map(m.SchedFilter, func(filter string) []int {
+	m.VisibleSchedIndices = ggui.Combine(m.DocVersion, m.SchedFilter, func(_ int, filter string) []int {
 		if m.doc.Sched == nil {
 			return nil
 		}
@@ -188,7 +206,109 @@ func newModel(doc *Document) *model {
 		}
 		return out
 	})
+	m.VisibleFindings = ggui.Combine(m.ExploreFilter, m.ExploreQuery, func(filter, q string) []ExploreFinding {
+		if m.doc.Explore == nil {
+			return nil
+		}
+		var out []ExploreFinding
+		for _, f := range m.doc.Explore.Findings {
+			if matchesExploreFilter(f, filter) && matchesExploreQuery(f, q) {
+				out = append(out, f)
+			}
+		}
+		return out
+	})
 	return m
+}
+
+func (m *model) openFindingTrace(u ggui.UI, f ExploreFinding) {
+	if m.doc.demo && f.DemoTab >= 0 {
+		u.Set(m.Tab, f.DemoTab)
+		u.Set(m.ExportStatus, fmt.Sprintf(m.tr("Loaded %s"), f.PropID))
+		return
+	}
+	tracePath, err := ResolveFindingTracePath(m.doc.Explore, f)
+	if err != nil {
+		u.Set(m.ExportStatus, fmt.Sprintf(m.tr("Trace load failed: %v"), err))
+		return
+	}
+	if tracePath == "" {
+		u.Set(m.ExportStatus, m.tr("No trace file attached to this finding"))
+		return
+	}
+	loaded, err := LoadFile(tracePath)
+	if err != nil {
+		u.Set(m.ExportStatus, fmt.Sprintf(m.tr("Trace load failed: %v"), err))
+		return
+	}
+	if m.doc.sourceRoot != "" {
+		_ = loaded.LoadSources(m.doc.sourceRoot)
+	}
+	m.doc.DST = loaded.DST
+	m.doc.Linearize = loaded.Linearize
+	m.doc.Disks = loaded.Disks
+	m.doc.Sched = loaded.Sched
+	m.doc.sources = loaded.sources
+	m.doc.Source = loaded.Source
+	m.doc.SourcePath = loaded.SourcePath
+	if loaded.Linearize != nil {
+		m.linear = layoutLinear(loaded.Linearize)
+	} else {
+		m.linear = nil
+	}
+
+	initEvent := 0
+	if loaded.DST != nil && len(loaded.DST.Events) > 0 {
+		initEvent = len(loaded.DST.Events) - 1
+	}
+	initOp := 0
+	initPrefix := 0
+	if loaded.Linearize != nil {
+		initPrefix = len(loaded.Linearize.BestPrefix)
+		if len(loaded.Linearize.Operations) > 0 {
+			initOp = loaded.Linearize.Operations[0].Idx
+		}
+		if len(loaded.Linearize.Blocked) > 0 {
+			initOp = loaded.Linearize.Blocked[0].OpIdx
+		}
+	}
+	initSchedEvent := -1
+	initSchedOffset := 0.0
+	if loaded.Sched != nil && len(loaded.Sched.Events) > 0 {
+		initSchedEvent = len(loaded.Sched.Events) - 1
+		initSchedOffset = max(0, float64(initSchedEvent-5)*schedRowH)
+	}
+
+	u.Set(m.DSTFilter, "All")
+	u.Set(m.SelectedEvent, initEvent)
+	u.Set(m.EventOffset, float64(initEvent)*dstRowH)
+	u.Set(m.HighlightRange, timeWindow{})
+	u.Set(m.SelectedOp, initOp)
+	u.Set(m.PrefixStep, initPrefix)
+	u.Set(m.OpOffset, 0.0)
+	u.Set(m.SelectedDisk, 0)
+	u.Set(m.DiskFilter, "All")
+	u.Set(m.SelectedDiskEvent, 0)
+	u.Set(m.DiskOffset, 0.0)
+	u.Set(m.SchedFilter, "All")
+	u.Set(m.SelectedSchedEvent, initSchedEvent)
+	u.Set(m.SchedOffset, initSchedOffset)
+	u.Set(m.SchedHOffset, 0.0)
+	u.Set(m.DocVersion, u.Peek(m.DocVersion)+1)
+
+	targetTab := 5
+	switch {
+	case loaded.DST != nil:
+		targetTab = 0
+	case loaded.Linearize != nil:
+		targetTab = 1
+	case len(loaded.Disks) > 0:
+		targetTab = 3
+	case loaded.Sched != nil:
+		targetTab = 4
+	}
+	u.Set(m.ExportStatus, fmt.Sprintf(m.tr("Loaded %s"), f.TraceJSONFile))
+	u.Set(m.Tab, targetTab)
 }
 
 func (m *model) canCrossLink() bool {
