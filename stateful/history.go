@@ -2,6 +2,7 @@ package stateful
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,55 @@ import (
 )
 
 const defaultHistoryMaxNodes = 200_000
+
+// ConsistencyModel selects the consistency semantics checked by History and RunParallel.
+type ConsistencyModel uint8
+
+const (
+	// ConsistencyLinearizable (default) enforces real-time linearizability.
+	ConsistencyLinearizable ConsistencyModel = iota
+	// ConsistencySequential enforces per-worker program order while allowing cross-worker reordering.
+	ConsistencySequential
+	// ConsistencyCausal enforces per-worker program order plus explicit causal happens-before dependencies.
+	ConsistencyCausal
+)
+
+func (c ConsistencyModel) String() string {
+	switch c {
+	case ConsistencyLinearizable:
+		return "linearizable"
+	case ConsistencySequential:
+		return "sequential"
+	case ConsistencyCausal:
+		return "causal"
+	default:
+		return fmt.Sprintf("consistency(%d)", c)
+	}
+}
+
+func (c ConsistencyModel) toLinearize() linearize.ConsistencyModel {
+	switch c {
+	case ConsistencyLinearizable:
+		return linearize.ConsistencyLinearizable
+	case ConsistencySequential:
+		return linearize.ConsistencySequential
+	case ConsistencyCausal:
+		return linearize.ConsistencyCausal
+	default:
+		return linearize.ConsistencyModel(c)
+	}
+}
+
+func (c ConsistencyModel) violationLabel() string {
+	switch c {
+	case ConsistencySequential:
+		return "sequential consistency"
+	case ConsistencyCausal:
+		return "causal consistency"
+	default:
+		return "linearizability"
+	}
+}
 
 // OpID identifies an operation recorded in a History.
 type OpID int
@@ -71,6 +121,8 @@ type HistoryConfig[M any] struct {
 	// linearizability ordering; Now never affects the verdict and is never called lazily after
 	// bubble teardown.
 	Now func() time.Duration
+	// Consistency selects the consistency model verified by History (default ConsistencyLinearizable).
+	Consistency ConsistencyModel
 }
 
 type historyEntry[M any] struct {
@@ -90,13 +142,14 @@ type historyEntry[M any] struct {
 //     Action.Invoke (which discards the iteration); instead record ambiguous outcomes in
 //     History via Call/Return/Record and return a normal Observe to the sequential driver.
 type History[M any] struct {
-	traceSites tracesite.Recorder
-	initModel  M
-	cloneModel func(M) M
-	equalModel func(a, b M) bool
-	hashModel  func(M) uint64
-	maxNodes   int
-	now        func() time.Duration
+	traceSites  tracesite.Recorder
+	initModel   M
+	cloneModel  func(M) M
+	equalModel  func(a, b M) bool
+	hashModel   func(M) uint64
+	maxNodes    int
+	now         func() time.Duration
+	consistency ConsistencyModel
 
 	inDriver atomic.Bool
 	mu       sync.Mutex
@@ -125,18 +178,22 @@ func NewHistory[M any](cfg HistoryConfig[M]) *History[M] {
 	if cfg.MaxNodes < 0 {
 		panic("stateful.NewHistory: HistoryConfig.MaxNodes must not be negative")
 	}
+	if cfg.Consistency > ConsistencyCausal {
+		panic(fmt.Sprintf("stateful.NewHistory: unknown ConsistencyModel %d", cfg.Consistency))
+	}
 	maxNodes := cfg.MaxNodes
 	if maxNodes == 0 {
 		maxNodes = defaultHistoryMaxNodes
 	}
 	return &History[M]{
-		traceSites: tracesite.New(),
-		initModel:  cfg.CloneModel(cfg.InitModel),
-		cloneModel: cfg.CloneModel,
-		equalModel: cfg.EqualModel,
-		hashModel:  cfg.HashModel,
-		maxNodes:   maxNodes,
-		now:        cfg.Now,
+		traceSites:  tracesite.New(),
+		initModel:   cfg.CloneModel(cfg.InitModel),
+		cloneModel:  cfg.CloneModel,
+		equalModel:  cfg.EqualModel,
+		hashModel:   cfg.HashModel,
+		maxNodes:    maxNodes,
+		now:         cfg.Now,
+		consistency: cfg.Consistency,
 	}
 }
 
@@ -168,6 +225,23 @@ func (h *History[M]) Len() int {
 	return len(h.ops)
 }
 
+func (h *History[M]) resolveDepsLocked(method string, deps []OpID) []int {
+	if len(deps) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(deps))
+	for _, dep := range deps {
+		idx := int(dep) - h.idBase
+		if dep < 0 || idx < 0 || idx >= len(h.ops) {
+			panic(fmt.Sprintf("stateful.History.%s: invalid or stale dependency OpID %d", method, dep))
+		}
+		if !slices.Contains(out, idx) {
+			out = append(out, idx)
+		}
+	}
+	return out
+}
+
 // Call records the start of an asynchronous operation on virtual client (use dense IDs 0..N-1).
 //
 // The operation starts in-flight (Incomplete = true). If it never receives a Return call:
@@ -176,13 +250,24 @@ func (h *History[M]) Len() int {
 //   - When ifLost == nil (e.g. a read-only call whose reply was lost), the unresolved operation
 //     is omitted from linearizability search (keeping traces intact with remapped indices).
 func (h *History[M]) Call(client int, desc string, ifLost func(*M) error) OpID {
+	return h.callWithDeps("Call", client, desc, ifLost, nil)
+}
+
+// CallWithDeps behaves like Call while attaching explicit causal predecessor operations
+// enforced when HistoryConfig.Consistency is ConsistencyCausal.
+func (h *History[M]) CallWithDeps(client int, desc string, ifLost func(*M) error, deps ...OpID) OpID {
+	return h.callWithDeps("CallWithDeps", client, desc, ifLost, deps)
+}
+
+func (h *History[M]) callWithDeps(method string, client int, desc string, ifLost func(*M) error, deps []OpID) OpID {
 	if client < 0 {
-		panic("stateful.History.Call: client must not be negative")
+		panic(fmt.Sprintf("stateful.History.%s: client must not be negative", method))
 	}
-	defer h.enterDriver("Call")()
+	defer h.enterDriver(method)()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	depIndices := h.resolveDepsLocked(method, deps)
 	h.seq++
 	callSeq := h.seq
 	at := h.sampleNow()
@@ -195,6 +280,7 @@ func (h *History[M]) Call(client int, desc string, ifLost func(*M) error) OpID {
 			CallSeq:    callSeq,
 			CallAt:     at,
 			Incomplete: true,
+			Deps:       depIndices,
 			Desc:       desc,
 			Step:       ifLost,
 		},
@@ -253,13 +339,23 @@ func (h *History[M]) Return(id OpID, obs Observation[M]) {
 // Passing ObserveIndeterminate records an ambiguous synchronous operation (e.g. a disk write
 // interrupted by ErrPowerLoss) that stays Incomplete with obs.Step.
 func (h *History[M]) Record(client int, obs Observation[M]) OpID {
+	return h.recordWithDeps("Record", client, obs, nil)
+}
+
+// RecordWithDeps behaves like Record while attaching explicit causal predecessor operations
+// enforced when HistoryConfig.Consistency is ConsistencyCausal.
+func (h *History[M]) RecordWithDeps(client int, obs Observation[M], deps ...OpID) OpID {
+	return h.recordWithDeps("RecordWithDeps", client, obs, deps)
+}
+
+func (h *History[M]) recordWithDeps(method string, client int, obs Observation[M], deps []OpID) OpID {
 	if client < 0 {
-		panic("stateful.History.Record: client must not be negative")
+		panic(fmt.Sprintf("stateful.History.%s: client must not be negative", method))
 	}
 	if obs == nil {
-		panic("stateful.History.Record: obs must not be nil")
+		panic(fmt.Sprintf("stateful.History.%s: obs must not be nil", method))
 	}
-	defer h.enterDriver("Record")()
+	defer h.enterDriver(method)()
 
 	obsStr := obs.String()
 	isIndet := false
@@ -268,6 +364,8 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	depIndices := h.resolveDepsLocked(method, deps)
 	h.seq++
 	callSeq := h.seq
 	at := h.sampleNow()
@@ -287,6 +385,7 @@ func (h *History[M]) Record(client int, obs Observation[M]) OpID {
 			CallAt:     at,
 			ReturnAt:   at,
 			Incomplete: isIndet,
+			Deps:       depIndices,
 			Desc:       obsStr,
 			Step:       obs.Step,
 		},
@@ -310,15 +409,64 @@ func (h *History[M]) verifyLocked(final func(M) error, wantTimeline bool) ([]lin
 	proj := project(fullOps, func(op linearize.Op[M]) bool {
 		return !(op.Incomplete && op.Step == nil)
 	})
+	checkOps := proj.Values()
+	if proj.indices != nil && h.consistency == ConsistencyCausal {
+		origToProj := make([]int, len(fullOps))
+		for i := range origToProj {
+			origToProj[i] = -1
+		}
+		for projIdx, origIdx := range proj.indices {
+			origToProj[origIdx] = projIdx
+		}
+		needsRemap := false
+		for _, op := range checkOps {
+			if len(op.Deps) > 0 {
+				needsRemap = true
+				break
+			}
+		}
+		if needsRemap {
+			remappedOps := slices.Clone(checkOps)
+			// Remap Deps from fullOps indices to projected indices, transitively bridging
+			// through any omitted read-only operations so causal order is preserved.
+			for i := range remappedOps {
+				if len(remappedOps[i].Deps) == 0 {
+					continue
+				}
+				var newDeps []int
+				visited := make(map[int]bool)
+				var walkDeps func(origDeps []int)
+				walkDeps = func(origDeps []int) {
+					for _, d := range origDeps {
+						if d < 0 || d >= len(fullOps) || visited[d] {
+							continue
+						}
+						visited[d] = true
+						if pIdx := origToProj[d]; pIdx >= 0 {
+							if pIdx != i && !slices.Contains(newDeps, pIdx) {
+								newDeps = append(newDeps, pIdx)
+							}
+						} else {
+							walkDeps(fullOps[d].Deps)
+						}
+					}
+				}
+				walkDeps(remappedOps[i].Deps)
+				remappedOps[i].Deps = newDeps
+			}
+			checkOps = remappedOps
+		}
+	}
 
-	res := linearize.Check(proj.Values(), linearize.Config[M]{
-		InitModel:  h.initModel,
-		CloneModel: h.cloneModel,
-		EqualModel: h.equalModel,
-		HashModel:  h.hashModel,
-		MaxNodes:   h.maxNodes,
-		Timeout:    -1, // Strictly deterministic MaxNodes budget; never wall-clock.
-		FinalCheck: final,
+	res := linearize.Check(checkOps, linearize.Config[M]{
+		InitModel:   h.initModel,
+		CloneModel:  h.cloneModel,
+		EqualModel:  h.equalModel,
+		HashModel:   h.hashModel,
+		MaxNodes:    h.maxNodes,
+		Timeout:     -1, // Strictly deterministic MaxNodes budget; never wall-clock.
+		FinalCheck:  final,
+		Consistency: h.consistency.toLinearize(),
 	})
 
 	// Remap all diagnostic indices from filtered ops back to fullOps.
@@ -592,11 +740,13 @@ func (h *History[M]) Check(t *homun.T, final func(M) error) {
 		h.attachFrozenTrace(t, title, fullOps, true, res, hasClock, horizon)
 		if id, ok := homun.FailureIDOf(res.FinalErr); ok {
 			t.FailureID(id)
-		} else {
+		} else if h.consistency == ConsistencyLinearizable {
 			t.FailureID("stateful:history:non_linearizable")
+		} else {
+			t.FailureID("stateful:history:non_" + h.consistency.String())
 		}
-		t.Fatalf("stateful history linearizability violation (%s, nodes=%d):\n%s",
-			res.Reason, res.Nodes, timeline)
+		t.Fatalf("stateful history %s violation (%s, nodes=%d):\n%s",
+			h.consistency.violationLabel(), res.Reason, res.Nodes, timeline)
 	}
 }
 

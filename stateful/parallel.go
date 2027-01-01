@@ -69,6 +69,7 @@ type ParallelConfig[S any, M any] struct {
 	AbortSUT          func(sut S)                 // Optional: concurrency-safe hook invoked on AttemptTimeout to unblock stuck workers before joining & CloseSUT.
 	MaxUnknownRatio   float64                     // Optional: RunParallel fails if unknown/total attempts exceeds this ratio in (0, 1].
 	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble (also honored when set on embedded Config.UseSyncTest).
+	Consistency       ConsistencyModel            // Optional consistency model (default ConsistencyLinearizable).
 }
 
 func (cfg ParallelConfig[S, M]) useSyncTest() bool {
@@ -140,6 +141,9 @@ func validateParallelConfig[S any, M any](cfg ParallelConfig[S, M]) validatedPar
 	}
 	if math.IsNaN(cfg.MaxUnknownRatio) || cfg.MaxUnknownRatio < 0 || cfg.MaxUnknownRatio > 1 {
 		panic(fmt.Sprintf("stateful: ParallelConfig.MaxUnknownRatio (%v) must be in [0, 1]", cfg.MaxUnknownRatio))
+	}
+	if cfg.Consistency > ConsistencyCausal {
+		panic(fmt.Sprintf("stateful: unknown ParallelConfig.Consistency %d", cfg.Consistency))
 	}
 	return validatedParallelConfig[S, M]{
 		vc:               vc,
@@ -257,13 +261,14 @@ func ParallelPropertyWithT[S any, M any](outerT *testing.T, cfg ParallelConfig[S
 
 func (c ParallelConfig[S, M]) linearizeConfig(initModel M, finalCheck func(M) error, timeout time.Duration) linearize.Config[M] {
 	return linearize.Config[M]{
-		InitModel:  initModel,
-		CloneModel: c.CloneModel,
-		EqualModel: c.EqualModel,
-		HashModel:  c.hashModel(),
-		MaxNodes:   c.MaxLinearizeNodes,
-		Timeout:    timeout,
-		FinalCheck: finalCheck,
+		InitModel:   initModel,
+		CloneModel:  c.CloneModel,
+		EqualModel:  c.EqualModel,
+		HashModel:   c.hashModel(),
+		MaxNodes:    c.MaxLinearizeNodes,
+		Timeout:     timeout,
+		FinalCheck:  finalCheck,
+		Consistency: c.Consistency.toLinearize(),
 	}
 }
 

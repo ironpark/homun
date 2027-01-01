@@ -43,6 +43,35 @@ func (v Verdict) String() string {
 	}
 }
 
+// ConsistencyModel defines the partial-order precedence relation enforced by Check.
+type ConsistencyModel uint8
+
+const (
+	// ConsistencyLinearizable (default) enforces real-time order: op i precedes op j
+	// whenever ReturnSeq(i) < CallSeq(j).
+	ConsistencyLinearizable ConsistencyModel = iota
+	// ConsistencySequential enforces per-worker program order only: op i precedes op j
+	// whenever Worker(i) == Worker(j) and ReturnSeq(i) < CallSeq(j). Cross-worker
+	// operations may be reordered freely even when non-overlapping in real time.
+	ConsistencySequential
+	// ConsistencyCausal enforces per-worker program order plus explicit causal
+	// happens-before dependencies declared via Op.Deps, closed transitively.
+	ConsistencyCausal
+)
+
+func (c ConsistencyModel) String() string {
+	switch c {
+	case ConsistencyLinearizable:
+		return "linearizable"
+	case ConsistencySequential:
+		return "sequential"
+	case ConsistencyCausal:
+		return "causal"
+	default:
+		return fmt.Sprintf("consistency(%d)", c)
+	}
+}
+
 // Op represents a single concurrent operation execution in a recorded history.
 type Op[M any] struct {
 	Location   string // Optional diagnostic call site, ignored by the search.
@@ -53,6 +82,7 @@ type Op[M any] struct {
 	CallAt     time.Duration    // Optional virtual elapsed timestamp at Call (trace alignment only; never affects verdict).
 	ReturnAt   time.Duration    // Optional virtual elapsed timestamp at Return (trace alignment only; never affects verdict).
 	Incomplete bool             // True if the operation never returned cleanly (e.g. panicked or indeterminate).
+	Deps       []int            // Optional explicit causal predecessor indices into ops (used by ConsistencyCausal).
 	Desc       string           // Human-readable description for timeline output.
 	Step       func(m *M) error // Reference model transition; nil == legal, error == illegal.
 }
@@ -64,15 +94,16 @@ type BlockedOp struct {
 	Err   string
 }
 
-// Config configures the linearizability search.
+// Config configures the linearizability/consistency search.
 type Config[M any] struct {
-	InitModel  M
-	CloneModel func(M) M         // Required: deep-copies model state per search branch.
-	EqualModel func(a, b M) bool // Optional: enables failed-state memoization cache when non-nil.
-	HashModel  func(M) uint64    // Optional: bucket hash paired with EqualModel (0 if nil).
-	MaxNodes   int               // Maximum search nodes visited (default 200_000).
-	Timeout    time.Duration     // Wall-clock search cap (default 5s; <0 disables).
-	FinalCheck func(M) error     // Optional: quiescent final-state validation on complete linearizations.
+	InitModel   M
+	CloneModel  func(M) M         // Required: deep-copies model state per search branch.
+	EqualModel  func(a, b M) bool // Optional: enables failed-state memoization cache when non-nil.
+	HashModel   func(M) uint64    // Optional: bucket hash paired with EqualModel (0 if nil).
+	MaxNodes    int               // Maximum search nodes visited (default 200_000).
+	Timeout     time.Duration     // Wall-clock search cap (default 5s; <0 disables).
+	FinalCheck  func(M) error     // Optional: quiescent final-state validation on complete linearizations.
+	Consistency ConsistencyModel  // Optional consistency model (default ConsistencyLinearizable).
 }
 
 const (
@@ -95,10 +126,18 @@ type Result[M any] struct {
 	ModelPanicOp int         // Index into ops that panicked (-1 if non-op hook panicked).
 }
 
-// Check determines whether ops is linearizable with respect to cfg.InitModel and each op's Step.
+// Check determines whether ops satisfies cfg.Consistency (default ConsistencyLinearizable)
+// with respect to cfg.InitModel and each op's Step.
 func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	if cfg.CloneModel == nil {
 		panic("linearize.Check: Config.CloneModel must not be nil")
+	}
+	if cfg.Consistency > ConsistencyCausal {
+		return Result[M]{
+			Verdict:      Unknown,
+			Reason:       fmt.Sprintf("unknown consistency model %d", cfg.Consistency),
+			ModelPanicOp: -1,
+		}
 	}
 	maxNodes := cfg.MaxNodes
 	if maxNodes <= 0 {
@@ -150,6 +189,27 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	}
 
 	n := len(ops)
+	if cfg.Consistency == ConsistencyCausal {
+		for i, op := range ops {
+			for _, dep := range op.Deps {
+				if dep < 0 || dep >= n {
+					return Result[M]{
+						Verdict:      Unknown,
+						Reason:       fmt.Sprintf("invalid causal dependency %d on op %d (%s): out of range [0, %d)", dep, i, op.Desc, n),
+						ModelPanicOp: -1,
+					}
+				}
+				if dep == i {
+					return Result[M]{
+						Verdict:      Unknown,
+						Reason:       fmt.Sprintf("invalid causal dependency on op %d (%s): self-dependency", i, op.Desc),
+						ModelPanicOp: -1,
+					}
+				}
+			}
+		}
+	}
+
 	initCopy, panicked, pval := runClone(cfg.CloneModel, cfg.InitModel)
 	if panicked {
 		return Result[M]{
@@ -232,8 +292,10 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		return a - b
 	})
 
-	// Precompute real-time precedence bitsets: preds[j] contains every COMPLETED op i with
-	// ReturnSeq(i) < CallSeq(j). Incomplete ops have no return barrier and never precede other ops.
+	// Precompute precedence bitsets according to cfg.Consistency:
+	//   - ConsistencyLinearizable: completed op i precedes j whenever ReturnSeq(i) < CallSeq(j).
+	//   - ConsistencySequential: completed op i precedes j whenever Worker(i) == Worker(j) and ReturnSeq(i) < CallSeq(j).
+	//   - ConsistencyCausal: per-worker program order plus explicit Op.Deps edges, transitively closed and cycle-checked.
 	// Guard both memory (<= 32 MiB) and deadline so huge histories return Unknown cleanly.
 	const maxPrecedenceBytes = 32 << 20
 	words := (n + 63) / 64
@@ -247,9 +309,13 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 	singleWord := words == 1
 	sortedCall := make([]int64, n)
 	sortedRet := make([]int64, n)
+	sortedWorker := make([]int, n)
+	origToPos := make([]int, n)
 	for pos, idx := range sorted {
 		sortedCall[pos] = ops[idx].CallSeq
 		sortedRet[pos] = ops[idx].ReturnSeq
+		sortedWorker[pos] = ops[idx].Worker
+		origToPos[idx] = pos
 	}
 
 	var preds0 []uint64
@@ -261,27 +327,95 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		}
 		allMask = ^uint64(0) >> uint(64-n)
 		preds0 = make([]uint64, n)
-		for pos := range n {
-			if isTimedOut() {
-				return Result[M]{
-					Verdict:      Unknown,
-					Reason:       fmt.Sprintf("linearizability check timed out during precedence matrix construction (%s)", timeout),
-					ModelPanicOp: -1,
-				}
-			}
-			var mask uint64
-			callJ := sortedCall[pos]
-			for p := range numCompleted {
-				if p != pos && sortedRet[p] < callJ {
-					mask |= uint64(1) << uint(p)
-				}
-			}
-			preds0[pos] = mask
-		}
 	} else {
 		flatPreds := make([]uint64, n*words)
 		preds = make([][]uint64, n)
 		for pos := range n {
+			preds[pos] = flatPreds[pos*words : (pos+1)*words]
+		}
+	}
+
+	if cfg.Consistency == ConsistencyCausal {
+		succ := make([][]int, n)
+		inDeg := make([]int, n)
+		addEdge := func(u, v int) {
+			if singleWord {
+				bit := uint64(1) << uint(u)
+				if (preds0[v] & bit) != 0 {
+					return
+				}
+				preds0[v] |= bit
+			} else {
+				w, b := u/64, uint64(1)<<uint(u%64)
+				if (preds[v][w] & b) != 0 {
+					return
+				}
+				preds[v][w] |= b
+			}
+			succ[u] = append(succ[u], v)
+			inDeg[v]++
+		}
+		for pos := range n {
+			if isTimedOut() {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("consistency check timed out during precedence matrix construction (%s)", timeout),
+					ModelPanicOp: -1,
+				}
+			}
+			callJ := sortedCall[pos]
+			workerJ := sortedWorker[pos]
+			for p := range numCompleted {
+				if p != pos && sortedWorker[p] == workerJ && sortedRet[p] < callJ {
+					addEdge(p, pos)
+				}
+			}
+			for _, depOrig := range ops[sorted[pos]].Deps {
+				addEdge(origToPos[depOrig], pos)
+			}
+		}
+
+		// Kahn's topological pass validates acyclicity and computes full transitive closure.
+		queue := make([]int, 0, n)
+		for pos := range n {
+			if inDeg[pos] == 0 {
+				queue = append(queue, pos)
+			}
+		}
+		visited := 0
+		for head := 0; head < len(queue); head++ {
+			if visited&255 == 0 && isTimedOut() {
+				return Result[M]{
+					Verdict:      Unknown,
+					Reason:       fmt.Sprintf("consistency check timed out during causal closure (%s)", timeout),
+					ModelPanicOp: -1,
+				}
+			}
+			u := queue[head]
+			visited++
+			for _, v := range succ[u] {
+				if singleWord {
+					preds0[v] |= preds0[u] | (uint64(1) << uint(u))
+				} else {
+					bitsetOr(preds[v], preds[u])
+					preds[v][u/64] |= uint64(1) << uint(u%64)
+				}
+				inDeg[v]--
+				if inDeg[v] == 0 {
+					queue = append(queue, v)
+				}
+			}
+		}
+		if visited < n {
+			return Result[M]{
+				Verdict:      Unknown,
+				Reason:       "causal dependency cycle detected",
+				ModelPanicOp: -1,
+			}
+		}
+	} else {
+		sameWorkerOnly := cfg.Consistency == ConsistencySequential
+		for pos := range n {
 			if isTimedOut() {
 				return Result[M]{
 					Verdict:      Unknown,
@@ -289,16 +423,29 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 					ModelPanicOp: -1,
 				}
 			}
-			pMask := flatPreds[pos*words : (pos+1)*words]
 			callJ := sortedCall[pos]
-			for p := range numCompleted {
-				if p != pos && sortedRet[p] < callJ {
-					pMask[p/64] |= uint64(1) << uint(p%64)
+			workerJ := sortedWorker[pos]
+			if singleWord {
+				var mask uint64
+				for p := range numCompleted {
+					if p != pos && sortedRet[p] < callJ && (!sameWorkerOnly || sortedWorker[p] == workerJ) {
+						mask |= uint64(1) << uint(p)
+					}
+				}
+				preds0[pos] = mask
+			} else {
+				pMask := preds[pos]
+				for p := range numCompleted {
+					if p != pos && sortedRet[p] < callJ && (!sameWorkerOnly || sortedWorker[p] == workerJ) {
+						pMask[p/64] |= uint64(1) << uint(p%64)
+					}
 				}
 			}
-			preds[pos] = pMask
 		}
 	}
+
+	// WGL earliest-return pruning is sound strictly for real-time linearizability.
+	useWGLPruning := cfg.Consistency == ConsistencyLinearizable
 
 	var completed0 uint64
 	var completed []uint64
@@ -489,12 +636,12 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 			// ascending, so TZCNT on remaining completed ops yields the exact minimum ReturnSeq.
 			remComp := allCompletedMask &^ completed0
 			var minRet int64
-			if remComp != 0 {
+			if useWGLPruning && remComp != 0 {
 				minRet = sortedRet[bits.TrailingZeros64(remComp)]
 			}
 			for rem := allMask &^ completed0; rem != 0; rem &= rem - 1 {
 				pos := bits.TrailingZeros64(rem)
-				if remComp != 0 && sortedCall[pos] > minRet {
+				if useWGLPruning && remComp != 0 && sortedCall[pos] > minRet {
 					if pos >= numCompleted {
 						break
 					}
@@ -514,7 +661,7 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 		} else {
 			hasMinRet := false
 			var minRet int64
-			if doneCompleted < numCompleted {
+			if useWGLPruning && doneCompleted < numCompleted {
 				for p := range numCompleted {
 					if (completed[p/64] & (uint64(1) << uint(p%64))) == 0 {
 						minRet = sortedRet[p]
@@ -527,7 +674,7 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 				if (completed[pos/64] & (uint64(1) << uint(pos%64))) != 0 {
 					continue
 				}
-				if hasMinRet && sortedCall[pos] > minRet {
+				if useWGLPruning && hasMinRet && sortedCall[pos] > minRet {
 					if pos >= numCompleted {
 						break
 					}
@@ -626,9 +773,16 @@ func Check[M any](ops []Op[M], cfg Config[M]) Result[M] {
 			ModelPanicOp: -1,
 		}
 	}
+	reason := "no valid sequential linearization satisfies real-time order and reference model"
+	switch cfg.Consistency {
+	case ConsistencySequential:
+		reason = "no valid sequential order satisfies per-worker program order and reference model"
+	case ConsistencyCausal:
+		reason = "no valid causal order satisfies program/causal dependencies and reference model"
+	}
 	return Result[M]{
 		Verdict:      NonLinearizable,
-		Reason:       "no valid sequential linearization satisfies real-time order and reference model",
+		Reason:       reason,
 		Nodes:        nodes,
 		BestPrefix:   bestPrefix,
 		Blocked:      bestBlocked,
@@ -683,4 +837,10 @@ func bitsetSubset(sub, super []uint64) bool {
 		}
 	}
 	return true
+}
+
+func bitsetOr(dst, src []uint64) {
+	for i := range dst {
+		dst[i] |= src[i]
+	}
 }
