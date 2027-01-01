@@ -68,12 +68,11 @@ type ParallelConfig[S any, M any] struct {
 	AttemptTimeout    time.Duration               // Optional: non-synctest worker deadlock watchdog timeout (default 5s; <0 disables).
 	AbortSUT          func(sut S)                 // Optional: concurrency-safe hook invoked on AttemptTimeout to unblock stuck workers before joining & CloseSUT.
 	MaxUnknownRatio   float64                     // Optional: RunParallel fails if unknown/total attempts exceeds this ratio in (0, 1].
-	UseSyncTest       bool                        // Run each attempt in a fresh Go 1.27 testing/synctest bubble (also honored when set on embedded Config.UseSyncTest).
 	Consistency       ConsistencyModel            // Optional consistency model (default ConsistencyLinearizable).
 }
 
 func (cfg ParallelConfig[S, M]) useSyncTest() bool {
-	return cfg.UseSyncTest || cfg.Config.UseSyncTest
+	return cfg.Config.UseSyncTest
 }
 
 func (cfg ParallelConfig[S, M]) hashModel() func(M) uint64 {

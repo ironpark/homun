@@ -431,7 +431,7 @@ func TestSequentialConfigUseSyncTestAndParallelMerge(t *testing.T) {
 	}
 	stateful.Run(t, cfg, homun.WithChecks(20), homun.WithSeed(1), homun.WithNoCache())
 
-	// 2. ParallelConfig inherits embedded Config.UseSyncTest: true cleanly (without setting outer UseSyncTest).
+	// 2. ParallelConfig inherits promoted Config.UseSyncTest without shadowing (mutating pc.UseSyncTest mutates pc.Config.UseSyncTest).
 	parCfg := stateful.Config[*ttlStore, ttlModel]{
 		MaxSteps:    6,
 		UseSyncTest: true,
@@ -483,6 +483,14 @@ func TestSequentialConfigUseSyncTestAndParallelMerge(t *testing.T) {
 		ParallelRetries:  2,
 		CloneModel:       func(m ttlModel) ttlModel { return m },
 		EqualModel:       func(a, b ttlModel) bool { return a == b },
+	}
+	if !pCfg.UseSyncTest || !pCfg.Config.UseSyncTest {
+		t.Fatal("expected promoted pCfg.UseSyncTest == true")
+	}
+	pCfgCopy := pCfg
+	pCfgCopy.UseSyncTest = false
+	if pCfgCopy.Config.UseSyncTest {
+		t.Fatal("expected promoted pCfgCopy.UseSyncTest = false to update embedded Config.UseSyncTest without shadowing")
 	}
 	stateful.RunParallel(t, pCfg, homun.WithChecks(10), homun.WithSeed(2), homun.WithNoCache())
 }

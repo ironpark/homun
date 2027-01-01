@@ -355,11 +355,11 @@ func TestConfigInitParallelZeroDrawsAndSyncTest(t *testing.T) {
 					},
 				),
 			},
+			UseSyncTest: true,
 		},
 		Workers:          2,
 		MaxParallelSteps: 3,
 		ParallelRetries:  3,
-		UseSyncTest:      true,
 		CloneModel:       func(m boundedCounterModel) boundedCounterModel { return m },
 		EqualModel:       func(a, b boundedCounterModel) bool { return a == b },
 	}
@@ -1517,11 +1517,11 @@ func TestParallelConfigInitScopedContextAndCleanupSyncTest(t *testing.T) {
 					},
 				),
 			},
+			UseSyncTest: true,
 		},
 		Workers:          2,
 		MaxParallelSteps: 2,
 		ParallelRetries:  3,
-		UseSyncTest:      true,
 		CloneModel:       func(m boundedCounterModel) boundedCounterModel { return m },
 		EqualModel:       func(a, b boundedCounterModel) bool { return a == b },
 	}
@@ -1921,12 +1921,12 @@ func TestParallelAttempt0InitErrorfPreservesFailureIDWithCloseAndCleanupFailures
 					Actions: []stateful.ActionSpec[*int, int]{
 						stateful.NoArgRule("Noop", 1, func(s *int) int { return *s }, func(*int, int) error { return nil }),
 					},
+					UseSyncTest: useSync,
 				},
 				Workers:          2,
 				MaxParallelSteps: 1,
 				ParallelRetries:  2,
 				ShrinkRetries:    2,
-				UseSyncTest:      useSync,
 				CloneModel:       func(m int) int { return m },
 			}
 			var ev testhook.TapeEvalResult
@@ -1961,12 +1961,12 @@ func TestParallelAttempt0InitErrorfPreservesFailureIDWithCloseAndCleanupFailures
 					Actions: []stateful.ActionSpec[*int, int]{
 						stateful.NoArgRule("Noop", 1, func(s *int) int { return *s }, func(*int, int) error { return nil }),
 					},
+					UseSyncTest: useSync,
 				},
 				Workers:          2,
 				MaxParallelSteps: 1,
 				ParallelRetries:  2,
 				ShrinkRetries:    2,
-				UseSyncTest:      useSync,
 				CloneModel:       func(m int) int { return m },
 			}
 			var ev testhook.TapeEvalResult
@@ -1999,12 +1999,12 @@ func TestParallelAttempt0InitErrorfPreservesFailureIDWithCloseAndCleanupFailures
 					Actions: []stateful.ActionSpec[*int, int]{
 						stateful.NoArgRule("Noop", 1, func(s *int) int { return *s }, func(*int, int) error { return nil }),
 					},
+					UseSyncTest: useSync,
 				},
 				Workers:          2,
 				MaxParallelSteps: 1,
 				ParallelRetries:  1,
 				ShrinkRetries:    1,
-				UseSyncTest:      useSync,
 				CloneModel:       func(m int) int { return m },
 			}
 			var ev testhook.TapeEvalResult
@@ -2110,12 +2110,12 @@ func TestRunParallelAndSequentialWithWorkers4InitTempDirContextCleanupCloseOrder
 							},
 						),
 					},
+					UseSyncTest: useSync,
 				},
 				Workers:          2,
 				MaxPrefixSteps:   1,
 				MaxParallelSteps: 2,
 				ParallelRetries:  3,
-				UseSyncTest:      useSync,
 				CloneModel:       func(m int) int { return m },
 				EqualModel:       func(a, b int) bool { return a == b },
 			}
@@ -2856,12 +2856,12 @@ func TestParallelConfigInitNestedSpansRetryEdgeCasesAndSyncTestDeadlock(t *testi
 						func(*int, struct{}) error { return nil },
 					),
 				},
+				UseSyncTest: true,
 			},
 			Workers:          2,
 			MaxParallelSteps: 1,
 			ParallelRetries:  1,
 			ShrinkRetries:    1,
-			UseSyncTest:      true,
 			CloneModel:       func(m int) int { return m },
 		}
 		ev := testhook.EvalShrinkTapeWithT(t, stateful.ParallelPropertyWithT(t, cfg), []uint64{1, 0, 0, 0})

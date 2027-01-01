@@ -82,12 +82,12 @@ func TestRunParallel_SyncTestTeardownAndCancelBeforeClose(t *testing.T) {
 					func(*int, struct{}, struct{}) error { return nil },
 				),
 			},
+			UseSyncTest: true,
 		},
 		Workers:          2,
 		MaxPrefixSteps:   1,
 		MaxParallelSteps: 2,
 		ParallelRetries:  2,
-		UseSyncTest:      true,
 		CloneModel:       func(m int) int { return m },
 		EqualModel:       func(a, b int) bool { return a == b },
 	}, homun.WithChecks(5), homun.WithSeed(1), homun.WithNoCache())
